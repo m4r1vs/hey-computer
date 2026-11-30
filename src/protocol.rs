@@ -14,6 +14,10 @@
 //!   `accepted`, zero or more `progress` / `chunk` / `widget` / `reset` lines,
 //!   and a terminal `answer` or `failed` line.
 //! - `"new": true` on an ask starts a fresh conversation.
+//! - `"automated": true` on an ask (or delegate) marks work no person started
+//!   just now (scheduled jobs, collector scripts, an automated agent's own
+//!   `hey-computer ask`). It runs on the API-key agent (`[automation]`), never on
+//!   the OAuth login, and fails with `unconfigured` when none is set up.
 //! - `{"type":"cancel"}` (or `{"type":"cancel","id":7}`) →
 //!   `{"type":"cancelled","id":1}` (`null` when nothing matched).
 //! - `{"type":"status"}` → `{"type":"status",…}`.
@@ -59,6 +63,53 @@ pub struct WidgetSpec {
     pub title: String,
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+/// Who a turn is for, which decides the agent process and so the credential
+/// it runs with: a person's own request uses the OAuth login, automated work
+/// (scheduled jobs, notification and messenger enrichment, phone self-chat,
+/// distill, and their subagents) uses the API-key agent from `[automation]`.
+/// There is deliberately no `Default`: every caller has to choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    Human,
+    Automated,
+}
+
+impl Actor {
+    pub fn is_automated(self) -> bool {
+        self == Self::Automated
+    }
+
+    pub fn from_automated(automated: bool) -> Self {
+        if automated {
+            Self::Automated
+        } else {
+            Self::Human
+        }
+    }
+}
+
+/// Set by the daemon on each agent process, and so inherited by everything the
+/// agent runs (shell tools, `hey-computer mcp-subagent`): `human` for the OAuth
+/// agent, `automated` for the API-key agent.
+pub const ACTOR_ENV: &str = "HEY_COMPUTER_ACTOR";
+
+/// The `ACTOR_ENV` value for `actor`.
+pub fn actor_env_value(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Human => "human",
+        Actor::Automated => "automated",
+    }
+}
+
+/// Whether a client runs inside automated work: under the API-key agent
+/// (`HEY_COMPUTER_ACTOR=automated`) or a scheduled job's collector script
+/// (`HEY_COMPUTER_SCHEDULE_ID`). Its asks are then automated as well.
+pub fn automated_from_env() -> bool {
+    std::env::var(ACTOR_ENV).is_ok_and(|v| v == actor_env_value(Actor::Automated))
+        || std::env::var_os("HEY_COMPUTER_SCHEDULE_ID").is_some_and(|v| !v.is_empty())
 }
 
 /// Where an `ask` request originated; used by automatic routing and voice-only
@@ -182,6 +233,10 @@ pub enum Request {
         /// its originating row in `schedules`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule_id: Option<u64>,
+        /// Automated work rather than a person's request: runs on the API-key
+        /// agent (`[automation]`), never on the OAuth login.
+        #[serde(default, skip_serializing_if = "is_false")]
+        automated: bool,
     },
     Cancel {
         /// When omitted, cancels the active interactive request (or ongoing TTS
@@ -249,6 +304,10 @@ pub enum Request {
         allowed_mcp_servers: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_session: Option<String>,
+        /// Set by `hey-computer mcp-subagent` started by the API-key agent, so a
+        /// subagent of automated work stays on that agent.
+        #[serde(default, skip_serializing_if = "is_false")]
+        automated: bool,
     },
 }
 
@@ -385,6 +444,9 @@ pub enum FailReason {
     Denied,
     /// The agent finished without saying anything.
     Empty,
+    /// Automated work with no API-key agent configured (`[automation]`); it is
+    /// refused rather than run on the OAuth login.
+    Unconfigured,
 }
 
 impl FailReason {
@@ -400,6 +462,7 @@ impl FailReason {
             Self::AgentError => "The assistant refused the request",
             Self::Denied => "Command refused",
             Self::Empty => "No answer",
+            Self::Unconfigured => "Automation is not set up",
         }
     }
 }
@@ -408,6 +471,10 @@ impl FailReason {
 pub struct Status {
     /// `down`, `starting` or `ready`.
     pub agent: AgentState,
+    /// State of the separate API-key agent for automated work, when one is
+    /// configured (`[automation]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automated_agent: Option<AgentState>,
     /// The request being worked on.
     pub running: Option<u64>,
     /// Seconds it has been running.
@@ -523,6 +590,7 @@ mod tests {
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             }
         );
         let cancel: Request = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
@@ -551,6 +619,7 @@ mod tests {
                 stream: true,
                 distill: false,
                 schedule_id: Some(7),
+                automated: false,
             },
             Request::Cancel { id: None },
             Request::Cancel { id: Some(9) },
@@ -587,6 +656,7 @@ mod tests {
                 profile: Some("fast".to_string()),
                 allowed_mcp_servers: Some(vec!["google-workspace".to_string()]),
                 parent_session: Some("sess-1".to_string()),
+                automated: false,
             },
             Request::Delegate {
                 role: "Quick Check".to_string(),
@@ -594,6 +664,7 @@ mod tests {
                 profile: None,
                 allowed_mcp_servers: None,
                 parent_session: None,
+                automated: false,
             },
         ] {
             let line = encode(&request);
@@ -657,6 +728,7 @@ mod tests {
             Reply::Cancelled { id: None },
             Reply::Status(Status {
                 agent: AgentState::Ready,
+                automated_agent: None,
                 running: Some(2),
                 running_secs: Some(1.5),
                 running_profile: Some("deep".to_string()),

@@ -22,6 +22,12 @@
 //! The log file records what the mock saw (`start`, `new`, `prompt`,
 //! `permission allow_once`, `cancel`, …), one event per line, so a test can
 //! check what the daemon did.
+//!
+//! The `start` line also says how the mock was signed in, never with values:
+//! `start dir=<--gemini-dir relative to HEY_COMPUTER_STATE_DIR> key=present|absent
+//! base_url=present|absent guard=on|off actor=<HEY_COMPUTER_ACTOR>`. With
+//! `GEMINI_API_KEY` set, its sessions are `key-N` instead of `mock-N`, so a
+//! test sees which agent ran a turn.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -43,6 +49,9 @@ use crate::lines::{self, Line};
 pub struct Script {
     /// Answer `initialize` only after this long, like an agent slow to start.
     pub init_delay_ms: u64,
+    /// Like `init_delay_ms`, only for a mock started with `GEMINI_API_KEY`
+    /// (an API-key agent slow to start beside a quick OAuth one).
+    pub init_delay_ms_with_key: u64,
     /// Fail `initialize` with this message.
     pub init_error: Option<String>,
     /// Fail every `session/new` with this message, as an expired login does.
@@ -99,6 +108,8 @@ pub enum Step {
     TurnInfo,
     /// "model=M thought=T turn=N in SESSION", for profile tests.
     ConfigInfo,
+    /// "auth=api_key|oauth dir=DIR actor=ACTOR", for credential tests.
+    AuthInfo,
     /// Echo a summary of non-text attachment blocks received on this prompt.
     AttachmentInfo,
     /// "you said: TEXT".
@@ -154,7 +165,57 @@ struct State {
     barriers: HashMap<String, (bool, Arc<Notify>)>,
 }
 
+/// How the mock was started and signed in (presence only, never values).
+#[derive(Debug, Default)]
+pub struct Identity {
+    /// `--gemini-dir`, relative to `HEY_COMPUTER_STATE_DIR` when inside it.
+    pub dir: String,
+    pub key: bool,
+    pub base_url: bool,
+    /// Whether `--cloud_code_endpoint` was given.
+    pub guard: bool,
+    pub actor: String,
+}
+
+impl Identity {
+    /// What the mock sees of its own command line and environment.
+    pub fn detect(gemini_dir: Option<&Path>, cloud_code_endpoint: Option<&str>) -> Self {
+        let state_dir = std::env::var_os("HEY_COMPUTER_STATE_DIR").map(PathBuf::from);
+        let dir = gemini_dir
+            .map(|d| {
+                state_dir
+                    .as_deref()
+                    .and_then(|s| d.strip_prefix(s).ok())
+                    .unwrap_or(d)
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let present = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        Self {
+            dir,
+            key: present("GEMINI_API_KEY"),
+            base_url: present("GOOGLE_GEMINI_BASE_URL"),
+            guard: cloud_code_endpoint.is_some(),
+            actor: std::env::var(crate::protocol::ACTOR_ENV).unwrap_or_default(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let presence = |p: bool| if p { "present" } else { "absent" };
+        format!(
+            "dir={} key={} base_url={} guard={} actor={}",
+            self.dir,
+            presence(self.key),
+            presence(self.base_url),
+            if self.guard { "on" } else { "off" },
+            self.actor
+        )
+    }
+}
+
 struct Mock {
+    identity: Identity,
     script: Script,
     log: Logger,
     out: mpsc::UnboundedSender<String>,
@@ -163,7 +224,7 @@ struct Mock {
     next_request: AtomicU64,
 }
 
-pub async fn run(script: &Path, log: Option<PathBuf>) -> Result<()> {
+pub async fn run(script: &Path, log: Option<PathBuf>, identity: Identity) -> Result<()> {
     let text =
         std::fs::read_to_string(script).with_context(|| format!("reading {}", script.display()))?;
     let script: Script =
@@ -183,6 +244,7 @@ pub async fn run(script: &Path, log: Option<PathBuf>) -> Result<()> {
     });
 
     let mock = Arc::new(Mock {
+        identity,
         script,
         log: Logger(log),
         out,
@@ -190,7 +252,8 @@ pub async fn run(script: &Path, log: Option<PathBuf>) -> Result<()> {
         next_session: AtomicU64::new(1),
         next_request: AtomicU64::new(1),
     });
-    mock.log.line("start");
+    mock.log
+        .line(&format!("start {}", mock.identity.describe()));
 
     let mut stdin = BufReader::new(tokio::io::stdin());
     loop {
@@ -270,7 +333,13 @@ impl Mock {
                     self.error(id, -32000, message);
                     return;
                 }
-                let delay = Duration::from_millis(self.script.init_delay_ms);
+                let delay = Duration::from_millis(if self.identity.key {
+                    self.script
+                        .init_delay_ms_with_key
+                        .max(self.script.init_delay_ms)
+                } else {
+                    self.script.init_delay_ms
+                });
                 let id = id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
@@ -291,7 +360,11 @@ impl Mock {
                     self.error(id, -32000, message);
                     return;
                 }
-                let session = format!("mock-{}", self.next_session.fetch_add(1, Ordering::Relaxed));
+                let prefix = if self.identity.key { "key" } else { "mock" };
+                let session = format!(
+                    "{prefix}-{}",
+                    self.next_session.fetch_add(1, Ordering::Relaxed)
+                );
                 {
                     let mut state = self.state.lock().unwrap();
                     state.sessions.insert(session.clone(), 0);
@@ -493,6 +566,20 @@ impl Mock {
                 }
                 Step::AttachmentInfo => {
                     self.chunk(&session, &format!("{text}{attach_tag}"));
+                }
+                Step::AuthInfo => {
+                    let auth = if self.identity.key {
+                        "api_key"
+                    } else {
+                        "oauth"
+                    };
+                    self.chunk(
+                        &session,
+                        &format!(
+                            "auth={auth} dir={} actor={}",
+                            self.identity.dir, self.identity.actor
+                        ),
+                    );
                 }
                 Step::Echo => self.chunk(&session, &format!("you said: {text}")),
                 Step::Signal(name) => {

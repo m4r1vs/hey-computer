@@ -23,7 +23,7 @@ use crate::conductor::{AskParams, Handle as ConductorHandle, Sink};
 use crate::config::Config;
 use crate::policy::Policy;
 use crate::present::{Presentation, Presenter, Urgency};
-use crate::protocol::{InputSource, Reply};
+use crate::protocol::{Actor, InputSource, Reply};
 use crate::store::{self, FailureDeliver, ScheduleRecord};
 
 /// Upper bound on bytes captured from a `--script` pre-collector's stdout/stderr.
@@ -1087,6 +1087,7 @@ async fn run_agent_job(
             schedule_id: Some(job.id),
             schedule_has_script: !job.script.trim().is_empty(),
             initial_icons: Vec::new(),
+            actor: Actor::Automated,
         },
         Sink::Client(tx),
     ) {

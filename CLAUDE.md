@@ -61,11 +61,22 @@ subcommand is a client.
   never superseded by interactive asks, `--suppress-token` silent checks). A
   spare session is opened at warm start for the default profile because only
   the first `session/new` is slow; non-default profiles preserve it.
+  Automated work (`Actor::Automated`: scheduler, notification/messenger
+  enrichment and triage, phone self-chat, distill, their subagents, replies
+  to them) runs in a **second conductor instance** with its own `agy acp`
+  signed in with a Gemini API key (`[automation]`, `Credential::ApiKey`,
+  `config.automated_config()`); `Handle` routes by actor and shares ids,
+  `Shared`, the store and the interactive lane. `auth = "api_key"` without
+  `base_url`/`api_key_file` refuses automated work (`FailReason::Unconfigured`)
+  rather than running it on the OAuth login; the rule is one-way and must stay
+  so (Google's terms forbid OAuth for automated use).
 - `acp`: hand-written ACP client (newline-delimited JSON-RPC, protocol 1) over
   the child's stdio, split into `Connection` (process lifecycle) + cloneable
   `Client` + per-`sessionId` RAII `SessionSubscription` demuxed inside
   `read_loop`. Outbound trace logging redacts attachment payloads, file bodies,
-  and `mcpServers` secrets. `tool_command()` is scoped to `execute` /
+  and `mcpServers` secrets. `AgentEnv`/`build_command` give each agent its own
+  environment: the OAuth agent never gets `GEMINI_API_KEY`/`GOOGLE_API_KEY`/
+  `GOOGLE_GEMINI_BASE_URL`, both get `HEY_COMPUTER_ACTOR`. `tool_command()` is scoped to `execute` /
   `run_command` so MCP tool calls with a `command` argument are not misparsed
   as shell commands. Hand-written on purpose: agy sends fields outside the
   specification, and the official crate's interoperability with it was unproven.
@@ -80,7 +91,8 @@ subcommand is a client.
   files without logging secret values). Per-profile `mcp_servers` allowlists
   and restricted-lane MCP blocking are enforced on `call_mcp_tool` / `mcp_*`
   permission requests in `policy.rs`.
-- `environment`: the agent's private `--gemini-dir` (settings.json, linked skills),
+- `environment`: the agent's private `--gemini-dir` (settings.json, linked skills;
+  the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
   the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and the
   workspace with the generated `AGENTS.md` (including `## Turn budgets` and live
   `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`,
@@ -198,6 +210,25 @@ subcommand is a client.
   agent), and turns the error into a message naming `agy acp --login`.
 - agy's conversations, transcripts and logs (`agy/antigravity-cli/{conversations,brain,log}`)
   are pruned to `agent.history_days` before each agent start, never while agy runs.
+- API-key mode (measured on agy 1.5.13 with a placeholder key against a local
+  logging listener, no real key): `"modelProvider": "gemini"` in settings.json
+  plus `GEMINI_API_KEY` selects it. Requests go to
+  `$GOOGLE_GEMINI_BASE_URL/v1beta/models/<model>:streamGenerateContent?alt=sse`
+  over plain `http://127.0.0.1` (HTTP/1.1, no `Origin`), the key as an
+  `X-Goog-Api-Key` header only (never `?key=`); any non-empty key is accepted.
+  `initialize` lists all `authMethods` but not which is active. Without a key
+  `session/new` fails `-32000 Authentication required` even with the keyring
+  reachable (no silent OAuth). `--cloud_code_endpoint http://127.0.0.1:9`
+  (closed) changes nothing in this mode: no request went to it at
+  `session/new` or prompt, so the daemon always passes it as a guard. An
+  API error (401) arrives as an `agent_message_chunk` `⚠ agent executor error: …`
+  with `stopReason: end_turn`; an unreachable base URL makes the prompt hang
+  (agy retries), ended by the inactivity timeout. The default model is
+  `gemini-3.1-pro` (`thought_level` low/high); `session/set_config_option`
+  accepted `gemini-4-hydrogen` (low/medium/high/xhigh, checked low and
+  medium), `gemini-3.8-flash` (low/medium/high) and `gemini-4-neon` (high).
+  Not yet measured with a real key: a completed turn, tool permissions,
+  `call_mcp_tool`, and whether the API-key agent touches a locked keyring.
 - Multi-session concurrency (measured on agy 1.5.13): default single-process `agy acp`
   executes concurrent `session/prompt` calls across distinct sessions with accurate
   `sessionId` routing on `session/update` and `session/request_permission` and isolated
@@ -253,6 +284,7 @@ subcommand is a client.
 
 ## Never logged above debug
 
+The automation API key is never logged at any level (`AgentEnv`'s `Debug` prints names only).
 Request text, answer text, memory file contents, ambient desktop context (window titles),
 tool call arguments, attachment contents/base64, recall queries/answers, MCP secret values,
 and the agent's stderr when it dies mid-request (it can quote the request). `info` carries

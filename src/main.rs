@@ -602,6 +602,12 @@ enum DebugCommand {
         /// Record what the mock sees in this file.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+        /// Accepted like agy's, and logged relative to the state directory.
+        #[arg(long = "gemini-dir", value_name = "DIR")]
+        gemini_dir: Option<PathBuf>,
+        /// Accepted like agy's; the mock logs only whether it was given.
+        #[arg(long = "cloud_code_endpoint", value_name = "URL")]
+        cloud_code_endpoint: Option<String>,
     },
 }
 
@@ -671,10 +677,18 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Debug {
-        what: DebugCommand::MockAgent { script, log },
+        what:
+            DebugCommand::MockAgent {
+                script,
+                log,
+                gemini_dir,
+                cloud_code_endpoint,
+            },
     } = &cli.command
     {
-        mock::run(script, log.clone()).await?;
+        let identity =
+            mock::Identity::detect(gemini_dir.as_deref(), cloud_code_endpoint.as_deref());
+        mock::run(script, log.clone(), identity).await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -2409,6 +2423,9 @@ async fn ask(
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                // Inside a scheduled job's script or the API-key agent's own
+                // tools, an ask is automated work too.
+                automated: hey_computer::protocol::automated_from_env(),
             };
             match request_size(&req) {
                 Ok(()) => ipc::ask_request(socket, &req).await,

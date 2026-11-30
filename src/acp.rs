@@ -221,6 +221,60 @@ pub struct Connection {
     stderr: Arc<Mutex<String>>,
 }
 
+/// Variables that sign agy in with an API key (or point it at another
+/// endpoint). The OAuth agent never gets them, whatever the daemon inherited,
+/// and the API-key agent only the ones the daemon sets itself.
+pub const API_KEY_ENV: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"];
+
+/// What one agent process gets in its environment beyond the daemon's own.
+/// `Debug` prints variable names only: values can be an API key.
+#[derive(Default)]
+pub struct AgentEnv {
+    pub set: Vec<(&'static str, String)>,
+    pub remove: Vec<&'static str>,
+}
+
+impl std::fmt::Debug for AgentEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentEnv")
+            .field("set", &self.set.iter().map(|(k, _)| *k).collect::<Vec<_>>())
+            .field("remove", &self.remove)
+            .finish()
+    }
+}
+
+/// The agent's command: its stdio piped, its own process group, and the
+/// daemon's variables plus `env`.
+pub fn build_command(
+    argv: &[String],
+    cwd: &Path,
+    state_dir: &Path,
+    env: &AgentEnv,
+) -> Result<Command> {
+    let (program, args) = argv.split_first().context("the agent command is empty")?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("HEY_COMPUTER_STATE_DIR", state_dir)
+        .env("HEY_COMPUTER_ARTIFACTS_DIR", state_dir.join("artifacts"))
+        .env("HEY_COMPUTER_AGENT_TURN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    if let Some(tmux_tmpdir) = crate::context::detect_tmux_tmpdir() {
+        cmd.env("TMUX_TMPDIR", tmux_tmpdir);
+    }
+    for name in &env.remove {
+        cmd.env_remove(name);
+    }
+    for (name, value) in &env.set {
+        cmd.env(name, value);
+    }
+    Ok(cmd)
+}
+
 impl Connection {
     /// Start the agent and the tasks that read and write its stdio.
     /// Returns the connection owner and a one-shot fired when stdout reaches EOF.
@@ -229,21 +283,18 @@ impl Connection {
         cwd: &Path,
         state_dir: &Path,
     ) -> Result<(Self, oneshot::Receiver<()>)> {
-        let (program, args) = argv.split_first().context("the agent command is empty")?;
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env("HEY_COMPUTER_STATE_DIR", state_dir)
-            .env("HEY_COMPUTER_ARTIFACTS_DIR", state_dir.join("artifacts"))
-            .env("HEY_COMPUTER_AGENT_TURN", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        if let Some(tmux_tmpdir) = crate::context::detect_tmux_tmpdir() {
-            cmd.env("TMUX_TMPDIR", tmux_tmpdir);
-        }
+        Self::spawn_with_env(argv, cwd, state_dir, &AgentEnv::default())
+    }
+
+    /// [`Connection::spawn`] with per-agent environment changes.
+    pub fn spawn_with_env(
+        argv: &[String],
+        cwd: &Path,
+        state_dir: &Path,
+        env: &AgentEnv,
+    ) -> Result<(Self, oneshot::Receiver<()>)> {
+        let program = argv.first().context("the agent command is empty")?;
+        let mut cmd = build_command(argv, cwd, state_dir, env)?;
         let mut child = cmd.spawn().with_context(|| format!("starting {program}"))?;
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
 
@@ -1195,6 +1246,60 @@ pub fn permission_outcome(params: &Value, kinds: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_env_sets_and_removes_variables_and_debug_prints_no_values() {
+        let env = AgentEnv {
+            set: vec![("GEMINI_API_KEY", "invented-secret".to_string())],
+            remove: API_KEY_ENV.to_vec(),
+        };
+        let debug = format!("{env:?}");
+        assert!(debug.contains("GEMINI_API_KEY") && !debug.contains("invented-secret"));
+        let cmd = build_command(
+            &["/bin/true".to_string()],
+            Path::new("/"),
+            Path::new("/tmp/state"),
+            &env,
+        )
+        .unwrap();
+        let envs: HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        // Set wins over the removal of the same name; the others are removed.
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GEMINI_API_KEY")),
+            Some(&Some("invented-secret".into()))
+        );
+        for name in ["GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
+        }
+
+        let oauth = AgentEnv {
+            set: Vec::new(),
+            remove: API_KEY_ENV.to_vec(),
+        };
+        let cmd = build_command(
+            &["/bin/true".to_string()],
+            Path::new("/"),
+            Path::new("/tmp"),
+            &oauth,
+        )
+        .unwrap();
+        let removed: Vec<_> = cmd
+            .as_std()
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for name in API_KEY_ENV {
+            assert!(
+                removed.iter().any(|r| r == name),
+                "{name} not removed: {removed:?}"
+            );
+        }
+    }
 
     /// A permission request as agy 1.5 sends it (values invented).
     fn agy_permission() -> Value {

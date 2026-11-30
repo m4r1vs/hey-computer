@@ -107,6 +107,9 @@ pub fn spawn_ask_stream(
                     stream: true,
                     distill: false,
                     schedule_id: None,
+                    // Typed into the viewer by a person; a reply to automated
+                    // work is moved to the API-key agent by the daemon.
+                    automated: false,
                 };
 
                 let started = Instant::now();

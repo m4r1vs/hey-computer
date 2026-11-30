@@ -23,18 +23,20 @@ use crate::acp::{
     self, CallError, Client as AcpClient, Connection, SessionEvent, SessionSubscription,
 };
 use crate::attachments::{self, LoadedAttachment};
+use crate::config::AutomationRoute;
 use crate::config::{Config, MAX_RESTART_DELAY_SECS, ResolvedProfile, secs};
 use crate::context::{self, ContextProvider, SystemContext};
-use crate::environment::{self, Paths};
+use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
 use crate::policy::{LanePolicy, PermissionDecision};
 use crate::present::{Presentation, Presenter, Urgency};
 use crate::protocol::{
-    AgentState, FailReason, InputSource, Reply, SpeakAction, Status, WidgetSpec,
+    ACTOR_ENV, Actor, AgentState, FailReason, InputSource, Reply, SpeakAction, Status, WidgetSpec,
+    actor_env_value,
 };
 use crate::routing::{self, HeuristicResult, LaneChoice, RouteDecision, TierChoice};
-use crate::store::{self, Lane, NewTurn, Store, TurnStatus};
+use crate::store::{self, Lane, NewTurn, Store, TurnOrigin, TurnRecord, TurnStatus};
 
 /// initialize and session/new answer in about a second; this only catches an
 /// agent that hangs on start.
@@ -86,6 +88,8 @@ pub struct AskParams {
     pub schedule_id: Option<u64>,
     pub schedule_has_script: bool,
     pub initial_icons: Vec<String>,
+    /// Who the turn is for, which picks the agent (and so the credential).
+    pub actor: Actor,
 }
 
 /// Parameters submitted to [`Handle::delegate`].
@@ -95,6 +99,34 @@ pub struct DelegateParams {
     pub profile: Option<String>,
     pub allowed_mcp_servers: Option<Vec<String>>,
     pub parent_session: Option<String>,
+    /// The parent's actor: a subagent of automated work runs on the API-key agent.
+    pub actor: Actor,
+}
+
+/// Why automated work is refused when `[automation]` names no API key.
+pub const UNCONFIGURED_MESSAGE: &str = "Automated work needs its own API-key agent and is not run \
+    with your Google login: set `[automation] base_url` (a key-holding proxy) or \
+    `api_key_file`, or `auth = \"oauth\"` for an agent whose terms allow it.";
+
+/// The proxy endpoint agy gets for its Cloud Code (OAuth) backend in the
+/// API-key agent: nothing listens there, so no request from that process can
+/// reach Google with the user's login. agy 1.5.13 needs none of it with
+/// `modelProvider = "gemini"` (measured: no request at session/new or prompt).
+const CLOUD_CODE_GUARD: &str = "http://127.0.0.1:9";
+
+/// The key agy gets when `[automation] base_url` points at a proxy that adds
+/// the real one. agy 1.5.13 accepts any non-empty value and sends it as
+/// `x-goog-api-key`, which the proxy replaces.
+const PROXY_PLACEHOLDER_KEY: &str = "hey-computer-proxy";
+
+/// Whether a stored turn was automated work, so a reply to it stays automated.
+fn turn_is_automated(turn: &TurnRecord) -> bool {
+    turn.lane == Lane::Restricted
+        || turn.schedule_id.is_some()
+        || matches!(
+            turn.origin,
+            TurnOrigin::Schedule | TurnOrigin::ScheduleScript | TurnOrigin::Distill
+        )
 }
 
 /// Handle returned by [`Handle::delegate`] to await or cancel a delegated subagent turn.
@@ -410,10 +442,26 @@ struct Shared {
     subagent_tasks: HashMap<u64, Arc<CancelToken>>,
     subagent_queued: usize,
     agent: AgentState,
+    /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
+    /// agent's, which keyring handling and the status bar read.
+    automated_agent: AgentState,
+    /// Background tasks running on the API-key agent.
+    automated_bg_running: usize,
     /// Currently running interactive request `(id, started, profile)`.
     running: Option<(u64, Instant, Option<String>)>,
     follow_up_until: Option<Instant>,
     handled: u64,
+}
+
+/// Where automated work goes.
+#[derive(Clone)]
+enum AutomatedRoute {
+    /// `[automation] auth = "oauth"`: the OAuth agent's conductor.
+    SameAsOAuth,
+    /// The API-key agent's own conductor.
+    Instance(mpsc::UnboundedSender<Message>),
+    /// No API key configured: refused, never run on the OAuth login.
+    Unconfigured,
 }
 
 #[derive(Clone)]
@@ -422,7 +470,9 @@ pub struct Handle {
     presenter: Arc<dyn Presenter>,
     state_dir: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
+    /// The OAuth agent's conductor.
     messages: mpsc::UnboundedSender<Message>,
+    automated: AutomatedRoute,
     /// Set at shutdown; interrupts whatever the conductor is waiting on.
     stop: Arc<CancelToken>,
     store: Option<Store>,
@@ -437,6 +487,23 @@ impl Handle {
             .unwrap_or(false)
     }
 
+    /// Whether automated work is refused for want of an API-key agent
+    /// (`[automation]`), so callers can skip it instead of queuing a failure.
+    pub fn automation_unconfigured(&self) -> bool {
+        matches!(self.automated, AutomatedRoute::Unconfigured)
+    }
+
+    /// Background tasks running on the agent that serves `actor`.
+    pub fn background_running(&self, actor: Actor) -> usize {
+        let Ok(shared) = self.shared.lock() else {
+            return 0;
+        };
+        match (actor, &self.automated) {
+            (Actor::Automated, AutomatedRoute::Instance(_)) => shared.automated_bg_running,
+            _ => shared.bg_running,
+        }
+    }
+
     /// Validate a requested profile name against the daemon's configuration
     /// before queuing a request (so an unknown profile never supersedes an
     /// active foreground turn).
@@ -444,9 +511,33 @@ impl Handle {
         self.config.resolve_profile(profile).map(|_| ())
     }
 
+    /// The conductor that runs `actor`'s work, or why there is none.
+    fn route(
+        &self,
+        actor: Actor,
+    ) -> std::result::Result<&mpsc::UnboundedSender<Message>, (FailReason, String)> {
+        match (actor, &self.automated) {
+            (Actor::Human, _) | (Actor::Automated, AutomatedRoute::SameAsOAuth) => {
+                Ok(&self.messages)
+            }
+            (Actor::Automated, AutomatedRoute::Instance(tx)) => Ok(tx),
+            (Actor::Automated, AutomatedRoute::Unconfigured) => {
+                Err((FailReason::Unconfigured, UNCONFIGURED_MESSAGE.to_string()))
+            }
+        }
+    }
+
+    /// Send `make()` to every conductor.
+    fn broadcast(&self, make: impl Fn() -> Message) {
+        let _ = self.messages.send(make());
+        if let AutomatedRoute::Instance(tx) = &self.automated {
+            let _ = tx.send(make());
+        }
+    }
+
     /// Wake the conductor loop so newly cancelled queued requests are evicted promptly.
     pub fn wake(&self) {
-        let _ = self.messages.send(Message::Wake);
+        self.broadcast(|| Message::Wake);
     }
 
     /// Queue a synchronous delegated subagent turn on the isolated subagent lane.
@@ -455,6 +546,7 @@ impl Handle {
         &self,
         params: DelegateParams,
     ) -> std::result::Result<DelegateHandle, (FailReason, String)> {
+        let target = self.route(params.actor)?.clone();
         if !self.config.subagents.enabled {
             return Err((
                 FailReason::Denied,
@@ -489,13 +581,12 @@ impl Handle {
         };
         let (tx, rx) = oneshot::channel();
         if let Err(mpsc::error::SendError(Message::Delegate(req))) =
-            self.messages
-                .send(Message::Delegate(Box::new(DelegateRequest {
-                    id,
-                    params,
-                    reply: tx,
-                    token: Arc::clone(&token),
-                })))
+            target.send(Message::Delegate(Box::new(DelegateRequest {
+                id,
+                params,
+                reply: tx,
+                token: Arc::clone(&token),
+            })))
         {
             if let Ok(mut shared) = self.shared.lock() {
                 shared.subagent_tasks.remove(&id);
@@ -524,7 +615,16 @@ impl Handle {
         token: Arc<CancelToken>,
     ) -> oneshot::Receiver<std::result::Result<bool, (FailReason, String)>> {
         let (tx, rx) = oneshot::channel();
-        if self.is_locked() {
+        // Notification triage is automated work; the keyring only gates it
+        // when it shares the OAuth agent.
+        let target = match self.route(Actor::Automated) {
+            Ok(target) => target,
+            Err(refused) => {
+                let _ = tx.send(Err(refused));
+                return rx;
+            }
+        };
+        if matches!(self.automated, AutomatedRoute::SameAsOAuth) && self.is_locked() {
             let _ = tx.send(Err((
                 FailReason::KeyringLocked,
                 "The login keyring is still locked.".to_string(),
@@ -532,7 +632,7 @@ impl Handle {
             return rx;
         }
         if let Err(mpsc::error::SendError(Message::TriageNotification { reply, .. })) =
-            self.messages.send(Message::TriageNotification {
+            target.send(Message::TriageNotification {
                 prompt,
                 token,
                 reply: tx,
@@ -551,6 +651,7 @@ impl Handle {
     pub fn ask(&self, params: AskParams, sink: Sink) -> std::result::Result<u64, String> {
         let mut effective_profile = params.profile;
         let mut effective_restricted = params.restricted;
+        let mut actor = params.actor;
         let mut reply_to_root_conv_id = None;
         if let Some(target_id) = params.reply_to {
             if self.store.is_some()
@@ -572,6 +673,16 @@ impl Handle {
                 {
                     effective_restricted = true;
                 }
+                // A reply continues automated work on the API-key agent, even
+                // when a person sends it.
+                if turn_is_automated(&target) {
+                    actor = Actor::Automated;
+                } else if root_id != target.id
+                    && let Ok(Some(root_turn)) = store::get_turn(sd, root_id)
+                    && turn_is_automated(&root_turn)
+                {
+                    actor = Actor::Automated;
+                }
                 if effective_profile.is_none()
                     && !target.profile.is_empty()
                     && self.config.resolve_profile(Some(&target.profile)).is_ok()
@@ -582,6 +693,12 @@ impl Handle {
                 reply_to_root_conv_id = Some(target_id);
             }
         }
+
+        // The restricted lane only carries notification and messenger content.
+        if effective_restricted {
+            actor = Actor::Automated;
+        }
+        let target = self.route(actor).cloned();
 
         let token = Arc::new(CancelToken::default());
         let mut effective_background = params.background;
@@ -595,7 +712,9 @@ impl Handle {
             // classify a new non-waiting request onto the background lane and
             // there is room in the background queue, place it directly onto
             // `bg_tasks` without superseding an active interactive request.
-            if !effective_background
+            if target.is_ok()
+                && actor == Actor::Human
+                && !effective_background
                 && !effective_restricted
                 && self.config.routing.enabled
                 && effective_profile.is_none()
@@ -625,7 +744,11 @@ impl Handle {
                     });
                 }
             }
-            if effective_restricted && effective_background {
+            if target.is_err() {
+                // Refused below: it takes an id and a history row, and no lane.
+                shared.next_id += 1;
+                shared.next_id
+            } else if effective_restricted && effective_background {
                 if shared.restricted_queued >= self.config.notifications.max_queued {
                     return Err(format!(
                         "too many restricted tasks queued (limit {})",
@@ -732,8 +855,26 @@ impl Handle {
             sink,
             token,
         };
+        let target = match target {
+            Ok(target) => target,
+            Err((reason, message)) => {
+                tracing::warn!("request {id}: automated work refused: no API-key agent configured");
+                if let Some(store) = &self.store {
+                    store.finish_failed(id, reason, message.clone(), store::unix_timestamp_ms());
+                }
+                deliver(
+                    None,
+                    ask,
+                    Outcome::failed(reason, message),
+                    None,
+                    Vec::new(),
+                );
+                return Ok(id);
+            }
+        };
+        let foreground = !ask.background;
         if let Err(mpsc::error::SendError(Message::Ask(ask))) =
-            self.messages.send(Message::Ask(Box::new(ask)))
+            target.send(Message::Ask(Box::new(ask)))
         {
             let ask = *ask;
             if let Ok(mut shared) = self.shared.lock()
@@ -764,6 +905,10 @@ impl Handle {
                 None,
                 Vec::new(),
             );
+        } else if foreground {
+            // A superseded interactive request may be waiting in the other
+            // conductor, which only evicts it when woken.
+            self.wake();
         }
         Ok(id)
     }
@@ -801,7 +946,7 @@ impl Handle {
             }
         });
         if cancelled.is_some() {
-            let _ = self.messages.send(Message::Wake);
+            self.wake();
         }
         cancelled.or(speech_stopped)
     }
@@ -830,6 +975,8 @@ impl Handle {
         let (speak, speaking) = self.presenter.speak_status();
         Status {
             agent: shared.agent,
+            automated_agent: matches!(self.automated, AutomatedRoute::Instance(_))
+                .then_some(shared.automated_agent),
             running,
             running_secs,
             running_profile,
@@ -838,7 +985,7 @@ impl Handle {
                 .filter(|until| *until > now)
                 .map(|until| (until - now).as_secs_f64()),
             handled: shared.handled,
-            background_running: shared.bg_running,
+            background_running: shared.bg_running + shared.automated_bg_running,
             background_queued: shared.bg_queued,
             speak,
             speaking,
@@ -885,7 +1032,7 @@ impl Handle {
     /// Stop the conductor and the agent; waits for neither.
     pub fn shutdown(&self) {
         self.stop.cancel(FailReason::AgentDown);
-        let _ = self.messages.send(Message::Shutdown);
+        self.broadcast(|| Message::Shutdown);
     }
 }
 
@@ -966,67 +1113,74 @@ pub fn spawn_with_deps_and_socket(
         subagent_tasks: HashMap::new(),
         subagent_queued: 0,
         agent: AgentState::Down,
+        automated_agent: AgentState::Down,
+        automated_bg_running: 0,
         running: None,
         follow_up_until: None,
         handled: 0,
     }));
-    let (messages, inbox) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = mpsc::unbounded_channel();
-    let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
     let stop = Arc::new(CancelToken::default());
-    let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
-    for internal in [
-        crate::mcp::INTERNAL_UI_MCP_SERVER,
-        crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
-    ] {
-        if !known_mcp_servers.iter().any(|s| s == internal) {
-            known_mcp_servers.push(internal.to_string());
-        }
-    }
-    let conductor = Conductor {
-        policy: Arc::new(
-            LanePolicy::standard(&config.permissions.deny)
-                .with_subagents(config.subagents.enabled)
-                .with_known_mcp_servers(known_mcp_servers),
-        ),
-        config: Arc::clone(&config),
+    let route = config.automation_route();
+    let deps = ConductorDeps {
         presenter: Arc::clone(&presenter),
         context,
         keyring,
-        keyring_locked: false,
-        fg_lock_deadline: None,
         store: store.clone(),
         state_dir: state_dir.clone(),
         socket,
         shared: Arc::clone(&shared),
-        inbox,
-        inbox_tx: messages.clone(),
-        done_tx,
-        done_rx,
-        subagent_done_tx,
-        subagent_done_rx,
         stop: Arc::clone(&stop),
-        live: None,
-        paths: None,
-        conversation: None,
-        fg_active: None,
-        fg_pending: None,
-        bg_active: HashSet::new(),
-        bg_queue: VecDeque::new(),
-        restricted_active: HashSet::new(),
-        restricted_queue: VecDeque::new(),
-        subagent_active: HashSet::new(),
-        subagent_queue: VecDeque::new(),
-        active_parents: HashMap::new(),
-        recently_cancelled_sessions: VecDeque::new(),
-        triage_active: 0,
-        failures: 0,
-        restart_at: None,
-        next_memory_check: None,
-        last_used: Instant::now(),
-        last_death_detail: None,
     };
-    let task = tokio::spawn(conductor.run());
+    let (oauth, messages) = Conductor::new(
+        Credential::OAuth,
+        route == AutomationRoute::SameAsOAuth,
+        Arc::clone(&config),
+        &deps,
+    );
+    let (automated, task) = if route == AutomationRoute::ApiKey {
+        let (api, api_tx) = Conductor::new(
+            Credential::ApiKey,
+            true,
+            Arc::new(config.automated_config()),
+            &deps,
+        );
+        let stop = Arc::clone(&stop);
+        let task = tokio::spawn(async move {
+            let mut oauth = tokio::spawn(oauth.run());
+            let mut api = tokio::spawn(api.run());
+            let (first, other) = tokio::select! {
+                ended = &mut oauth => (ended, api),
+                ended = &mut api => (ended, oauth),
+            };
+            if stop.reason().is_some() {
+                // Shutting down: the other one stops its agent as well.
+                let _ = other.await;
+            } else {
+                // One died on its own: end both, so the daemon exits and is
+                // restarted rather than answering half its requests.
+                other.abort();
+            }
+            if let Err(e) = first
+                && e.is_panic()
+            {
+                std::panic::resume_unwind(e.into_panic());
+            }
+        });
+        (AutomatedRoute::Instance(api_tx), task)
+    } else {
+        let automated = if route == AutomationRoute::SameAsOAuth {
+            AutomatedRoute::SameAsOAuth
+        } else {
+            AutomatedRoute::Unconfigured
+        };
+        (automated, tokio::spawn(oauth.run()))
+    };
+    if route == AutomationRoute::Unconfigured {
+        tracing::warn!(
+            "no API key for automated work ([automation]); scheduled jobs, notification \
+             enrichment, phone self-chat and distill are refused"
+        );
+    }
     (
         Handle {
             config,
@@ -1034,11 +1188,92 @@ pub fn spawn_with_deps_and_socket(
             state_dir,
             shared,
             messages,
+            automated,
             stop,
             store,
         },
         task,
     )
+}
+
+/// What every conductor shares.
+struct ConductorDeps {
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    store: Option<Store>,
+    state_dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    shared: Arc<Mutex<Shared>>,
+    stop: Arc<CancelToken>,
+}
+
+impl Conductor {
+    fn new(
+        credential: Credential,
+        serves_restricted: bool,
+        config: Arc<Config>,
+        deps: &ConductorDeps,
+    ) -> (Self, mpsc::UnboundedSender<Message>) {
+        let (messages, inbox) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
+        let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
+        for internal in [
+            crate::mcp::INTERNAL_UI_MCP_SERVER,
+            crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
+        ] {
+            if !known_mcp_servers.iter().any(|s| s == internal) {
+                known_mcp_servers.push(internal.to_string());
+            }
+        }
+        let conductor = Self {
+            credential,
+            serves_restricted,
+            policy: Arc::new(
+                LanePolicy::standard(&config.permissions.deny)
+                    .with_subagents(config.subagents.enabled)
+                    .with_known_mcp_servers(known_mcp_servers),
+            ),
+            config,
+            presenter: Arc::clone(&deps.presenter),
+            context: Arc::clone(&deps.context),
+            keyring: Arc::clone(&deps.keyring),
+            keyring_locked: false,
+            fg_lock_deadline: None,
+            store: deps.store.clone(),
+            state_dir: deps.state_dir.clone(),
+            socket: deps.socket.clone(),
+            shared: Arc::clone(&deps.shared),
+            inbox,
+            inbox_tx: messages.clone(),
+            done_tx,
+            done_rx,
+            subagent_done_tx,
+            subagent_done_rx,
+            stop: Arc::clone(&deps.stop),
+            live: None,
+            paths: None,
+            conversation: None,
+            fg_active: None,
+            fg_pending: None,
+            bg_active: HashSet::new(),
+            bg_queue: VecDeque::new(),
+            restricted_active: HashSet::new(),
+            restricted_queue: VecDeque::new(),
+            subagent_active: HashSet::new(),
+            subagent_queue: VecDeque::new(),
+            active_parents: HashMap::new(),
+            recently_cancelled_sessions: VecDeque::new(),
+            triage_active: 0,
+            failures: 0,
+            restart_at: None,
+            next_memory_check: None,
+            last_used: Instant::now(),
+            last_death_detail: None,
+        };
+        (conductor, messages)
+    }
 }
 
 /// A pre-opened session configured for a specific `(model, thought_level)`.
@@ -1091,6 +1326,11 @@ struct TurnFinished {
 }
 
 struct Conductor {
+    /// Which agent this conductor runs: the OAuth login or the API-key agent.
+    credential: Credential,
+    /// Whether notification triage and enrichment come here, so this agent
+    /// keeps a spare restricted session.
+    serves_restricted: bool,
     config: Arc<Config>,
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
@@ -2747,9 +2987,7 @@ impl Conductor {
             self.restricted_active.insert(ask.id);
         } else if ask.background {
             self.bg_active.insert(ask.id);
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.bg_running = self.bg_active.len();
-            }
+            self.publish_bg_running();
         } else {
             self.fg_active = Some(ask.id);
             if let Ok(mut shared) = self.shared.lock() {
@@ -2982,9 +3220,7 @@ impl Conductor {
             self.restricted_active.remove(&ask.id);
         } else if ask.background {
             self.bg_active.remove(&ask.id);
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.bg_running = self.bg_active.len();
-            }
+            self.publish_bg_running();
         } else if self.fg_active == Some(ask.id) {
             self.fg_active = None;
         }
@@ -3632,7 +3868,20 @@ impl Conductor {
 
     fn set_agent(&self, state: AgentState) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.agent = state;
+            match self.credential {
+                Credential::OAuth => shared.agent = state,
+                Credential::ApiKey => shared.automated_agent = state,
+            }
+        }
+    }
+
+    /// Publish how many background tasks this conductor runs.
+    fn publish_bg_running(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            match self.credential {
+                Credential::OAuth => shared.bg_running = self.bg_active.len(),
+                Credential::ApiKey => shared.automated_bg_running = self.bg_active.len(),
+            }
         }
     }
 
@@ -3676,7 +3925,7 @@ impl Conductor {
     }
 
     async fn warm_spare_restricted(&mut self) {
-        if !self.config.notifications.enabled || self.keyring_locked {
+        if !self.serves_restricted || !self.config.notifications.enabled || self.keyring_locked {
             return;
         }
         let Some(triage_prof) = self.config.notifications.triage_profile.clone() else {
@@ -3911,13 +4160,21 @@ impl Conductor {
 
     async fn spawn_agent(&mut self) -> Result<()> {
         let started = Instant::now();
-        let paths = environment::prepare_with_socket(&self.config, self.socket.as_deref())
+        let paths = environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
             .context("preparing the agent's directory")?;
         // The agent is not running, so nothing it has open is deleted.
         environment::prune_history(&paths.agent_dir, self.config.agent.history_days);
         environment::prune_artifacts(&paths.artifacts, self.config.agent.history_days);
-        let argv = paths.agent_command(&self.config);
-        let (conn, exited) = Connection::spawn(&argv, &paths.workspace, &paths.state_dir)?;
+        let mut argv = paths.agent_command(&self.config);
+        let env = self.agent_env()?;
+        if self.credential == Credential::ApiKey {
+            argv.extend([
+                "--cloud_code_endpoint".to_string(),
+                CLOUD_CODE_GUARD.to_string(),
+            ]);
+        }
+        let (conn, exited) =
+            Connection::spawn_with_env(&argv, &paths.workspace, &paths.state_dir, &env)?;
         let init = conn
             .call(
                 "initialize",
@@ -3972,6 +4229,37 @@ impl Conductor {
         Ok(())
     }
 
+    /// The environment that signs this agent in: the OAuth agent never sees an
+    /// API key or endpoint, whatever the daemon inherited; the API-key agent
+    /// gets the configured endpoint and the key (or the proxy's placeholder).
+    fn agent_env(&self) -> Result<acp::AgentEnv> {
+        let mut env = acp::AgentEnv {
+            set: vec![(
+                ACTOR_ENV,
+                actor_env_value(self.credential.actor()).to_string(),
+            )],
+            remove: acp::API_KEY_ENV.to_vec(),
+        };
+        if self.credential == Credential::ApiKey {
+            let automation = &self.config.automation;
+            let key = if automation.api_key_file.as_os_str().is_empty() {
+                PROXY_PLACEHOLDER_KEY.to_string()
+            } else {
+                crate::mcp::read_secret_file(&automation.api_key_file)
+                    .context("reading automation.api_key_file")?
+            };
+            if key.is_empty() {
+                anyhow::bail!("automation.api_key_file is empty");
+            }
+            env.set.push(("GEMINI_API_KEY", key));
+            if !automation.base_url.is_empty() {
+                env.set
+                    .push(("GOOGLE_GEMINI_BASE_URL", automation.base_url.clone()));
+            }
+        }
+        Ok(env)
+    }
+
     async fn stop_agent(&mut self) {
         self.conversation = None;
         self.set_follow_up(None);
@@ -4016,6 +4304,12 @@ impl Conductor {
     }
 
     fn set_follow_up(&self, until: Option<Instant>) {
+        // The follow-up window the socket handlers see (status, implicit
+        // follow-ups of a person's next ask) is the OAuth agent's; the API-key
+        // agent continues its own conversations without publishing one.
+        if self.credential == Credential::ApiKey {
+            return;
+        }
         if let Ok(mut shared) = self.shared.lock() {
             shared.follow_up_until = until;
         }
@@ -5458,6 +5752,7 @@ pub async fn ask_once(
                 schedule_id: None,
                 schedule_has_script: false,
                 initial_icons: Vec::new(),
+                actor: Actor::Human,
             },
             Sink::Client(tx),
         )
@@ -5874,6 +6169,7 @@ mod tests {
                     schedule_id: None,
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
+                    actor: Actor::Human,
                 },
                 Sink::Present,
             )
@@ -5897,6 +6193,7 @@ mod tests {
                     schedule_id: None,
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
+                    actor: Actor::Human,
                 },
                 Sink::Present,
             )
@@ -5917,6 +6214,7 @@ mod tests {
                     schedule_id: None,
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
+                    actor: Actor::Human,
                 },
                 Sink::Present,
             )
@@ -5937,6 +6235,7 @@ mod tests {
                     schedule_id: Some(42),
                     schedule_has_script: true,
                     initial_icons: Vec::new(),
+                    actor: Actor::Human,
                 },
                 Sink::Present,
             )
@@ -5972,6 +6271,8 @@ mod tests {
             subagent_tasks: HashMap::new(),
             subagent_queued: 0,
             agent: AgentState::Down,
+            automated_agent: AgentState::Down,
+            automated_bg_running: 0,
             running: None,
             follow_up_until: None,
             handled: 0,
@@ -5980,6 +6281,8 @@ mod tests {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
         let conductor = Conductor {
+            credential: Credential::OAuth,
+            serves_restricted: true,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
                     .with_subagents(config.subagents.enabled),
@@ -6196,6 +6499,7 @@ mod tests {
             state_dir: None,
             shared: Arc::clone(&conductor.shared),
             messages: tx,
+            automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
             store: None,
         };
@@ -6214,6 +6518,7 @@ mod tests {
             schedule_id: None,
             schedule_has_script: false,
             initial_icons: Vec::new(),
+            actor: Actor::Human,
         };
 
         // Saturate regular background queue (limit 1).

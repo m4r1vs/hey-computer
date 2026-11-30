@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{Config, McpServer};
 use crate::ipc;
-use crate::protocol::{Reply, Request, WidgetSpec};
+use crate::protocol::{ACTOR_ENV, Actor, Reply, Request, WidgetSpec, actor_env_value};
 
 /// Name of the internal stdio MCP server exposing `show_widget` and
 /// `propose_widget_template` to non-restricted lanes.
@@ -933,6 +933,7 @@ async fn execute_delegate_call(socket: Option<&Path>, args: DelegateToolArgs) ->
         profile: args.profile,
         allowed_mcp_servers: args.allowed_mcp_servers,
         parent_session: None,
+        automated: crate::protocol::automated_from_env(),
     };
     let mut client = match ipc::Client::send(&sock_path, &req).await {
         Ok(client) => client,
@@ -1117,7 +1118,9 @@ fn subagent_tool_schemas() -> Value {
 ///
 /// When `config.subagents.enabled` is true, registers the internal `subagents`
 /// stdio MCP server (`hey-computer mcp-subagent`), propagating `socket` via
-/// `env.HEY_COMPUTER_SOCKET` when provided.
+/// `env.HEY_COMPUTER_SOCKET` when provided and always `env.HEY_COMPUTER_ACTOR`,
+/// so a subagent of automated work stays on the API-key agent (agy sends no
+/// parent session id with the tool call to tell them apart otherwise).
 ///
 /// Returns `None` when no enabled servers resolve cleanly. Servers whose secret
 /// files are missing or unreadable are skipped with a warning (never logging
@@ -1126,6 +1129,7 @@ pub fn build_mcp_config(
     config: &Config,
     mcp_browser: Option<&Path>,
     socket: Option<&Path>,
+    actor: Actor,
 ) -> Option<Value> {
     let browser_env = mcp_browser.and_then(usable_browser_path);
     let internal_cmd = resolve_mcp_ui_command();
@@ -1144,12 +1148,15 @@ pub fn build_mcp_config(
         sub_entry.insert("type".to_string(), json!("stdio"));
         sub_entry.insert("command".to_string(), json!(internal_cmd));
         sub_entry.insert("args".to_string(), json!(["mcp-subagent"]));
+        let mut env = Map::new();
         if let Some(sock) = socket.filter(|p| !p.as_os_str().is_empty()) {
-            sub_entry.insert(
-                "env".to_string(),
-                json!({ "HEY_COMPUTER_SOCKET": sock.to_string_lossy() }),
+            env.insert(
+                "HEY_COMPUTER_SOCKET".to_string(),
+                json!(sock.to_string_lossy()),
             );
         }
+        env.insert(ACTOR_ENV.to_string(), json!(actor_env_value(actor)));
+        sub_entry.insert("env".to_string(), Value::Object(env));
         sub_entry.insert("enabled".to_string(), json!(true));
         servers.insert(
             INTERNAL_SUBAGENT_MCP_SERVER.to_string(),
@@ -1239,7 +1246,7 @@ fn resolve_kv_map(
     Ok(map)
 }
 
-fn read_secret_file(path: &Path) -> Result<String> {
+pub(crate) fn read_secret_file(path: &Path) -> Result<String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -1320,8 +1327,9 @@ mod tests {
         config.validate().unwrap();
 
         let mut empty = Config::default();
-        let empty_doc = build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")))
-            .expect("auto-registers mcp-ui and subagents");
+        let empty_doc =
+            build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")), Actor::Human)
+                .expect("auto-registers mcp-ui and subagents");
         let empty_servers = empty_doc["mcpServers"].as_object().unwrap();
         assert_eq!(empty_servers.len(), 2, "{empty_servers:?}");
         assert_eq!(empty_servers["mcp-ui"]["type"], "stdio");
@@ -1333,15 +1341,27 @@ mod tests {
             empty_servers["subagents"]["env"]["HEY_COMPUTER_SOCKET"],
             "/tmp/hc.sock"
         );
+        assert_eq!(
+            empty_servers["subagents"]["env"]["HEY_COMPUTER_ACTOR"],
+            "human"
+        );
         assert_eq!(empty_servers["subagents"]["enabled"], true);
 
+        // The API-key agent's subagents carry the marker that keeps them there.
+        let automated_doc = build_mcp_config(&empty, None, None, Actor::Automated).unwrap();
+        assert_eq!(
+            automated_doc["mcpServers"]["subagents"]["env"],
+            json!({ "HEY_COMPUTER_ACTOR": "automated" })
+        );
+
         empty.subagents.enabled = false;
-        let disabled_sub = build_mcp_config(&empty, None, None).unwrap();
+        let disabled_sub = build_mcp_config(&empty, None, None, Actor::Human).unwrap();
         assert_eq!(disabled_sub["mcpServers"].as_object().unwrap().len(), 1);
         assert!(disabled_sub["mcpServers"].get("subagents").is_none());
 
         let browser = Path::new("/tmp/hc-mcp-browser");
-        let doc = build_mcp_config(&config, Some(browser), None).expect("mcp config built");
+        let doc =
+            build_mcp_config(&config, Some(browser), None, Actor::Human).expect("mcp config built");
         let servers = doc["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 4, "{servers:?}");
         assert_eq!(servers["mcp-ui"]["type"], "stdio");
@@ -1349,7 +1369,10 @@ mod tests {
         assert_eq!(servers["mcp-ui"]["enabled"], true);
         assert!(servers["mcp-ui"].get("env").is_none());
         assert_eq!(servers["subagents"]["args"], json!(["mcp-subagent"]));
-        assert!(servers["subagents"].get("env").is_none());
+        assert_eq!(
+            servers["subagents"]["env"],
+            json!({ "HEY_COMPUTER_ACTOR": "human" })
+        );
         assert_eq!(servers["nixos"]["type"], "stdio");
         assert_eq!(servers["nixos"]["command"], "/bin/mcp-nixos");
         assert_eq!(servers["nixos"]["args"], json!(["--stdio"]));
@@ -1380,14 +1403,19 @@ mod tests {
             .unwrap()
             .env
             .insert("BROWSER".to_string(), "/custom/browser".to_string());
-        let doc = build_mcp_config(&config, Some(browser), None).unwrap();
+        let doc = build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
         assert_eq!(
             doc["mcpServers"]["nixos"]["env"]["BROWSER"],
             "/custom/browser"
         );
         config.mcp.get_mut("nixos").unwrap().env.remove("BROWSER");
-        let doc =
-            build_mcp_config(&config, Some(Path::new("/tmp/has space/mcp-browser")), None).unwrap();
+        let doc = build_mcp_config(
+            &config,
+            Some(Path::new("/tmp/has space/mcp-browser")),
+            None,
+            Actor::Human,
+        )
+        .unwrap();
         assert!(doc["mcpServers"]["nixos"]["env"].get("BROWSER").is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();

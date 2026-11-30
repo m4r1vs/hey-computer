@@ -23,8 +23,8 @@ use crate::notify_filter::{
 };
 use crate::present::{self, Desktop, Presentation, Presenter};
 use crate::protocol::{
-    self, DraftAction, FailReason, InputSource, MAX_REQUEST_LINE, NotifyReleaseAction, Reply,
-    Request,
+    self, Actor, DraftAction, FailReason, InputSource, MAX_REQUEST_LINE, NotifyReleaseAction,
+    Reply, Request,
 };
 use crate::scheduler::{self, SchedulerHandle};
 use crate::store::{self, CheckpointClaim, DraftStatus, NewDraftCheckpoint, Store};
@@ -120,6 +120,16 @@ pub async fn serve_with_deps(
             return Err(e.context("preparing the agent's directory"));
         }
     };
+    if config.automation_route() == crate::config::AutomationRoute::ApiKey
+        && let Err(e) = environment::prepare_for(
+            &config.automated_config(),
+            environment::Credential::ApiKey,
+            Some(socket),
+        )
+    {
+        let _ = std::fs::remove_file(socket);
+        return Err(e.context("preparing the automated agent's directory"));
+    }
     let (store, initial_last_id) = match Store::open(&paths.state_dir, &config.history) {
         Ok(opened) => opened,
         Err(e) => {
@@ -394,6 +404,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             stream,
             distill,
             schedule_id,
+            automated,
         } => {
             if new && reply_to.is_some() {
                 return send(
@@ -458,6 +469,8 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 schedule_id,
                 schedule_has_script: false,
                 initial_icons: Vec::new(),
+                // Scheduled and distill turns are automated whoever sends them.
+                actor: Actor::from_automated(automated || distill || schedule_id.is_some()),
             };
             if stream {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -574,6 +587,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             profile,
             allowed_mcp_servers,
             parent_session,
+            automated,
         } => {
             if role.trim().is_empty() || prompt.trim().is_empty() {
                 return send(
@@ -608,6 +622,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 profile,
                 allowed_mcp_servers,
                 parent_session,
+                actor: Actor::from_automated(automated),
             }) {
                 Ok(delegated) => delegated,
                 Err((reason, message)) => {
@@ -672,6 +687,11 @@ async fn handle_notify_hold(
     if svc.handle.is_locked() {
         return send(write, &show_raw_reply("keyring_locked")).await;
     }
+    // Enrichment is automated work: without an API-key agent the notification
+    // is shown as it came, not held for a turn that would be refused.
+    if svc.handle.automation_unconfigured() {
+        return send(write, &show_raw_reply("automation_unconfigured")).await;
+    }
 
     // Tier 2 deterministic AI-less filter (< 50 us).
     let prepared = match svc.notify_filter.evaluate(&incoming) {
@@ -733,7 +753,10 @@ async fn handle_notify_hold(
                     );
                 } else if !matches!(
                     reason,
-                    FailReason::Cancelled | FailReason::Superseded | FailReason::KeyringLocked
+                    FailReason::Cancelled
+                        | FailReason::Superseded
+                        | FailReason::KeyringLocked
+                        | FailReason::Unconfigured
                 ) {
                     svc.presenter.present(Presentation::Error {
                         summary: format!(
@@ -773,6 +796,7 @@ async fn handle_notify_hold(
             schedule_id: None,
             schedule_has_script: false,
             initial_icons: Vec::new(),
+            actor: Actor::Automated,
         },
         Sink::Client(tx),
     ) {
@@ -818,7 +842,10 @@ async fn handle_notify_hold(
         }) => {
             if !matches!(
                 reason,
-                FailReason::Cancelled | FailReason::Superseded | FailReason::KeyringLocked
+                FailReason::Cancelled
+                    | FailReason::Superseded
+                    | FailReason::KeyringLocked
+                    | FailReason::Unconfigured
             ) {
                 svc.presenter.present(Presentation::Error {
                     summary: format!(
@@ -1179,6 +1206,7 @@ done
                 stream: true,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             },
         )
         .await
@@ -1238,6 +1266,7 @@ done
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             },
         )
         .await
@@ -1271,6 +1300,7 @@ done
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             },
         )
         .await
@@ -1309,6 +1339,7 @@ done
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             },
         )
         .await
@@ -1347,6 +1378,7 @@ done
                 stream: false,
                 distill: false,
                 schedule_id: None,
+                automated: false,
             },
         )
         .await

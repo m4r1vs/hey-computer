@@ -105,6 +105,45 @@ automatic one-time retry on `deep_profile` when an auto-routed `fast_profile`
 turn fails, and bounded tool-disabled LLM triage on `Unsure` new turns for
 non-voice inputs only (`--voice` / `--source voice` never runs LLM triage).
 
+**Automated work runs on its own API key (`[automation]`).** Google's terms
+do not allow the OAuth login of an interactive agy (the one in your keyring)
+for automated use. So the daemon keeps that login for what a person asks for
+just now (`ask` from the command line, voice, the launcher or the viewer,
+including `ask --background`), and runs everything else in a second
+`agy acp` signed in with a Gemini API key:
+
+- scheduled jobs, including asks from their collector scripts;
+- notification and messenger triage and enrichment;
+- phone self-chat requests;
+- `distill`;
+- subagents of any of these;
+- a person's reply to any of these.
+
+agy signs in once per process, so this second agent has its own directory
+(`automated/` below). Its `settings.json` always gets
+`modelProvider = "gemini"`. Its environment gets `GEMINI_API_KEY` and
+optionally `GOOGLE_GEMINI_BASE_URL`, which the OAuth agent never gets. As a
+guard, its Cloud Code endpoint (the backend agy uses with the login) is
+pointed at a closed local port. In API-key mode agy sent nothing there in the
+measured start and prompt. It starts with its first piece of work and stops
+after `automation.idle_stop_secs` without one.
+
+Both agents share one interactive lane: a phone self-chat on the interactive
+lane and a request at the desk supersede each other. `[tasks]` and
+`[subagents]` `max_concurrent` apply to each agent separately; queue limits are
+shared. Each agent keeps its own follow-up window, so a request at the desk
+never continues a self-chat conversation.
+
+Without `base_url` or `api_key_file`, automated work is **refused**
+(`unconfigured`), never run on the login. Held notifications are then shown as
+they came, and DMs are not enriched. `automation.auth = "oauth"` keeps the old
+behaviour, a single agent for everything, for agents whose terms allow it.
+
+The best setup keeps the key out of your account altogether. A local reverse
+proxy, running as its own user, adds the key, and `base_url` points at it. The
+agent then gets only a placeholder. See [Permission model](#permission-model)
+for what each setup protects.
+
 ### The agent's own directory
 
 The daemon starts agy with `--gemini-dir` pointing into its state directory,
@@ -120,6 +159,8 @@ $XDG_STATE_HOME/hey-computer/          (default ~/.local/state/hey-computer)
   workspace/                           every session's working directory
     AGENTS.md                          the instructions, generated
   artifacts/                           private (0700) scratch dir for large CLI outputs
+  automated/                           the API-key agent for automated work ([automation])
+    agy/, workspace/, …                the same layout; settings.json adds modelProvider = "gemini"
   history.db                           SQLite WAL + FTS5 history & schedule store, mode 0600
 ```
 
@@ -247,10 +288,18 @@ empty; `suppressed` is omitted when false and `true` when the answer matched
 | `agent_error` | the agent refused the request; `message` is what it said. Without a login agy says `Authentication required`, and the message adds how to sign in (`agy acp --login`) |
 | `denied` | the only thing the agent tried was refused by the deny list |
 | `empty` | the agent finished without saying anything |
+| `unconfigured` | automated work with no API-key agent configured (`[automation]`); it is not run with the OAuth login |
 
 A waiting client that closes the connection, or shuts down only its writing
 side (as `socat` and `nc -N` do at the end of their input), cancels its
 request. Keep the writing side open until the answer has arrived.
+
+`"automated": true` marks an ask as automated work: it runs on the API-key
+agent, or fails with `unconfigured` (see [How it works](#how-it-works)).
+`distill: true` and `schedule_id` imply it. `hey-computer ask` sets it on its
+own inside a scheduled job's collector script (`HEY_COMPUTER_SCHEDULE_ID`) and
+inside the API-key agent's tools (`HEY_COMPUTER_ACTOR=automated`). This is a
+label for routing, not a check of who is asking.
 
 **cancel** `{"type":"cancel"}` (interactive lane) or `{"type":"cancel","id":7}`
 (a specific running or queued task) → `{"type":"cancelled","id":7}`, or
@@ -266,8 +315,9 @@ request. Keep the writing side open until the answer has arrived.
 `running_profile` reflect the interactive lane; `follow_up_secs` is how long a
 new interactive request would still continue the current conversation;
 `background_running` and `background_queued` count active and waiting tasks in
-the background lane; `running_schedules` lists currently executing schedule IDs
-(omitted when empty).
+the background lane (on both agents); `running_schedules` lists currently
+executing schedule IDs (omitted when empty); `automated_agent` is the API-key
+agent's state, present only when one is configured.
 
 **read_aloud** `{"type":"read_aloud","text":"…"}` →
 `{"type":"speak_started","id":1000000001}` followed by
@@ -291,8 +341,9 @@ warm `agy acp` process (backed by the internal `subagents` MCP server's
 `delegate` tool, strictly opt-in). Only `type`, `role`, and `prompt` are
 required; `profile` (defaulting to `[subagents].profile`, else
 `routing.fast_profile` when routing is enabled, else `[agent]`),
-`allowed_mcp_servers` (intersected with the child profile's `mcp_servers`), and
-`parent_session` are optional. Always waits on the socket and replies with
+`allowed_mcp_servers` (intersected with the child profile's `mcp_servers`),
+`parent_session`, and `automated` (run on the API-key agent; set by the
+`subagents` MCP server the API-key agent starts) are optional. Always waits on the socket and replies with
 `{"type":"answer",…}` or `{"type":"failed",…}` without presenting
 notifications, opening the viewer, speaking TTS, or recording top-level turns in
 `history.db`. Delegated workers keep the main agent's read/write/shell/MCP
@@ -338,6 +389,14 @@ history_days = 7                    # prune agy history and artifacts older than
 
 [agent.settings]                    # merged over the generated agy settings.json
 # showTips = false
+
+[automation]                        # the API-key agent for automated work
+auth = "api_key"                    # "oauth" runs automated work on the login agent instead
+base_url = ""                       # GOOGLE_GEMINI_BASE_URL, e.g. a key-holding proxy "http://127.0.0.1:8765"
+api_key_file = ""                   # absolute path of a file with the key; readable by your account
+warm_start = false                  # start it with the daemon instead of with its first task
+idle_stop_secs = 300                # stop it after this long without automated work; 0 = never
+# [automation.settings]             # merged over its settings.json, after [agent.settings]
 
 [conversation]
 follow_up_secs = 90                 # a request this soon after an answer continues it
@@ -700,6 +759,25 @@ application for you also lets it start a command outside the service.
   technical barrier between reading a note and posting it to the web. Do not
   point it at vaults, folders or pages you do not trust, and keep backups.
 - agy's own allow and deny rules and its safety checks are not relied on.
+- **The API key (`[automation]`).** Your account cannot keep a secret from
+  programs running as your account:
+  - the API-key agent's environment is readable through `/proc`, and its shell
+    tools inherit it;
+  - a key file that the daemon can read, every one of your programs can read.
+
+  The setups compare like this:
+
+  | Setup | What it protects | What it does not |
+  |---|---|---|
+  | `api_key_file` | The key stays out of `config.toml`, the Nix store and the logs | Any of your programs can read it, including the agent's own shell tools after a prompt-injected notification |
+  | A key-holding proxy as `base_url` | Your programs cannot read or send away the key; the agent gets a placeholder | Your programs can still *use* it through the proxy, which spends your quota. Anything that reaches root (see above) can read the key |
+
+  The proxy runs as its own user and is given the key by root, for example a
+  NixOS service with `DynamicUser` and `LoadCredential`. A supplementary group
+  does not help: the agent's tools would inherit the group as well. The proxy
+  is a boundary only as far as your account cannot become root without a
+  password. Being in Nix's `trusted-users` (for example through `@wheel`), a
+  `NOPASSWD` rule, or the `docker`/`libvirtd` groups each undo it.
 
 ## What is kept, and where
 
@@ -727,7 +805,8 @@ application for you also lets it start a command outside the service.
   under `agy/antigravity-cli/log/`, and a summary index, all in the state
   directory. Before each agent start the daemon deletes conversations and logs
   older than `agent.history_days` (7 by default; 0 keeps them). The summary
-  index (`conversation_summaries.db`) is agy's own and is not touched.
+  index (`conversation_summaries.db`) is agy's own and is not touched. The
+  API-key agent keeps the same under `automated/agy/`, pruned the same way.
 - Requests and answers go to Google's model service, as with any agy use.
   When `context.desktop = true`, active workspace names and focused window
   classes/titles are included with each request (and therefore appear in agy's

@@ -17,6 +17,9 @@ pub struct Config {
     /// live. Empty means `$XDG_STATE_HOME/hey-computer`.
     pub state_dir: PathBuf,
     pub agent: Agent,
+    /// The separate API-key agent for automated work (scheduled jobs,
+    /// notification and messenger enrichment, phone self-chat, distill).
+    pub automation: Automation,
     /// Named model/effort/budget profiles selectable with `ask --profile <name>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, Profile>,
@@ -240,6 +243,69 @@ pub const MAX_PROFILE_NAME_LEN: usize = 32;
 pub const MAX_THINKING_LABEL_CHARS: usize = 64;
 /// Maximum character length of a single tool/MCP icon string.
 pub const MAX_TOOL_ICON_CHARS: usize = 16;
+
+/// How automated work authenticates (`[automation] auth`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationAuth {
+    /// A second agent signed in with a Gemini API key; without `base_url` or
+    /// `api_key_file`, automated work is refused.
+    #[default]
+    ApiKey,
+    /// Automated work shares the OAuth agent. Google's terms do not allow
+    /// OAuth sign-in for automated use; this exists for other agents.
+    Oauth,
+}
+
+/// The API-key agent for automated work (`[automation]`).
+///
+/// agy signs a whole process in one way, so automated work runs in a second
+/// `agy acp` with its own directory, `modelProvider = "gemini"`, and
+/// `GEMINI_API_KEY` in its environment only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Automation {
+    pub auth: AutomationAuth,
+    /// Gemini API endpoint, exported as `GOOGLE_GEMINI_BASE_URL`. Pointed at a
+    /// local proxy that adds the key, the agent never holds the real key and
+    /// gets a placeholder instead.
+    pub base_url: String,
+    /// File holding the API key, read at every agent start. Every program
+    /// running as the same user can read it (and the agent's environment), so
+    /// prefer a key-holding proxy in `base_url`.
+    pub api_key_file: PathBuf,
+    /// Start the API-key agent with the daemon instead of on its first turn.
+    pub warm_start: bool,
+    /// Stop the API-key agent after this long without automated work. Zero
+    /// keeps it up.
+    pub idle_stop_secs: f64,
+    /// Merged over that agent's `settings.json`, after `agent.settings`.
+    pub settings: toml::Table,
+}
+
+impl Default for Automation {
+    fn default() -> Self {
+        Self {
+            auth: AutomationAuth::ApiKey,
+            base_url: String::new(),
+            api_key_file: PathBuf::new(),
+            warm_start: false,
+            idle_stop_secs: 300.0,
+            settings: toml::Table::new(),
+        }
+    }
+}
+
+/// Where automated work goes, from `[automation]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationRoute {
+    /// `auth = "oauth"`: the one OAuth agent does everything.
+    SameAsOAuth,
+    /// A separate API-key agent.
+    ApiKey,
+    /// `auth = "api_key"` without `base_url` or `api_key_file`: refuse.
+    Unconfigured,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -901,6 +967,7 @@ impl Config {
         {
             bail!("agent.mcp_oauth_tokens_file must be an absolute path");
         }
+        self.validate_automation()?;
         if !self.instructions.vault.as_os_str().is_empty() && !self.instructions.vault.is_absolute()
         {
             bail!("instructions.vault must be an absolute path");
@@ -1402,6 +1469,62 @@ impl Config {
             .context("no state directory: set state_dir, HEY_COMPUTER_STATE_DIR or XDG_STATE_HOME")
     }
 
+    /// Where automated work runs.
+    pub fn automation_route(&self) -> AutomationRoute {
+        match self.automation.auth {
+            AutomationAuth::Oauth => AutomationRoute::SameAsOAuth,
+            AutomationAuth::ApiKey
+                if !self.automation.base_url.is_empty()
+                    || !self.automation.api_key_file.as_os_str().is_empty() =>
+            {
+                AutomationRoute::ApiKey
+            }
+            AutomationAuth::ApiKey => AutomationRoute::Unconfigured,
+        }
+    }
+
+    /// The configuration the API-key agent's conductor runs with: the same
+    /// profiles, budgets and lanes, but its own start/idle policy, no keyring
+    /// wait (the keyring holds the OAuth login it must not use), and
+    /// `automation.settings` merged over `agent.settings`.
+    pub fn automated_config(&self) -> Self {
+        let mut config = self.clone();
+        config.agent.warm_start = self.automation.warm_start;
+        config.agent.idle_stop_secs = self.automation.idle_stop_secs;
+        config.agent.wait_for_keyring = false;
+        for (key, value) in &self.automation.settings {
+            config.agent.settings.insert(key.clone(), value.clone());
+        }
+        config
+    }
+
+    fn validate_automation(&self) -> Result<()> {
+        let automation = &self.automation;
+        let idle = automation.idle_stop_secs;
+        if !idle.is_finite() || !(0.0..=MAX_SECS).contains(&idle) {
+            bail!("automation.idle_stop_secs must be between 0 and {MAX_SECS} seconds, not {idle}");
+        }
+        let url = automation.base_url.as_str();
+        if !url.is_empty()
+            && (!(url.starts_with("http://") || url.starts_with("https://"))
+                || url.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            bail!("automation.base_url must be an http:// or https:// URL");
+        }
+        if !automation.api_key_file.as_os_str().is_empty() && !automation.api_key_file.is_absolute()
+        {
+            bail!("automation.api_key_file must be an absolute path");
+        }
+        if automation.auth == AutomationAuth::Oauth
+            && (!url.is_empty() || !automation.api_key_file.as_os_str().is_empty())
+        {
+            bail!(
+                "automation.base_url and automation.api_key_file need automation.auth = \"api_key\""
+            );
+        }
+        Ok(())
+    }
+
     /// Directory where user-saved widget templates and approved distilled
     /// `SKILL.md` skills live (`$HEY_COMPUTER_SKILLS_DIR`, or
     /// `$XDG_CONFIG_HOME/hey-computer/skills` when `state_dir` is not overridden
@@ -1845,6 +1968,58 @@ mod tests {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");
         }
+    }
+
+    #[test]
+    fn automation_routes_fail_closed_and_validates() {
+        let cfg = Config::default();
+        assert_eq!(cfg.automation.auth, AutomationAuth::ApiKey);
+        assert_eq!(cfg.automation_route(), AutomationRoute::Unconfigured);
+
+        let parsed: Config = toml::from_str(
+            "[automation]\nbase_url = \"http://127.0.0.1:8765\"\nwarm_start = true\nidle_stop_secs = 60\n\
+             [automation.settings]\nshowTips = true\n[agent]\nwait_for_keyring = true\nwarm_start = true\n",
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.automation_route(), AutomationRoute::ApiKey);
+        let automated = parsed.automated_config();
+        assert!(automated.agent.warm_start);
+        assert_eq!(automated.agent.idle_stop_secs, 60.0);
+        // The keyring holds the OAuth login, which the API-key agent must not wait for.
+        assert!(!automated.agent.wait_for_keyring);
+        assert_eq!(
+            automated.agent.settings["showTips"],
+            toml::Value::Boolean(true)
+        );
+
+        let oauth: Config = toml::from_str("[automation]\nauth = \"oauth\"\n").unwrap();
+        oauth.validate().unwrap();
+        assert_eq!(oauth.automation_route(), AutomationRoute::SameAsOAuth);
+
+        for (text, needle) in [
+            (
+                "[automation]\nbase_url = \"127.0.0.1:8765\"\n",
+                "automation.base_url",
+            ),
+            (
+                "[automation]\napi_key_file = \"key\"\n",
+                "automation.api_key_file",
+            ),
+            (
+                "[automation]\nidle_stop_secs = -1\n",
+                "automation.idle_stop_secs",
+            ),
+            (
+                "[automation]\nauth = \"oauth\"\nbase_url = \"http://127.0.0.1:1\"\n",
+                "need automation.auth",
+            ),
+        ] {
+            let cfg: Config = toml::from_str(text).unwrap();
+            let err = format!("{:#}", cfg.validate().unwrap_err());
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+        assert!(toml::from_str::<Config>("[automation]\napi_key = \"x\"\n").is_err());
     }
 
     #[test]

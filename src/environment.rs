@@ -14,7 +14,14 @@
 //!   workspace/                           the session's working directory
 //!     AGENTS.md                          the instructions, generated
 //!   artifacts/                           private (0700) scratch dir for large CLI outputs
+//!   automated/                           the API-key agent for automated work
+//!     agy/, workspace/, …                same layout, its own `settings.json`
+//!                                        with `modelProvider = "gemini"`
 //! ```
+//!
+//! agy signs in once per process, so automated work (`[automation]`) runs in a
+//! second agent with its own directory: sharing one would mix its
+//! conversations, caches and settings with the OAuth agent's.
 
 use std::fmt;
 use std::io::Read;
@@ -25,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, normalize_lexical};
+use crate::protocol::Actor;
 
 /// Inspected metadata for one configured (or fallback) memory file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,14 +329,45 @@ pub struct Paths {
     pub memory_fingerprint: u64,
 }
 
+/// Which sign-in an agent process uses. agy signs in per process, so each has
+/// its own agent directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// The user's Google login from the keyring, for a person's own requests.
+    OAuth,
+    /// A Gemini API key (`[automation]`), for automated work.
+    ApiKey,
+}
+
+impl Credential {
+    /// The actor whose work this agent runs.
+    pub fn actor(self) -> Actor {
+        match self {
+            Self::OAuth => Actor::Human,
+            Self::ApiKey => Actor::Automated,
+        }
+    }
+}
+
 impl Paths {
+    /// The OAuth agent's layout.
     pub fn new(state_dir: PathBuf) -> Self {
+        Self::for_credential(state_dir, Credential::OAuth)
+    }
+
+    /// The layout for `credential`; `artifacts/` stays shared (it is what the
+    /// agents' tools see as `HEY_COMPUTER_ARTIFACTS_DIR`).
+    pub fn for_credential(state_dir: PathBuf, credential: Credential) -> Self {
+        let base = match credential {
+            Credential::OAuth => state_dir.clone(),
+            Credential::ApiKey => state_dir.join("automated"),
+        };
         Self {
-            agent_dir: state_dir.join("agy"),
-            workspace: state_dir.join("workspace"),
-            restricted_workspace: state_dir.join("restricted-workspace"),
-            restricted_enrich_workspace: state_dir.join("restricted-enrich-workspace"),
-            subagent_workspace: state_dir.join("subagent-workspace"),
+            agent_dir: base.join("agy"),
+            workspace: base.join("workspace"),
+            restricted_workspace: base.join("restricted-workspace"),
+            restricted_enrich_workspace: base.join("restricted-enrich-workspace"),
+            subagent_workspace: base.join("subagent-workspace"),
             artifacts: state_dir.join("artifacts"),
             state_dir,
             memory: MemoryStatus::Disabled,
@@ -356,7 +395,16 @@ pub fn prepare(config: &Config) -> Result<Paths> {
 /// Create or refresh everything the agent reads, propagating the daemon's
 /// bound socket path into `mcp_config.json` (`HEY_COMPUTER_SOCKET`) when set.
 pub fn prepare_with_socket(config: &Config, socket: Option<&Path>) -> Result<Paths> {
-    let paths = Paths::new(config.state_dir()?);
+    prepare_for(config, Credential::OAuth, socket)
+}
+
+/// Create or refresh everything the agent signed in with `credential` reads.
+pub fn prepare_for(
+    config: &Config,
+    credential: Credential,
+    socket: Option<&Path>,
+) -> Result<Paths> {
+    let paths = Paths::for_credential(config.state_dir()?, credential);
     for dir in [
         &paths.state_dir,
         &paths.agent_dir,
@@ -371,7 +419,7 @@ pub fn prepare_with_socket(config: &Config, socket: Option<&Path>) -> Result<Pat
 
     let settings_dir = paths.agent_dir.join("antigravity-cli");
     private_dir(&settings_dir)?;
-    let settings = serde_json::to_string_pretty(&settings(config)?)?;
+    let settings = serde_json::to_string_pretty(&settings_for(config, credential)?)?;
     write_file(&settings_dir.join("settings.json"), &settings)?;
     link_mcp_oauth_tokens(&settings_dir, &config.agent.mcp_oauth_tokens_file)?;
 
@@ -395,7 +443,9 @@ pub fn prepare_with_socket(config: &Config, socket: Option<&Path>) -> Result<Pat
         }
         None
     };
-    if let Some(mcp_cfg) = crate::mcp::build_mcp_config(config, mcp_browser, socket) {
+    if let Some(mcp_cfg) =
+        crate::mcp::build_mcp_config(config, mcp_browser, socket, credential.actor())
+    {
         let json = serde_json::to_string_pretty(&mcp_cfg)?;
         write_file(&mcp_config_path, &json)?;
     } else if let Err(e) = std::fs::remove_file(&mcp_config_path)
@@ -582,6 +632,19 @@ fn settings(config: &Config) -> Result<Value> {
     let extra = serde_json::to_value(&config.agent.settings)
         .context("agent.settings cannot be written as JSON")?;
     merge(&mut settings, extra);
+    Ok(settings)
+}
+
+/// `settings` for the agent signed in with `credential`. The API-key agent
+/// always gets `modelProvider = "gemini"`, after every merge: without it agy
+/// ignores `GEMINI_API_KEY`.
+fn settings_for(config: &Config, credential: Credential) -> Result<Value> {
+    let mut settings = settings(config)?;
+    if credential == Credential::ApiKey
+        && let Value::Object(map) = &mut settings
+    {
+        map.insert("modelProvider".to_string(), json!("gemini"));
+    }
     Ok(settings)
 }
 
@@ -1602,6 +1665,35 @@ mod tests {
         assert!(agy.join("brain/new/transcript.jsonl").exists());
         assert!(agy.join("conversation_summaries.db").exists());
         assert!(agy.join("settings.json").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_api_key_agent_has_its_own_directory_and_provider() {
+        let root = scratch("api-key-dir");
+        let mut config = Config {
+            state_dir: root.join("state"),
+            ..Config::default()
+        };
+        // Even a user setting cannot take the provider away from the API-key agent.
+        config.agent.settings.insert(
+            "modelProvider".to_string(),
+            toml::Value::String("other".into()),
+        );
+        let paths = prepare_for(&config, Credential::ApiKey, None).unwrap();
+        assert_eq!(paths.agent_dir, root.join("state/automated/agy"));
+        assert_eq!(paths.workspace, root.join("state/automated/workspace"));
+        assert_eq!(paths.artifacts, root.join("state/artifacts"));
+        let read = |p: PathBuf| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let settings = read(paths.agent_dir.join("antigravity-cli/settings.json"));
+        assert_eq!(settings["modelProvider"], "gemini");
+        assert!(paths.workspace.join("AGENTS.md").is_file());
+        let oauth = prepare(&config).unwrap();
+        assert_eq!(oauth.agent_dir, root.join("state/agy"));
+        let settings = read(oauth.agent_dir.join("antigravity-cli/settings.json"));
+        assert_eq!(settings["modelProvider"], "other");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

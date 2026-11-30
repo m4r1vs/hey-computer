@@ -158,6 +158,7 @@ pub async fn ask(path: &Path, text: &str, wait: bool, new: bool) -> Result<(u64,
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: crate::protocol::automated_from_env(),
         },
     )
     .await

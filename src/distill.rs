@@ -1058,6 +1058,7 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
             stream: false,
             distill: true,
             schedule_id,
+            automated: true,
         };
         let encoded_len = crate::protocol::encode(&req).len() + 1;
         if encoded_len <= MAX_REQUEST_LINE || trimmed_candidates.turns.len() <= 1 {
@@ -1418,6 +1419,7 @@ mod tests {
             stream: false,
             distill: true,
             schedule_id: None,
+            automated: false,
         };
         let wire_len = crate::protocol::encode(&req).len() + 1;
         assert!(

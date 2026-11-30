@@ -40,7 +40,7 @@ use crate::notify_filter::{
     self, ChatContextMessage, EnrichmentResult, LocalTime, PreparedNotification,
 };
 use crate::present::{Presentation, Presenter, Urgency};
-use crate::protocol::{FailReason, InputSource, Reply};
+use crate::protocol::{Actor, FailReason, InputSource, Reply};
 use crate::store::{self, NewDraftCheckpoint, Store};
 
 /// Strict wall-clock cap for opportunistic `GetContext` enrichment calls from `NotifyHold`.
@@ -483,8 +483,8 @@ async fn handle_event(
                 return;
             }
             let background = config.messenger.self_chat_lane == SelfChatLane::Background;
-            let bg_saturated =
-                background && conductor.status().background_running >= config.tasks.max_concurrent;
+            let bg_saturated = background
+                && conductor.background_running(Actor::Automated) >= config.tasks.max_concurrent;
             let initial_icons = IconResolver::from_config(config, None)
                 .command_icon(match platform {
                     Platform::Whatsapp => "whatsapp",
@@ -508,6 +508,7 @@ async fn handle_event(
                 schedule_id: None,
                 schedule_has_script: false,
                 initial_icons,
+                actor: Actor::Automated,
             };
             match conductor.ask(params, Sink::Present) {
                 Ok(id) => {
@@ -547,7 +548,7 @@ async fn handle_event(
             if !config.messenger.prefer_over_notifications {
                 return;
             }
-            if conductor.is_locked() {
+            if conductor.is_locked() || conductor.automation_unconfigured() {
                 return;
             }
             if is_messenger_quiet_now(config) {
@@ -642,6 +643,7 @@ async fn handle_event(
                                 FailReason::Cancelled
                                     | FailReason::Superseded
                                     | FailReason::KeyringLocked
+                                    | FailReason::Unconfigured
                             ) {
                                 presenter.present(Presentation::Error {
                                     summary: format!("{app_name} triage failed ({display_sender})"),
@@ -682,6 +684,7 @@ async fn handle_event(
                         schedule_id: None,
                         schedule_has_script: false,
                         initial_icons: Vec::new(),
+                        actor: Actor::Automated,
                     },
                     Sink::Client(tx),
                 ) {
@@ -714,6 +717,7 @@ async fn handle_event(
                             FailReason::Cancelled
                                 | FailReason::Superseded
                                 | FailReason::KeyringLocked
+                                | FailReason::Unconfigured
                         ) {
                             presenter.present(Presentation::Error {
                                 summary: format!("{app_name} enrichment failed ({display_sender})"),

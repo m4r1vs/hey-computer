@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use hey_computer::config::{Config, Context as ContextConfig};
+use hey_computer::config::{AutomationAuth, Config, Context as ContextConfig};
 use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
@@ -65,6 +65,9 @@ impl Harness {
             state_dir: dir.join("state"),
             ..Config::default()
         };
+        // Existing tests run automated work on the one mock agent; the API-key
+        // agent has its own tests.
+        config.automation.auth = AutomationAuth::Oauth;
         config.agent.command = vec![
             env!("CARGO_BIN_EXE_hey-computer").to_string(),
             "debug".to_string(),
@@ -72,6 +75,8 @@ impl Harness {
             script_path.to_string_lossy().into_owned(),
             "--log".to_string(),
             log.to_string_lossy().into_owned(),
+            "--gemini-dir".to_string(),
+            "{agent_dir}".to_string(),
         ];
         config.agent.inactivity_timeout_secs = 5.0;
         config.agent.restart_delay_secs = 0.1;
@@ -664,6 +669,9 @@ async fn a_config_out_of_range_is_refused_at_start() {
         state_dir: dir.join("state"),
         ..Config::default()
     };
+    // Existing tests run automated work on the one mock agent; the API-key
+    // agent has its own tests.
+    config.automation.auth = AutomationAuth::Oauth;
     config.agent.idle_stop_secs = 1e19;
     let presenter: Arc<dyn Presenter> = Recorder::new();
     let error = daemon::serve(config, &socket, presenter, async {})
@@ -1119,6 +1127,9 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
         state_dir: dir.join("state"),
         ..Config::default()
     };
+    // Existing tests run automated work on the one mock agent; the API-key
+    // agent has its own tests.
+    config.automation.auth = AutomationAuth::Oauth;
     config.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -1285,6 +1296,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1312,6 +1324,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1345,6 +1358,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1369,6 +1383,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1445,6 +1460,7 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1479,6 +1495,7 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1542,6 +1559,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1588,6 +1606,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1619,6 +1638,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1669,6 +1689,7 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1771,6 +1792,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1792,6 +1814,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1815,6 +1838,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1869,6 +1893,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1899,6 +1924,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -1924,6 +1950,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2026,6 +2053,7 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2305,6 +2333,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2328,6 +2357,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2356,6 +2386,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2384,6 +2415,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2411,6 +2443,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2453,6 +2486,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2523,6 +2557,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2551,6 +2586,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2689,6 +2725,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2728,6 +2765,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2767,6 +2805,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2787,6 +2826,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2830,6 +2870,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -2907,6 +2948,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3008,6 +3050,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: true,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3076,6 +3119,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3107,6 +3151,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3129,6 +3174,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3192,6 +3238,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3232,6 +3279,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3376,6 +3424,9 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
         state_dir: dir.join("state"),
         ..Config::default()
     };
+    // Existing tests run automated work on the one mock agent; the API-key
+    // agent has its own tests.
+    config.automation.auth = AutomationAuth::Oauth;
     config.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -3484,6 +3535,7 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3890,6 +3942,7 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -3950,6 +4003,9 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
         state_dir: state_dir.clone(),
         ..Config::default()
     };
+    // Existing tests run automated work on the one mock agent; the API-key
+    // agent has its own tests.
+    cfg2.automation.auth = AutomationAuth::Oauth;
     cfg2.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -4142,6 +4198,8 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
 
     let bridge_sock_cfg = bridge_sock.clone();
     let h = Harness::start(script, move |cfg| {
+        // Self-chat and enrichment are automated work: on the API-key agent.
+        with_proxy(cfg);
         cfg.present.tool_icons.enabled = true;
         cfg.messenger.enabled = true;
         cfg.messenger.socket = bridge_sock_cfg.clone();
@@ -4271,6 +4329,10 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         })
         .await
         .expect("escalated WhatsApp self-chat Answer presented");
+    // Enrichment, the self-chat and its escalation all ran on the API-key
+    // agent; the OAuth agent got no prompt at all.
+    assert_eq!(h.log_count("prompt mock-"), 0, "{:?}", h.log_lines());
+    assert!(h.log_count("prompt key-") >= 3, "{:?}", h.log_lines());
 
     let wa_answer = items.iter().find_map(|i| match i {
         Presentation::Answer {
@@ -4549,6 +4611,7 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -5177,6 +5240,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
             stream: false,
             distill: false,
             schedule_id: None,
+            automated: false,
         },
     )
     .await
@@ -5196,6 +5260,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
                 profile: None,
                 allowed_mcp_servers: Some(vec!["google-workspace".to_string()]),
                 parent_session: None,
+                automated: false,
             },
         )
         .await
@@ -5211,6 +5276,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
                 profile: None,
                 allowed_mcp_servers: None,
                 parent_session: None,
+                automated: false,
             },
         )
         .await
@@ -5230,6 +5296,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
             profile: None,
             allowed_mcp_servers: None,
             parent_session: None,
+            automated: false,
         },
     )
     .await
@@ -5258,6 +5325,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
                 profile: None,
                 allowed_mcp_servers: allowed_mcp,
                 parent_session: None,
+                automated: false,
             },
         )
         .await
@@ -5372,6 +5440,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             profile: None,
             allowed_mcp_servers: None,
             parent_session: None,
+            automated: false,
         },
     )
     .await
@@ -5401,6 +5470,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             profile: None,
             allowed_mcp_servers: None,
             parent_session: None,
+            automated: false,
         },
     )
     .await
@@ -5425,6 +5495,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             profile: None,
             allowed_mcp_servers: None,
             parent_session: None,
+            automated: false,
         },
     )
     .await
@@ -5457,6 +5528,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             profile: None,
             allowed_mcp_servers: None,
             parent_session: None,
+            automated: false,
         },
     )
     .await
@@ -5469,6 +5541,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             profile: None,
             allowed_mcp_servers: None,
             parent_session: Some("mock-1".to_string()),
+            automated: false,
         },
     )
     .await
@@ -5519,5 +5592,472 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
         "history.db must not contain any delegated subagent turns: {final_turns:?}"
     );
 
+    h.stop().await;
+}
+
+// ---- Automated work on the API-key agent (`[automation]`) ----
+
+const CRED_SCRIPT: &str = r##"{
+  "turns": [
+    {"match": "whoami", "steps": ["auth_info"]},
+    {"match": "dinner at 8", "steps": [{"chunk": "CONTEXT: Dinner invite\nDRAFT: See you at 8!"}]}
+  ],
+  "default": ["echo"]
+}"##;
+
+/// An invented key: if it ever shows up in a log or a notification, the test
+/// says so.
+const INVENTED_KEY: &str = "invented-test-key-7f3a9c";
+
+fn with_proxy(config: &mut Config) {
+    config.automation.auth = AutomationAuth::ApiKey;
+    config.automation.base_url = "http://127.0.0.1:9".to_string();
+}
+
+fn ask_request(text: &str) -> Request {
+    Request::Ask {
+        text: text.to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: vec![],
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+    }
+}
+
+/// Changes `background`, `distill`, `automated`, `schedule_id`, `reply_to`.
+type AskMark = fn(&mut bool, &mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>);
+
+fn with_ask(
+    mut request: Request,
+    change: impl FnOnce(&mut bool, &mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>),
+) -> Request {
+    if let Request::Ask {
+        background,
+        distill,
+        automated,
+        schedule_id,
+        reply_to,
+        ..
+    } = &mut request
+    {
+        change(background, distill, automated, schedule_id, reply_to);
+    }
+    request
+}
+
+impl Harness {
+    /// Send `request` (an ask with `wait`) and return its id and final reply.
+    async fn ask_with(&self, request: &Request) -> (u64, Reply) {
+        let (id, mut client) = ipc::ask_request(&self.socket, request).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(20), client.next(None))
+            .await
+            .expect("an answer in time")
+            .unwrap();
+        (id, reply)
+    }
+}
+
+fn notify_hold(body: &str) -> Request {
+    Request::NotifyHold {
+        noti_id: 7,
+        replaces_id: 0,
+        app_name: "Signal".to_string(),
+        desktop_entry: "signal".to_string(),
+        summary: "Alice".to_string(),
+        body: body.to_string(),
+        category: "im.received".to_string(),
+        urgency: "normal".to_string(),
+        has_default_action: true,
+        dnd: false,
+    }
+}
+
+fn enable_signal_notifications(c: &mut Config) {
+    use hey_computer::notify_filter::NotificationAppRule;
+    c.notifications.enabled = true;
+    c.notifications.max_hold_secs = 30.0;
+    c.notifications.max_turn_secs = 20.0;
+    c.notifications.max_tool_calls = 0;
+    c.notifications.per_sender_cooldown_secs = 0.0;
+    c.notifications.dedupe_window_secs = 0.0;
+    c.present.clipboard = Vec::new();
+    c.notifications.apps.insert(
+        "signal".to_string(),
+        NotificationAppRule {
+            match_apps: vec!["signal".to_string()],
+            allow_senders: vec!["Alice".to_string()],
+            ..NotificationAppRule::default()
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one() {
+    let h = Harness::start(CRED_SCRIPT, |c| {
+        with_proxy(c);
+        enable_signal_notifications(c);
+        c.subagents.enabled = true;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    // Only the OAuth agent starts with the daemon; the API-key agent waits for work.
+    assert_eq!(h.log_count("dir=automated/agy"), 0, "{:?}", h.log_lines());
+    assert_eq!(h.status().await.automated_agent, Some(AgentState::Down));
+
+    let oauth = "auth=oauth dir=agy actor=human";
+    let api = "auth=api_key dir=automated/agy actor=automated";
+
+    // A person's requests, in the foreground or the background.
+    assert_eq!(answer(&h.ask("whoami", true).await), oauth);
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |bg, _, _, _, _| {
+            *bg = true
+        }))
+        .await;
+    assert_eq!(answer(&reply), oauth);
+
+    // Automated work, however it is marked.
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+            *auto = true
+        }))
+        .await;
+    assert_eq!(answer(&reply), api);
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, distill, _, _, _| {
+            *distill = true
+        }))
+        .await;
+    assert_eq!(answer(&reply), api);
+    let (scheduled, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, _, sched, _| {
+            *sched = Some(42)
+        }))
+        .await;
+    assert_eq!(answer(&reply), api);
+    assert_eq!(h.status().await.automated_agent, Some(AgentState::Ready));
+
+    // A person's reply to automated work stays with it.
+    let mut reply_req = with_ask(ask_request("whoami"), |_, _, _, _, reply| {
+        *reply = Some(scheduled);
+    });
+    if let Request::Ask { new, .. } = &mut reply_req {
+        *new = false;
+    }
+    let (_, reply) = h.ask_with(&reply_req).await;
+    assert_eq!(answer(&reply), api);
+
+    // A subagent of automated work (marked by its MCP server's environment).
+    let mut sub = Client::send(
+        &h.socket,
+        &Request::Delegate {
+            role: "Worker".to_string(),
+            prompt: "whoami".to_string(),
+            profile: None,
+            allowed_mcp_servers: None,
+            parent_session: None,
+            automated: true,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = sub.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&reply), api);
+
+    // Notification enrichment, on the API-key agent's restricted workspace.
+    let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        hold.next(Some(Duration::from_secs(5))).await.unwrap(),
+        Reply::NotifyAccepted { .. }
+    ));
+    match hold.next(Some(Duration::from_secs(10))).await.unwrap() {
+        Reply::NotifyRelease { context_note, .. } => {
+            assert_eq!(context_note.as_deref(), Some("Dinner invite"));
+        }
+        other => panic!("expected a release, got {other:?}"),
+    }
+
+    // The agents themselves, as they were started.
+    assert_eq!(
+        h.log_count("start dir=agy key=absent base_url=absent guard=off actor=human"),
+        1,
+        "{:?}",
+        h.log_lines()
+    );
+    assert_eq!(
+        h.log_count(
+            "start dir=automated/agy key=present base_url=present guard=on actor=automated"
+        ),
+        1,
+        "{:?}",
+        h.log_lines()
+    );
+    // Sessions: the OAuth agent's are `mock-N`, the API-key agent's `key-N`;
+    // enrichment and the subagent ran on the latter only.
+    assert!(h.log_count("new key-") >= 5, "{:?}", h.log_lines());
+    for line in h.log_lines() {
+        if line.contains("cwd=restricted") || line.contains("cwd=subagent-workspace") {
+            assert!(
+                line.starts_with("new key-"),
+                "automated session on OAuth: {line}"
+            );
+        }
+    }
+    // The API-key agent's directory has its provider set and its own subagent marker.
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            h.dir
+                .join("state/automated/agy/antigravity-cli/settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["modelProvider"], "gemini");
+    let oauth_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(h.dir.join("state/agy/antigravity-cli/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(oauth_settings.get("modelProvider").is_none());
+    let mcp_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(h.dir.join("state/automated/agy/config/mcp_config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mcp_cfg["mcpServers"]["subagents"]["env"]["HEY_COMPUTER_ACTOR"],
+        "automated"
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oauth_agent() {
+    let h = Harness::start(CRED_SCRIPT, |c| {
+        c.automation.auth = AutomationAuth::ApiKey;
+        enable_signal_notifications(c);
+        c.subagents.enabled = true;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    assert_eq!(h.status().await.automated_agent, None);
+
+    assert_eq!(
+        answer(&h.ask("whoami", true).await),
+        "auth=oauth dir=agy actor=human"
+    );
+    let marked: [AskMark; 3] = [
+        |_, _, auto, _, _| *auto = true,
+        |_, distill, _, _, _| *distill = true,
+        |_, _, _, sched, _| *sched = Some(42),
+    ];
+    for mark in marked {
+        let (_, reply) = h.ask_with(&with_ask(ask_request("whoami"), mark)).await;
+        let (reason, message) = failure(&reply);
+        assert_eq!(reason, FailReason::Unconfigured);
+        assert!(message.contains("[automation]"), "{message}");
+    }
+    // Background automated work is refused at once too, not queued.
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |bg, _, auto, _, _| {
+            *bg = true;
+            *auto = true;
+        }))
+        .await;
+    assert_eq!(failure(&reply).0, FailReason::Unconfigured);
+
+    let mut sub = Client::send(
+        &h.socket,
+        &Request::Delegate {
+            role: "Worker".to_string(),
+            prompt: "whoami".to_string(),
+            profile: None,
+            allowed_mcp_servers: None,
+            parent_session: None,
+            automated: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        failure(&sub.next(Some(Duration::from_secs(10))).await.unwrap()).0,
+        FailReason::Unconfigured
+    );
+
+    // A held notification is shown as it came, not enriched.
+    let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
+        .await
+        .unwrap();
+    match hold.next(Some(Duration::from_secs(5))).await.unwrap() {
+        Reply::NotifyRelease { reason, .. } => {
+            assert_eq!(reason.as_deref(), Some("automation_unconfigured"));
+        }
+        other => panic!("expected an immediate release, got {other:?}"),
+    }
+
+    // Only the person's one prompt reached any agent; no API-key agent exists.
+    assert_eq!(h.log_count("prompt "), 1, "{:?}", h.log_lines());
+    assert_eq!(h.log_count("start"), 1);
+    assert_eq!(h.log_count("dir=automated"), 0);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_api_key_agent_reads_its_key_file_and_never_shows_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let key_dir = std::env::temp_dir().join(format!("hc-key{}", std::process::id()));
+    std::fs::create_dir_all(&key_dir).unwrap();
+    let key_file = key_dir.join("key");
+    std::fs::write(&key_file, format!("{INVENTED_KEY}\n")).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let file = key_file.clone();
+    let h = Harness::start(CRED_SCRIPT, move |c| {
+        c.automation.auth = AutomationAuth::ApiKey;
+        c.automation.api_key_file = file;
+    })
+    .await;
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+            *auto = true
+        }))
+        .await;
+    assert_eq!(
+        answer(&reply),
+        "auth=api_key dir=automated/agy actor=automated"
+    );
+    assert_eq!(
+        h.log_count("start dir=automated/agy key=present base_url=absent guard=on"),
+        1,
+        "{:?}",
+        h.log_lines()
+    );
+    let log = std::fs::read_to_string(&h.log).unwrap();
+    assert!(!log.contains(INVENTED_KEY));
+    let shown = format!("{:?}", h.recorder.items());
+    assert!(!shown.contains(INVENTED_KEY));
+    h.stop().await;
+
+    // A key file that is gone: automated work fails, the person's still works.
+    let missing = key_dir.join("missing");
+    let h = Harness::start(CRED_SCRIPT, move |c| {
+        c.automation.auth = AutomationAuth::ApiKey;
+        c.automation.api_key_file = missing;
+    })
+    .await;
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+            *auto = true
+        }))
+        .await;
+    assert_eq!(failure(&reply).0, FailReason::AgentDown);
+    assert_eq!(
+        answer(&h.ask("whoami", true).await),
+        "auth=oauth dir=agy actor=human"
+    );
+    assert_eq!(h.log_count("dir=automated"), 0);
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&key_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_api_key_agent_does_not_hold_up_a_persons_request() {
+    // The mock answers `initialize` late only where it holds a key.
+    let script = r##"{
+      "init_delay_ms_with_key": 4000,
+      "turns": [{"match": "whoami", "steps": ["auth_info"]}],
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, with_proxy).await;
+    h.wait_log("new mock-1").await;
+    let sock = h.socket.clone();
+    let automated = tokio::spawn(async move {
+        let (_, mut client) = ipc::ask_request(
+            &sock,
+            // In the background, as scheduled jobs run: a foreground one would
+            // be replaced by the person's newer request (one interactive lane).
+            &with_ask(ask_request("whoami"), |bg, _, auto, _, _| {
+                *bg = true;
+                *auto = true;
+            }),
+        )
+        .await
+        .unwrap();
+        client.next(Some(Duration::from_secs(20))).await.unwrap()
+    });
+    h.wait_log("dir=automated/agy").await;
+    let started = Instant::now();
+    assert_eq!(
+        answer(&h.ask("whoami", true).await),
+        "auth=oauth dir=agy actor=human"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a person's request waited {:?} for the API-key agent",
+        started.elapsed()
+    );
+    assert_eq!(
+        answer(&automated.await.unwrap()),
+        "auth=api_key dir=automated/agy actor=automated"
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automation_auth_oauth_keeps_one_agent_for_everything() {
+    let h = Harness::start(CRED_SCRIPT, |_| {}).await;
+    h.wait_log("new mock-1").await;
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, _, sched, _| {
+            *sched = Some(7)
+        }))
+        .await;
+    assert_eq!(answer(&reply), "auth=oauth dir=agy actor=human");
+    assert_eq!(h.log_count("start"), 1);
+    assert_eq!(h.status().await.automated_agent, None);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automated_interactive_request_replaces_a_persons_running_one() {
+    // One interactive lane across both agents, as with an Interactive self-chat.
+    let script = r##"{
+      "turns": [
+        {"match": "whoami", "steps": ["auth_info"]},
+        {"match": "slow", "steps": [{"chunk": "thinking"}, "hang"]}
+      ],
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, with_proxy).await;
+    h.wait_log("new mock-1").await;
+    let (slow_id, mut slow) = h.ask_waiting("slow").await;
+    h.wait_log("prompt mock-1 slow").await;
+
+    let (_, reply) = h
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+            *auto = true;
+        }))
+        .await;
+    assert_eq!(
+        answer(&reply),
+        "auth=api_key dir=automated/agy actor=automated"
+    );
+    let replaced = slow.next(Some(Duration::from_secs(10))).await.unwrap();
+    match replaced {
+        Reply::Failed { id, reason, .. } => {
+            assert_eq!(id, slow_id);
+            assert_eq!(reason, FailReason::Superseded);
+        }
+        other => panic!("expected the person's turn to be replaced, got {other:?}"),
+    }
+    h.wait_log("cancel mock-1").await;
     h.stop().await;
 }
