@@ -162,6 +162,23 @@ pub struct Profile {
     pub thinking_label: Option<String>,
 }
 
+/// Static OAuth client credentials written under `oauth` in
+/// `<agent_dir>/config/mcp_config.json` for remote MCP servers whose
+/// authorization server does not support Dynamic Client Registration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpOAuth {
+    /// Pre-registered OAuth client ID (`oauth.clientId`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    /// Non-secret inline OAuth client secret (`oauth.clientSecret`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    /// Runtime-loaded secret file for `oauth.clientSecret` (trimmed, max 16 KiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
+}
+
 /// Configuration for one MCP server written to `<agent_dir>/config/mcp_config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -191,6 +208,9 @@ pub struct McpServer {
     /// Runtime-loaded secret HTTP headers (`Header = "/abs/path"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub header_files: BTreeMap<String, PathBuf>,
+    /// Optional static OAuth client configuration for remote (`url`) servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuth>,
     /// Optional Nerd Font icon shown in notification titles when this MCP server
     /// is called (`""` suppresses the server's default icon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +233,7 @@ impl Default for McpServer {
             transport: String::new(),
             headers: BTreeMap::new(),
             header_files: BTreeMap::new(),
+            oauth: None,
             icon: None,
             tool_icons: BTreeMap::new(),
         }
@@ -1088,9 +1109,10 @@ impl Config {
                 if !server.transport.is_empty()
                     || !server.headers.is_empty()
                     || !server.header_files.is_empty()
+                    || server.oauth.is_some()
                 {
                     bail!(
-                        "mcp.{name}: `transport`, `headers`, and `header_files` only apply to `url` servers"
+                        "mcp.{name}: `transport`, `headers`, `header_files`, and `oauth` only apply to `url` servers"
                     );
                 }
             } else {
@@ -1110,6 +1132,21 @@ impl Config {
                     bail!(
                         "mcp.{name}.url must use https:// or loopback http:// (127.0.0.1, localhost, [::1])"
                     );
+                }
+                if let Some(oauth) = &server.oauth {
+                    if oauth.client_id.trim().is_empty() {
+                        bail!("mcp.{name}.oauth.client_id must be non-empty when `oauth` is set");
+                    }
+                    if !oauth.client_secret.is_empty() && oauth.client_secret_file.is_some() {
+                        bail!(
+                            "mcp.{name}.oauth: `client_secret` and `client_secret_file` cannot both be set"
+                        );
+                    }
+                    if let Some(path) = &oauth.client_secret_file
+                        && !path.is_absolute()
+                    {
+                        bail!("mcp.{name}.oauth.client_secret_file must be an absolute path");
+                    }
                 }
             }
             for (k, path) in &server.env_files {
@@ -2267,6 +2304,27 @@ mod tests {
             "[subagents]\nmax_turn_secs = 3601\n",
             "[subagents]\nmax_tool_calls = 501\n",
             "[subagents]\nprofile = \"missing\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+    }
+
+    #[test]
+    fn mcp_oauth_config_validates() {
+        for good in [
+            "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\n",
+            "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\nclient_secret_file = \"/run/secrets/obs\"\n",
+        ] {
+            let cfg: Config = toml::from_str(good).unwrap();
+            cfg.validate().unwrap_or_else(|e| panic!("{good}: {e:#}"));
+        }
+
+        for bad in [
+            "[mcp.local]\ncommand = \"/bin/true\"\n[mcp.local.oauth]\nclient_id = \"mcp-cli\"\n",
+            "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"\"\n",
+            "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\nclient_secret = \"inline\"\nclient_secret_file = \"/run/secrets/obs\"\n",
+            "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\nclient_secret_file = \"relative/secret\"\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");

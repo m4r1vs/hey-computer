@@ -177,11 +177,45 @@
     );
   };
 
+  translateMcpOauth = raw: let
+    oauth =
+      if builtins.isAttrs raw
+      then raw
+      else {};
+    clientId = oauth.clientId or (oauth.client_id or null);
+    rawSecret = oauth.clientSecret or (oauth.client_secret or null);
+    rawSecretFile = oauth.clientSecretFile or (oauth.client_secret_file or null);
+    secretIsFileRef =
+      builtins.isAttrs rawSecret
+      && rawSecret ? file
+      && (builtins.isString rawSecret.file || builtins.isPath rawSecret.file);
+    secretFile =
+      if rawSecretFile != null && (builtins.isString rawSecretFile || builtins.isPath rawSecretFile)
+      then toString rawSecretFile
+      else if secretIsFileRef
+      then toString rawSecret.file
+      else null;
+    secretInline =
+      if builtins.isString rawSecret && rawSecret != ""
+      then rawSecret
+      else null;
+  in
+    lib.optionalAttrs (builtins.isString clientId && clientId != "") {
+      client_id = clientId;
+    }
+    // lib.optionalAttrs (secretInline != null) {
+      client_secret = secretInline;
+    }
+    // lib.optionalAttrs (secretFile != null) {
+      client_secret_file = secretFile;
+    };
+
   translatedMcpServers =
     lib.mapAttrs (
       _: server: let
         envSplit = translateMcpKv (server.env or null);
         headerSplit = translateMcpKv (server.headers or null);
+        oauthCfg = translateMcpOauth (server.oauth or null);
         command = server.command or null;
         args = server.args or null;
         url = server.url or null;
@@ -221,6 +255,9 @@
         }
         // lib.optionalAttrs (headerSplit.files != {}) {
           header_files = headerSplit.files;
+        }
+        // lib.optionalAttrs (oauthCfg != {}) {
+          oauth = oauthCfg;
         }
         // lib.optionalAttrs (builtins.isString icon) {
           inherit icon;
@@ -574,9 +611,10 @@ in {
           MCP servers written to `<agent_dir>/config/mcp_config.json` (mode 0600)
           and gated per turn by `LanePolicy` (using each profile's `mcp_servers`
           allowlist). Accepts the same `env` / `headers` `{ file = "/abs/path"; }`
-          form as Home Manager's `programs.mcp.servers` and lowers secret file
-          entries to `settings.mcp.<name>.env_files` / `header_files` so
-          credentials never enter the Nix store.
+          and `oauth` (`clientId`, optional `clientSecret` / `{ file = "/abs/path"; }`)
+          forms as Home Manager's `programs.mcp.servers` and lowers secret file
+          entries to `settings.mcp.<name>.env_files` / `header_files` /
+          `oauth.client_secret_file` so credentials never enter the Nix store.
         '';
       };
 

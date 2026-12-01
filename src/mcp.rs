@@ -1224,6 +1224,23 @@ fn build_server_entry(name: &str, server: &McpServer, browser_env: Option<&str>)
     if !headers.is_empty() {
         entry.insert("headers".to_string(), Value::Object(headers));
     }
+    if let Some(oauth) = &server.oauth {
+        let mut oauth_obj = Map::new();
+        if !oauth.client_id.is_empty() {
+            oauth_obj.insert("clientId".to_string(), json!(oauth.client_id));
+        }
+        if let Some(path) = &oauth.client_secret_file {
+            let secret = read_secret_file(path).with_context(|| {
+                format!("reading oauth client_secret_file on MCP server `{name}`")
+            })?;
+            oauth_obj.insert("clientSecret".to_string(), json!(secret));
+        } else if !oauth.client_secret.is_empty() {
+            oauth_obj.insert("clientSecret".to_string(), json!(oauth.client_secret));
+        }
+        if !oauth_obj.is_empty() {
+            entry.insert("oauth".to_string(), Value::Object(oauth_obj));
+        }
+    }
     Ok(Value::Object(entry))
 }
 
@@ -1394,6 +1411,48 @@ mod tests {
             json!({"Authorization": "secret-value"})
         );
         assert!(servers["remote"].get("env").is_none());
+        assert!(servers["remote"].get("oauth").is_none());
+
+        // Remote server with static OAuth client credentials (with secret file).
+        let oauth_secret_path = dir.join("oauth-secret");
+        std::fs::write(&oauth_secret_path, "top-secret\n").unwrap();
+        std::fs::set_permissions(&oauth_secret_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        config.mcp.insert(
+            "remote-oauth".to_string(),
+            McpServer {
+                enabled: true,
+                url: "https://obs.example.test/mcp".to_string(),
+                oauth: Some(crate::config::McpOAuth {
+                    client_id: "mcp-cli".to_string(),
+                    client_secret: String::new(),
+                    client_secret_file: Some(oauth_secret_path),
+                }),
+                ..McpServer::default()
+            },
+        );
+        config.validate().unwrap();
+        let oauth_doc = build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
+        assert_eq!(
+            oauth_doc["mcpServers"]["remote-oauth"]["oauth"],
+            json!({"clientId": "mcp-cli", "clientSecret": "top-secret"})
+        );
+
+        // Public OAuth client (clientId only) omits clientSecret.
+        config
+            .mcp
+            .get_mut("remote-oauth")
+            .unwrap()
+            .oauth
+            .as_mut()
+            .unwrap()
+            .client_secret_file = None;
+        let public_oauth_doc =
+            build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
+        assert_eq!(
+            public_oauth_doc["mcpServers"]["remote-oauth"]["oauth"],
+            json!({"clientId": "mcp-cli"})
+        );
 
         // Explicit user BROWSER wins over the default wrapper; paths with spaces
         // or colons are skipped rather than broken by $BROWSER splitting.

@@ -116,6 +116,21 @@
           disabled = null;
           enabled = true;
         };
+        # Remote HTTP server with static OAuth client credentials (extra client-specific
+        # keys like callbackPort / authServerMetadataUrl / scopes are dropped cleanly).
+        remote_oauth = {
+          command = null;
+          args = [];
+          env = {};
+          url = "https://mcp.example.test/mcp";
+          oauth = {
+            clientId = "mcp-cli";
+            clientSecret.file = "/run/secrets/nonexistent-in-sandbox";
+            callbackPort = 33418;
+            authServerMetadataUrl = "https://idp.example.test/.well-known/openid-configuration";
+            scopes = "openid email";
+          };
+        };
       };
     };
     toolIcons = {
@@ -266,6 +281,14 @@
   "toolIcons.enable forwards to present.tool_icons.enabled";
   assert lib.assertMsg ((settingsOf full).mcp.demo.icon == "" && (settingsOf full).mcp.demo.tool_icons."*gmail*" == "")
   "mcp.servers.<name>.{icon,toolIcons} forward into settings.mcp";
+  assert lib.assertMsg (
+    (settingsOf full).mcp.remote_oauth.oauth
+    == {
+      client_id = "mcp-cli";
+      client_secret_file = "/run/secrets/nonexistent-in-sandbox";
+    }
+  )
+  "mcp.servers.<name>.oauth forwards clientId and file-backed clientSecret into settings.mcp";
   assert lib.assertMsg ((settingsOf full).notifications.enabled == true)
   "notifications.enable forwards to settings.notifications";
   assert lib.assertMsg ((settingsOf full).notifications.triage_profile == "lean" && (settingsOf full).notifications.allowed_mcp_tools == ["demo/get_events"])

@@ -495,9 +495,9 @@ suppressed_days = 7                 # prune suppressed heartbeat turns older tha
 # `agy acp` loads their schemas lazily via `call_mcp_tool` without truncating
 # large tool sets.
 # Stdio servers set `command` (+ optional `args`, `env`, `env_files`);
-# remote servers set `url` (+ optional `transport` = "http"|"sse", `headers`, `header_files`).
-# Secret files in `env_files` / `header_files` are read at prepare time (trimmed, max 16 KiB)
-# so tokens never enter config.toml or /nix/store.
+# remote servers set `url` (+ optional `transport` = "http"|"sse", `headers`, `header_files`, `oauth`).
+# Secret files in `env_files` / `header_files` / `oauth.client_secret_file` are read at prepare
+# time (trimmed, max 16 KiB) so tokens never enter config.toml or /nix/store.
 # [mcp.nixos]
 # enabled = true
 # command = "mcp-nixos"
@@ -506,6 +506,9 @@ suppressed_days = 7                 # prune suppressed heartbeat turns older tha
 # url = "https://mcp.example.com/mcp"
 # transport = "http"
 # header_files = { Authorization = "/run/secrets/mcp-auth-header" }
+# [mcp.example_remote.oauth]
+# client_id = "mcp-cli"
+# client_secret_file = "/run/secrets/mcp-oauth-secret"
 ```
 
 The deny list matches command words, also behind `env`, `timeout`, `nice`,
@@ -597,7 +600,7 @@ told about Obsidian.
 | `schedule.enable` | true | links the bundled `schedule` skill (uses `hey-computer schedule` from the agent's PATH) |
 | `dayPlan.enable` | true | links the bundled `day-plan` skill (interactive 4-phase daily planning workflow and `day_plan` widget) |
 | `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
-| `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile; `{ file = "/abs/path"; }` entries in `env` or `headers` are lowered into `env_files` / `header_files` so secrets stay out of `/nix/store` |
+| `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile; `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | null | optional path to an existing `mcp_oauth_tokens.json` (e.g. from interactive `agy`) symlinked into the agent's private directory so OAuth-authenticated remote MCP servers share tokens |
 | `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, Obsidian, `openhue`, and `messenger` skills when enabled |
 | `skills.extra` | `[]` | more skill directories |
