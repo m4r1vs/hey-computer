@@ -18,8 +18,6 @@
   - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
 - [ ] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
   - Indent nested TODOs and checkboxes in general with proper tabs rather than two spaces (e.g., in `skills/day-plan` and Obsidian checklist output) so nesting is visually clear.
-- [ ] `[Upstream]` **Auto-fix failed widget creations before rendering.**
-  - When widget creation fails, render/validate it and auto-fix any errors before displaying it instead of showing an error.
 - [ ] `[Upstream]` **Share / export answers in multiple formats.**
   - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
 - [ ] `[Upstream]` **Add third model `"carbon"` for even deeper thoughts.**
@@ -48,8 +46,6 @@
   - Keep `translate-shell` (`trans -b`) for instant single-word lookups, and add smart prefixes (`polish:`, `slack:`, `de!:`) or multi-sentence clipboard fallback calling `hey-computer ask --profile fast --new --print`.
 - [ ] `[Config]` **Smart ticket extraction & quick brief in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
   - Extract `[A-Z]{2,10}-[0-9]+` even from branch names or surrounding text, and add a `--action="brief=Brief in Computer"` toast action to fetch the Linear ticket + linked GitLab MRs + Slack mentions into a background brief.
-- [ ] `[Config]` **Disable `hey-computer` in super-light performance mode.**
-  - Pause/stop `hey-computer` when switching into super-light power/performance mode.
 - [ ] `[Config]` **Webcam-aware meeting mode (`webcam-privacy.nix`).**
   - On `/dev/video*` open, immediately run `waybar-hey-computer quiet-speech` and pause `hey-computer speak` so TTS never talks over a call; optionally enable SwayNC DND; if `location == "home"`, bump `Marius' Room` `Desk` Hue lamp brightness and restore state on camera close.
 - [ ] `[Config]` **Phone bridge via KDE Connect (`kdeconnect.nix`).**
@@ -116,6 +112,17 @@
   - Research whether syncing `hey-computer` memory to Obsidian or adding a RAG-style layer makes sense for deeper vault integration.
 - [ ] `[Research]` **Browser extension (Chromium / Firefox) for live browser context.**
   - Research a browser extension so `hey-computer` better understands active browser pages and context.
+
+---
+
+## Deferred
+
+*Temporarily deferred for now.*
+
+- [ ] `[Upstream]` **Auto-fix failed widget creations before rendering.**
+  - When widget creation fails, render/validate it and auto-fix any errors before displaying it instead of showing an error.
+- [ ] `[Config]` **Disable `hey-computer` in super-light performance mode.**
+  - Pause/stop `hey-computer` when switching into super-light power/performance mode.
 
 ---
 
