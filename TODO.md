@@ -48,24 +48,19 @@
 
 ### 2b. Completely Independent *(parallelizable with Wave 1 and each other)*
 
-- [ ] `[Upstream]` **Share / export answers in multiple formats.**
-  - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
-  - Export formats: Markdown (`.md`), standalone HTML (`.html`), Plain Text (`.txt`), and PDF (`.pdf`), saved directly to `~/Downloads` (with clipboard/handoff actions).
-- [ ] `[Config]` **Replace ChatGPT browser fallback in `rofi-calculator.nix` (`SUPER+c`).**
-  - Route Wolfram|Alpha misses (and `SKIP_WOLFRAM=1` inputs like `How`/`paste`/`.`) to `hey-computer ask --source typed` (or `--profile fast --new --print` to populate Rofi's Copy / Type / Paste rows inline) instead of opening `chatgpt.com` in Brave.
-- [ ] `[Config]` **Context-aware LLM mode in `rofi-translate.nix` (`SUPER+SHIFT+t`).**
-  - Keep `translate-shell` (`trans -b`) for instant single-word lookups, and add smart prefixes (`polish:`, `slack:`, `de!:`) or multi-sentence clipboard fallback calling `hey-computer ask --profile fast --new --print`.
-- [ ] `[Config]` **Quick brief toast action in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
-  - Add a `--action="brief=Brief in Computer"` toast action to fetch the Linear ticket + linked GitLab MRs + Slack mentions into a background brief.
-- [ ] `[Config]` **Webcam-aware meeting mode (`webcam-privacy.nix`).**
-  - On `/dev/video*` open, immediately run `waybar-hey-computer quiet-speech` and pause `hey-computer speak` so TTS never talks over a call; optionally enable SwayNC DND; if `location == "home"`, bump `Marius' Room` `Desk` Hue lamp brightness and restore state on camera close.
-- [ ] `[Config]` **Phone bridge via KDE Connect (`kdeconnect.nix`).**
-  - Expose `kdeconnect-cli` in `extraPackages` + `desktop-scripts/SKILL.md` for `--share-text` / `--share` (links, train times, answers), `--ring`, and phone battery inspection.
-- [ ] `[Config]` **Zsh helpers & inline command generator (`zsh/init.nix`, superseding `atai`).**
-  - Add `??` / `ask` shell function detecting piped stdin (`-f <tmp>`), `wtf` grabbing the last command (`fc -ln -1`) + exit status + ~60 lines of `tmux capture-pane`, and a ZLE `Alt+a` widget converting natural language in the command buffer into a runnable zsh command via `hey-computer ask --profile fast --new --print`.
-- [ ] `[Config]` **Neovim integration (`neovim/nvim/lua/plugins/`).**
-  - Add visual-mode `<leader>ha` sending selection + file path/filetype + active LSP diagnostics to `hey-computer ask` for fast side-questions.
-  - Add a Telescope picker over `hey-computer recall --json --plain` to search past answers and yank/insert snippets into Obsidian notes (especially inside the `F11` `ghostty.obsidian` scratchpad).
+- [x] `[Config]` **Replace ChatGPT browser fallback with inline AI answers in `rofi-calculator.nix` (`SUPER+c`).**
+  - Keep Wolfram `"No short answer available"` opening `wolframalpha.com`, and route Wolfram|Alpha misses plus `SKIP_WOLFRAM=1` inputs (`How`/`paste`/`Paste`/`.`) inline in Rofi via `hey-computer ask --profile fast --new --print` (gated behind `hasHeyComputer`), caching the full answer in `$XDG_RUNTIME_DIR/rofi-calculator` for exact Copy / Type & Exit / Type rows, wrapped `nonselectable` preview lines, `Open in Viewer`, and an offline `Open in ChatGPT` row.
+- [x] `[Config]` **Context-aware LLM mode in `rofi-translate.nix` (`SUPER+SHIFT+t`).**
+  - Keep `translate-shell` (`trans -b`) for fast single-word and `lang:word` lookups, and add smart prefixes (`polish:`, `slack:`, `formal:`, `casual:`, `short:`, `bullets:`, `<lang>!:`, `!:`, plus empty-body prefixes applying to clipboard and a `Polish Clipboard` quick row) and multi-sentence routing via `hey-computer ask --profile fast --new --print` with `trans -b` offline fallback (gated behind `hasHeyComputer`).
+- [x] `[Config]` **Quick brief toast action in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
+  - Accept an optional positional ticket argument falling back to clipboard, open the Linear URL immediately, and (when `hasHeyComputer` is true) spawn a non-blocking `--action="brief=Brief in Computer"` toast calling `hey-computer ask --background --new` (fetching the ticket, linked GitLab MRs, and Slack mentions) + Waybar `USR1` wake.
+- [x] `[Config]` **Phone bridge via KDE Connect (`kdeconnect.nix`, `hey-computer.nix`).**
+  - Behind `services.configured.kdeconnect.enable`, expose `kdeconnect-cli` in `extraPackages` + a `phone` wrapper in `desktopScripts` (`status`/`battery`, `ring`, `ping`, `share`, `text`/`share-text`, `clipboard`, `notifications`, `list` with DBus `device.type == "phone"` disambiguation and `org.kde.kdeconnect.device.battery` readout), documented in `desktop-scripts/SKILL.md` and `instructions.extra`.
+- [x] `[Config]` **Zsh helpers & inline command generator (`zsh/default.nix`, `zsh/init.nix`, superseding `atai`).**
+  - Gated behind `hasHeyComputer`: add `??` / `ask` (`noglob` aliases + piped stdin `-f <tmp>` attachment, printing inline to raw stdout with `--ui`/`--view` and `-b`/`--background` opt-ins), `wtf` (early `precmd` exit status + `fc -ln -1` + `$PWD` + ~60 lines of `tmux capture-pane`), `@` (`noglob` command generator pushing onto the next prompt via `print -rz` on interactive TTYs or stdout when piped), and ZLE `Alt+a` (`^[a`) inline command generator inside `zvm_after_init_commands` via `hey-computer ask --profile fast --new --print`; remove `atai`.
+- [x] `[Config]` **Neovim integration (`neovim/nvim/lua/plugins/hey-computer.lua`, `lua/hey-computer/`, `which-key.lua`).**
+  - Gated on `vim.fn.executable("hey-computer") == 1` via a `lazy.nvim` `virtual = true` spec (keeping `lazy-lock.json` untouched), add `<leader>a` ("Ask Computer") group and shortcuts: `<leader>aa` (Ask Computer), `<leader>ah` (Explain This / Hover+), `<leader>ad` (Diagnose & Fix LSP Error), `<leader>af` (Follow-up via `--reply-to`), and `<leader>ag` (Review Git Hunk / Diff) handing off to desktop toast + `hey-computer-viewer`, `<leader>ab` (Ask in Background), `<leader>ao` (Open Last Answer in Viewer), `<leader>ar` (Rewrite / Transform In-Place with `--profile fast --new --print`, fence stripping, `b:changedtick` guard, and single-undo splice across charwise `v`, linewise `V`, and visual-block `<C-v>`/`\22` via `vim.fn.getregion` / `getregionpos`), and `<leader>sa` (Telescope recall picker over `hey-computer recall --json --plain`, defaulting to `--user-only` with `<C-a>` toggle, `<CR>` insert, `<C-y>` yank, `<C-o>` open in viewer, `<C-f>` follow-up, and `<C-s>` live FTS5 re-query).
+  - *Planned extraction:* Keep cleanly structured under `lua/hey-computer/` with `-- TODO: Move this plugin into a standalone repository: nvim-hey-computer` for future extraction into a standalone `nvim-hey-computer` repository.
 
 ---
 
@@ -157,6 +152,13 @@
   - When widget creation fails, render/validate it and auto-fix any errors before displaying it instead of showing an error.
 - [ ] `[Config]` **Disable `hey-computer` in super-light performance mode.**
   - Pause/stop `hey-computer` when switching into super-light power/performance mode.
+- [ ] `[Upstream]` **Share / export answers in multiple formats.**
+  - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
+  - Export formats: Markdown (`.md`), standalone HTML (`.html`), Plain Text (`.txt`), and PDF (`.pdf`), saved directly to `~/Downloads` (with clipboard/handoff actions).
+- [ ] `[Config]` **Webcam-aware meeting mode (`webcam-privacy.nix`).**
+  - On `/dev/video*` open, immediately run `waybar-hey-computer quiet-speech` and pause `hey-computer speak` so TTS never talks over a call; optionally enable SwayNC DND; if `location == "home"`, bump `Marius' Room` `Desk` Hue lamp brightness and restore state on camera close.
+- [ ] `[Tool]` `[Config]` **Extract Neovim integration into standalone `nvim-hey-computer` repository.**
+  - Move `lua/hey-computer/` and the virtual plugin spec out into a dedicated `nvim-hey-computer` repo and consume it via `lazy.nvim`.
 
 ---
 
