@@ -14,12 +14,16 @@
   }
 
   function triggerPrompt(text, opts) {
+    const merged = Object.assign(
+      { hidePrompt: true, skipDayPlanDelta: true },
+      opts && typeof opts === "object" ? opts : {}
+    );
     if (typeof window.sendPrompt === "function") {
-      window.sendPrompt(text, opts || {});
+      window.sendPrompt(text, merged);
       return;
     }
     if (window.heyComputer && typeof window.heyComputer.sendPrompt === "function") {
-      window.heyComputer.sendPrompt(text, opts || {});
+      window.heyComputer.sendPrompt(text, merged);
     }
   }
 

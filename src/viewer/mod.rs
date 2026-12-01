@@ -504,6 +504,8 @@ struct IncomingMessage {
     block_id: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default, alias = "hide_prompt")]
+    hide_prompt: bool,
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
@@ -1605,7 +1607,18 @@ fn handle_ipc_message(
             }
             let explicit_reply = parse_optional_u64(msg.reply_to.as_ref());
             let profile = normalize_ask_profile(msg.profile.as_deref());
-            start_live_stream(state, webview, prompt, profile, explicit_reply, false, None);
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile,
+                    explicit_reply_to: explicit_reply,
+                    emit_optimistic_card: false,
+                    hide_prompt: msg.hide_prompt,
+                    origin_widget_action: None,
+                },
+            );
         }
         "save_vault" => {
             let markdown = msg
@@ -1921,10 +1934,13 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                             &state_clone,
                             &wv,
                             plan.fallback_prompt,
-                            None,
-                            None,
-                            true,
-                            None,
+                            LiveStreamOptions {
+                                profile: None,
+                                explicit_reply_to: None,
+                                emit_optimistic_card: true,
+                                hide_prompt: true,
+                                origin_widget_action: None,
+                            },
                         );
                     }
                 }
@@ -2001,7 +2017,18 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                 format!(" (task id `{id}`)")
             };
             let prompt = format!("Mark Google Task \"{text}\"{id_clause} as {status_word}.");
-            start_live_stream(state, webview, prompt, None, None, true, None);
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile: None,
+                    explicit_reply_to: None,
+                    emit_optimistic_card: true,
+                    hide_prompt: true,
+                    origin_widget_action: None,
+                },
+            );
         }
         ("transit_board", "refresh") => {
             let origin = payload
@@ -2015,7 +2042,18 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
             let prompt = format!(
                 "Refresh live transit departures from {origin} to {destination} and display an updated transit_board widget."
             );
-            start_live_stream(state, webview, prompt, None, None, true, None);
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile: None,
+                    explicit_reply_to: None,
+                    emit_optimistic_card: true,
+                    hide_prompt: true,
+                    origin_widget_action: None,
+                },
+            );
         }
         ("dev_triage", "move_issue_review") => {
             let ident = payload
@@ -2023,14 +2061,36 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                 .and_then(Value::as_str)
                 .unwrap_or("issue");
             let prompt = format!("Move Linear issue {ident} to In Review and summarize readiness.");
-            start_live_stream(state, webview, prompt, None, None, true, None);
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile: None,
+                    explicit_reply_to: None,
+                    emit_optimistic_card: true,
+                    hide_prompt: true,
+                    origin_widget_action: None,
+                },
+            );
         }
         ("day_plan", "draft_reply") => {
             let empty_obj = json!({});
             let p = payload.unwrap_or(&empty_obj);
             let prompt = format_day_plan_draft_reply_prompt(p);
             let fast_profile = resolve_fast_profile(&state.config);
-            start_live_stream(state, webview, prompt, fast_profile, None, true, None);
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile: fast_profile,
+                    explicit_reply_to: None,
+                    emit_optimistic_card: true,
+                    hide_prompt: true,
+                    origin_widget_action: None,
+                },
+            );
         }
         ("day_plan", "confirm_plan") => {
             let empty_obj = json!({});
@@ -2048,14 +2108,17 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                 state,
                 webview,
                 prompt,
-                None,
-                None,
-                true,
-                Some(WidgetActionOrigin {
-                    widget_kind: "day_plan".to_string(),
-                    action: "confirm_plan".to_string(),
-                    widget_id,
-                }),
+                LiveStreamOptions {
+                    profile: None,
+                    explicit_reply_to: None,
+                    emit_optimistic_card: true,
+                    hide_prompt: true,
+                    origin_widget_action: Some(WidgetActionOrigin {
+                        widget_kind: "day_plan".to_string(),
+                        action: "confirm_plan".to_string(),
+                        widget_id,
+                    }),
+                },
             );
         }
         _ => {
@@ -2583,26 +2646,162 @@ fn format_day_plan_confirm_prompt(payload: &Value, now_local: (&str, u32, u32)) 
     out
 }
 
+struct LiveStreamOptions {
+    profile: Option<String>,
+    explicit_reply_to: Option<u64>,
+    emit_optimistic_card: bool,
+    hide_prompt: bool,
+    origin_widget_action: Option<WidgetActionOrigin>,
+}
+
+struct LiveCompletedTurnInput<'a> {
+    id: u64,
+    conversation_id: u64,
+    prompt_for_ui: &'a str,
+    hide_prompt: bool,
+    markdown: &'a str,
+    html: &'a str,
+    widgets: &'a [WidgetSpec],
+    denied: &'a [String],
+    profile: Option<&'a str>,
+    duration_ms: u64,
+    created_at: &'a str,
+    drop_cap: bool,
+    activated_day_plan_dates: &'a [String],
+}
+
+/// Resolve display text and prompt-box visibility for a live-streamed turn.
+/// Synthetic/system prompts stay hidden both during optimistic streaming and
+/// once appended to `active_thread`; genuine user prompts have internal UI
+/// wrappers (e.g. `[Live Day Plan UI selections: …]`) stripped for display.
+fn resolve_live_prompt_visibility(prompt: &str, explicit_hide: bool) -> (String, bool) {
+    let is_synthetic = explicit_hide || loader::is_synthetic_system_prompt(prompt);
+    if is_synthetic {
+        return (prompt.to_string(), true);
+    }
+    let cleaned = loader::clean_display_prompt(prompt);
+    let hide = cleaned.trim().is_empty();
+    (cleaned, hide)
+}
+
+fn build_live_stream_start_payload(
+    turn_id: Option<u64>,
+    optimistic: bool,
+    prompt_for_ui: &str,
+    hide_prompt: bool,
+    profile: Option<&str>,
+    created_at: &str,
+) -> Value {
+    if optimistic {
+        json!({
+            "type": "stream_start",
+            "optimistic": true,
+            "prompt": prompt_for_ui,
+            "hidePrompt": hide_prompt,
+            "profile": profile.unwrap_or("default"),
+            "createdAt": created_at,
+        })
+    } else {
+        json!({
+            "type": "stream_start",
+            "id": turn_id,
+            "turnId": turn_id,
+            "prompt": prompt_for_ui,
+            "hidePrompt": hide_prompt,
+            "createdAt": created_at,
+        })
+    }
+}
+
+fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::ViewerTurn, Value) {
+    let word_count = input.markdown.split_whitespace().count();
+    let reading_time = if word_count > 0 {
+        format!("{} min read", word_count.div_ceil(210).max(1))
+    } else {
+        String::new()
+    };
+    let prof_str = input.profile.unwrap_or_default().to_string();
+    let badge = if prof_str.is_empty() {
+        "default".to_string()
+    } else {
+        prof_str.clone()
+    };
+
+    let viewer_turn = loader::ViewerTurn {
+        id: input.id.to_string(),
+        turn_id: Some(input.id),
+        conversation_id: Some(input.conversation_id),
+        prompt: input.prompt_for_ui.to_string(),
+        hide_prompt: input.hide_prompt,
+        badge: badge.clone(),
+        profile: prof_str,
+        lane: "interactive".to_string(),
+        origin: "typed".to_string(),
+        status: "completed".to_string(),
+        error_message: None,
+        fail_reason: None,
+        suppressed_token: None,
+        schedule_id: None,
+        schedule_name: None,
+        created_at: input.created_at.to_string(),
+        duration_ms: Some(input.duration_ms),
+        reading_time,
+        word_count,
+        denied: input.denied.to_vec(),
+        widgets: input.widgets.to_vec(),
+        markdown: input.markdown.to_string(),
+        html: input.html.to_string(),
+        is_morning_brief: false,
+        drop_cap_hint: input.drop_cap,
+    };
+
+    let event = json!({
+        "type": "stream_done",
+        "id": input.id,
+        "turnId": input.id,
+        "conversationId": input.conversation_id,
+        "prompt": input.prompt_for_ui,
+        "hidePrompt": input.hide_prompt,
+        "markdown": input.markdown,
+        "html": input.html,
+        "widgets": input.widgets,
+        "denied": input.denied,
+        "profile": input.profile,
+        "badge": badge,
+        "durationMs": input.duration_ms,
+        "createdAt": input.created_at,
+        "activatedDayPlanDates": input.activated_day_plan_dates,
+    });
+
+    (viewer_turn, event)
+}
+
 fn start_live_stream(
     state: &Rc<AppState>,
     webview: &WebView,
     prompt: String,
-    profile: Option<String>,
-    explicit_reply_to: Option<u64>,
-    emit_optimistic_card: bool,
-    origin_widget_action: Option<WidgetActionOrigin>,
+    opts: LiveStreamOptions,
 ) {
+    let LiveStreamOptions {
+        profile,
+        explicit_reply_to,
+        emit_optimistic_card,
+        hide_prompt,
+        origin_widget_action,
+    } = opts;
+    let (prompt_for_ui, hide_prompt) = resolve_live_prompt_visibility(&prompt, hide_prompt);
+
     if emit_optimistic_card {
-        dispatch_to_js(
-            webview,
-            &json!({
-                "type": "stream_start",
-                "optimistic": true,
-                "prompt": prompt,
-                "profile": profile.as_deref().unwrap_or("default"),
-                "createdAt": store::format_local_timestamp(store::unix_timestamp_ms()),
-            }),
+        let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+        let start_ev = build_live_stream_start_payload(
+            None,
+            true,
+            &prompt_for_ui,
+            hide_prompt,
+            profile.as_deref(),
+            &created_at,
         );
+        dispatch_to_js(webview, &start_ev);
     }
 
     let Some(socket_path) = state.socket.clone() else {
@@ -2633,20 +2832,19 @@ fn start_live_stream(
     let reply_to = explicit_reply_to.or_else(|| state.latest_turn_id.get());
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
-    let prompt_for_ui = prompt.clone();
 
     let seq = register_stream_handler(move |ev| match ev {
         StreamUiEvent::Started { id } => {
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_start",
-                    "id": id,
-                    "turnId": id,
-                    "prompt": prompt_for_ui,
-                    "createdAt": store::format_local_timestamp(store::unix_timestamp_ms()),
-                }),
+            let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+            let start_ev = build_live_stream_start_payload(
+                Some(id),
+                false,
+                &prompt_for_ui,
+                hide_prompt,
+                None,
+                &created_at,
             );
+            dispatch_to_js(&wv, &start_ev);
         }
         StreamUiEvent::Progress { id, status } => {
             dispatch_to_js(
@@ -2716,72 +2914,31 @@ fn start_live_stream(
         } => {
             state_clone.latest_turn_id.set(Some(id));
             let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-            let word_count = markdown.split_whitespace().count();
-            let reading_time = if word_count > 0 {
-                format!("{} min read", word_count.div_ceil(210).max(1))
-            } else {
-                String::new()
-            };
-            let prof_str = profile.clone().unwrap_or_default();
-            let badge = if prof_str.is_empty() {
-                "default".to_string()
-            } else {
-                prof_str.clone()
-            };
+            let activated_day_plan_dates =
+                load_activated_day_plan_dates(state_clone.state_dir.as_deref());
+            let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
+                id,
+                conversation_id,
+                prompt_for_ui: &prompt_for_ui,
+                hide_prompt,
+                markdown: &markdown,
+                html: &html,
+                widgets: &widgets,
+                denied: &denied,
+                profile: profile.as_deref(),
+                duration_ms,
+                created_at: &created_at,
+                drop_cap: state_clone.cli.drop_cap,
+                activated_day_plan_dates: &activated_day_plan_dates,
+            });
 
             state_clone
                 .active_thread
                 .borrow_mut()
                 .turns
-                .push(loader::ViewerTurn {
-                    id: id.to_string(),
-                    turn_id: Some(id),
-                    conversation_id: Some(conversation_id),
-                    prompt: prompt_for_ui.clone(),
-                    hide_prompt: false,
-                    badge: badge.clone(),
-                    profile: prof_str,
-                    lane: "interactive".to_string(),
-                    origin: "typed".to_string(),
-                    status: "completed".to_string(),
-                    error_message: None,
-                    fail_reason: None,
-                    suppressed_token: None,
-                    schedule_id: None,
-                    schedule_name: None,
-                    created_at: created_at.clone(),
-                    duration_ms: Some(duration_ms),
-                    reading_time,
-                    word_count,
-                    denied: denied.clone(),
-                    widgets: widgets.clone(),
-                    markdown: markdown.clone(),
-                    html: html.clone(),
-                    is_morning_brief: false,
-                    drop_cap_hint: state_clone.cli.drop_cap,
-                });
+                .push(viewer_turn);
 
-            let activated_day_plan_dates =
-                load_activated_day_plan_dates(state_clone.state_dir.as_deref());
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_done",
-                    "id": id,
-                    "turnId": id,
-                    "conversationId": conversation_id,
-                    "prompt": prompt_for_ui,
-                    "markdown": markdown,
-                    "html": html,
-                    "widgets": widgets,
-                    "denied": denied,
-                    "profile": profile,
-                    "badge": badge,
-                    "durationMs": duration_ms,
-                    "createdAt": created_at,
-                    "activatedDayPlanDates": activated_day_plan_dates,
-                }),
-            );
+            dispatch_to_js(&wv, &done_ev);
 
             if let Some(ref origin) = origin_widget_action
                 && origin.is_day_plan_confirm()
@@ -4218,5 +4375,139 @@ mod tests {
         assert_eq!(clamped.scroll_y, 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hides_live_widget_action_prompts_while_keeping_user_followups_visible() {
+        use super::{
+            IncomingMessage, LiveCompletedTurnInput, build_live_completed_turn,
+            build_live_stream_start_payload, format_day_plan_confirm_prompt,
+            format_day_plan_draft_reply_prompt, resolve_live_prompt_visibility,
+        };
+
+        // 1. `day_plan` `confirm_plan` and `draft_reply` prompts hide both live and on reload.
+        let confirm_prompt = format_day_plan_confirm_prompt(
+            &json!({
+                "date": "2026-11-26",
+                "mode": "workday",
+                "roterFaden": "Ship the viewer fix."
+            }),
+            ("2026-11-26", 9, 0),
+        );
+        let (confirm_ui, confirm_hidden) = resolve_live_prompt_visibility(&confirm_prompt, true);
+        assert!(confirm_hidden);
+        assert!(super::loader::is_synthetic_system_prompt(&confirm_prompt));
+
+        let opt_ev = build_live_stream_start_payload(
+            None,
+            true,
+            &confirm_ui,
+            confirm_hidden,
+            None,
+            "2026-11-26 09:00",
+        );
+        assert_eq!(opt_ev["type"], "stream_start");
+        assert_eq!(opt_ev["optimistic"], true);
+        assert_eq!(opt_ev["hidePrompt"], true);
+
+        let started_ev = build_live_stream_start_payload(
+            Some(55),
+            false,
+            &confirm_ui,
+            confirm_hidden,
+            None,
+            "2026-11-26 09:00",
+        );
+        assert_eq!(started_ev["turnId"], 55);
+        assert_eq!(started_ev["hidePrompt"], true);
+
+        let (confirm_turn, confirm_done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
+            id: 55,
+            conversation_id: 50,
+            prompt_for_ui: &confirm_ui,
+            hide_prompt: confirm_hidden,
+            markdown: "Plan activated.",
+            html: "<p>Plan activated.</p>",
+            widgets: &[],
+            denied: &[],
+            profile: None,
+            duration_ms: 1200,
+            created_at: "2026-11-26 09:00",
+            drop_cap: false,
+            activated_day_plan_dates: &["2026-11-26".to_string()],
+        });
+        assert!(confirm_turn.hide_prompt);
+        assert_eq!(confirm_done_ev["hidePrompt"], true);
+
+        let draft_prompt = format_day_plan_draft_reply_prompt(&json!({
+            "sender": "Robin",
+            "channel": "slack",
+            "summary": "Check schema"
+        }));
+        let (_, draft_hidden) = resolve_live_prompt_visibility(&draft_prompt, false);
+        assert!(
+            draft_hidden,
+            "draft_reply must auto-hide even without explicit hide flag"
+        );
+
+        // 2. Hue fallback and arbitrary widget-triggered `send_prompt` with `hidePrompt: true`.
+        let hue_plan = plan_openhue_commands(
+            "activate_scene",
+            Some(&json!({ "room": "Study", "scene": "Focus" })),
+        )
+        .unwrap();
+        assert!(resolve_live_prompt_visibility(&hue_plan.fallback_prompt, false).1);
+
+        let incoming_hidden: IncomingMessage = serde_json::from_value(json!({
+            "type": "send_prompt",
+            "prompt": "Fetch details for custom widget button",
+            "hidePrompt": true
+        }))
+        .expect("deserialize send_prompt with hidePrompt");
+        assert!(incoming_hidden.hide_prompt);
+        assert!(
+            resolve_live_prompt_visibility(
+                incoming_hidden.prompt.as_deref().unwrap(),
+                incoming_hidden.hide_prompt
+            )
+            .1
+        );
+
+        // 3. Genuine user follow-up stays visible and strips `[Live Day Plan UI selections: ...]`.
+        let incoming_user: IncomingMessage = serde_json::from_value(json!({
+            "type": "send_prompt",
+            "prompt": "Shift the afternoon block by 30 minutes\n\n[Live Day Plan UI selections: unchecked: task \"Docs\"]"
+        }))
+        .expect("deserialize user send_prompt");
+        assert!(!incoming_user.hide_prompt);
+        let (user_ui, user_hidden) = resolve_live_prompt_visibility(
+            incoming_user.prompt.as_deref().unwrap(),
+            incoming_user.hide_prompt,
+        );
+        assert!(!user_hidden);
+        assert_eq!(user_ui, "Shift the afternoon block by 30 minutes");
+
+        let (user_turn, user_done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
+            id: 56,
+            conversation_id: 50,
+            prompt_for_ui: &user_ui,
+            hide_prompt: user_hidden,
+            markdown: "Shifted to 14:30.",
+            html: "<p>Shifted to 14:30.</p>",
+            widgets: &[],
+            denied: &[],
+            profile: Some("fast"),
+            duration_ms: 800,
+            created_at: "2026-11-26 09:02",
+            drop_cap: false,
+            activated_day_plan_dates: &[],
+        });
+        assert!(!user_turn.hide_prompt);
+        assert_eq!(user_turn.prompt, "Shift the afternoon block by 30 minutes");
+        assert_eq!(user_done_ev["hidePrompt"], false);
+        assert_eq!(
+            user_done_ev["prompt"],
+            "Shift the afternoon block by 30 minutes"
+        );
     }
 }

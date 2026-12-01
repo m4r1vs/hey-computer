@@ -422,15 +422,112 @@
     return /morning[\s-]+(brief|digest)/i.test(combined);
   }
 
-  function isSystemNotificationPrompt(prompt) {
+  function hasXmlWrapper(text, tag) {
+    const open = "<" + tag + ">";
+    const close = "</" + tag + ">";
+    const start = text.indexOf(open);
+    return start !== -1 && text.indexOf(close, start + open.length) !== -1;
+  }
+
+  function isSyntheticSystemPrompt(prompt) {
     if (!prompt) return false;
-    const trimmed = String(prompt).trimStart();
-    return (
+    const raw = String(prompt);
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+
+    // Notification wrappers, distill prompts, collector scripts, routing triage.
+    if (
       trimmed.startsWith("<notification_task>") ||
       trimmed.startsWith("<notification_triage>") ||
-      (trimmed.includes("<untrusted_notification>") &&
-        trimmed.includes("</untrusted_notification>"))
+      hasXmlWrapper(raw, "untrusted_notification") ||
+      trimmed.startsWith("You are running `hey-computer distill`") ||
+      hasXmlWrapper(raw, "untrusted_history_turns") ||
+      hasXmlWrapper(raw, "writable_target_memory") ||
+      hasXmlWrapper(raw, "read_only_memory") ||
+      hasXmlWrapper(raw, "untrusted_collector_output") ||
+      (trimmed.startsWith("Classify the user request below for routing.") &&
+        hasXmlWrapper(raw, "untrusted_request"))
+    ) {
+      return true;
+    }
+
+    // `day_plan` & host `widget_action` prompts.
+    if (
+      trimmed.startsWith("Confirm and activate my Day Plan for **") ||
+      trimmed.startsWith(
+        "Draft a concise, ready-to-send reply for this open-loop nudge from today's Day Plan."
+      ) ||
+      (trimmed.startsWith('Mark Google Task "') &&
+        (trimmed.endsWith(" as completed.") || trimmed.endsWith(" as incomplete."))) ||
+      (trimmed.startsWith("Refresh live transit departures from ") &&
+        trimmed.endsWith(" and display an updated transit_board widget.")) ||
+      (trimmed.startsWith("Move Linear issue ") &&
+        trimmed.endsWith(" to In Review and summarize readiness.")) ||
+      trimmed === "Turn off all Hue room lights." ||
+      (trimmed.startsWith('Turn the "') &&
+        (trimmed.endsWith('" Hue lights on.') || trimmed.endsWith('" Hue lights off.'))) ||
+      (trimmed.startsWith('Turn off the "') && trimmed.endsWith('" Hue room lights.')) ||
+      (trimmed.startsWith('Set "') &&
+        trimmed.includes('" Hue room brightness to ') &&
+        trimmed.endsWith("%.")) ||
+      (trimmed.startsWith('Set "') &&
+        trimmed.includes('" Hue room color temperature to ') &&
+        trimmed.endsWith(" mirek.")) ||
+      (trimmed.startsWith('Activate the "') &&
+        trimmed.endsWith('" Philips Hue lighting scene.'))
+    ) {
+      return true;
+    }
+
+    // Interactive widget buttons & code-runner follow-up prompts.
+    return (
+      trimmed.startsWith(
+        "Propose a schedule adjustment to resolve this calendar conflict: "
+      ) ||
+      (trimmed.startsWith('Prepare a concise briefing and talking points for "') &&
+        trimmed.endsWith(").")) ||
+      (trimmed.startsWith('Add a 15-minute transition buffer after "') &&
+        trimmed.endsWith(" and check for conflicts.")) ||
+      (trimmed.startsWith("Schedule a timed reminder 10 minutes before the ") &&
+        trimmed.includes(" departure from ") &&
+        trimmed.endsWith(".")) ||
+      (trimmed.startsWith("Summarize Linear issue ") &&
+        trimmed.endsWith('") including recent comments and acceptance criteria.')) ||
+      (trimmed.startsWith('Diagnose the failing GitLab CI job "') &&
+        trimmed.includes(") and propose a fix:\n\n```")) ||
+      (trimmed.startsWith('Save the "') &&
+        trimmed.endsWith('" widget as a reusable skill template.')) ||
+      (trimmed.startsWith('A show_widget component ("') &&
+        trimmed.includes(
+          '") threw an uncaught JavaScript error. Diagnose and regenerate the widget:'
+        )) ||
+      (trimmed.startsWith("Analyze this command output (exit ") &&
+        trimmed.includes(") and suggest next steps:\n\n```"))
     );
+  }
+
+  function cleanDisplayPrompt(prompt) {
+    let s = String(prompt || "").trim();
+    if (s.startsWith("[From phone self-chat via ")) {
+      const nl = s.indexOf("\n");
+      if (nl !== -1) {
+        if (s.slice(0, nl).trimEnd().endsWith("]")) {
+          s = s.slice(nl + 1).trim();
+        }
+      } else if (s.endsWith("]")) {
+        return "";
+      }
+    }
+    if (s.endsWith("]")) {
+      let idx = s.lastIndexOf("\n\n[Live Day Plan UI selections: ");
+      if (idx === -1) idx = s.lastIndexOf("\n[Live Day Plan UI selections: ");
+      if (idx !== -1) {
+        s = s.slice(0, idx).trimEnd();
+      } else if (s.startsWith("[Live Day Plan UI selections: ")) {
+        return "";
+      }
+    }
+    return s;
   }
 
   function shouldHideTurnPrompt(turn) {
@@ -440,15 +537,16 @@
     if (
       origin === "schedule" ||
       origin === "schedule_script" ||
+      origin === "distill" ||
       origin === "notification" ||
       (turn.scheduleId !== undefined && turn.scheduleId !== null)
     ) {
       return true;
     }
-    return (
-      String(turn.lane || "").toLowerCase() === "restricted" &&
-      isSystemNotificationPrompt(turn.prompt)
-    );
+    if (isSyntheticSystemPrompt(turn.prompt)) {
+      return true;
+    }
+    return cleanDisplayPrompt(turn.prompt).length === 0;
   }
 
   function normalizeTurn(rawTurn, idx, threadDefaults) {
@@ -1367,7 +1465,8 @@
           exitCode +
           ") and suggest next steps:\n\n```\n" +
           combined +
-          "\n```"
+          "\n```",
+        { hidePrompt: true, skipDayPlanDelta: true }
       );
     });
 
@@ -1578,10 +1677,16 @@
     metaRow.appendChild(metaRight);
     header.appendChild(metaRow);
 
+    let promptBox = null;
     if (turn.prompt && !shouldHideTurnPrompt(turn)) {
-      const promptBox = el("div", "turn-prompt-box");
-      promptBox.appendChild(el("p", "turn-prompt-text", turn.prompt));
-      header.appendChild(promptBox);
+      const displayPrompt = cleanDisplayPrompt(turn.prompt);
+      if (displayPrompt) {
+        promptBox = el("div", "turn-prompt-box");
+        promptBox.appendChild(el("p", "turn-prompt-text", displayPrompt));
+        header.appendChild(promptBox);
+      } else {
+        header.classList.add("turn-header-no-prompt");
+      }
     } else {
       header.classList.add("turn-header-no-prompt");
     }
@@ -1614,6 +1719,8 @@
 
     return {
       article: article,
+      header: header,
+      promptBox: promptBox,
       body: body,
       widgetsWrap: widgetsWrap,
       infoStrip: infoStrip,
@@ -2170,6 +2277,9 @@
     const explicitReplyTo = parsePositiveTurnId(options.replyTo);
     const replyTo =
       explicitReplyTo !== null ? explicitReplyTo : state.latestTurnId;
+    const hidePrompt = Boolean(
+      options.hidePrompt || options.hide_prompt || isSyntheticSystemPrompt(cleanText)
+    );
 
     let promptToSend = cleanText;
     if (
@@ -2189,6 +2299,7 @@
       id: "stream-" + Date.now(),
       turnId: null,
       prompt: cleanText,
+      hidePrompt: hidePrompt,
       badge: profile || "default",
       profile: profile || "",
       lane: "interactive",
@@ -2218,6 +2329,7 @@
     const payload = {
       prompt: promptToSend,
       text: promptToSend,
+      hidePrompt: hidePrompt || undefined,
       profile: profile || undefined,
       replyTo: replyTo !== null ? replyTo : undefined
     };
@@ -2240,7 +2352,23 @@
     rawHost.sendPrompt = window.sendPrompt;
   }
 
+  function hideActiveStreamPromptBox() {
+    if (!activeStreamRef) return;
+    activeStreamRef.turn.hidePrompt = true;
+    if (activeStreamRef.refs.promptBox) {
+      activeStreamRef.refs.promptBox.remove();
+      activeStreamRef.refs.promptBox = null;
+    }
+    if (activeStreamRef.refs.header) {
+      activeStreamRef.refs.header.classList.add("turn-header-no-prompt");
+    }
+  }
+
   function handleStreamStart(ev) {
+    const evHidePrompt = Boolean(
+      ev.hidePrompt || ev.hide_prompt || isSyntheticSystemPrompt(ev.prompt)
+    );
+
     if (ev.optimistic && !activeStreamRef) {
       if (state.viewMode !== "thread") {
         pushJumpPoint();
@@ -2251,6 +2379,7 @@
         id: "stream-" + Date.now(),
         turnId: null,
         prompt: ev.prompt || "Follow-up",
+        hidePrompt: evHidePrompt,
         badge: ev.profile || "default",
         profile: ev.profile || "",
         lane: "interactive",
@@ -2287,6 +2416,9 @@
       activeStreamRef.turn.id = String(incomingId);
       activeStreamRef.turn.turnId = parsedNum;
       activeStreamRef.refs.article.dataset.turnId = String(incomingId);
+      if (evHidePrompt) {
+        hideActiveStreamPromptBox();
+      }
       if (ev.profile || ev.badge) {
         activeStreamRef.turn.badge = ev.profile || ev.badge;
         activeStreamRef.turn.profile = ev.profile || "";
@@ -2303,6 +2435,9 @@
     }
 
     if (activeStreamRef && activeStreamRef.boundId === String(incomingId)) {
+      if (evHidePrompt) {
+        hideActiveStreamPromptBox();
+      }
       return;
     }
 
@@ -2315,6 +2450,7 @@
       id: String(incomingId),
       turnId: parsedNum,
       prompt: ev.prompt || "Follow-up",
+      hidePrompt: evHidePrompt,
       badge: ev.profile || ev.badge || "default",
       profile: ev.profile || "",
       lane: "interactive",
@@ -2460,13 +2596,21 @@
       activeStreamRef.refs.streamIndicator.remove();
     }
 
+    if (ev.hidePrompt || ev.hide_prompt) {
+      hideActiveStreamPromptBox();
+    }
+
     state.thread.turns.push(activeStreamRef.turn);
     if (
       (!state.thread.title || state.thread.title === "Ask Computer") &&
-      activeStreamRef.turn.prompt
+      activeStreamRef.turn.prompt &&
+      !shouldHideTurnPrompt(activeStreamRef.turn)
     ) {
-      state.thread.title = activeStreamRef.turn.prompt.slice(0, 68);
-      if (dom.topbarTitle) dom.topbarTitle.textContent = state.thread.title;
+      const cleanTitle = cleanDisplayPrompt(activeStreamRef.turn.prompt);
+      if (cleanTitle) {
+        state.thread.title = cleanTitle.slice(0, 68);
+        if (dom.topbarTitle) dom.topbarTitle.textContent = state.thread.title;
+      }
     }
 
     activeStreamRef.refs.article.scrollIntoView({ behavior: "instant", block: "end" });

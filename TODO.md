@@ -12,8 +12,6 @@
 
 ### Core, Viewer & Packaging
 
-- [ ] `[Upstream]` **Hide all remaining system-generated prompts in the `hey-computer` viewer UI.**
-  - Extend the scheduled/notification prompt-hiding fix so all synthetic/system prompts (e.g., when confirming the `day_plan` widget or triggering interactive widget actions) are hidden in the GTK viewer instead of showing raw prompt text.
 - [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
   - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
 - [ ] `[Upstream]` **Share / export answers in multiple formats.**
@@ -122,6 +120,8 @@
 
 ## Completed
 
+- [x] `[Upstream]` **Hide all remaining system-generated prompts in the `hey-computer` viewer UI.**
+  - Extended prompt hiding across `src/viewer/loader.rs`, `src/viewer/mod.rs`, `assets/viewer.js`, and `assets/widgets.js` so all synthetic/system prompts (interactive widget actions like `day_plan` `confirm_plan`/`draft_reply`, distill, scheduled/collector, notification triage/enrichment, and routing triage) stay hidden both live and on reload while stripping system wrappers from genuine user prompts.
 - [x] `[Upstream]` `[Config]` **Toggle a dedicated workspace for `hey-computer` on `Super+Ctrl+A`.**
   - Placed `hey_computer.answer` on Hyprland's `special:hey_computer` workspace with a `window.open` reveal safety net and updated `toggleHeyComputerViewer` (`SUPER + CTRL + a`) to toggle the special workspace without closing the viewer window so live thinking/streaming continues uninterrupted.
 - [x] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
