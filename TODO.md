@@ -40,10 +40,10 @@
 - [x] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
   - Add `--action="ask=Ask Computer"` to `screenshot.nix`'s SwayNC toast to launch `rofi-ask` with `HEY_COMPUTER_ATTACH_IMAGE="$OUTPUT"` (pairs with Swappy annotations).
 - [x] `[Config]` **Tmux pane snapshot → `hey-computer` (`tmux.nix`).**
-  - Bind `prefix + A` to dump `tmux capture-pane -p -S -150` to a temp file and open `rofi-ask` with `HEY_COMPUTER_ATTACH_FILE` (works inside SSH sessions and TUIs).
-- [x] `[Config]` **Yazi integration (`yazi/default.nix`).**
-  - Bind `A` in Yazi to pass hovered/selected files (`-i` for images, `-f` for text/code/logs) to `rofi-ask`.
-  - Add `hey-computer view %s1` as an opener for `*.md` files.
+  - Bind `prefix + a` to dump `tmux capture-pane -p -S -150` to a temp file and open `rofi-ask` with `HEY_COMPUTER_ATTACH_FILE` (works inside SSH sessions and TUIs).
+- [x] `[Config]` **Yazi integration (`yazi/default.nix`, `rofi-launch.nix`).**
+  - Automatically attach hovered/selected files or directory context from a live Yazi instance on the active workspace when opening `rofi-ask` (`SUPER + a`), without changing any Yazi keybinds.
+  - Add `hey-computer view --detach %s1` as an opener for `*.md` files.
   - Add the ability for `hey-computer` to open Yazi (e.g., at a target path/file for Google Drive upload, drag-and-drop, or quick file handoff).
 
 ### 2b. Completely Independent *(parallelizable with Wave 1 and each other)*
