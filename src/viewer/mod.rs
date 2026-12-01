@@ -44,9 +44,9 @@ use webkit6::{
 
 use self::actions::{
     SnippetOutcome, ViewerResumeState, approve_distill_changes, copy_to_clipboard_persistent,
-    execute_snippet_with_timeout, load_viewer_resume_state, plan_openhue_commands,
-    run_openhue_plan, save_skill_files, save_to_vault, save_viewer_resume_state,
-    toggle_vault_journal_task,
+    execute_snippet_with_timeout, load_viewer_resume_state, normalize_lexical,
+    plan_openhue_commands, run_openhue_plan, save_skill_files, save_to_vault,
+    save_viewer_resume_state, toggle_vault_journal_task,
 };
 use self::loader::{
     ViewerThread, load_activated_day_plan_dates, load_schedule_detail, load_schedule_summaries,
@@ -610,6 +610,16 @@ struct ResolvedStartup {
     schedules: Vec<loader::ViewerScheduleSummary>,
 }
 
+fn absolutize_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| normalize_lexical(&cwd.join(&path)))
+            .unwrap_or(path)
+    }
+}
+
 fn resolve_startup(
     cli: &Cli,
     state_dir: Option<&Path>,
@@ -713,7 +723,7 @@ fn resolve_startup(
         view_mode: initial_view.to_string(),
         turn_id: latest_turn_id,
         file: if initial_view == "thread" && latest_turn_id.is_none() {
-            effective_file.filter(|p| p.exists())
+            effective_file.filter(|p| p.exists()).map(absolutize_path)
         } else {
             None
         },
@@ -4532,6 +4542,15 @@ mod tests {
         .unwrap();
         let clamped = load_viewer_resume_state(Some(&dir)).unwrap();
         assert_eq!(clamped.scroll_y, 0.0);
+
+        // 7. Relative viewer file targets normalize to absolute paths for `--resume`.
+        let rel = super::absolutize_path(PathBuf::from("sub/../notes.md"));
+        assert!(rel.is_absolute());
+        assert!(rel.ends_with("notes.md"));
+        assert_eq!(
+            super::absolutize_path(PathBuf::from("/tmp/notes.md")),
+            PathBuf::from("/tmp/notes.md")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

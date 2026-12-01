@@ -1182,6 +1182,21 @@ fn build_viewer_args(opts: &ViewerLaunchArgs<'_>) -> Vec<OsString> {
     args
 }
 
+/// Collapse `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Interpret a positional `view` target: numeric `<ID>` or `#<ID>` becomes
 /// `turn_id` when no file with that exact path exists on disk.
 fn resolve_view_target(
@@ -1202,7 +1217,14 @@ fn resolve_view_target(
             return (None, Some(parsed));
         }
     }
-    (Some(path.to_path_buf()), explicit_turn_id)
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| normalize_lexical(&cwd.join(path)))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    (Some(resolved), explicit_turn_id)
 }
 
 fn should_detach_viewer(detach: bool, foreground: bool) -> bool {
@@ -3151,5 +3173,10 @@ mod tests {
         let (file3, tid3) = resolve_view_target(Some("/tmp/notes.md"), None, false);
         assert_eq!(file3, Some(PathBuf::from("/tmp/notes.md")));
         assert!(tid3.is_none());
+        let (file4, tid4) = resolve_view_target(Some("relative-notes.md"), None, false);
+        let abs_path = file4.expect("relative target resolves to a path");
+        assert!(abs_path.is_absolute());
+        assert!(abs_path.ends_with("relative-notes.md"));
+        assert!(tid4.is_none());
     }
 }

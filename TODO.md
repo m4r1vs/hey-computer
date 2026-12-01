@@ -37,11 +37,11 @@
 
 ### 2a. Blocked on `rofi-ask.nix` *(all 3 parallelizable once Wave 1 `rofi-ask.nix` lands)*
 
-- [ ] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
+- [x] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
   - Add `--action="ask=Ask Computer"` to `screenshot.nix`'s SwayNC toast to launch `rofi-ask` with `HEY_COMPUTER_ATTACH_IMAGE="$OUTPUT"` (pairs with Swappy annotations).
-- [ ] `[Config]` **Tmux pane snapshot → `hey-computer` (`tmux.nix`).**
+- [x] `[Config]` **Tmux pane snapshot → `hey-computer` (`tmux.nix`).**
   - Bind `prefix + A` to dump `tmux capture-pane -p -S -150` to a temp file and open `rofi-ask` with `HEY_COMPUTER_ATTACH_FILE` (works inside SSH sessions and TUIs).
-- [ ] `[Config]` **Yazi integration (`yazi/default.nix`).**
+- [x] `[Config]` **Yazi integration (`yazi/default.nix`).**
   - Bind `A` in Yazi to pass hovered/selected files (`-i` for images, `-f` for text/code/logs) to `rofi-ask`.
   - Add `hey-computer view %s1` as an opener for `*.md` files.
   - Add the ability for `hey-computer` to open Yazi (e.g., at a target path/file for Google Drive upload, drag-and-drop, or quick file handoff).
@@ -50,6 +50,7 @@
 
 - [ ] `[Upstream]` **Share / export answers in multiple formats.**
   - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
+  - Export formats: Markdown (`.md`), standalone HTML (`.html`), Plain Text (`.txt`), and PDF (`.pdf`), saved directly to `~/Downloads` (with clipboard/handoff actions).
 - [ ] `[Config]` **Replace ChatGPT browser fallback in `rofi-calculator.nix` (`SUPER+c`).**
   - Route Wolfram|Alpha misses (and `SKIP_WOLFRAM=1` inputs like `How`/`paste`/`.`) to `hey-computer ask --source typed` (or `--profile fast --new --print` to populate Rofi's Copy / Type / Paste rows inline) instead of opening `chatgpt.com` in Brave.
 - [ ] `[Config]` **Context-aware LLM mode in `rofi-translate.nix` (`SUPER+SHIFT+t`).**
