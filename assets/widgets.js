@@ -2047,6 +2047,211 @@
   }
 
   /* ------------------------------------------------------------------------
+     6c. album_of_the_day — Bandcamp Album of the Day + Instant Play/Spin
+     ------------------------------------------------------------------------ */
+  function aotdSafeHttpUrl(raw) {
+    const s = raw ? String(raw).trim() : "";
+    return s.startsWith("https://") || s.startsWith("http://") ? s : "";
+  }
+
+  function aotdInitials(artist, album) {
+    const src = (artist || album || "♫").trim();
+    const parts = src.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[1][0]).toUpperCase();
+    }
+    return src.slice(0, 2).toUpperCase();
+  }
+
+  function renderAlbumOfTheDay(widget, data) {
+    const widgetId = widget.id ? String(widget.id) : "";
+    const shell = buildWidgetShell(
+      {
+        id: widgetId,
+        kind: "album_of_the_day",
+        title: widget.title || "Album of the Day"
+      },
+      ""
+    );
+
+    const footer = el("footer", "widget-footer aotd-footer");
+    shell.card.appendChild(footer);
+
+    let currentData = Object.assign({}, data && typeof data === "object" ? data : {});
+    let isSpinning = false;
+    let isPlaying = false;
+    let playedRecently = false;
+    let playResetTimer = null;
+
+    function addExternalLink(parent, href, label) {
+      const link = el("a", "meet-chip", label);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      parent.appendChild(link);
+    }
+
+    function renderCardContent() {
+      const artist = String(currentData.artist || "Unknown Artist");
+      const album = String(currentData.album || currentData.title || "Album of the Day");
+      const genre = String(currentData.genre || "").trim();
+      const location = String(currentData.location || "").trim();
+      const published = String(currentData.published || "").trim();
+      const pitch = String(currentData.pitch || "").trim();
+      const bandcampUrl = aotdSafeHttpUrl(currentData.bandcampUrl || currentData.bandcamp_url);
+      const reviewUrl = aotdSafeHttpUrl(currentData.reviewUrl || currentData.review_url);
+      const artUrl = aotdSafeHttpUrl(currentData.artUrl || currentData.art_url);
+      const spotifyUrl = aotdSafeHttpUrl(currentData.spotifyUrl || currentData.spotify_url);
+      const spotifyId = String(currentData.spotifyId || currentData.spotify_id || "").trim();
+      const spotifyStatus = String(
+        currentData.spotifyStatus || currentData.spotify_status || ""
+      ).trim();
+      const canPlaySpotify = Boolean(spotifyId) && spotifyStatus !== "unavailable";
+
+      shell.headerRight.textContent = "";
+      if (genre) {
+        shell.headerRight.appendChild(el("span", "w-pill", genre));
+      }
+      shell.headerRight.appendChild(
+        el("span", "w-muted", published ? "Bandcamp Daily · " + published : "Bandcamp Daily")
+      );
+
+      shell.body.textContent = "";
+      const bodyGrid = el("div", "aotd-body");
+
+      const coverWrap = el("div", "aotd-cover-wrap");
+      const fallback = el("div", "aotd-cover-fallback");
+      fallback.appendChild(el("span", "aotd-cover-glyph", "♫"));
+      fallback.appendChild(el("span", "", aotdInitials(artist, album)));
+      coverWrap.appendChild(fallback);
+      if (artUrl) {
+        const img = document.createElement("img");
+        img.className = "aotd-cover";
+        img.alt = artist + " — " + album;
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.addEventListener("error", function () {
+          img.hidden = true;
+        });
+        img.src = artUrl;
+        coverWrap.appendChild(img);
+      }
+      bodyGrid.appendChild(coverWrap);
+
+      const meta = el("div", "aotd-meta");
+      meta.appendChild(el("div", "aotd-album-title", album));
+
+      const artistLine = el("div", "aotd-artist-line");
+      artistLine.appendChild(el("span", "aotd-artist-name", artist));
+      if (location) {
+        artistLine.appendChild(el("span", "", "· " + location));
+      }
+      meta.appendChild(artistLine);
+
+      if (pitch) {
+        meta.appendChild(el("p", "aotd-pitch", pitch));
+      }
+      bodyGrid.appendChild(meta);
+      shell.body.appendChild(bodyGrid);
+
+      footer.textContent = "";
+      const links = el("div", "aotd-links");
+      if (bandcampUrl) addExternalLink(links, bandcampUrl, "Bandcamp ↗");
+      if (reviewUrl) addExternalLink(links, reviewUrl, "Review ↗");
+      if (spotifyUrl && canPlaySpotify) {
+        addExternalLink(links, spotifyUrl, "Spotify ↗");
+      } else {
+        links.appendChild(el("span", "w-pill", "Bandcamp-only"));
+      }
+      footer.appendChild(links);
+
+      const actions = el("div", "aotd-actions");
+      const spinBtn = el(
+        "button",
+        "w-btn",
+        isSpinning ? "Spinning…" : "↻ Spin Another"
+      );
+      spinBtn.type = "button";
+      spinBtn.disabled = isSpinning || isPlaying;
+      spinBtn.addEventListener("click", function () {
+        if (isSpinning || isPlaying) return;
+        isSpinning = true;
+        playedRecently = false;
+        renderCardContent();
+        emitWidgetAction("album_of_the_day", "spin_another", {
+          widgetId: widgetId || null
+        });
+      });
+      actions.appendChild(spinBtn);
+
+      if (canPlaySpotify) {
+        const playLabel = isPlaying
+          ? "Starting…"
+          : (playedRecently ? "Playing ✓" : "▶ Play on Spotify");
+        const playBtn = el("button", "w-btn w-btn-primary", playLabel);
+        playBtn.type = "button";
+        playBtn.disabled = isSpinning || isPlaying;
+        playBtn.addEventListener("click", function () {
+          if (isSpinning || isPlaying) return;
+          isPlaying = true;
+          playedRecently = false;
+          renderCardContent();
+          emitWidgetAction("album_of_the_day", "play_spotify", {
+            widgetId: widgetId || null,
+            spotifyId: spotifyId,
+            artist: artist,
+            album: album
+          });
+        });
+        actions.appendChild(playBtn);
+      } else if (bandcampUrl || reviewUrl) {
+        const openBtn = el("a", "w-btn w-btn-primary", "Open on Bandcamp ↗");
+        openBtn.href = bandcampUrl || reviewUrl;
+        openBtn.target = "_blank";
+        openBtn.rel = "noopener noreferrer";
+        actions.appendChild(openBtn);
+      }
+
+      footer.appendChild(actions);
+    }
+
+    renderCardContent();
+
+    window.addEventListener("hc:widget_ack", function (ev) {
+      if (!shell.card.isConnected) return;
+      const d = ev && ev.detail ? ev.detail : {};
+      if (d.widgetKind !== "album_of_the_day") return;
+      const ackId = d.widgetId ? String(d.widgetId) : null;
+      if (ackId && widgetId && ackId !== widgetId) return;
+
+      if (d.action === "play_spotify") {
+        isPlaying = false;
+        playedRecently = d.ok !== false;
+        if (playResetTimer) {
+          clearTimeout(playResetTimer);
+          playResetTimer = null;
+        }
+        renderCardContent();
+        if (playedRecently) {
+          playResetTimer = setTimeout(function () {
+            playedRecently = false;
+            if (shell.card.isConnected) renderCardContent();
+          }, 2500);
+        }
+      } else if (d.action === "spin_another") {
+        isSpinning = false;
+        if (d.ok !== false && d.album && typeof d.album === "object") {
+          currentData = Object.assign({}, d.album);
+          playedRecently = false;
+        }
+        renderCardContent();
+      }
+    });
+
+    return shell.card;
+  }
+
+  /* ------------------------------------------------------------------------
      7. custom_html — Agent show_widget + Save as Template… + Error Boundary
      ------------------------------------------------------------------------ */
   function activateEmbeddedScripts(container) {
@@ -2288,6 +2493,8 @@
         return renderDistillDiff(widget, data);
       case "day_plan":
         return renderDayPlan(widget, data);
+      case "album_of_the_day":
+        return renderAlbumOfTheDay(widget, data);
       case "custom_html":
       case "show_widget":
         return renderCustomHtml(widget, data);

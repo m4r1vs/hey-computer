@@ -2547,6 +2547,136 @@ math * {
   border-color: rgba(var(--fx-green-rgb), 0.38);
 }
 
+/* 6c. Album of the Day Widget (Flexoki hairline editorial card) */
+.aotd-body {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 0.9rem;
+  align-items: center;
+}
+
+.aotd-cover-wrap {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline-border);
+  background: radial-gradient(
+    circle at 35% 30%,
+    rgba(var(--primary-color), 0.14),
+    rgba(var(--tertiary-bg-color), 0.72)
+  );
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.aotd-cover-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.15rem;
+  color: rgb(var(--secondary-text-color));
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  user-select: none;
+}
+
+.aotd-cover-glyph {
+  font-size: 1.35rem;
+  line-height: 1;
+  color: rgb(var(--primary-color));
+  opacity: 0.85;
+}
+
+.aotd-cover {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.aotd-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.24rem;
+  min-width: 0;
+}
+
+.aotd-album-title {
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: rgb(var(--primary-text-color));
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.aotd-artist-line {
+  font-size: 0.81rem;
+  color: rgb(var(--secondary-text-color));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.22rem 0.45rem;
+}
+
+.aotd-artist-name {
+  font-weight: 600;
+  color: rgb(var(--primary-text-color));
+  opacity: 0.88;
+}
+
+.aotd-pitch {
+  margin: 0.18rem 0 0 0;
+  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
+  font-size: 1.01rem;
+  line-height: 1.44;
+  font-style: italic;
+  color: rgb(var(--primary-text-color));
+  opacity: 0.92;
+}
+
+.aotd-footer {
+  gap: 0.5rem 0.75rem;
+}
+
+.aotd-links {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.55rem;
+}
+
+.aotd-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+
+.aotd-actions a.w-btn {
+  text-decoration: none;
+}
+
+@media (max-width: 520px) {
+  .aotd-body {
+    grid-template-columns: 64px minmax(0, 1fr);
+    gap: 0.72rem;
+    align-items: start;
+  }
+
+  .aotd-cover-wrap {
+    width: 64px;
+    height: 64px;
+  }
+}
+
 /* 7. Custom HTML show_widget + 8. skill_template_draft */
 .show-widget-host {
   font-size: 0.88rem;

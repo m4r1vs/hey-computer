@@ -1286,48 +1286,145 @@ pub fn run_openhue_plan(plan: &HueCommandPlan, timeout: Duration) -> Result<()> 
         let Some((prog, args)) = argv.split_first() else {
             continue;
         };
-        let mut child = Command::new(prog)
-            .args(args)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawning `{prog}`"))?;
-
-        let pid = child.id() as i32;
-        let stderr_pipe = child.stderr.take();
-        let err_handle = std::thread::spawn(move || read_bounded_pipe(stderr_pipe, 4096));
-        let started = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if started.elapsed() >= timeout {
-                        if pid > 0 {
-                            unsafe {
-                                libc::kill(-pid, libc::SIGKILL);
-                            }
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        bail!("`{prog}` timed out");
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => return Err(e).with_context(|| format!("waiting for `{prog}`")),
-            }
-        };
-        let stderr = err_handle.join().unwrap_or_default();
-        if !status.success() {
-            let detail = stderr.trim();
-            if detail.is_empty() {
-                bail!("`{prog}` exited with {status}");
-            }
-            bail!("`{prog}` failed: {detail}");
-        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = run_command_with_timeout(prog, &arg_refs, timeout, 0)?;
     }
     Ok(())
+}
+
+/// Play an Album of the Day on Spotify via `random-album-of-the-day`.
+pub fn run_album_play(spotify_id: Option<&str>, timeout: Duration) -> Result<String> {
+    let trimmed_id = spotify_id.map(str::trim).filter(|s| !s.is_empty());
+    let stdout = match trimmed_id {
+        Some(id) => {
+            if !is_valid_spotify_id(id) {
+                bail!("invalid Spotify album ID `{id}`");
+            }
+            run_command_with_timeout("random-album-of-the-day", &["--play-id", id], timeout, 4096)?
+        }
+        None => run_command_with_timeout(
+            "random-album-of-the-day",
+            &["--play-current"],
+            timeout,
+            4096,
+        )?,
+    };
+
+    let trimmed = stdout.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(msg.to_string());
+    }
+    if let Some(first_line) = trimmed.lines().map(str::trim).find(|line| !line.is_empty()) {
+        return Ok(first_line.to_string());
+    }
+    Ok("Playing Album of the Day on Spotify".to_string())
+}
+
+/// Spin another unseen Bandcamp Album of the Day via `random-album-of-the-day --spin --json`.
+pub fn run_album_spin(timeout: Duration) -> Result<Value> {
+    let stdout = run_command_with_timeout(
+        "random-album-of-the-day",
+        &["--spin", "--json"],
+        timeout,
+        32 * 1024,
+    )?;
+    parse_album_spin_json(&stdout)
+}
+
+fn is_valid_spotify_id(id: &str) -> bool {
+    (15..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn parse_album_spin_json(raw: &str) -> Result<Value> {
+    let parsed: Value = serde_json::from_str(raw.trim())
+        .context("parsing JSON output from `random-album-of-the-day --spin --json`")?;
+    let Some(obj) = parsed.as_object() else {
+        bail!("expected JSON object from `random-album-of-the-day --spin --json`");
+    };
+    let has_artist = obj
+        .get("artist")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_album = obj
+        .get("album")
+        .or_else(|| obj.get("title"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_artist || !has_album {
+        bail!("`random-album-of-the-day --spin --json` omitted required `artist` or `album`");
+    }
+    Ok(parsed)
+}
+
+fn run_command_with_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<String> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(if stdout_cap > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning `{prog}`"))?;
+
+    let pid = child.id() as i32;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        if stdout_cap > 0 {
+            read_bounded_pipe(out_pipe, stdout_cap)
+        } else {
+            String::new()
+        }
+    });
+    let err_handle = std::thread::spawn(move || read_bounded_pipe(err_pipe, 4096));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    if pid > 0 {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    bail!("`{prog}` timed out");
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e).with_context(|| format!("waiting for `{prog}`")),
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("`{prog}` exited with {status}");
+        }
+        bail!("`{prog}` failed: {detail}");
+    }
+    Ok(stdout)
 }
 
 /* --------------------------------------------------------------------------
@@ -1592,4 +1689,28 @@ fn atomic_write_preserving_mode(
         return Err(err).with_context(|| format!("replacing {}", target.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_spotify_id_and_spin_json_payload() {
+        assert!(is_valid_spotify_id("3sXyvRkyrON3827PuRu5lP"));
+        assert!(!is_valid_spotify_id(""));
+        assert!(!is_valid_spotify_id("too-short"));
+        assert!(!is_valid_spotify_id("bad/id/traversal/1234"));
+
+        let ok = parse_album_spin_json(
+            r#"{"artist":"Anton Anishchanka","album":"IMŠARA","spotify_status":"matched","spotify_id":"3sXyvRkyrON3827PuRu5lP"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok["artist"], "Anton Anishchanka");
+        assert_eq!(ok["album"], "IMŠARA");
+
+        assert!(parse_album_spin_json("not json").is_err());
+        assert!(parse_album_spin_json(r#"{"artist":"Only Artist"}"#).is_err());
+        assert!(parse_album_spin_json(r#"{"artist":" ","album":"Album"}"#).is_err());
+    }
 }

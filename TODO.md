@@ -83,15 +83,15 @@
 
 ### 3b. `spotify_player` & Morning Brief Wiring *(serialize edits to `hey-computer-prompts.nix` / `hey-computer-proactive.nix`)*
 
-- [ ] `[Config]` `[Upstream]` **`spotify_player` integration & Spotify info shortcut.**
-  - Add `spotify_player` support/integration to `hey-computer` and document its CLI subcommands (`search`, `playback start`, `playlist`, `get key playback`, `connect`) in `desktop-scripts/SKILL.md` so prompts can search/play albums & playlists, queue tracks, or start instrumental focus music.
-  - Add a Spotify info keyboard shortcut powered by `hey-computer`.
-  - [ ] *Related prerequisite:* Update the `spotify_player` fork. *(Can start in parallel during Wave 1–2.)*
-  - [ ] *Unblocks:* Recommendations for daily briefs on new releases and music (combined with Bandcamp/etc. and musical reads, maybe even a Fantano video).
-- [ ] `[Config]` **Include local news in Morning Brief.** *(Benefits from Wave 1 `defuddle`.)*
-  - Include local news with links to actual stories instead of AI summaries; make it more extensive on non-work days with longer reads and recommendations for further reading.
-- [ ] `[Config]` **Pull *Album of the Day* into the Morning Brief.**
-  - Integrate `random-album-of-the-day` into the Morning Brief with follow-up actions / rotation.
+- [x] `[Config]` `[Upstream]` **`spotify_player` integration & Spotify info shortcut.**
+  - Added `spotify-ctl` (`ensure-device` keeping active device unless none active, `now` with `playerctl` fallback, `taste` avoiding broken `u8` keys), `spotify/SKILL.md` + `extraPackages` (`spotify-player`), and command icons (`spotify_player`, `spotify-ctl`, `random-album-of-the-day`, `newsboat-ctl`, `golazo`) in `src/icons.rs`.
+  - Added `SUPER + SHIFT + F8` (`spotify-info` contextual `rofi-ask` with `HEY_COMPUTER_DEFAULT_PROMPT`/`LABEL`, fixed stale `random-album` label in `xdg.nix`, hardened `F8` `launch-once`, and strictly kept `"Ask Computer"` naming).
+  - [x] *Related prerequisite:* Updated/verified `spotify_player` fork (`4fb3d8f`, `v0.25.2` + `queue` CLI already merged & locked in `NixConfig`).
+  - [x] *Unblocks:* Seeded `@theneedledrop`, Bandcamp Daily, Pitchfork (Reviews & Features), The Quietus, and Stereogum in Newsboat (`host.isDev`-gated + live `~/.config/newsboat/urls`), smoothed YouTube RSS/snippets (`--no-shorts`, `FAV TRACKS`/score preservation), and grounded music discovery in live `spotify-ctl taste`.
+- [x] `[Config]` **Include local news in Morning Brief.** *(Benefits from Wave 1 `defuddle`.)*
+  - Added `hey-computer-proactive local-news`, `newsboat-reload` scheduler cron (`0 6,12,18 * * *`), NDR TV/audio clip & cross-day dedup (`news-seen.json`), day-off `#longread`/`#weekend`/`#music-reads` expansion, and strict direct-link anti-flattening rules + `Journal/` sync without checkboxes.
+- [x] `[Config]` **Pull *Album of the Day* into the Morning Brief.**
+  - Evolved `random-album-of-the-day` into a shared cross-platform (`worknix` + `nixbook`) state-backed engine (`album-of-the-day.json`, Mon–Fri newest unseen / Sat–Sun random unseen, `?page=N` rotation, `data-player-infos` hydration, fielded 2-pass Spotify match), wired parallel `collect-morning-digest` (`matchday` St. Pauli + marquee + `local-news` + `album`), and added native `album_of_the_day` card in `hey-computer` viewer with 0-LLM **Play on Spotify** & live **Spin Another**.
 
 ---
 

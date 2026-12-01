@@ -45,8 +45,8 @@ use webkit6::{
 use self::actions::{
     SnippetOutcome, ViewerResumeState, approve_distill_changes, copy_to_clipboard_persistent,
     execute_snippet_with_timeout, load_viewer_resume_state, normalize_lexical,
-    plan_openhue_commands, run_openhue_plan, save_skill_files, save_to_vault,
-    save_viewer_resume_state, toggle_vault_journal_task,
+    plan_openhue_commands, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
+    save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
 };
 use self::loader::{
     ViewerThread, load_activated_day_plan_dates, load_schedule_detail, load_schedule_summaries,
@@ -2229,6 +2229,215 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                 },
             );
         }
+        ("album_of_the_day", "play_spotify") => {
+            let empty_obj = json!({});
+            let p = payload.unwrap_or(&empty_obj);
+            let widget_id = p
+                .get("widgetId")
+                .or_else(|| p.get("widget_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let spotify_id = p
+                .get("spotifyId")
+                .or_else(|| p.get("spotify_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let fallback_data = find_active_widget_data(state, "album_of_the_day", p);
+            let resolved_spotify_id = spotify_id.or_else(|| {
+                fallback_data.as_ref().and_then(|d| {
+                    d.get("spotifyId")
+                        .or_else(|| d.get("spotify_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+            });
+            let wv = webview.clone();
+            glib::spawn_future_local(async move {
+                let id_for_run = resolved_spotify_id.clone();
+                let res = gio::spawn_blocking(move || {
+                    run_album_play(id_for_run.as_deref(), Duration::from_secs(12))
+                })
+                .await;
+                match res {
+                    Ok(Ok(summary)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": true,
+                                "widgetKind": "album_of_the_day",
+                                "action": "play_spotify",
+                                "widgetId": widget_id,
+                                "message": summary,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": summary,
+                                "kind": "ok",
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": false,
+                                "widgetKind": "album_of_the_day",
+                                "action": "play_spotify",
+                                "widgetId": widget_id,
+                                "error": msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Spotify playback failed: {msg}"),
+                                "kind": "error",
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("playback worker failed: {err:?}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": false,
+                                "widgetKind": "album_of_the_day",
+                                "action": "play_spotify",
+                                "widgetId": widget_id,
+                                "error": msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": msg,
+                                "kind": "error",
+                            }),
+                        );
+                    }
+                }
+            });
+        }
+        ("album_of_the_day", "spin_another") => {
+            let empty_obj = json!({});
+            let p = payload.unwrap_or(&empty_obj);
+            let widget_id = p
+                .get("widgetId")
+                .or_else(|| p.get("widget_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            glib::spawn_future_local(async move {
+                let res =
+                    gio::spawn_blocking(move || run_album_spin(Duration::from_secs(15))).await;
+                match res {
+                    Ok(Ok(album_val)) => {
+                        if let Err(err) = update_active_widget_data(
+                            &state_clone,
+                            "album_of_the_day",
+                            widget_id.as_deref(),
+                            &album_val,
+                        ) {
+                            tracing::debug!(
+                                "persisting spun album_of_the_day widget failed: {err:#}"
+                            );
+                        }
+                        let artist = album_val
+                            .get("artist")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Artist");
+                        let album = album_val
+                            .get("album")
+                            .or_else(|| album_val.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Album");
+                        let summary = format!("Album of the Day · {artist} — {album}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": true,
+                                "widgetKind": "album_of_the_day",
+                                "action": "spin_another",
+                                "widgetId": widget_id,
+                                "album": album_val,
+                                "message": summary,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": summary,
+                                "kind": "ok",
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": false,
+                                "widgetKind": "album_of_the_day",
+                                "action": "spin_another",
+                                "widgetId": widget_id,
+                                "error": msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Spin failed: {msg}"),
+                                "kind": "error",
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("spin worker failed: {err:?}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": false,
+                                "widgetKind": "album_of_the_day",
+                                "action": "spin_another",
+                                "widgetId": widget_id,
+                                "error": msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": msg,
+                                "kind": "error",
+                            }),
+                        );
+                    }
+                }
+            });
+        }
         _ => {
             dispatch_to_js(
                 webview,
@@ -2257,6 +2466,38 @@ fn find_active_widget_data(state: &AppState, widget_kind: &str, payload: &Value)
         }
     }
     None
+}
+
+fn update_active_widget_data(
+    state: &AppState,
+    widget_kind: &str,
+    target_id: Option<&str>,
+    new_data: &Value,
+) -> Result<()> {
+    let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
+    let updated_turn = {
+        let mut thread = state.active_thread.borrow_mut();
+        let mut matched: Option<(Option<u64>, Vec<WidgetSpec>)> = None;
+        for turn in thread.turns.iter_mut().rev() {
+            if let Some(w) = turn.widgets.iter_mut().rev().find(|w| {
+                w.kind == widget_kind && (target_id.is_none() || target_id == Some(w.id.as_str()))
+            }) {
+                w.data = new_data.clone();
+                matched = Some((turn.turn_id, turn.widgets.clone()));
+                break;
+            }
+        }
+        matched
+    };
+
+    if let Some((Some(turn_id), widgets)) = updated_turn
+        && let Some(ref state_dir) = state.state_dir
+        && state_dir.join(store::DB_FILE).exists()
+        && let Ok(turn_id_i64) = i64::try_from(turn_id)
+    {
+        store::update_turn_widgets(state_dir, turn_id_i64, &widgets)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -3524,29 +3765,32 @@ pub fn escape_json_for_inline_script(json_str: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::actions::{
-        DistillHunk, apply_distill_hunks, approve_distill_changes, execute_snippet_with_timeout,
-        insert_journal_task_prepend, plan_openhue_commands, sanitize_skill_slug, save_skill_files,
-        save_to_vault, toggle_journal_task_line,
+        DistillHunk, ViewerResumeState, apply_distill_hunks, approve_distill_changes,
+        execute_snippet_with_timeout, insert_journal_task_prepend, plan_openhue_commands,
+        sanitize_skill_slug, save_skill_files, save_to_vault, toggle_journal_task_line,
     };
     use super::loader::{
-        is_morning_brief_turn, load_schedule_detail, load_schedule_summaries,
-        parse_answer_filename_turn_id, parse_numeric_turn_arg, query_history_entries,
-        resolve_initial_thread,
+        ViewerThread, ViewerTurn, is_morning_brief_turn, load_schedule_detail,
+        load_schedule_summaries, parse_answer_filename_turn_id, parse_numeric_turn_arg,
+        query_history_entries, resolve_initial_thread,
     };
     use super::palette::parse_palette_json;
     use super::stream::normalize_ask_profile;
     use super::{
-        Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles, build_profile_thinking_labels,
-        build_shell_html, escape_json_for_inline_script, gio, is_valid_app_id,
-        memory_snapshot_payload, parse_optional_u64, safe_join_asset, smartcase_find_options,
+        AppState, Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles,
+        build_profile_thinking_labels, build_shell_html, escape_json_for_inline_script, gio,
+        is_valid_app_id, memory_snapshot_payload, parse_optional_u64, safe_join_asset,
+        smartcase_find_options, update_active_widget_data,
     };
     use clap::Parser;
     use hey_computer::config::{Config, History as HistoryConfig};
     use hey_computer::protocol::{FailReason, WidgetSpec};
     use hey_computer::store::{
-        FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus,
+        FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus, get_turn,
+        unix_timestamp_ms,
     };
     use serde_json::json;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -4753,5 +4997,134 @@ mod tests {
         assert_eq!(payload["combinedUsedChars"], 22);
         assert_eq!(payload["maxChars"], 113);
         assert_eq!(payload["readOnly"][0]["chars"], 11);
+    }
+
+    #[test]
+    fn updates_active_widget_data_in_memory_and_store() {
+        let dir = temp_test_dir("aotd");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (s, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+            let now = unix_timestamp_ms();
+            s.create_turn(NewTurn {
+                id: 1,
+                lane: Lane::Interactive,
+                status: TurnStatus::Running,
+                profile: "deep".to_string(),
+                created_at_ms: now,
+                request: "brief".to_string(),
+                attachments: vec![],
+                origin: TurnOrigin::Typed,
+                schedule_id: None,
+            });
+            let init_widget = WidgetSpec {
+                id: "aotd-1".to_string(),
+                kind: "album_of_the_day".to_string(),
+                title: "Album of the Day".to_string(),
+                data: json!({"artist": "Old Artist", "album": "Old Album"}),
+            };
+            s.finish_completed_with_widgets(
+                1,
+                "Morning".to_string(),
+                vec![],
+                vec![init_widget.clone()],
+                now + 10,
+            );
+            s.flush().await;
+            s.shutdown().await;
+        });
+
+        let cfg = Config {
+            state_dir: dir.clone(),
+            ..Config::default()
+        };
+        let state = AppState {
+            cli: Cli {
+                file: None,
+                config: None,
+                socket: None,
+                state_dir: Some(dir.clone()),
+                turn_id: None,
+                schedules: false,
+                schedule: None,
+                history: false,
+                recall: None,
+                drop_cap: false,
+                resume: false,
+                memory: false,
+                focus_composer: false,
+                force_theme: None,
+                initial_find: None,
+                snapshot: None,
+                width: 1000,
+                height: 1100,
+                name: DEFAULT_APP_ID.to_string(),
+            },
+            config: cfg,
+            state_dir: Some(dir.clone()),
+            socket: None,
+            vault: None,
+            skills_dir: None,
+            assets_dir: dir.clone(),
+            active_thread: RefCell::new(ViewerThread {
+                id: "t1".to_string(),
+                title: "Morning Brief".to_string(),
+                badge: "bg".to_string(),
+                created_at: "2026-12-01".to_string(),
+                drop_cap_hint: false,
+                turns: vec![ViewerTurn {
+                    id: "1".to_string(),
+                    turn_id: Some(1),
+                    conversation_id: Some(1),
+                    prompt: "brief".to_string(),
+                    hide_prompt: false,
+                    badge: String::new(),
+                    profile: "deep".to_string(),
+                    lane: "background".to_string(),
+                    origin: "schedule_script".to_string(),
+                    status: "completed".to_string(),
+                    error_message: None,
+                    fail_reason: None,
+                    suppressed_token: None,
+                    schedule_id: None,
+                    schedule_name: None,
+                    duration_ms: Some(120),
+                    reading_time: "1 min".to_string(),
+                    word_count: 10,
+                    denied: vec![],
+                    widgets: vec![WidgetSpec {
+                        id: "aotd-1".to_string(),
+                        kind: "album_of_the_day".to_string(),
+                        title: "Album of the Day".to_string(),
+                        data: json!({"artist": "Old Artist", "album": "Old Album"}),
+                    }],
+                    markdown: "Morning".to_string(),
+                    html: "<p>Morning</p>".to_string(),
+                    is_morning_brief: true,
+                    drop_cap_hint: false,
+                    created_at: "2026-12-01".to_string(),
+                }],
+            }),
+            latest_turn_id: Cell::new(Some(1)),
+            active_schedule_target: RefCell::new(None),
+            last_view_state: RefCell::new(ViewerResumeState::default()),
+            boot_json: "{}".to_string(),
+            initial_palette: None,
+            theme_monitors: RefCell::new(vec![]),
+            tts_cancel: RefCell::new(None),
+            tts_gen: Cell::new(0),
+            clipboard_workers: RefCell::new(vec![]),
+        };
+
+        let next_data = json!({"artist": "New Artist", "album": "New Album"});
+        update_active_widget_data(&state, "album_of_the_day", Some("aotd-1"), &next_data).unwrap();
+        assert_eq!(
+            state.active_thread.borrow().turns[0].widgets[0].data,
+            next_data
+        );
+
+        let persisted = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(persisted.widgets[0].data, next_data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

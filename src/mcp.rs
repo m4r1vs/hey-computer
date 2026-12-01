@@ -47,6 +47,7 @@ pub const WIDGET_KINDS: &[&str] = &[
     "hue_rooms",
     "distill_diff",
     "day_plan",
+    "album_of_the_day",
     "custom_html",
 ];
 
@@ -109,6 +110,9 @@ pub fn parse_show_widget_args(
             }
             if kind == "day_plan" {
                 validate_day_plan_data(map)?;
+            }
+            if kind == "album_of_the_day" {
+                validate_album_of_the_day_data(map)?;
             }
             Value::Object(map.clone())
         }
@@ -174,6 +178,70 @@ fn validate_day_plan_data(map: &Map<String, Value>) -> std::result::Result<(), S
             "`day_plan` widget requires non-empty `roterFaden`, `tasks`, `calendarBlocks`, or `replyNudges`"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+fn validate_album_of_the_day_data(map: &Map<String, Value>) -> std::result::Result<(), String> {
+    let has_artist = map
+        .get("artist")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_artist {
+        return Err("`album_of_the_day` widget requires non-empty string `artist`".to_string());
+    }
+
+    let has_album = map
+        .get("album")
+        .or_else(|| map.get("title"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_album {
+        return Err("`album_of_the_day` widget requires non-empty string `album`".to_string());
+    }
+
+    for (camel, snake) in [
+        ("genre", "genre"),
+        ("location", "location"),
+        ("published", "published"),
+        ("pitch", "pitch"),
+        ("spotifyStatus", "spotify_status"),
+        ("spotifyId", "spotify_id"),
+    ] {
+        if let Some(val) = map.get(camel).or_else(|| map.get(snake))
+            && !val.is_null()
+            && !val.is_string()
+        {
+            return Err(format!(
+                "`album_of_the_day` field `{camel}` must be a string"
+            ));
+        }
+    }
+
+    for (camel, snake) in [
+        ("bandcampUrl", "bandcamp_url"),
+        ("reviewUrl", "review_url"),
+        ("artUrl", "art_url"),
+        ("spotifyUrl", "spotify_url"),
+    ] {
+        if let Some(val) = map.get(camel).or_else(|| map.get(snake))
+            && !val.is_null()
+        {
+            let Some(s) = val.as_str() else {
+                return Err(format!(
+                    "`album_of_the_day` URL field `{camel}` must be a string"
+                ));
+            };
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("https://")
+                && !trimmed.starts_with("http://")
+            {
+                return Err(format!(
+                    "`album_of_the_day` URL field `{camel}` must use https:// or http://"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -495,7 +563,7 @@ fn ui_tool_schemas() -> Value {
                     "kind": {
                         "type": "string",
                         "enum": WIDGET_KINDS,
-                        "description": "Built-in structured card kind or `custom_html` (`data.html`)."
+                        "description": "Built-in structured card kind (`calendar_agenda`, `transit_board`, `tasks_journal`, `dev_triage`, `hue_rooms`, `distill_diff`, `day_plan`, `album_of_the_day`) or `custom_html` (`data.html`). For `album_of_the_day`, pass `{artist, album, genre?, location?, published?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}`."
                     },
                     "title": {
                         "type": "string",
@@ -1653,6 +1721,66 @@ mod tests {
         ] {
             assert!(
                 parse_show_widget_args(&bad, 4).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_album_of_the_day_widget_fields_and_urls() {
+        let valid = parse_show_widget_args(
+            &json!({
+                "id": "aotd-1",
+                "kind": "album_of_the_day",
+                "title": "Album of the Day",
+                "data": {
+                    "artist": "Anton Anishchanka",
+                    "album": "IMŠARA",
+                    "genre": "Experimental",
+                    "location": "Minsk, Belarus",
+                    "published": "2026-12-01",
+                    "pitch": "Field recordings and experimental jazz from the Belarusian wetlands.",
+                    "bandcampUrl": "https://antonanishchanka.bandcamp.com/album/im-ara",
+                    "reviewUrl": "https://daily.bandcamp.com/album-of-the-day/anton-anishchanka-imsara-review",
+                    "artUrl": "https://f4.bcbits.com/img/0048790500_16.jpg",
+                    "spotifyStatus": "matched",
+                    "spotifyId": "3sXyvRkyrON3827PuRu5lP",
+                    "spotifyUrl": "https://open.spotify.com/album/3sXyvRkyrON3827PuRu5lP"
+                }
+            }),
+            1,
+        )
+        .unwrap();
+        assert_eq!(valid.id, "aotd-1");
+        assert_eq!(valid.kind, "album_of_the_day");
+
+        let bandcamp_only = parse_show_widget_args(
+            &json!({
+                "kind": "album_of_the_day",
+                "title": "Bandcamp Only Pick",
+                "data": {
+                    "artist": "Purple Pilgrims",
+                    "title": "Given to the Night",
+                    "spotify_status": "unavailable",
+                    "spotify_id": "",
+                    "bandcamp_url": "https://purplepilgrims.bandcamp.com/album/given-to-the-night"
+                }
+            }),
+            2,
+        )
+        .unwrap();
+        assert_eq!(bandcamp_only.id, "widget-2");
+        assert_eq!(bandcamp_only.kind, "album_of_the_day");
+
+        for bad in [
+            json!({"kind": "album_of_the_day", "title": "No Artist", "data": {"album": "X"}}),
+            json!({"kind": "album_of_the_day", "title": "No Album", "data": {"artist": "A"}}),
+            json!({"kind": "album_of_the_day", "title": "Bad URL", "data": {"artist": "A", "album": "B", "bandcampUrl": "javascript:alert(1)"}}),
+            json!({"kind": "album_of_the_day", "title": "Bad Art", "data": {"artist": "A", "album": "B", "art_url": "file:///etc/passwd"}}),
+            json!({"kind": "album_of_the_day", "title": "Bad Genre", "data": {"artist": "A", "album": "B", "genre": 42}}),
+        ] {
+            assert!(
+                parse_show_widget_args(&bad, 3).is_err(),
                 "{bad} should be rejected"
             );
         }

@@ -3650,6 +3650,21 @@ pub fn delete_schedule(state_dir: &Path, id_or_name: &str) -> Result<Option<Sche
     Ok(Some(job))
 }
 
+/// Update `widgets_json` on an existing persisted turn in `history.db`.
+pub fn update_turn_widgets(state_dir: &Path, turn_id: i64, widgets: &[WidgetSpec]) -> Result<()> {
+    let conn = open_migrated_writer(state_dir)?;
+    let widgets_json = serde_json::to_string(widgets).context("serializing turn widgets")?;
+    let changed = conn.execute(
+        "UPDATE turns SET widgets_json = ?2 WHERE id = ?1",
+        params![turn_id, widgets_json],
+    )?;
+    tighten_db_permissions(state_dir);
+    if changed == 0 {
+        bail!("turn #{turn_id} not found");
+    }
+    Ok(())
+}
+
 /// Return all enabled schedules whose `next_run_at <= now_ms`.
 pub fn due_schedules(state_dir: &Path, now_ms: i64) -> Result<Vec<ScheduleRecord>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
@@ -5628,6 +5643,48 @@ mod tests {
         assert_eq!(after_defer_skip.last_status.as_deref(), Some("skipped"));
         assert_eq!(after_defer_skip.run_count, 0);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn updates_existing_turn_widgets_in_place() {
+        let dir = scratch("update-turn-widgets");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = unix_timestamp_ms();
+        let initial = WidgetSpec {
+            id: "aotd-1".to_string(),
+            kind: "album_of_the_day".to_string(),
+            title: "Album of the Day".to_string(),
+            data: serde_json::json!({"artist": "Artist A", "album": "Album A"}),
+        };
+        store.create_turn(NewTurn {
+            id: 1,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            created_at_ms: now,
+            request: "Morning Brief".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::ScheduleScript,
+            schedule_id: None,
+        });
+        store.finish_completed_with_widgets(1, "Brief".to_string(), vec![], vec![initial], now + 5);
+        store.flush().await;
+
+        let spun = WidgetSpec {
+            id: "aotd-1".to_string(),
+            kind: "album_of_the_day".to_string(),
+            title: "Album of the Day".to_string(),
+            data: serde_json::json!({"artist": "Artist B", "album": "Album B"}),
+        };
+        update_turn_widgets(&dir, 1, std::slice::from_ref(&spun)).unwrap();
+
+        let reloaded = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(reloaded.widgets, vec![spun]);
+
+        assert!(update_turn_widgets(&dir, 999, &[]).is_err());
+
+        store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

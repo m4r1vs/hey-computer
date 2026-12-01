@@ -57,17 +57,22 @@ pub const GOOGLE_WORKSPACE_TOOL_ICONS: &[(&str, &str)] = &[
 
 /// Default Nerd Font v3 glyphs for recognized shell command basenames.
 pub const DEFAULT_COMMAND_ICONS: &[(&str, &str)] = &[
-    ("gh", "\u{e709}"),            // nf-dev-github
-    ("defuddle", "\u{f15c}"),      // nf-fa-file_text
-    ("obsidian", "\u{f082e}"),     // nf-md-notebook
-    ("openhue", "\u{f0eb}"),       // nf-fa-lightbulb_o
-    ("hue-lights", "\u{f0eb}"),    // nf-fa-lightbulb_o
-    ("transit", "\u{f052c}"),      // nf-md-train
-    ("yt-dlp", "\u{f16a}"),        // nf-fa-youtube_play
-    ("gcalcli", "\u{f455}"),       // nf-oct-calendar
-    ("swaync-client", "\u{f0f3}"), // nf-fa-bell
-    ("whatsapp", "\u{f232}"),      // nf-fa-whatsapp
-    ("signal", "\u{f0b7b}"),       // nf-md-chat_processing (Signal)
+    ("gh", "\u{e709}"),                      // nf-dev-github
+    ("defuddle", "\u{f15c}"),                // nf-fa-file_text
+    ("obsidian", "\u{f082e}"),               // nf-md-notebook
+    ("openhue", "\u{f0eb}"),                 // nf-fa-lightbulb_o
+    ("hue-lights", "\u{f0eb}"),              // nf-fa-lightbulb_o
+    ("transit", "\u{f052c}"),                // nf-md-train
+    ("yt-dlp", "\u{f16a}"),                  // nf-fa-youtube_play
+    ("gcalcli", "\u{f455}"),                 // nf-oct-calendar
+    ("swaync-client", "\u{f0f3}"),           // nf-fa-bell
+    ("whatsapp", "\u{f232}"),                // nf-fa-whatsapp
+    ("signal", "\u{f0b7b}"),                 // nf-md-chat_processing (Signal)
+    ("spotify_player", "\u{f1bc}"),          // nf-fa-spotify
+    ("spotify-ctl", "\u{f1bc}"),             // nf-fa-spotify
+    ("random-album-of-the-day", "\u{f001}"), // nf-fa-music
+    ("newsboat-ctl", "\u{f09e}"),            // nf-fa-rss
+    ("golazo", "\u{f1e3}"),                  // nf-fa-futbol_o
 ];
 
 /// Resolve a single command icon key (`"whatsapp"`, `"signal"`, etc.) against
@@ -1763,6 +1768,31 @@ mod tests {
         assert_eq!(
             resolver.resolve_command("defuddle parse \"https://example.com\" --md"),
             vec!["\u{f15c}".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolves_spotify_newsboat_and_golazo_command_icons() {
+        let resolver = IconResolver::from_config(&enabled_config(), None);
+        assert_eq!(
+            resolver.resolve_command("spotify-ctl ensure-device --json"),
+            vec!["\u{f1bc}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("spotify_player playback start track --id 123"),
+            vec!["\u{f1bc}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("random-album-of-the-day --play-current"),
+            vec!["\u{f001}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("newsboat-ctl unread --tag music --json"),
+            vec!["\u{f09e}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("golazo matchday --team \"St. Pauli\""),
+            vec!["\u{f1e3}".to_string()]
         );
     }
 }
