@@ -39,6 +39,7 @@
       ++ lib.optionals cfg.tmux.enable ["${cfg.package}/share/hey-computer/skills/tmux"]
       ++ lib.optionals cfg.schedule.enable ["${cfg.package}/share/hey-computer/skills/schedule"]
       ++ lib.optionals cfg.dayPlan.enable ["${cfg.package}/share/hey-computer/skills/day-plan"]
+      ++ lib.optionals cfg.defuddle.enable ["${cfg.package}/share/hey-computer/skills/defuddle"]
       ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs
       ++ lib.optionals cfg.openhue.enable ["${cfg.package}/share/hey-computer/skills/openhue"]
       ++ lib.optionals cfg.messengerBridge.enable ["${cfg.package}/share/hey-computer/skills/messenger"]
@@ -71,6 +72,7 @@
         lib.optional cfg.obsidian.enable obsidianShim
         ++ lib.optional cfg.openhue.enable cfg.openhue.package
         ++ lib.optional cfg.tmux.enable cfg.tmux.package
+        ++ lib.optional cfg.defuddle.enable cfg.defuddle.package
         ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
         ++ lib.optional (cfg.agent.package != null) cfg.agent.package
         ++ [cfg.package]
@@ -547,6 +549,25 @@ in {
       '';
     };
 
+    defuddle = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Put `defuddle` on the agent's PATH for clean web-page Markdown
+          extraction and link the bundled `defuddle` skill when
+          {option}`skills.enable` is set.
+        '';
+      };
+
+      package = mkOption {
+        type = types.package;
+        default = pkgs.defuddle;
+        defaultText = literalExpression "pkgs.defuddle";
+        description = "The defuddle package placed on the agent's PATH.";
+      };
+    };
+
     subagents = {
       enable = mkOption {
         type = types.nullOr types.bool;
@@ -642,7 +663,8 @@ in {
           `recall` skill when {option}`recall.enable` is set, the bundled
           `tmux` skill when {option}`tmux.enable` is set, the bundled
           `schedule` skill when {option}`schedule.enable` is set, the bundled
-          `day-plan` skill when {option}`dayPlan.enable` is set, the Obsidian
+          `day-plan` skill when {option}`dayPlan.enable` is set, the bundled
+          `defuddle` skill when {option}`defuddle.enable` is set, the Obsidian
           skills when {option}`obsidian.enable` is set, the bundled `openhue`
           skill when {option}`openhue.enable` is set, and the bundled `messenger`
           skill when {option}`messengerBridge.enable` is set.

@@ -58,6 +58,7 @@ pub const GOOGLE_WORKSPACE_TOOL_ICONS: &[(&str, &str)] = &[
 /// Default Nerd Font v3 glyphs for recognized shell command basenames.
 pub const DEFAULT_COMMAND_ICONS: &[(&str, &str)] = &[
     ("gh", "\u{e709}"),            // nf-dev-github
+    ("defuddle", "\u{f15c}"),      // nf-fa-file_text
     ("obsidian", "\u{f082e}"),     // nf-md-notebook
     ("openhue", "\u{f0eb}"),       // nf-fa-lightbulb_o
     ("hue-lights", "\u{f0eb}"),    // nf-fa-lightbulb_o
@@ -1753,6 +1754,15 @@ mod tests {
             all_suppressed
                 .resolve_command("hey-computer-bridge chats")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolves_defuddle_command_icon() {
+        let resolver = IconResolver::from_config(&enabled_config(), None);
+        assert_eq!(
+            resolver.resolve_command("defuddle parse \"https://example.com\" --md"),
+            vec!["\u{f15c}".to_string()]
         );
     }
 }

@@ -202,6 +202,10 @@
     dayPlan.enable = false;
   };
 
+  noDefuddle = evaluate {
+    defuddle.enable = false;
+  };
+
   withSubagents = evaluate {
     subagents = {
       enable = true;
@@ -314,12 +318,21 @@
   "the default viewer passes the turn id placeholder";
   assert lib.assertMsg ((settingsOf withMemory).present.speak.voice_only == true)
   "speak defaults to voice_only = true";
-  assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 11)
-  "eleven skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, four from obsidian-skills, openhue, and messenger";
+  assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 12)
+  "twelve skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, four from obsidian-skills, openhue, and messenger";
   assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf full).instructions.skills)
   "dayPlan.enable defaults to true and links the day-plan skill";
-  assert lib.assertMsg (lib.length (settingsOf noDayPlan).instructions.skills == 4 && !(lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf noDayPlan).instructions.skills))
+  assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/defuddle") (settingsOf full).instructions.skills)
+  "defuddle.enable defaults to true and links the defuddle skill";
+  assert lib.assertMsg (lib.length (settingsOf noDayPlan).instructions.skills == 5 && !(lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf noDayPlan).instructions.skills))
   "dayPlan.enable = false omits the bundled day-plan skill";
+  assert lib.assertMsg (
+    lib.length (settingsOf noDefuddle).instructions.skills
+    == 5
+    && !(lib.any (lib.hasSuffix "/skills/defuddle") (settingsOf noDefuddle).instructions.skills)
+    && !(lib.any (e: lib.hasPrefix "PATH=" e && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.defuddle}/bin") (builtins.unsafeDiscardStringContext e)) noDefuddle.systemd.user.services.hey-computer.Service.Environment)
+  )
+  "defuddle.enable = false omits the bundled defuddle skill and removes defuddle from agentPath";
   assert lib.assertMsg (!((settingsOf full) ? subagents))
   "unset subagents.* options keep settings free of [subagents]";
   assert lib.assertMsg (
@@ -346,8 +359,8 @@
   "settings.mcp entries merge alongside programs.hey-computer.mcp.servers";
   assert lib.assertMsg ((settingsOf custom).present.clipboard == ["my-clip"])
   "a user's clipboard command replaces the default";
-  assert lib.assertMsg (lib.length (settingsOf custom).instructions.skills == 5)
-  "without a vault or openhue only the bundled hyprland-desktop, recall, tmux, schedule, and day-plan skills";
+  assert lib.assertMsg (lib.length (settingsOf custom).instructions.skills == 6)
+  "without a vault or openhue only the bundled hyprland-desktop, recall, tmux, schedule, day-plan, and defuddle skills";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? skills))
   "skills.enable = false links no skills";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? memory_file))
@@ -391,7 +404,7 @@ in
       export XDG_STATE_HOME=$TMPDIR/state
       $hc --config ${configFile} debug prepare
       skills=$XDG_STATE_HOME/hey-computer/agy/config/skills
-      for skill in hyprland-desktop recall tmux schedule day-plan obsidian-cli obsidian-markdown obsidian-bases json-canvas openhue messenger; do
+      for skill in hyprland-desktop recall tmux schedule day-plan defuddle obsidian-cli obsidian-markdown obsidian-bases json-canvas openhue messenger; do
         test -e "$skills/$skill/SKILL.md" || { echo "missing skill $skill" >&2; exit 1; }
       done
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }
@@ -439,7 +452,7 @@ in
       test "$(openhue version)" = "openhue stub: version"
       test "$(agy --version)" = "agy stub: --version"
       test "$(hey-computer-bridge status)" = "bridge stub: status"
-      for tool in hey-computer hey-computer-bridge tmux hello jq notify-send playerctl wpctl bash rg curl; do
+      for tool in hey-computer hey-computer-bridge tmux defuddle hello jq notify-send playerctl wpctl bash rg curl; do
         command -v $tool > /dev/null || { echo "$tool is not on the agent's PATH" >&2; exit 1; }
       done
       touch $out

@@ -23,7 +23,7 @@
   - Move `hey-computer`-related Nix definitions currently living in `~/NixConfig` into the `hey-computer` repository where it makes sense. *(Establishes the upstream vs. `NixConfig` boundary before adding Wave 2–3 integrations.)*
 - [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).** *(Unblocks Wave 2a: `screenshot.nix`, `tmux.nix`, `yazi/default.nix`.)*
   - Extend `home-manager/scripts/rofi-ask.nix` to read `HEY_COMPUTER_ATTACH_FILE` (newline/colon-separated paths → repeatable `-f`), `HEY_COMPUTER_ATTACH_IMAGE` (paths → repeatable `-i`), and `HEY_COMPUTER_PROMPT_PREFIX` (contextual placeholder) so screenshots, Tmux panes, and Yazi can invoke a universal **"Ask Computer about *this*"** popup.
-- [ ] `[Upstream]` `[Config]` **Add `defuddle` to `hey-computer`.** *(Enabler for Wave 3 web extraction: Tornqvist Coffee, Morning Brief local news.)*
+- [x] `[Upstream]` `[Config]` **Add `defuddle` to `hey-computer`.** *(Enabler for Wave 3 web extraction: Tornqvist Coffee, Morning Brief local news.)*
   - Integrate `defuddle` for cleaner web page extraction.
 - [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
   - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
