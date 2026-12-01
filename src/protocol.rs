@@ -29,6 +29,8 @@
 //!   daemon scheduler after a CLI schedule edit).
 //! - `{"type":"schedule_run","target":"…"}` → `{"type":"ok","message":"…"}`
 //!   (triggers an immediate test run of a scheduled job).
+//! - `{"type":"memory_reload"}` → `{"type":"ok","message":"…"}` (reloads user
+//!   memory files and refreshes the agent workspace immediately).
 //!
 //! A line the daemon cannot use gets `{"type":"error","message":"…"}`.
 
@@ -261,6 +263,8 @@ pub enum Request {
     ScheduleRun {
         target: String,
     },
+    /// Reload user memory files and refresh the agent workspace immediately.
+    MemoryReload,
     /// Hold-and-enrich an incoming desktop notification (sent by SwayNC's
     /// `hcHold.vala` or `hey-computer draft hold`). Streams `NotifyAccepted`
     /// (when held) followed by `NotifyRelease`.
@@ -634,6 +638,7 @@ mod tests {
             Request::ScheduleRun {
                 target: "ci-watch".to_string(),
             },
+            Request::MemoryReload,
             Request::NotifyHold {
                 noti_id: 42,
                 replaces_id: 0,
@@ -671,6 +676,14 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
         }
+        assert_eq!(
+            encode(&Request::MemoryReload),
+            r#"{"type":"memory_reload"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"memory_reload"}"#).unwrap(),
+            Request::MemoryReload
+        );
     }
 
     #[test]

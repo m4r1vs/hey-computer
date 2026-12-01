@@ -209,7 +209,8 @@ hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
 | `status [--json]` | For example `agent ready, idle, follow-ups for 78 s, 7 handled` (plus active profile, background running/queued counts, and `speak` / `speaking` state). |
 | `speak [on \| off \| toggle \| status] [--json]` | Enable, disable, toggle, or inspect spoken voice answers (`present.speak`), persisting `<state_dir>/speak_enabled` and updating the running daemon immediately. |
 | `distill [--since SPEC] [--limit N] [-p\|--profile NAME] [-b\|--background] [--print \| --json]` | Review recent user-originated `history.db` turns (skipping scheduled, pre-collector, and suppressed runs) against configured `memory_file` / `memory_files` and propose per-hunk `memory.md` diffs and repeated-workflow `SKILL.md` drafts in `hey-computer-viewer` (never auto-applied). |
-| `view [TARGET] [--turn-id ID] [--schedule TARGET \| --schedules] [--history \| --recall QUERY] [--resume] [--focus-composer] [-d\|--detach]` | Open a Markdown file, persisted conversation turn (positional numeric `<ID>` / `#<ID>` or `--turn-id`), Schedule Inspector (`--schedule`), Schedules overview (`--schedules`), History/Recall drawer (`--history` / `--recall`), or the last viewed thread/schedule at its saved scroll position (`--resume`) in `hey-computer-viewer`. `--detach` (`-d`, auto-enabled inside agent turns when `HEY_COMPUTER_AGENT_TURN=1`) validates the target, launches detached via `present.viewer` (or sibling `hey-computer-viewer`), and returns immediately without popping an `"Answer opened"` notification. |
+| `memory [show [--json] \| path \| add [-s SECTION] [--stdin] [TEXT...] \| edit \| reload]` | Inspect read-only and mutable durable memory (`--json` supported), print the writable target path, append a deduplicated single-line bullet (`-s`/`--section` inserts into or creates a heading block), edit `$VISUAL` / `$EDITOR` safely with `0600` validation, or trigger `memory_reload` on the running daemon (`add` and `edit` reload automatically when the daemon is running). |
+| `view [TARGET] [--turn-id ID] [--schedule TARGET \| --schedules] [--history \| --recall QUERY] [--memory] [--resume] [--focus-composer] [-d\|--detach]` | Open a Markdown file, persisted conversation turn (positional numeric `<ID>` / `#<ID>` or `--turn-id`), Schedule Inspector (`--schedule`), Schedules overview (`--schedules`), History/Recall drawer (`--history` / `--recall`), Memory Editor drawer (`--memory`), or the last viewed thread/schedule at its saved scroll position (`--resume`) in `hey-computer-viewer`. `--detach` (`-d`, auto-enabled inside agent turns when `HEY_COMPUTER_AGENT_TURN=1`) validates the target, launches detached via `present.viewer` (or sibling `hey-computer-viewer`), and returns immediately without popping an `"Answer opened"` notification. |
 | `history [-n\|--limit 60] [--lane all] [--no-threads] [--include-failed] [--all] [--since SPEC] [--json] [QUERY...]` | Fast single-shot read-only SQLite feed of active background/interactive tasks plus thread-collapsed past conversations (or FTS5 search matches when `QUERY` is passed). Works even when the daemon is stopped. |
 | `last [--copy \| --open] [--lane interactive\|background\|restricted\|all] [--json]` | Retrieve the last successful answer (defaults to the `interactive` lane): print it, output JSON, copy to the clipboard (`present.clipboard`), or open in the viewer (`present.viewer`, falling back to `hey-computer-viewer`). Works even when the daemon is stopped. |
 | `tasks [list \| show ID \| open ID \| copy ID \| cancel ID]` | List recent tasks (`--lane`, `--status`, `--all`, `--limit`, `--json`; defaults to the `background` lane), inspect one task, open it in the viewer, copy its answer, or cancel a running/queued task. `list`, `show`, `open`, and `copy` work even when the daemon is stopped. |
@@ -327,8 +328,9 @@ blocks/math/tables before sentence-streaming through the configured TTS
 pipeline and media ducking); closing the socket immediately stops playback and
 restores ducked media.
 
-**schedule_reload / schedule_run** `{"type":"schedule_reload"}` or
-`{"type":"schedule_run","target":"…"}` → `{"type":"ok","message":"…"}`.
+**schedule_reload / schedule_run / memory_reload** `{"type":"schedule_reload"}`,
+`{"type":"schedule_run","target":"…"}`, or `{"type":"memory_reload"}` → `{"type":"ok","message":"…"}`.
+`memory_reload` clears any active follow-up conversation window and refreshes `AGENTS.md` (restarting the warm agent when idle, or queuing reload until active turns drain).
 
 **delegate**
 
@@ -667,10 +669,10 @@ for dark/light portal updates):
   `prefer-dark-theme` and `~/.theme/mode`, plus live `inotify` updates from
   `~/.theme/palette.json` (`--primary-color`, `--secondary-color`, WCAG
   `--on-primary-color`).
-- **Follow-ups, Recall, Vault & Widgets:** Bottom `"Ask Computer"` composer
+- **Follow-ups, Recall, Memory, Vault & Widgets:** Bottom `"Ask Computer"` composer
   (`/`) streaming follow-ups over `hey-computer.sock` (`stream: true`,
   `reply_to: ID`, resuming expired sessions from `history.db`), slide-over
-  SQLite FTS5 **History & Recall** drawer (`h`), **Save to Vault** (`v` →
+  SQLite FTS5 **History, Schedules & Memory** drawer (`h`, or `M` / `--memory` to edit writable memory directly with live character meter and collapsible read-only sources), **Save to Vault** (`v` →
   `<vault>/Journal/YYYY-MM-DD.md` in local time), curated MCP cards (Calendar,
   Transit, Tasks, Dev Triage, Hue Rooms, `distill` diff review, and interactive
   `day_plan` cards with *Roter Faden*, toggleable Reply Nudges + fast read-only

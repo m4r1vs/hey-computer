@@ -1,0 +1,555 @@
+//! Durable user memory inspection, validation, and atomic editing.
+//!
+//! Reuses [`crate::distill`] path resolution, vault-boundary checks, and
+//! two-tier read-only + mutable budget accounting so `hey-computer memory`,
+//! `hey-computer distill`, the GTK viewer Memory Editor, and `AGENTS.md`
+//! generation share one source of truth.
+//!
+//! Memory contents are personal user data and must NEVER be logged at any
+//! tracing level (`trace` included).
+
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::distill::{
+    MemoryEntry, MemoryResolution, ensure_outside_vault, is_memory_path_writable, resolve_memory,
+};
+
+/// Maximum normalized byte size accepted when writing mutable memory.
+pub const MAX_MEMORY_WRITE_BYTES: usize = 256 * 1024;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// One read-only memory source inspected alongside the mutable target file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadOnlyMemoryFile {
+    pub path: PathBuf,
+    pub content: String,
+    pub chars: usize,
+}
+
+/// Resolved read-only sources, mutable target file, and exact character budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemorySnapshot {
+    pub read_only: Vec<ReadOnlyMemoryFile>,
+    pub target_file: PathBuf,
+    pub target_content: String,
+    pub target_used_chars: usize,
+    pub target_max_chars: usize,
+    pub combined_used_chars: usize,
+    pub max_chars: usize,
+}
+
+/// Result of writing or appending to the mutable memory file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MemoryWriteOutcome {
+    pub target_file: PathBuf,
+    pub target_content: String,
+    pub target_used_chars: usize,
+    pub target_max_chars: usize,
+    pub combined_used_chars: usize,
+    pub max_chars: usize,
+    pub changed: bool,
+    pub deduplicated: bool,
+}
+
+impl From<MemoryResolution> for MemorySnapshot {
+    fn from(res: MemoryResolution) -> Self {
+        let read_only = res
+            .read_only
+            .into_iter()
+            .map(|entry| ReadOnlyMemoryFile {
+                path: entry.path,
+                content: entry.content,
+                chars: entry.chars,
+            })
+            .collect();
+        Self {
+            read_only,
+            target_file: res.target_file,
+            target_content: res.target_content,
+            target_used_chars: res.target_used_chars,
+            target_max_chars: res.target_max_chars,
+            combined_used_chars: res.combined_used_chars,
+            max_chars: res.max_chars,
+        }
+    }
+}
+
+/// Inspect configured memory files (`instructions.memory_file` + `memory_files`)
+/// and the mutable target fallback (`<state_dir>/memory.md`).
+pub fn inspect_memory(config: &Config) -> Result<MemorySnapshot> {
+    let state_dir = config.state_dir()?;
+    let resolution = resolve_memory(config, &state_dir)?;
+    Ok(MemorySnapshot::from(resolution))
+}
+
+/// Replace the mutable memory target file atomically (`0600`), normalizing line
+/// endings and outer blank lines, enforcing vault boundaries, size caps, and
+/// optionally `instructions.memory_max_chars`.
+pub fn write_mutable_memory(
+    config: &Config,
+    content: &str,
+    enforce_budget: bool,
+) -> Result<MemoryWriteOutcome> {
+    let state_dir = config.state_dir()?;
+    let res = resolve_memory(config, &state_dir)?;
+    let target = &res.target_file;
+
+    if !is_memory_path_writable(target) {
+        bail!("memory target {} is not writable", target.display());
+    }
+    ensure_outside_vault(target, &config.instructions.vault)?;
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write memory through symlink {}",
+            target.display()
+        );
+    }
+
+    let (disk_content, trimmed_content) = normalize_memory_content(content);
+    if disk_content.len() > MAX_MEMORY_WRITE_BYTES {
+        bail!(
+            "memory content is {} bytes, exceeding the {MAX_MEMORY_WRITE_BYTES} byte limit",
+            disk_content.len()
+        );
+    }
+
+    let new_target_used_chars = trimmed_content.chars().count();
+    let (ro_joined_chars, sep_for_target) = read_only_overhead(&res.read_only);
+    let combined_used_chars = if new_target_used_chars > 0 {
+        ro_joined_chars + sep_for_target + new_target_used_chars
+    } else {
+        ro_joined_chars
+    };
+
+    if enforce_budget
+        && combined_used_chars > res.max_chars
+        && (new_target_used_chars > 0 || res.combined_used_chars <= res.max_chars)
+    {
+        bail!(
+            "memory uses {combined_used_chars} characters, exceeding instructions.memory_max_chars ({})",
+            res.max_chars
+        );
+    }
+
+    let existing_bytes = std::fs::read(target).ok();
+    let changed = existing_bytes.as_deref() != Some(disk_content.as_bytes());
+    atomic_write_0600(target, disk_content.as_bytes())?;
+
+    Ok(MemoryWriteOutcome {
+        target_file: res.target_file,
+        target_content: trimmed_content,
+        target_used_chars: new_target_used_chars,
+        target_max_chars: res.target_max_chars,
+        combined_used_chars,
+        max_chars: res.max_chars,
+        changed,
+        deduplicated: false,
+    })
+}
+
+/// Append a single-line bullet entry to the mutable memory target file,
+/// deduplicating against both read-only and writable sources, and inserting
+/// under `section` when provided.
+pub fn append_memory_entry(
+    config: &Config,
+    section: Option<&str>,
+    entry: &str,
+) -> Result<MemoryWriteOutcome> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        bail!("memory entry must not be empty");
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        bail!("memory entry must be a single line");
+    }
+
+    let bullet = if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        trimmed.to_string()
+    } else {
+        format!("- {trimmed}")
+    };
+
+    let snapshot = inspect_memory(config)?;
+    let is_duplicate = snapshot
+        .read_only
+        .iter()
+        .map(|s| s.content.as_str())
+        .chain(std::iter::once(snapshot.target_content.as_str()))
+        .flat_map(|text| text.lines())
+        .any(|line| line.trim() == bullet);
+    if is_duplicate {
+        return Ok(MemoryWriteOutcome {
+            target_file: snapshot.target_file,
+            target_content: snapshot.target_content,
+            target_used_chars: snapshot.target_used_chars,
+            target_max_chars: snapshot.target_max_chars,
+            combined_used_chars: snapshot.combined_used_chars,
+            max_chars: snapshot.max_chars,
+            changed: false,
+            deduplicated: true,
+        });
+    }
+
+    let updated = match section.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => insert_under_section(&snapshot.target_content, sec, &bullet),
+        None if snapshot.target_content.trim().is_empty() => bullet,
+        None => format!("{}\n{bullet}", snapshot.target_content.trim_end()),
+    };
+
+    write_mutable_memory(config, &updated, true)
+}
+
+fn read_only_overhead(read_only: &[MemoryEntry]) -> (usize, usize) {
+    let non_empty: Vec<&MemoryEntry> = read_only.iter().filter(|e| e.chars > 0).collect();
+    if non_empty.is_empty() {
+        (0, 0)
+    } else {
+        let joined = non_empty.iter().map(|e| e.chars).sum::<usize>() + (non_empty.len() - 1) * 2;
+        (joined, 2)
+    }
+}
+
+fn normalize_memory_content(raw: &str) -> (String, String) {
+    let lf = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = lf.split('\n').collect();
+    let Some(start) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        return (String::new(), String::new());
+    };
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .unwrap_or(start);
+    let body = lines[start..=end].join("\n");
+    let trimmed = body.trim().to_string();
+    let disk = format!("{body}\n");
+    (disk, trimmed)
+}
+
+fn normalize_section_heading(section: &str) -> String {
+    let trimmed = section.trim();
+    if trimmed.starts_with('#') {
+        let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+        let title = trimmed[hashes..].trim();
+        if title.is_empty() {
+            "## Memory".to_string()
+        } else {
+            format!("{} {title}", &trimmed[..hashes])
+        }
+    } else {
+        format!("## {trimmed}")
+    }
+}
+
+fn parse_markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some((hashes, rest.trim()))
+}
+
+fn insert_under_section(existing: &str, section: &str, bullet: &str) -> String {
+    let heading = normalize_section_heading(section);
+    let (_, heading_title) = parse_markdown_heading(&heading).unwrap_or((2, heading.as_str()));
+
+    if existing.trim().is_empty() {
+        return format!("{heading}\n{bullet}");
+    }
+
+    let lines: Vec<&str> = existing.lines().collect();
+    let mut in_fence = false;
+    let mut found: Option<(usize, usize)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, title)) = parse_markdown_heading(line)
+            && (line.trim().eq_ignore_ascii_case(&heading)
+                || (!heading_title.is_empty() && title.eq_ignore_ascii_case(heading_title)))
+        {
+            found = Some((idx, level));
+            break;
+        }
+    }
+
+    let Some((sec_idx, sec_level)) = found else {
+        return format!("{}\n\n{heading}\n{bullet}", existing.trim_end());
+    };
+
+    let mut insert_at = lines.len();
+    in_fence = false;
+    for (idx, line) in lines.iter().enumerate().skip(sec_idx + 1) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, _)) = parse_markdown_heading(line)
+            && level <= sec_level
+        {
+            insert_at = idx;
+            break;
+        }
+    }
+
+    let mut before_part = lines[..insert_at].to_vec();
+    while before_part.last().is_some_and(|l| l.trim().is_empty()) {
+        before_part.pop();
+    }
+    let after_part = &lines[insert_at..];
+
+    let mut out = before_part.join("\n");
+    out.push('\n');
+    out.push_str(bullet);
+    if !after_part.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&after_part.join("\n"));
+    }
+    out
+}
+
+/// Ensure the parent directory exists (`0700` if created) and atomically write
+/// `bytes` to `target` with `0600` permissions and `sync_all()`.
+pub fn ensure_parent_dir_0700(target: &Path) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("creating memory directory {}", parent.display()))?;
+        std::fs::set_permissions(parent, Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn atomic_write_0600(target: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_parent_dir_0700(target)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory.md");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.hc-{}-{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("renaming {} to {}", tmp.display(), target.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hc-memory-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_only_and_mutable_split_respects_budget_and_perms() {
+        let dir = scratch_dir("split");
+        let state_dir = dir.join("state");
+        let ro_file = dir.join("readonly.md");
+        let rw_file = dir.join("nested/mutable.md");
+
+        std::fs::write(&ro_file, "## Base\n- Ro fact\n").unwrap();
+        std::fs::set_permissions(&ro_file, Permissions::from_mode(0o400)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.state_dir = state_dir;
+        cfg.instructions.memory_file = ro_file.clone();
+        cfg.instructions.memory_files = vec![rw_file.clone()];
+        cfg.instructions.memory_max_chars = 120;
+
+        let snap = inspect_memory(&cfg).unwrap();
+        assert_eq!(snap.read_only.len(), 1);
+        assert_eq!(snap.read_only[0].path, ro_file);
+        assert_eq!(snap.target_file, rw_file);
+        assert_eq!(snap.target_used_chars, 0);
+        assert_eq!(snap.target_max_chars, 120 - snap.read_only[0].chars - 2);
+
+        let out = write_mutable_memory(&cfg, "\r\n\r\n## Prefs\r\n- Coffee\r\n\r\n", true).unwrap();
+        assert!(out.changed);
+        assert_eq!(out.target_content, "## Prefs\n- Coffee");
+        assert_eq!(
+            std::fs::read_to_string(&rw_file).unwrap(),
+            "## Prefs\n- Coffee\n"
+        );
+        let parent_mode = std::fs::metadata(rw_file.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&rw_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Exceeding combined max_chars is rejected when enforce_budget = true.
+        let too_big = "x".repeat(out.target_max_chars + 1);
+        let err = write_mutable_memory(&cfg, &too_big, true).unwrap_err();
+        assert!(err.to_string().contains("exceeding"), "{err:#}");
+
+        // Existing content stays intact after budget refusal.
+        assert_eq!(
+            std::fs::read_to_string(&rw_file).unwrap(),
+            "## Prefs\n- Coffee\n"
+        );
+
+        // enforce_budget = false allows overriding the budget cap.
+        let unbudgeted = write_mutable_memory(&cfg, &too_big, false).unwrap();
+        assert!(unbudgeted.combined_used_chars > cfg.instructions.memory_max_chars);
+
+        let _ = std::fs::set_permissions(&ro_file, Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_inserts_into_sections_and_deduplicates_across_tiers() {
+        let dir = scratch_dir("append");
+        let ro_file = dir.join("readonly.md");
+        let rw_file = dir.join("mutable.md");
+
+        std::fs::write(&ro_file, "## Facts\n- Already known\n").unwrap();
+        std::fs::set_permissions(&ro_file, Permissions::from_mode(0o400)).unwrap();
+        std::fs::write(
+            &rw_file,
+            "## People\n- Bob likes tea\n\n## Preferences\n- Dark mode\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.state_dir = dir.join("state");
+        cfg.instructions.memory_file = ro_file.clone();
+        cfg.instructions.memory_files = vec![rw_file.clone()];
+        cfg.instructions.memory_max_chars = 1000;
+
+        // Deduplicates against read-only memory without mutating writable file.
+        let dup_ro = append_memory_entry(&cfg, Some("Facts"), "Already known").unwrap();
+        assert!(!dup_ro.changed);
+        assert!(dup_ro.deduplicated);
+
+        // Deduplicates against writable memory even when caller omits `- `.
+        let dup_rw = append_memory_entry(&cfg, Some("Preferences"), "Dark mode").unwrap();
+        assert!(!dup_rw.changed);
+        assert!(dup_rw.deduplicated);
+
+        // Inserts at the end of matching heading block (case-insensitive, auto `## `).
+        let added_people =
+            append_memory_entry(&cfg, Some("people"), "Alice prefers filter coffee").unwrap();
+        assert!(added_people.changed);
+        assert!(!added_people.deduplicated);
+        assert_eq!(
+            std::fs::read_to_string(&rw_file).unwrap(),
+            "## People\n- Bob likes tea\n- Alice prefers filter coffee\n\n## Preferences\n- Dark mode\n"
+        );
+
+        // Missing section appends `## <Section>` at EOF.
+        let added_new_sec =
+            append_memory_entry(&cfg, Some("Work"), "* Uses Rust and NixOS").unwrap();
+        assert!(added_new_sec.changed);
+        assert_eq!(
+            std::fs::read_to_string(&rw_file).unwrap(),
+            "## People\n- Bob likes tea\n- Alice prefers filter coffee\n\n## Preferences\n- Dark mode\n\n## Work\n* Uses Rust and NixOS\n"
+        );
+
+        // Rejects empty and multi-line entries.
+        assert!(append_memory_entry(&cfg, None, "   ").is_err());
+        assert!(append_memory_entry(&cfg, None, "line1\nline2").is_err());
+
+        let _ = std::fs::set_permissions(&ro_file, Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_vault_escape_and_oversized_writes() {
+        let dir = scratch_dir("vault");
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let outside_link = dir.join("sneaky.md");
+        std::os::unix::fs::symlink(vault.join("inside.md"), &outside_link).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.state_dir = dir.join("state");
+        cfg.instructions.vault = vault.clone();
+        cfg.instructions.memory_file = outside_link;
+
+        let err = write_mutable_memory(&cfg, "secret", true).unwrap_err();
+        assert!(err.to_string().contains("instructions.vault"), "{err:#}");
+
+        // Regular symlink outside vault is also refused on write.
+        let real_outside = dir.join("real.md");
+        std::fs::write(&real_outside, "").unwrap();
+        let benign_link = dir.join("link.md");
+        std::os::unix::fs::symlink(&real_outside, &benign_link).unwrap();
+        cfg.instructions.memory_file = benign_link;
+        let sym_err = write_mutable_memory(&cfg, "hello", true).unwrap_err();
+        assert!(sym_err.to_string().contains("symlink"), "{sym_err:#}");
+
+        // Over 256 KiB is rejected.
+        cfg.instructions.memory_file = dir.join("ok.md");
+        let huge = "a".repeat(MAX_MEMORY_WRITE_BYTES + 10);
+        let size_err = write_mutable_memory(&cfg, &huge, false).unwrap_err();
+        assert!(size_err.to_string().contains("limit"), "{size_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

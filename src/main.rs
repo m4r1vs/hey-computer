@@ -4,7 +4,9 @@
 //! subcommand is a client that talks to it over the socket and exits.
 
 use std::ffi::OsString;
+use std::fs::{OpenOptions, Permissions};
 use std::io::IsTerminal;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,7 +25,7 @@ use hey_computer::protocol::{
     self, Attachment, AttachmentKind, DraftAction, InputSource, MAX_REQUEST_LINE,
     NotifyReleaseAction, Reply, Request, SpeakAction,
 };
-use hey_computer::{daemon, debug, mcp, mock, scheduler, store};
+use hey_computer::{daemon, debug, mcp, memory, mock, scheduler, store};
 
 #[derive(Debug, Parser)]
 #[command(name = "hey-computer", version, about, long_about = None)]
@@ -214,6 +216,14 @@ enum Command {
         #[arg(long, conflicts_with = "print")]
         json: bool,
     },
+    /// Inspect, append to, edit, or reload durable user memory.
+    Memory {
+        #[command(subcommand)]
+        action: Option<MemoryCommand>,
+        /// Emit structured JSON (for default `show`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Query or toggle spoken answers (`present.speak`).
     Speak {
         /// Control action (`on`, `off`, `toggle`, or `status`; defaults to `status`).
@@ -247,6 +257,9 @@ enum Command {
         /// Reopen the last viewed thread/schedule at its saved scroll position.
         #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall"])]
         resume: bool,
+        /// Open the Memory Editor tab inside the viewer drawer.
+        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume"])]
+        memory: bool,
         /// Focus the bottom follow-up composer on startup.
         #[arg(long)]
         focus_composer: bool,
@@ -344,6 +357,34 @@ impl FailureDeliverArg {
             Self::Silent => store::FailureDeliver::Silent,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommand {
+    /// Show capacity, read-only sources, and mutable memory contents.
+    Show {
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the resolved writable memory file path.
+    Path,
+    /// Append a single-line entry to writable memory and reload the daemon.
+    Add {
+        /// Optional Markdown section heading (e.g. `People` or `## People`).
+        #[arg(short = 's', long, value_name = "HEADING")]
+        section: Option<String>,
+        /// Read the entry from stdin instead of command-line arguments.
+        #[arg(long, conflicts_with = "text")]
+        stdin: bool,
+        /// Memory entry text (several words are joined with spaces).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Open the writable memory file in $VISUAL / $EDITOR and reload the daemon.
+    Edit,
+    /// Ask the running daemon to reload memory immediately.
+    Reload,
 }
 
 #[derive(Debug, Subcommand)]
@@ -727,6 +768,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             history,
             recall,
             resume,
+            memory,
             focus_composer,
             detach,
             foreground,
@@ -741,6 +783,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 *history,
                 recall.as_deref(),
                 *resume,
+                *memory,
                 *focus_composer,
                 *detach,
                 *foreground,
@@ -761,6 +804,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 action: None | Some(TasksCommand::List { .. } | TasksCommand::Show { .. }),
             }
             | Command::Recall { .. }
+            | Command::Memory { .. }
             | Command::Draft {
                 action: None | Some(DraftCommand::List { .. } | DraftCommand::Show { .. }),
             },
@@ -920,6 +964,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 },
             )
             .await
+        }
+        Command::Memory { action, json } => {
+            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            memory_cmd(&config, &socket, action, json).await
         }
         Command::Speak { .. } | Command::View { .. } | Command::McpUi | Command::McpSubagent => {
             unreachable!("handled above")
@@ -1084,6 +1132,7 @@ struct ViewerLaunchArgs<'a> {
     history: bool,
     recall: Option<&'a str>,
     resume: bool,
+    memory: bool,
     focus_composer: bool,
 }
 
@@ -1117,6 +1166,9 @@ fn build_viewer_args(opts: &ViewerLaunchArgs<'_>) -> Vec<OsString> {
     }
     if opts.resume {
         args.push(OsString::from("--resume"));
+    }
+    if opts.memory {
+        args.push(OsString::from("--memory"));
     }
     if opts.focus_composer {
         args.push(OsString::from("--focus-composer"));
@@ -1183,11 +1235,13 @@ async fn view_cmd(
     history: bool,
     recall: Option<&str>,
     resume: bool,
+    memory: bool,
     focus_composer: bool,
     detach: bool,
     foreground: bool,
 ) -> Result<ExitCode> {
-    let has_other_mode = schedule.is_some() || schedules || history || recall.is_some() || resume;
+    let has_other_mode =
+        schedule.is_some() || schedules || history || recall.is_some() || resume || memory;
     let (file, resolved_turn_id) = resolve_view_target(target, turn_id, has_other_mode);
     let launch_args = ViewerLaunchArgs {
         config_path,
@@ -1199,6 +1253,7 @@ async fn view_cmd(
         history,
         recall,
         resume,
+        memory,
         focus_composer,
     };
 
@@ -1251,6 +1306,8 @@ async fn view_cmd(
         println!("opened schedules overview in viewer");
     } else if resume {
         println!("resumed last view in viewer");
+    } else if memory {
+        println!("opened memory editor in viewer");
     } else if let Some(path) = file.as_deref() {
         println!("opened {} in viewer", path.display());
     } else {
@@ -1886,6 +1943,226 @@ async fn notify_scheduler_reload(socket: &Path) {
     let _ = ipc::request(socket, &Request::ScheduleReload).await;
 }
 
+async fn notify_memory_reload(socket: &Path) -> bool {
+    match ipc::request(socket, &Request::MemoryReload).await {
+        Ok(Reply::Ok { .. }) => true,
+        Ok(_) => false,
+        Err(err) if err.downcast_ref::<NotRunning>().is_some() => false,
+        Err(err) => {
+            tracing::debug!("best-effort memory reload failed: {err:#}");
+            false
+        }
+    }
+}
+
+async fn read_memory_entry_input(stdin: bool, words: Vec<String>) -> Result<String> {
+    if !stdin && !words.is_empty() {
+        return Ok(words.join(" "));
+    }
+    if !stdin && std::io::stdin().is_terminal() {
+        anyhow::bail!("memory entry must not be empty (pass text or --stdin)");
+    }
+    let mut bytes = Vec::new();
+    tokio::io::stdin()
+        .take(memory::MAX_MEMORY_WRITE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .context("reading memory entry from stdin")?;
+    if bytes.len() > memory::MAX_MEMORY_WRITE_BYTES {
+        anyhow::bail!("memory entry on stdin exceeds maximum size");
+    }
+    String::from_utf8(bytes).context("memory entry on stdin is not valid UTF-8")
+}
+
+fn run_memory_editor(target: &Path) -> Result<std::process::ExitStatus> {
+    for var in ["VISUAL", "EDITOR"] {
+        if let Some(raw) = std::env::var_os(var) {
+            let trimmed = raw.to_string_lossy();
+            let trimmed = trimmed.trim();
+            if !trimmed.is_empty() {
+                let mut cmd = if Path::new(trimmed).exists() {
+                    std::process::Command::new(trimmed)
+                } else {
+                    let mut parts = trimmed.split_whitespace();
+                    let prog = parts.next().context("empty editor command")?;
+                    let mut c = std::process::Command::new(prog);
+                    c.args(parts);
+                    c
+                };
+                return cmd
+                    .arg(target)
+                    .status()
+                    .with_context(|| format!("running {var} editor `{trimmed}`"));
+            }
+        }
+    }
+    for fallback in ["nvim", "vi"] {
+        match std::process::Command::new(fallback).arg(target).status() {
+            Ok(status) => return Ok(status),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).with_context(|| format!("running `{fallback}`")),
+        }
+    }
+    anyhow::bail!("no editor found ($VISUAL, $EDITOR, nvim, or vi)")
+}
+
+async fn edit_memory_cmd(config: &Config, socket: &Path) -> Result<ExitCode> {
+    let snapshot = memory::inspect_memory(config)?;
+    let target = &snapshot.target_file;
+    if !distill::is_memory_path_writable(target) {
+        anyhow::bail!("memory target {} is not writable", target.display());
+    }
+    distill::ensure_outside_vault(target, &config.instructions.vault)?;
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to edit symlinked memory file {}",
+            target.display()
+        );
+    }
+
+    memory::ensure_parent_dir_0700(target)?;
+    if !target.exists() {
+        let _ = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)
+            .with_context(|| format!("creating {}", target.display()))?;
+    }
+    std::fs::set_permissions(target, Permissions::from_mode(0o600))
+        .with_context(|| format!("setting 0600 permissions on {}", target.display()))?;
+
+    let status = run_memory_editor(target)?;
+    if !status.success() {
+        anyhow::bail!(
+            "editor exited with status {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        );
+    }
+
+    distill::ensure_outside_vault(target, &config.instructions.vault)?;
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("memory file {} became a symlink", target.display());
+    }
+    let bytes = std::fs::read(target).with_context(|| format!("reading {}", target.display()))?;
+    if bytes.len() > memory::MAX_MEMORY_WRITE_BYTES {
+        anyhow::bail!(
+            "memory file {} is {} bytes, exceeding {} byte limit",
+            target.display(),
+            bytes.len(),
+            memory::MAX_MEMORY_WRITE_BYTES
+        );
+    }
+    let _ = std::str::from_utf8(&bytes)
+        .with_context(|| format!("{} is not valid UTF-8", target.display()))?;
+    std::fs::set_permissions(target, Permissions::from_mode(0o600))
+        .with_context(|| format!("setting 0600 permissions on {}", target.display()))?;
+
+    let after = memory::inspect_memory(config)?;
+    if after.combined_used_chars > after.max_chars {
+        eprintln!(
+            "hey-computer: warning: combined memory ({}/{} chars) exceeds instructions.memory_max_chars ({}); excess will be truncated in AGENTS.md",
+            after.combined_used_chars, after.max_chars, after.max_chars
+        );
+    }
+    let reloaded = notify_memory_reload(socket).await;
+    println!(
+        "saved {} ({}/{} chars){}",
+        after.target_file.display(),
+        after.combined_used_chars,
+        after.max_chars,
+        if reloaded { " [reloaded]" } else { "" }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn memory_cmd(
+    config: &Config,
+    socket: &Path,
+    action: Option<MemoryCommand>,
+    top_json: bool,
+) -> Result<ExitCode> {
+    match action.unwrap_or(MemoryCommand::Show { json: top_json }) {
+        MemoryCommand::Show { json } => {
+            let as_json = json || top_json;
+            let snapshot = memory::inspect_memory(config)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&snapshot)?);
+            } else {
+                println!(
+                    "Memory: {}/{} chars",
+                    snapshot.combined_used_chars, snapshot.max_chars
+                );
+                for src in &snapshot.read_only {
+                    println!("\n[read-only] {} ({} chars)", src.path.display(), src.chars);
+                    if src.content.is_empty() {
+                        println!("(empty)");
+                    } else {
+                        println!("{}", src.content);
+                    }
+                }
+                println!(
+                    "\n[writable] {} ({}/{} chars)",
+                    snapshot.target_file.display(),
+                    snapshot.target_used_chars,
+                    snapshot.target_max_chars
+                );
+                if snapshot.target_content.is_empty() {
+                    println!("(empty)");
+                } else {
+                    println!("{}", snapshot.target_content);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        MemoryCommand::Path => {
+            let snapshot = memory::inspect_memory(config)?;
+            println!("{}", snapshot.target_file.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        MemoryCommand::Add {
+            section,
+            stdin,
+            text,
+        } => {
+            let entry = read_memory_entry_input(stdin, text).await?;
+            let outcome = memory::append_memory_entry(config, section.as_deref(), &entry)?;
+            if outcome.deduplicated {
+                println!(
+                    "already in memory: {} ({}/{} chars)",
+                    outcome.target_file.display(),
+                    outcome.combined_used_chars,
+                    outcome.max_chars
+                );
+            } else {
+                let reloaded = notify_memory_reload(socket).await;
+                println!(
+                    "added to {} ({}/{} chars){}",
+                    outcome.target_file.display(),
+                    outcome.combined_used_chars,
+                    outcome.max_chars,
+                    if reloaded { " [reloaded]" } else { "" }
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        MemoryCommand::Edit => edit_memory_cmd(config, socket).await,
+        MemoryCommand::Reload => match ipc::request(socket, &Request::MemoryReload).await? {
+            Reply::Ok { message } => {
+                println!("{message}");
+                Ok(ExitCode::SUCCESS)
+            }
+            other => unexpected(other),
+        },
+    }
+}
+
 fn validate_schedule_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 64
@@ -2364,6 +2641,7 @@ async fn schedule_cmd(
                 None,
                 false,
                 false,
+                false,
                 detach,
                 false,
             )
@@ -2621,6 +2899,22 @@ mod tests {
             vec!["hey-computer", "view", "--schedules"],
             vec!["hey-computer", "view", "--history"],
             vec!["hey-computer", "view", "--recall", "nixos"],
+            vec!["hey-computer", "view", "--memory"],
+            vec!["hey-computer", "memory"],
+            vec!["hey-computer", "memory", "--json"],
+            vec!["hey-computer", "memory", "show", "--json"],
+            vec!["hey-computer", "memory", "path"],
+            vec![
+                "hey-computer",
+                "memory",
+                "add",
+                "-s",
+                "People",
+                "Alice prefers tea",
+            ],
+            vec!["hey-computer", "memory", "add", "--stdin"],
+            vec!["hey-computer", "memory", "edit"],
+            vec!["hey-computer", "memory", "reload"],
             vec![
                 "hey-computer",
                 "recall",

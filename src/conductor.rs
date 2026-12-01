@@ -420,6 +420,7 @@ enum Message {
         wedged: bool,
         auth_required: bool,
     },
+    ReloadMemory(oneshot::Sender<()>),
     Wake,
     Shutdown,
 }
@@ -538,6 +539,25 @@ impl Handle {
     /// Wake the conductor loop so newly cancelled queued requests are evicted promptly.
     pub fn wake(&self) {
         self.broadcast(|| Message::Wake);
+    }
+
+    /// Clear any active follow-up conversation and reload memory into the agent
+    /// workspace immediately (or as soon as active turns drain).
+    pub async fn reload_memory(&self) {
+        let mut waiters = Vec::new();
+        let (tx, rx) = oneshot::channel();
+        if self.messages.send(Message::ReloadMemory(tx)).is_ok() {
+            waiters.push(rx);
+        }
+        if let AutomatedRoute::Instance(auto_tx) = &self.automated {
+            let (tx, rx) = oneshot::channel();
+            if auto_tx.send(Message::ReloadMemory(tx)).is_ok() {
+                waiters.push(rx);
+            }
+        }
+        for rx in waiters {
+            let _ = rx.await;
+        }
     }
 
     /// Queue a synchronous delegated subagent turn on the isolated subagent lane.
@@ -1269,6 +1289,7 @@ impl Conductor {
             failures: 0,
             restart_at: None,
             next_memory_check: None,
+            pending_memory_reload: false,
             last_used: Instant::now(),
             last_death_detail: None,
         };
@@ -1367,6 +1388,7 @@ struct Conductor {
     failures: u32,
     restart_at: Option<Instant>,
     next_memory_check: Option<Instant>,
+    pending_memory_reload: bool,
     last_used: Instant,
     /// Last reaped exit detail from `agent_died`, shared across any turns that
     /// failed on the same agent crash.
@@ -1891,12 +1913,18 @@ impl Conductor {
                 finished = self.done_rx.recv() => {
                     if let Some(finished) = finished {
                         self.handle_finished(finished).await;
+                        if self.pending_memory_reload {
+                            self.maybe_reload_changed_memory().await;
+                        }
                         self.dispatch_ready().await;
                     }
                 }
                 sub_finished = self.subagent_done_rx.recv() => {
                     if let Some(finished) = sub_finished {
                         self.handle_subagent_finished(finished).await;
+                        if self.pending_memory_reload {
+                            self.maybe_reload_changed_memory().await;
+                        }
                         self.dispatch_ready().await;
                     }
                 }
@@ -1978,9 +2006,26 @@ impl Conductor {
                     }) => {
                         self.finish_notification_triage(session, alive, wedged, auth_required)
                             .await;
+                        if self.pending_memory_reload {
+                            self.maybe_reload_changed_memory().await;
+                        }
+                    }
+                    Some(Message::ReloadMemory(reply)) => {
+                        self.conversation = None;
+                        self.set_follow_up(None);
+                        if self.is_completely_idle() {
+                            self.pending_memory_reload = false;
+                            self.reload_memory_now().await;
+                        } else {
+                            self.pending_memory_reload = true;
+                        }
+                        let _ = reply.send(());
                     }
                     Some(Message::Wake) => {
                         self.evict_cancelled_queued();
+                        if self.pending_memory_reload {
+                            self.maybe_reload_changed_memory().await;
+                        }
                         self.dispatch_ready().await;
                     }
                     Some(Message::Shutdown) | None => break,
@@ -2097,7 +2142,10 @@ impl Conductor {
                         "The daemon is shutting down.".to_string(),
                     )));
                 }
-                Message::FinishTriage { .. } | Message::Wake | Message::Shutdown => {}
+                Message::FinishTriage { .. }
+                | Message::ReloadMemory(_)
+                | Message::Wake
+                | Message::Shutdown => {}
             }
         }
         self.stop_agent().await;
@@ -2109,6 +2157,14 @@ impl Conductor {
             || !self.restricted_active.is_empty()
             || !self.subagent_active.is_empty()
             || self.triage_active > 0
+    }
+
+    fn is_completely_idle(&self) -> bool {
+        !self.has_active_turns()
+            && self.fg_pending.is_none()
+            && self.bg_queue.is_empty()
+            && self.restricted_queue.is_empty()
+            && self.subagent_queue.is_empty()
     }
 
     fn enqueue(&mut self, ask: Ask) {
@@ -2636,6 +2692,10 @@ impl Conductor {
             if !auth_failed {
                 self.schedule_restart_if_warm();
             }
+        }
+
+        if self.pending_memory_reload && !self.has_active_turns() {
+            self.maybe_reload_changed_memory().await;
         }
 
         loop {
@@ -3791,13 +3851,11 @@ impl Conductor {
     }
 
     fn memory_check_deadline(&mut self) -> Option<Instant> {
+        if self.pending_memory_reload && !self.has_active_turns() {
+            return Some(Instant::now());
+        }
         self.live.as_ref()?;
-        if self.has_active_turns()
-            || self.fg_pending.is_some()
-            || !self.bg_queue.is_empty()
-            || !self.restricted_queue.is_empty()
-            || !self.subagent_queue.is_empty()
-        {
+        if !self.is_completely_idle() {
             self.next_memory_check = None;
             return None;
         }
@@ -3824,15 +3882,40 @@ impl Conductor {
         )
     }
 
-    async fn maybe_reload_changed_memory(&mut self) {
+    async fn reload_memory_now(&mut self) {
+        self.pending_memory_reload = false;
+        self.conversation = None;
+        self.set_follow_up(None);
+        self.next_memory_check = None;
+        if self.live.is_some() {
+            self.stop_agent().await;
+            if self.config.agent.warm_start && self.stop.reason().is_none() {
+                let stop = Arc::clone(&self.stop);
+                tokio::select! {
+                    () = self.start_warm() => {}
+                    _ = stop.cancelled() => {}
+                }
+            }
+        }
         if self.live.is_none()
-            || self.has_active_turns()
-            || self.fg_pending.is_some()
-            || !self.bg_queue.is_empty()
-            || !self.restricted_queue.is_empty()
-            || !self.subagent_queue.is_empty()
-            || self.is_in_follow_up_window()
+            && self.stop.reason().is_none()
+            && let Ok(paths) =
+                environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
         {
+            self.paths = Some(paths);
+        }
+    }
+
+    async fn maybe_reload_changed_memory(&mut self) {
+        if self.pending_memory_reload {
+            if self.has_active_turns() {
+                return;
+            }
+            tracing::info!("reloading memory on explicit request");
+            self.reload_memory_now().await;
+            return;
+        }
+        if self.live.is_none() || !self.is_completely_idle() || self.is_in_follow_up_window() {
             return;
         }
         let Some(prev_fp) = self.paths.as_ref().map(|p| p.memory_fingerprint) else {
@@ -6321,6 +6404,7 @@ mod tests {
             failures: 0,
             restart_at: None,
             next_memory_check: None,
+            pending_memory_reload: false,
             last_used: Instant::now(),
             last_death_detail: None,
         };

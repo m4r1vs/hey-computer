@@ -222,6 +222,10 @@ pub struct Cli {
     #[arg(long)]
     pub resume: bool,
 
+    /// Open the Memory Editor tab inside the viewer drawer.
+    #[arg(long)]
+    pub memory: bool,
+
     /// Auto-focus the bottom "Ask Computer" follow-up composer on load.
     #[arg(long)]
     pub focus_composer: bool,
@@ -407,6 +411,12 @@ const START_BRIDGE_JS: &str = r#"
     },
     openSchedule(target) {
       post({ type: "open_schedule", target: String(target ?? "") });
+    },
+    loadMemory() {
+      post({ type: "load_memory" });
+    },
+    saveMemory(content) {
+      post({ type: "save_memory", content: String(content ?? "") });
     },
     widgetAction(widget, actionOrPayload, payload) {
       if (widget && typeof widget === "object") {
@@ -784,6 +794,7 @@ pub fn run() -> Result<()> {
         "dropCap": cli.drop_cap,
         "focusComposer": cli.focus_composer,
         "openHistory": cli.history || cli.recall.is_some(),
+        "openMemory": cli.memory,
         "recallQuery": initial_recall_query,
         "initialFindQuery": cli.initial_find.as_deref().unwrap_or(""),
         "initialScrollY": initial_scroll_y,
@@ -1421,6 +1432,89 @@ fn handle_ipc_message(
         "load_schedules" => {
             stop_active_tts(state, webview);
             dispatch_schedules_refresh(state, webview);
+        }
+        "load_memory" => {
+            let mem_cfg = effective_memory_config(state);
+            match hey_computer::memory::inspect_memory(&mem_cfg) {
+                Ok(snapshot) => {
+                    dispatch_to_js(webview, &memory_snapshot_payload(&snapshot));
+                }
+                Err(err) => {
+                    let err_msg = format!("{err:#}");
+                    dispatch_to_js(
+                        webview,
+                        &json!({
+                            "type": "memory_error",
+                            "message": err_msg,
+                        }),
+                    );
+                    dispatch_to_js(
+                        webview,
+                        &json!({
+                            "type": "toast",
+                            "kind": "error",
+                            "message": format!("Failed loading memory: {err_msg}"),
+                        }),
+                    );
+                }
+            }
+        }
+        "save_memory" => {
+            let content = msg
+                .content
+                .as_deref()
+                .or(msg.text.as_deref())
+                .unwrap_or("")
+                .to_string();
+            let mem_cfg = effective_memory_config(state);
+            let socket = state.socket.clone();
+            let wv = webview.clone();
+            glib::spawn_future_local(async move {
+                let outcome =
+                    gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
+                        let _ =
+                            hey_computer::memory::write_mutable_memory(&mem_cfg, &content, true)?;
+                        stream::send_memory_reload_best_effort(socket.as_deref());
+                        hey_computer::memory::inspect_memory(&mem_cfg)
+                    })
+                    .await;
+                match outcome {
+                    Ok(Ok(snapshot)) => {
+                        dispatch_to_js(&wv, &memory_snapshot_payload(&snapshot));
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "ok",
+                                "message": format!(
+                                    "Saved memory ({}/{} chars)",
+                                    snapshot.combined_used_chars,
+                                    snapshot.max_chars
+                                ),
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "memory_error",
+                                "message": err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Memory save failed: {err_msg}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
         }
         "open_schedule" => {
             stop_active_tts(state, webview);
@@ -2830,6 +2924,7 @@ fn start_live_stream(
     };
 
     let reply_to = explicit_reply_to.or_else(|| state.latest_turn_id.get());
+    let start_profile = profile.clone();
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
 
@@ -2841,7 +2936,7 @@ fn start_live_stream(
                 false,
                 &prompt_for_ui,
                 hide_prompt,
-                None,
+                start_profile.as_deref(),
                 &created_at,
             );
             dispatch_to_js(&wv, &start_ev);
@@ -3136,7 +3231,28 @@ fn mime_for_path(rel: &str) -> &'static str {
     }
 }
 
-pub fn resolve_assets_dir() -> PathBuf {
+fn effective_memory_config(state: &AppState) -> Config {
+    let mut cfg = state.config.clone();
+    if let Some(ref dir) = state.state_dir {
+        cfg.state_dir = dir.clone();
+    }
+    cfg
+}
+
+fn memory_snapshot_payload(snapshot: &hey_computer::memory::MemorySnapshot) -> Value {
+    json!({
+        "type": "memory_loaded",
+        "targetFile": snapshot.target_file,
+        "targetContent": snapshot.target_content,
+        "targetUsedChars": snapshot.target_used_chars,
+        "targetMaxChars": snapshot.target_max_chars,
+        "combinedUsedChars": snapshot.combined_used_chars,
+        "maxChars": snapshot.max_chars,
+        "readOnly": snapshot.read_only,
+    })
+}
+
+fn resolve_assets_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("HC_VIEWER_ASSETS_DIR")
         && !env_dir.is_empty()
     {
@@ -3371,7 +3487,8 @@ mod tests {
     use super::stream::normalize_ask_profile;
     use super::{
         Cli, DEFAULT_APP_ID, ForceTheme, build_shell_html, escape_json_for_inline_script, gio,
-        is_valid_app_id, parse_optional_u64, safe_join_asset, smartcase_find_options,
+        is_valid_app_id, memory_snapshot_payload, parse_optional_u64, safe_join_asset,
+        smartcase_find_options,
     };
     use clap::Parser;
     use hey_computer::config::{Config, History as HistoryConfig};
@@ -3419,6 +3536,7 @@ mod tests {
             "transit",
             "--drop-cap",
             "--resume",
+            "--memory",
             "--focus-composer",
             "--force-theme",
             "dark",
@@ -3444,6 +3562,7 @@ mod tests {
         assert_eq!(cli.recall.as_deref(), Some("transit"));
         assert!(cli.drop_cap);
         assert!(cli.resume);
+        assert!(cli.memory);
         assert!(cli.focus_composer);
         assert_eq!(cli.force_theme, Some(ForceTheme::Dark));
         assert_eq!(cli.width, 1200);
@@ -4509,5 +4628,31 @@ mod tests {
             user_done_ev["prompt"],
             "Shift the afternoon block by 30 minutes"
         );
+    }
+
+    #[test]
+    fn builds_memory_snapshot_payload() {
+        let snap = hey_computer::memory::MemorySnapshot {
+            read_only: vec![hey_computer::memory::ReadOnlyMemoryFile {
+                path: PathBuf::from("/etc/mem.md"),
+                content: "- Read only".to_string(),
+                chars: 11,
+            }],
+            target_file: PathBuf::from("/tmp/mem.md"),
+            target_content: "- Mutable".to_string(),
+            target_used_chars: 9,
+            target_max_chars: 100,
+            combined_used_chars: 22,
+            max_chars: 113,
+        };
+        let payload = memory_snapshot_payload(&snap);
+        assert_eq!(payload["type"], "memory_loaded");
+        assert_eq!(payload["targetFile"], "/tmp/mem.md");
+        assert_eq!(payload["targetContent"], "- Mutable");
+        assert_eq!(payload["targetUsedChars"], 9);
+        assert_eq!(payload["targetMaxChars"], 100);
+        assert_eq!(payload["combinedUsedChars"], 22);
+        assert_eq!(payload["maxChars"], 113);
+        assert_eq!(payload["readOnly"][0]["chars"], 11);
     }
 }

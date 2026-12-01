@@ -376,6 +376,16 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             Ok(message) => send(&mut write, &Reply::Ok { message }).await,
             Err(message) => send(&mut write, &Reply::Error { message }).await,
         },
+        Request::MemoryReload => {
+            handle.reload_memory().await;
+            send(
+                &mut write,
+                &Reply::Ok {
+                    message: "memory reloaded".to_string(),
+                },
+            )
+            .await
+        }
         Request::Cancel { id } => {
             let cancelled_id = handle.cancel(id, FailReason::Cancelled);
             send(&mut write, &Reply::Cancelled { id: cancelled_id }).await

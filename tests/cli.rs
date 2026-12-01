@@ -814,3 +814,169 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn memory_cli_path_add_show_json_and_edit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("memory-cli");
+    let state = dir.join("state");
+    let ro_path = dir.join("readonly.md");
+    let rw_path = dir.join("writable/memory.md");
+    let config = dir.join("config.toml");
+
+    std::fs::write(&ro_path, "## Base\n- Fixed fact\n").unwrap();
+    std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    // Create a dummy hey-computer-viewer script so `view --memory --detach` logs forwarded flags.
+    let viewer_bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&viewer_bin_dir).unwrap();
+    let viewer_script = viewer_bin_dir.join("hey-computer-viewer");
+    let viewer_log = dir.join("viewer-args.log");
+    std::fs::write(
+        &viewer_script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            viewer_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&viewer_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir = {state:?}\n\
+             [instructions]\n\
+             memory_file = {ro_path:?}\n\
+             memory_files = [{rw_path:?}]\n\
+             memory_max_chars = 500\n\
+             [present]\n\
+             viewer = [{viewer_script:?}]\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. `memory path` prints the writable target path.
+    let path_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .args(["memory", "path"])
+        .output()
+        .unwrap();
+    assert!(
+        path_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&path_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&path_out.stdout).trim(),
+        rw_path.to_string_lossy()
+    );
+
+    // 2. `memory add` writes to the target file and ignores daemon NotRunning.
+    let add_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(dir.join("nobody.sock"))
+        .args(["memory", "add", "-s", "People", "Alice", "likes", "tea"])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    assert!(add_stdout.contains("added to"), "{add_stdout}");
+
+    // 3. Re-adding deduplicates cleanly across tiers.
+    let dup_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(dir.join("nobody.sock"))
+        .args(["memory", "add", "-s", "People", "Alice likes tea"])
+        .output()
+        .unwrap();
+    assert!(dup_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_out.stdout).contains("already in memory"),
+        "{}",
+        String::from_utf8_lossy(&dup_out.stdout)
+    );
+
+    // 4. `memory show --json` emits read-only + mutable split and exact counts.
+    let show_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .args(["memory", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let snap: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(snap["target_file"], rw_path.to_string_lossy().as_ref());
+    assert_eq!(snap["target_content"], "## People\n- Alice likes tea");
+    assert_eq!(snap["read_only"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["max_chars"], 500);
+    assert!(
+        snap["combined_used_chars"].as_u64().unwrap() > snap["target_used_chars"].as_u64().unwrap()
+    );
+
+    // 5. `memory edit` invokes $EDITOR, enforces 0600, and reloads cleanly.
+    let editor_script = dir.join("edit.sh");
+    std::fs::write(
+        &editor_script,
+        "#!/bin/sh\nprintf '\\n## Notes\\n- Edited\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let edit_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(dir.join("nobody.sock"))
+        .env("VISUAL", "")
+        .env("EDITOR", &editor_script)
+        .args(["memory", "edit"])
+        .output()
+        .unwrap();
+    assert!(
+        edit_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&edit_out.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&rw_path)
+            .unwrap()
+            .contains("- Edited")
+    );
+    assert_eq!(
+        std::fs::metadata(&rw_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 6. `view --memory --detach` forwards `--memory` to hey-computer-viewer.
+    let view_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .args(["view", "--memory", "--detach"])
+        .output()
+        .unwrap();
+    assert!(
+        view_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&view_out.stderr)
+    );
+    let vlog = std::fs::read_to_string(&viewer_log).unwrap();
+    assert!(vlog.contains("--memory"), "{vlog}");
+
+    let _ = std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o600));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

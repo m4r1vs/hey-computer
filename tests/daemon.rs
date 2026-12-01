@@ -827,6 +827,68 @@ async fn memory_snapshot_is_frozen_until_next_agent_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
+    let dir = std::env::temp_dir().join(format!("hc-mem-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let memory = dir.join("memory.md");
+    std::fs::write(&memory, "fact one").unwrap();
+
+    let h = Harness::start(SCRIPT, |c| {
+        c.instructions.memory_file = memory.clone();
+        c.conversation.follow_up_secs = 60.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    let agents_path = h.dir.join("state/workspace/AGENTS.md");
+    assert!(
+        std::fs::read_to_string(&agents_path)
+            .unwrap()
+            .contains("fact one")
+    );
+
+    // Run a turn so the daemon enters the 60 s follow-up window.
+    assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
+    let status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
+        Reply::Status(status) => status,
+        other => panic!("unexpected status reply: {other:?}"),
+    };
+    assert!(status.follow_up_secs.is_some_and(|s| s > 1.0), "{status:?}");
+
+    // Update memory.md and send explicit Request::MemoryReload inside follow_up_secs.
+    std::fs::write(&memory, "fact two").unwrap();
+    let reload_reply = ipc::request(&h.socket, &Request::MemoryReload)
+        .await
+        .unwrap();
+    assert_eq!(
+        reload_reply,
+        Reply::Ok {
+            message: "memory reloaded".to_string()
+        }
+    );
+
+    // workspace/AGENTS.md must refresh immediately and the follow-up window must be cleared.
+    let refreshed = std::fs::read_to_string(&agents_path).unwrap();
+    assert!(refreshed.contains("fact two"), "{refreshed}");
+    assert!(!refreshed.contains("fact one"), "{refreshed}");
+    let after_status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
+        Reply::Status(status) => status,
+        other => panic!("unexpected status reply: {other:?}"),
+    };
+    assert_eq!(after_status.follow_up_secs, None);
+
+    // Subsequent ask starts a fresh session rather than reusing the old one.
+    h.eventually("warm reload session", || h.log_count("new mock-1") >= 2)
+        .await;
+    assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
+    assert_eq!(h.log_count("new mock-1"), 2);
+
+    h.stop().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_exceeding_max_tool_calls_is_stopped() {
     let script = r##"{
       "turns": [

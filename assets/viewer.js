@@ -317,6 +317,22 @@
     return hostPost({ type: "load_schedules" });
   }
 
+  function hostLoadMemory() {
+    if (rawHost && typeof rawHost.loadMemory === "function") {
+      rawHost.loadMemory();
+      return true;
+    }
+    return hostPost({ type: "load_memory" });
+  }
+
+  function hostSaveMemory(content) {
+    if (rawHost && typeof rawHost.saveMemory === "function") {
+      rawHost.saveMemory(content);
+      return true;
+    }
+    return hostPost({ type: "save_memory", content: String(content || "") });
+  }
+
   function hostOpenSchedule(target) {
     return hostPost({ type: "open_schedule", target: String(target || "") });
   }
@@ -700,6 +716,7 @@
       dropCap: dropCap,
       focusComposer: Boolean(boot.focusComposer || boot.focus_composer),
       openHistory: Boolean(boot.openHistory || boot.open_history),
+      openMemory: Boolean(boot.openMemory || boot.open_memory),
       recallQuery: typeof boot.recallQuery === "string" ? boot.recallQuery : "",
       initialFindQuery: typeof boot.initialFindQuery === "string" ? boot.initialFindQuery : "",
       initialScrollY:
@@ -731,7 +748,21 @@
       findActive: false,
       findCount: null,
       findFound: null,
-      drawerTab: "history"
+      drawerTab: "history",
+      memory: {
+        loaded: false,
+        loading: false,
+        saving: false,
+        error: "",
+        targetFile: "",
+        targetContent: "",
+        savedContent: "",
+        targetUsedChars: 0,
+        targetMaxChars: 0,
+        combinedUsedChars: 0,
+        maxChars: 0,
+        readOnly: []
+      }
     };
   }
 
@@ -2664,14 +2695,143 @@
     );
   }
 
+  function computeMemoryCombinedChars(text) {
+    const normalized = String(text || "").replace(/\r\n/g, "\n").trim();
+    const targetChars = Array.from(normalized).length;
+    const roList = Array.isArray(state.memory.readOnly) ? state.memory.readOnly : [];
+    const nonEmptyRo = roList.filter(function (item) {
+      return item && Number(item.chars) > 0;
+    });
+    const roJoined =
+      nonEmptyRo.reduce(function (sum, item) {
+        return sum + Number(item.chars || 0);
+      }, 0) +
+      Math.max(0, nonEmptyRo.length - 1) * 2;
+    const sep = nonEmptyRo.length > 0 ? 2 : 0;
+    return targetChars > 0 ? roJoined + sep + targetChars : roJoined;
+  }
+
+  function updateMemoryMeterUi() {
+    if (!dom.memoryPanel) return;
+    const maxChars = Number(state.memory.maxChars || 0);
+    const currentText = dom.memoryTextarea
+      ? dom.memoryTextarea.value
+      : state.memory.targetContent || "";
+    const usedChars = state.memory.loaded
+      ? computeMemoryCombinedChars(currentText)
+      : Number(state.memory.combinedUsedChars || 0);
+    const over = maxChars > 0 && usedChars > maxChars;
+    if (dom.memoryMeterText) {
+      dom.memoryMeterText.textContent = usedChars + " / " + maxChars + " chars";
+      dom.memoryMeterText.classList.toggle("is-over", over);
+    }
+    if (dom.memoryMeterFill) {
+      const pct = maxChars > 0 ? Math.min(100, Math.round((usedChars / maxChars) * 100)) : 0;
+      dom.memoryMeterFill.style.width = pct + "%";
+      dom.memoryMeterFill.classList.toggle("is-over", over);
+    }
+    if (dom.memorySaveBtn) {
+      dom.memorySaveBtn.disabled = Boolean(state.memory.saving || !state.memory.loaded);
+      dom.memorySaveBtn.textContent = state.memory.saving
+        ? "Saving…"
+        : "Save (Ctrl+S)";
+    }
+  }
+
+  function renderMemoryPanel(forceSyncTextarea) {
+    if (!dom.memoryPanel) return;
+    if (dom.memoryPath) {
+      const target = state.memory.targetFile || (state.memory.loading ? "Loading…" : "—");
+      dom.memoryPath.textContent = target;
+      dom.memoryPath.title = target;
+    }
+    if (dom.memoryErrorBanner) {
+      if (state.memory.error) {
+        dom.memoryErrorBanner.hidden = false;
+        dom.memoryErrorBanner.textContent = state.memory.error;
+      } else {
+        dom.memoryErrorBanner.hidden = true;
+        dom.memoryErrorBanner.textContent = "";
+      }
+    }
+    if (dom.memoryReadonlyDetails && dom.memoryReadonlyList && dom.memoryReadonlySummary) {
+      const ro = Array.isArray(state.memory.readOnly) ? state.memory.readOnly : [];
+      if (ro.length === 0) {
+        dom.memoryReadonlyDetails.hidden = true;
+        dom.memoryReadonlyList.innerHTML = "";
+      } else {
+        dom.memoryReadonlyDetails.hidden = false;
+        dom.memoryReadonlySummary.textContent =
+          "Read-only (" + ro.length + (ro.length === 1 ? " source)" : " sources)");
+        dom.memoryReadonlyList.innerHTML = "";
+        ro.forEach(function (src) {
+          const item = el("div", "");
+          item.appendChild(
+            el(
+              "div",
+              "memory-readonly-source",
+              String(src.path || "") + " (" + Number(src.chars || 0) + " chars)"
+            )
+          );
+          item.appendChild(
+            el(
+              "pre",
+              "memory-readonly-pre",
+              src.content ? String(src.content) : "(empty)"
+            )
+          );
+          dom.memoryReadonlyList.appendChild(item);
+        });
+      }
+    }
+    if (dom.memoryTextarea && forceSyncTextarea) {
+      dom.memoryTextarea.value = state.memory.targetContent || "";
+    }
+    updateMemoryMeterUi();
+  }
+
+  function saveMemoryFromEditor() {
+    if (!dom.memoryTextarea || state.memory.saving || !state.memory.loaded) return;
+    state.memory.saving = true;
+    state.memory.error = "";
+    updateMemoryMeterUi();
+    if (!hostSaveMemory(dom.memoryTextarea.value)) {
+      state.memory.saving = false;
+      state.memory.error = "Host bridge is not available.";
+      renderMemoryPanel(false);
+      showToast("Host bridge unavailable", "error");
+    }
+  }
+
   function setDrawerTab(tab) {
-    state.drawerTab = tab === "schedules" ? "schedules" : "history";
+    if (tab === "schedules") {
+      state.drawerTab = "schedules";
+    } else if (tab === "memory") {
+      state.drawerTab = "memory";
+    } else {
+      state.drawerTab = "history";
+    }
     drawerSelectedIdx = 0;
+    if (dom.historyDrawer) {
+      dom.historyDrawer.classList.toggle("is-memory-tab", state.drawerTab === "memory");
+    }
     if (dom.drawerTabHistory) {
       dom.drawerTabHistory.classList.toggle("is-active", state.drawerTab === "history");
     }
     if (dom.drawerTabSchedules) {
       dom.drawerTabSchedules.classList.toggle("is-active", state.drawerTab === "schedules");
+    }
+    if (dom.drawerTabMemory) {
+      dom.drawerTabMemory.classList.toggle("is-active", state.drawerTab === "memory");
+    }
+    if (dom.drawerSearchWrap) {
+      dom.drawerSearchWrap.hidden = state.drawerTab === "memory";
+    }
+    if (dom.drawerListWrap) {
+      dom.drawerListWrap.hidden = state.drawerTab === "memory";
+    }
+    if (dom.memoryPanel) {
+      dom.memoryPanel.hidden = state.drawerTab !== "memory";
     }
     if (dom.drawerSectionTitle) {
       dom.drawerSectionTitle.textContent =
@@ -2683,7 +2843,16 @@
           ? "Filter schedules… (/ to filter)"
           : "Search recall… (/ to filter)";
     }
-    if (state.drawerTab === "schedules") {
+    if (state.drawerTab === "memory") {
+      state.memory.loading = true;
+      state.memory.error = "";
+      renderMemoryPanel(false);
+      if (!hostLoadMemory()) {
+        state.memory.loading = false;
+        state.memory.error = "Viewer host bridge is not available.";
+        renderMemoryPanel(false);
+      }
+    } else if (state.drawerTab === "schedules") {
       renderDrawerSchedules(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
       hostLoadSchedules();
     } else {
@@ -2716,6 +2885,8 @@
       drawerSelectedIdx = 0;
       if (options.tab) {
         setDrawerTab(options.tab);
+      } else if (state.drawerTab === "memory") {
+        setDrawerTab("memory");
       } else if (state.drawerTab === "schedules") {
         renderDrawerSchedules(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
         hostLoadSchedules();
@@ -2731,9 +2902,13 @@
           renderHistoryResults(state.history);
         }
       }
-      if (options.focusSearch && dom.drawerSearch) {
+      if (options.focusSearch && state.drawerTab !== "memory" && dom.drawerSearch) {
         requestAnimationFrame(function () {
           dom.drawerSearch.focus();
+        });
+      } else if (options.focusMemory && state.drawerTab === "memory" && dom.memoryTextarea) {
+        requestAnimationFrame(function () {
+          dom.memoryTextarea.focus();
         });
       }
     }
@@ -3154,6 +3329,33 @@
         break;
       }
 
+      case "memory_loaded":
+        state.memory.loaded = true;
+        state.memory.loading = false;
+        state.memory.saving = false;
+        state.memory.error = "";
+        state.memory.targetFile = String(ev.targetFile || ev.target_file || "");
+        state.memory.targetContent = String(ev.targetContent || ev.target_content || "");
+        state.memory.savedContent = state.memory.targetContent;
+        state.memory.targetUsedChars = Number(ev.targetUsedChars || ev.target_used_chars || 0);
+        state.memory.targetMaxChars = Number(ev.targetMaxChars || ev.target_max_chars || 0);
+        state.memory.combinedUsedChars = Number(
+          ev.combinedUsedChars || ev.combined_used_chars || 0
+        );
+        state.memory.maxChars = Number(ev.maxChars || ev.max_chars || 0);
+        state.memory.readOnly = Array.isArray(ev.readOnly || ev.read_only)
+          ? (ev.readOnly || ev.read_only)
+          : [];
+        renderMemoryPanel(true);
+        break;
+
+      case "memory_error":
+        state.memory.loading = false;
+        state.memory.saving = false;
+        state.memory.error = String(ev.message || "Memory operation failed");
+        renderMemoryPanel(false);
+        break;
+
       case "thread_loaded": {
         activeStreamRef = null;
         syncComposerBusy(false);
@@ -3465,10 +3667,10 @@
     const historyDrawer = el("aside", "history-drawer");
     historyDrawer.inert = true;
     historyDrawer.setAttribute("aria-hidden", "true");
-    historyDrawer.setAttribute("aria-label", "History and Scheduled Actions");
+    historyDrawer.setAttribute("aria-label", "History, Schedules, and Memory");
 
     const drawerHeader = el("div", "drawer-header");
-    drawerHeader.appendChild(el("h2", "drawer-title", "History & Schedules"));
+    drawerHeader.appendChild(el("h2", "drawer-title", "History · Schedules · Memory"));
     const drawerClose = el("button", "w-btn", "Esc ×");
     drawerClose.type = "button";
     drawerClose.addEventListener("click", function () {
@@ -3487,12 +3689,20 @@
     tabSchedules.addEventListener("click", function () {
       setDrawerTab("schedules");
     });
+    const tabMemory = el("button", "drawer-tab", "Memory");
+    tabMemory.type = "button";
+    tabMemory.addEventListener("click", function () {
+      setDrawerTab("memory");
+    });
     drawerTabs.appendChild(tabHistory);
     drawerTabs.appendChild(tabSchedules);
+    drawerTabs.appendChild(tabMemory);
     dom.drawerTabHistory = tabHistory;
     dom.drawerTabSchedules = tabSchedules;
+    dom.drawerTabMemory = tabMemory;
 
     const searchWrap = el("div", "drawer-search-wrap");
+    dom.drawerSearchWrap = searchWrap;
     const searchInput = el("input", "drawer-search-input");
     searchInput.type = "search";
     searchInput.placeholder = "Search recall… (/ to filter)";
@@ -3533,6 +3743,7 @@
 
     const drawerContent = el("div", "drawer-content");
     const recSec = el("div", "");
+    dom.drawerListWrap = recSec;
     const secTitle = el("div", "drawer-section-title", "Recent Chats");
     dom.drawerSectionTitle = secTitle;
     recSec.appendChild(secTitle);
@@ -3540,7 +3751,79 @@
     recSec.appendChild(recList);
     dom.drawerHistoryList = recList;
 
+    const memoryPanel = el("div", "memory-panel");
+    memoryPanel.hidden = true;
+    const memoryMetaRow = el("div", "memory-meta-row");
+    const memoryPath = el("div", "memory-path", "—");
+    const memoryMeterText = el("div", "memory-meter-text", "0 / 0 chars");
+    memoryMetaRow.appendChild(memoryPath);
+    memoryMetaRow.appendChild(memoryMeterText);
+
+    const memoryMeter = el("div", "memory-meter");
+    const memoryMeterFill = el("div", "memory-meter-fill");
+    memoryMeter.appendChild(memoryMeterFill);
+
+    const memoryErrorBanner = el("div", "memory-error-banner");
+    memoryErrorBanner.hidden = true;
+
+    const memoryReadonlyDetails = el("details", "memory-readonly-details");
+    memoryReadonlyDetails.hidden = true;
+    const memoryReadonlySummary = el("summary", "memory-readonly-summary", "Read-only memory");
+    const memoryReadonlyList = el("div", "memory-readonly-list");
+    memoryReadonlyDetails.appendChild(memoryReadonlySummary);
+    memoryReadonlyDetails.appendChild(memoryReadonlyList);
+
+    const memoryTextarea = el("textarea", "memory-editor-textarea");
+    memoryTextarea.spellcheck = false;
+    memoryTextarea.placeholder = "## Preferences\n- Concise answers";
+    memoryTextarea.addEventListener("input", function () {
+      updateMemoryMeterUi();
+    });
+    memoryTextarea.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        saveMemoryFromEditor();
+      }
+    });
+
+    const memoryActionsRow = el("div", "memory-actions-row");
+    const memoryReloadBtn = el("button", "w-btn", "Reload");
+    memoryReloadBtn.type = "button";
+    memoryReloadBtn.addEventListener("click", function () {
+      state.memory.loading = true;
+      state.memory.error = "";
+      renderMemoryPanel(false);
+      hostLoadMemory();
+    });
+    const memorySaveBtn = el("button", "w-btn w-btn-primary", "Save (Ctrl+S)");
+    memorySaveBtn.type = "button";
+    memorySaveBtn.addEventListener("click", function () {
+      saveMemoryFromEditor();
+    });
+    memoryActionsRow.appendChild(memoryReloadBtn);
+    memoryActionsRow.appendChild(memorySaveBtn);
+
+    memoryPanel.appendChild(memoryMetaRow);
+    memoryPanel.appendChild(memoryMeter);
+    memoryPanel.appendChild(memoryErrorBanner);
+    memoryPanel.appendChild(memoryReadonlyDetails);
+    memoryPanel.appendChild(memoryTextarea);
+    memoryPanel.appendChild(memoryActionsRow);
+
+    dom.memoryPanel = memoryPanel;
+    dom.memoryPath = memoryPath;
+    dom.memoryMeterText = memoryMeterText;
+    dom.memoryMeterFill = memoryMeterFill;
+    dom.memoryErrorBanner = memoryErrorBanner;
+    dom.memoryReadonlyDetails = memoryReadonlyDetails;
+    dom.memoryReadonlySummary = memoryReadonlySummary;
+    dom.memoryReadonlyList = memoryReadonlyList;
+    dom.memoryTextarea = memoryTextarea;
+    dom.memorySaveBtn = memorySaveBtn;
+
     drawerContent.appendChild(recSec);
+    drawerContent.appendChild(memoryPanel);
     historyDrawer.appendChild(drawerHeader);
     historyDrawer.appendChild(drawerTabs);
     historyDrawer.appendChild(searchWrap);
@@ -3614,6 +3897,7 @@
       ["s", "Speak / stop TTS"],
       ["S", "Scheduled Actions view"],
       ["h", "History & Schedules drawer"],
+      ["M", "Memory Editor drawer"],
       ["y / Y", "Copy selection / full MD"],
       ["v", "Save to Vault daily note"],
       ["I", "Toggle Turn Info & palette"],
@@ -3705,7 +3989,12 @@
       scheduleSaveViewState(true);
     });
 
-    if (state.openHistory || state.recallQuery) {
+    if (state.openMemory) {
+      toggleHistoryDrawer(true, {
+        tab: "memory",
+        focusMemory: true
+      });
+    } else if (state.openHistory || state.recallQuery) {
       toggleHistoryDrawer(true, {
         tab: "history",
         query: state.recallQuery || "",
@@ -3820,9 +4109,14 @@
         hostCloseWindow();
         return;
       }
+      if (lowerKey === "s" && isHistoryDrawerOpen() && state.drawerTab === "memory") {
+        ev.preventDefault();
+        saveMemoryFromEditor();
+        return;
+      }
       if (lowerKey === "f" && !isModalOpen()) {
         ev.preventDefault();
-        if (isHistoryDrawerOpen() && dom.drawerSearch) {
+        if (isHistoryDrawerOpen() && state.drawerTab !== "memory" && dom.drawerSearch) {
           dom.drawerSearch.focus();
           dom.drawerSearch.select();
         } else {
@@ -3831,7 +4125,7 @@
         return;
       }
 
-      if (isHistoryDrawerOpen() && !isModalOpen()) {
+      if (isHistoryDrawerOpen() && state.drawerTab !== "memory" && !isModalOpen()) {
         if (lowerKey === "n") {
           ev.preventDefault();
           moveDrawerSelection(1);
@@ -3898,6 +4192,13 @@
 
     /* Drawer-open keyboard navigation */
     if (isHistoryDrawerOpen()) {
+      if (state.drawerTab === "memory") {
+        if (ev.key === "h" || ev.key === "q") {
+          ev.preventDefault();
+          toggleHistoryDrawer(false);
+        }
+        return;
+      }
       switch (ev.key) {
         case "/":
           ev.preventDefault();
@@ -4001,6 +4302,10 @@
       case "h":
         ev.preventDefault();
         toggleHistoryDrawer();
+        break;
+      case "M":
+        ev.preventDefault();
+        toggleHistoryDrawer(true, { tab: "memory", focusMemory: true });
         break;
       case "y":
         ev.preventDefault();

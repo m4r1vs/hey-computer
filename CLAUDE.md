@@ -39,7 +39,7 @@ files: `git add` new files before building.
 ## Architecture
 
 One workspace, two packages, three binaries: `packages.default` ships `hey-computer` (`daemon`,
-`ask`, `cancel`, `status`, `speak`, `distill`, `view`, `last`, `tasks`, `recall`, `schedule`,
+`ask`, `cancel`, `status`, `speak`, `distill`, `memory`, `view`, `last`, `tasks`, `recall`, `schedule`,
 `draft`, internal `mcp-ui`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
 and `hey-computer-viewer` (native GTK4 + WebKitGTK 6.0 viewer with `application_id =
 "hey_computer.answer"`, `NON_UNIQUE`); `packages.messenger-bridge` ships `hey-computer-bridge`
@@ -96,8 +96,14 @@ subcommand is a client.
   the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and the
   workspace with the generated `AGENTS.md` (including `## Turn budgets` and live
   `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`,
-  automatically refreshed when idle outside follow-up windows if memory files change).
+  automatically refreshed when idle outside follow-up windows if memory files change,
+  or immediately via `Request::MemoryReload`).
   Rewritten before every agent start.
+- `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
+  (`write_mutable_memory`), and deduplicated section-aware bullet appending
+  (`append_memory_entry`) shared by `hey-computer memory` and the viewer's
+  Memory Editor drawer (`--memory`), reusing `distill`'s path/budget/vault checks
+  and never logging memory contents at any tracing level.
 - `context`: opt-in per-turn ambient time (`localtime_r`), Hyprland active
   window/workspace, focused terminal/editor `/proc` CWD, and live `tmux`
   session/window/pane metadata (always included when a tmux session exists,

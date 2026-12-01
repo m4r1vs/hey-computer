@@ -386,9 +386,7 @@ pub fn send_schedule_run(socket: Option<&Path>, target: &str) -> Result<String> 
     })
 }
 
-/// Best-effort `Request::ScheduleReload` to wake the daemon scheduler after
-/// pausing, resuming, or removing a schedule in `history.db`.
-pub fn send_schedule_reload_best_effort(socket: Option<&Path>) {
+fn send_fire_and_forget_request(socket: Option<&Path>, request: Request) {
     let Some(path) = socket else {
         return;
     };
@@ -399,10 +397,19 @@ pub fn send_schedule_reload_best_effort(socket: Option<&Path>) {
         return;
     };
     rt.block_on(async move {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(400),
-            ipc::request(path, &Request::ScheduleReload),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(400), ipc::request(path, &request)).await;
     });
+}
+
+/// Best-effort `Request::ScheduleReload` to wake the daemon scheduler after
+/// pausing, resuming, or removing a schedule in `history.db`.
+pub fn send_schedule_reload_best_effort(socket: Option<&Path>) {
+    send_fire_and_forget_request(socket, Request::ScheduleReload);
+}
+
+/// Best-effort `Request::MemoryReload` to refresh `AGENTS.md` and clear any
+/// active follow-up conversation after editing durable memory.
+pub fn send_memory_reload_best_effort(socket: Option<&Path>) {
+    send_fire_and_forget_request(socket, Request::MemoryReload);
 }

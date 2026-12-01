@@ -2781,6 +2781,10 @@ math * {
   visibility: visible;
 }
 
+.history-drawer.is-memory-tab {
+  width: min(520px, 94vw);
+}
+
 .drawer-header {
   padding: 0.88rem 1.05rem;
   border-bottom: 1px solid var(--hairline-border);
@@ -2872,7 +2876,7 @@ math * {
 
 .drawer-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1fr 1fr;
   gap: 0.34rem;
   padding: 0.52rem 1.05rem;
   border-bottom: 1px solid var(--hairline-border);
@@ -2905,6 +2909,150 @@ math * {
   background-color: rgba(var(--primary-color), 0.16);
   border-color: rgba(var(--primary-color), 0.45);
   color: rgb(var(--primary-color));
+}
+
+.memory-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.68rem;
+  flex: 1;
+  min-height: 0;
+}
+
+.memory-panel[hidden] {
+  display: none;
+}
+
+.memory-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+
+.memory-path {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  color: rgb(var(--secondary-text-color));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.memory-meter-text {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: rgb(var(--secondary-text-color));
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.memory-meter-text.is-over {
+  color: var(--fx-red);
+}
+
+.memory-meter {
+  height: 5px;
+  border-radius: 999px;
+  background-color: rgba(var(--primary-text-color), 0.08);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.memory-meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background-color: rgb(var(--primary-color));
+  transition: width 120ms ease, background-color 120ms ease;
+}
+
+.memory-meter-fill.is-over {
+  background-color: var(--fx-red);
+}
+
+.memory-readonly-details {
+  border: 1px solid var(--hairline-border);
+  border-radius: 8px;
+  background-color: rgba(var(--bg-color), 0.48);
+  padding: 0.42rem 0.62rem;
+  flex-shrink: 0;
+}
+
+.memory-readonly-summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: rgb(var(--secondary-text-color));
+  user-select: none;
+}
+
+.memory-readonly-list {
+  margin-top: 0.48rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.memory-readonly-source {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.7rem;
+  color: rgb(var(--muted-text-color));
+}
+
+.memory-readonly-pre {
+  margin: 0.2rem 0 0 0;
+  padding: 0.42rem 0.52rem;
+  border-radius: 6px;
+  background-color: rgba(var(--secondary-bg-color), 0.8);
+  border: 1px solid var(--hairline-border);
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: rgb(var(--primary-text-color));
+}
+
+.memory-editor-textarea {
+  flex: 1;
+  min-height: 240px;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  border: 1px solid var(--card-border-strong);
+  border-radius: 8px;
+  padding: 0.65rem 0.75rem;
+  background-color: rgb(var(--bg-color));
+  color: rgb(var(--primary-text-color));
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  outline: none;
+}
+
+.memory-editor-textarea:focus {
+  border-color: rgb(var(--primary-color));
+}
+
+.memory-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.memory-error-banner {
+  font-size: 0.76rem;
+  color: var(--fx-red);
+  line-height: 1.35;
+  flex-shrink: 0;
 }
 
 /* ==========================================================================

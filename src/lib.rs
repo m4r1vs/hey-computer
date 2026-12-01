@@ -25,6 +25,7 @@ pub mod ipc;
 pub mod keyring;
 pub mod lines;
 pub mod mcp;
+pub mod memory;
 pub mod messenger;
 pub mod mock;
 pub mod notify_filter;
