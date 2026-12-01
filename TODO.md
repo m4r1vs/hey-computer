@@ -6,32 +6,50 @@
 
 ---
 
-## Medium-Low Scope
+## Standing Guardrail
 
-*Localized changes with clear boundaries and low-to-moderate planning — implementable directly on top of existing `hey-computer` CLI, IPC, scheduler, viewer, and `~/NixConfig` primitives.*
+*Applies across every `[Config]` wave below; verify `yannix` evaluation after each NixConfig batch.*
 
-### Core, Viewer & Packaging
-
-- [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
-  - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
-- [ ] `[Upstream]` **Share / export answers in multiple formats.**
-  - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
-- [ ] `[Upstream]` **Add third model `"carbon"` for even deeper thoughts.**
-- [ ] `[Upstream]` `[Config]` **Add `defuddle` to `hey-computer`.**
-  - Integrate `defuddle` for cleaner web page extraction.
-- [ ] `[Upstream]` `[Config]` **Consolidate Nix definitions into `hey-computer`.**
-  - Move `hey-computer`-related Nix definitions currently living in `~/NixConfig` into the `hey-computer` repository where it makes sense.
 - [ ] `[Config]` **Maintain downstream host (`yannix`) gating for all new NixConfig integrations.**
   - Keep all new dev/work/personal integrations (keybinds, Rofi actions, shell/editor hooks) gated behind `hasHeyComputer` or `host.isDev` per `NixConfig/CLAUDE.md`.
-- [ ] `[Obsidian]` **Structure `hey-computer` ideas better in Obsidian.**
-  - Organize `hey-computer` notes/ideas into a cleaner structure inside the vault.
 
-### Desktop UX, Launchers, Shell & Editor Integrations
+---
 
-- [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).**
+## Wave 1 — Structural Unlockers & Foundations *(Medium-Low Scope)*
+
+*Do these first so later waves are unblocked and don't get refactored twice. **Parallelism:** `rofi-ask.nix`, Obsidian structuring, and the upstream Rust parts of memory editing / `"carbon"` can run in parallel; serialize Nix consolidation with the Nix-module edits for `defuddle`, memory editing, and `"carbon"`.*
+
+- [ ] `[Upstream]` `[Config]` **Consolidate Nix definitions into `hey-computer`.**
+  - Move `hey-computer`-related Nix definitions currently living in `~/NixConfig` into the `hey-computer` repository where it makes sense. *(Establishes the upstream vs. `NixConfig` boundary before adding Wave 2–3 integrations.)*
+- [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).** *(Unblocks Wave 2a: `screenshot.nix`, `tmux.nix`, `yazi/default.nix`.)*
   - Extend `home-manager/scripts/rofi-ask.nix` to read `HEY_COMPUTER_ATTACH_FILE` (newline/colon-separated paths → repeatable `-f`), `HEY_COMPUTER_ATTACH_IMAGE` (paths → repeatable `-i`), and `HEY_COMPUTER_PROMPT_PREFIX` (contextual placeholder) so screenshots, Tmux panes, and Yazi can invoke a universal **"Ask Computer about *this*"** popup.
+- [ ] `[Upstream]` `[Config]` **Add `defuddle` to `hey-computer`.** *(Enabler for Wave 3 web extraction: Tornqvist Coffee, Morning Brief local news.)*
+  - Integrate `defuddle` for cleaner web page extraction.
+- [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
+  - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
+- [ ] `[Upstream]` **Add third model `"carbon"` for even deeper thoughts.**
+
+---
+
+## Wave 2 — Independent Desktop, Shell, Editor & Viewer Integrations *(Medium-Low Scope)*
+
+*Highest-parallelism wave — nearly every item touches a disjoint file. Serialize only the shared wiring into `desktop-scripts/SKILL.md` / `extraPackages` (`kdeconnect`, Yazi open-from-agent, `defuddle`, and later `spotify_player` / `newsboat-unread`).*
+
+### 2a. Blocked on `rofi-ask.nix` *(all 3 parallelizable once Wave 1 `rofi-ask.nix` lands)*
+
 - [ ] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
   - Add `--action="ask=Ask Computer"` to `screenshot.nix`'s SwayNC toast to launch `rofi-ask` with `HEY_COMPUTER_ATTACH_IMAGE="$OUTPUT"` (pairs with Swappy annotations).
+- [ ] `[Config]` **Tmux pane snapshot → `hey-computer` (`tmux.nix`).**
+  - Bind `prefix + A` to dump `tmux capture-pane -p -S -150` to a temp file and open `rofi-ask` with `HEY_COMPUTER_ATTACH_FILE` (works inside SSH sessions and TUIs).
+- [ ] `[Config]` **Yazi integration (`yazi/default.nix`).**
+  - Bind `A` in Yazi to pass hovered/selected files (`-i` for images, `-f` for text/code/logs) to `rofi-ask`.
+  - Add `hey-computer view %s1` as an opener for `*.md` files.
+  - Add the ability for `hey-computer` to open Yazi (e.g., at a target path/file for Google Drive upload, drag-and-drop, or quick file handoff).
+
+### 2b. Completely Independent *(parallelizable with Wave 1 and each other)*
+
+- [ ] `[Upstream]` **Share / export answers in multiple formats.**
+  - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
 - [ ] `[Config]` **Replace ChatGPT browser fallback in `rofi-calculator.nix` (`SUPER+c`).**
   - Route Wolfram|Alpha misses (and `SKIP_WOLFRAM=1` inputs like `How`/`paste`/`.`) to `hey-computer ask --source typed` (or `--profile fast --new --print` to populate Rofi's Copy / Type / Paste rows inline) instead of opening `chatgpt.com` in Brave.
 - [ ] `[Config]` **Context-aware LLM mode in `rofi-translate.nix` (`SUPER+SHIFT+t`).**
@@ -44,43 +62,65 @@
   - Expose `kdeconnect-cli` in `extraPackages` + `desktop-scripts/SKILL.md` for `--share-text` / `--share` (links, train times, answers), `--ring`, and phone battery inspection.
 - [ ] `[Config]` **Zsh helpers & inline command generator (`zsh/init.nix`, superseding `atai`).**
   - Add `??` / `ask` shell function detecting piped stdin (`-f <tmp>`), `wtf` grabbing the last command (`fc -ln -1`) + exit status + ~60 lines of `tmux capture-pane`, and a ZLE `Alt+a` widget converting natural language in the command buffer into a runnable zsh command via `hey-computer ask --profile fast --new --print`.
-- [ ] `[Config]` **Tmux pane snapshot → `hey-computer` (`tmux.nix`).**
-  - Bind `prefix + A` to dump `tmux capture-pane -p -S -150` to a temp file and open `rofi-ask` with `HEY_COMPUTER_ATTACH_FILE` (works inside SSH sessions and TUIs).
-- [ ] `[Config]` **Yazi integration (`yazi/default.nix`).**
-  - Bind `A` in Yazi to pass hovered/selected files (`-i` for images, `-f` for text/code/logs) to `rofi-ask`.
-  - Add `hey-computer view %s1` as an opener for `*.md` files.
-  - Add the ability for `hey-computer` to open Yazi (e.g., at a target path/file for Google Drive upload, drag-and-drop, or quick file handoff).
 - [ ] `[Config]` **Neovim integration (`neovim/nvim/lua/plugins/`).**
   - Add visual-mode `<leader>ha` sending selection + file path/filetype + active LSP diagnostics to `hey-computer ask` for fast side-questions.
   - Add a Telescope picker over `hey-computer recall --json --plain` to search past answers and yank/insert snippets into Obsidian notes (especially inside the `F11` `ghostty.obsidian` scratchpad).
 
-### Proactive Workflows, Briefs & Content Tools
+---
 
+## Wave 3 — Content Helpers, External Tools & Proactive Workflows *(Medium-Low Scope)*
+
+*Build standalone helpers/tools in parallel first (3a), then wire Morning Brief enrichments and shared prompt/proactive Nix files sequentially or in one clean batch (3b).*
+
+### 3a. Standalone Tools, Helpers & Proactive Workflows *(parallelizable)*
+
+- [ ] `[Tool]` `[Config]` **Soccer matchday awareness (`golazo`).**
+  - Expose a plain/JSON CLI subcommand in `golazo` + lightweight pre-collector to surface FC St. Pauli / Bundesliga kickoff times in weekend Morning Briefs and answer matchday questions without web search.
+- [ ] `[Config]` **Newsboat RSS digest (`newsboat.nix`).**
+  - Add a read-only `newsboat-unread` helper querying `~/.local/share/newsboat/cache.db` for RSS Q&A, optional weekend reading digests, and chaining YouTube RSS items into the `yt-dlp` skill.
+- [ ] `[Config]` `[Obsidian]` **Tornqvist Coffee integration.** *(Benefits from Wave 1 `defuddle`.)*
+  - Auto-inject coffees into an Obsidian template with empty picture and empty notes, pulling info from the roaster's website as well.
 - [ ] `[Config]` **Zero-token pre-meeting dossier (`waybar-gcal` cache).**
   - Run a 5-minute 0-token pre-collector reading `$XDG_RUNTIME_DIR/waybar-gcal/events.tsv` (zero API calls); 5–10 minutes before non-routine events (skipping the 10:00 Daily covered by `pre-daily`), wake `hey-computer` to gather relevant Gmail/Slack/Linear/Obsidian context on the topic or attendees.
 - [ ] `[Config]` **End-of-day journal & task wrap-up.**
   - Companion to the Morning Brief in `Journal/YYYY-MM-DD.md`: around ~17:45 on workdays (or on demand via *"wrap up my day"*), synthesize `hey-computer recall --on today`, today's Linear/GitLab activity, and local git commits into an idempotent `## Evening Wrap-Up` section and review carried-over `- [ ]` tasks.
-- [ ] `[Config]` **Include local news in Morning Brief.**
-  - Include local news with links to actual stories instead of AI summaries; make it more extensive on non-work days with longer reads and recommendations for further reading.
-- [ ] `[Config]` **Pull *Album of the Day* into the Morning Brief.**
-  - Integrate `random-album-of-the-day` into the Morning Brief with follow-up actions / rotation.
-- [ ] `[Config]` **Newsboat RSS digest (`newsboat.nix`).**
-  - Add a read-only `newsboat-unread` helper querying `~/.local/share/newsboat/cache.db` for RSS Q&A, optional weekend reading digests, and chaining YouTube RSS items into the `yt-dlp` skill.
-- [ ] `[Tool]` `[Config]` **Soccer matchday awareness (`golazo`).**
-  - Expose a plain/JSON CLI subcommand in `golazo` + lightweight pre-collector to surface FC St. Pauli / Bundesliga kickoff times in weekend Morning Briefs and answer matchday questions without web search.
-- [ ] `[Config]` `[Obsidian]` **Tornqvist Coffee integration.**
-  - Auto-inject coffees into an Obsidian template with empty picture and empty notes, pulling info from the roaster's website as well.
+
+### 3b. `spotify_player` & Morning Brief Wiring *(serialize edits to `hey-computer-prompts.nix` / `hey-computer-proactive.nix`)*
+
 - [ ] `[Config]` `[Upstream]` **`spotify_player` integration & Spotify info shortcut.**
   - Add `spotify_player` support/integration to `hey-computer` and document its CLI subcommands (`search`, `playback start`, `playlist`, `get key playback`, `connect`) in `desktop-scripts/SKILL.md` so prompts can search/play albums & playlists, queue tracks, or start instrumental focus music.
   - Add a Spotify info keyboard shortcut powered by `hey-computer`.
-  - [ ] *Related prerequisite:* Update the `spotify_player` fork.
+  - [ ] *Related prerequisite:* Update the `spotify_player` fork. *(Can start in parallel during Wave 1–2.)*
   - [ ] *Unblocks:* Recommendations for daily briefs on new releases and music (combined with Bandcamp/etc. and musical reads, maybe even a Fantano video).
+- [ ] `[Config]` **Include local news in Morning Brief.** *(Benefits from Wave 1 `defuddle`.)*
+  - Include local news with links to actual stories instead of AI summaries; make it more extensive on non-work days with longer reads and recommendations for further reading.
+- [ ] `[Config]` **Pull *Album of the Day* into the Morning Brief.**
+  - Integrate `random-album-of-the-day` into the Morning Brief with follow-up actions / rotation.
 
 ---
 
-## Huge Scope
+## Wave 4 — Research Spikes *(Huge Scope — parallelizable with Waves 2–3)*
 
-*Multi-component epics, security/protocol boundary redesigns, ML/audio/hardware evaluations, or open-ended research requiring upfront architecture & design planning before implementation.*
+*Zero code contention; run early so architectural decisions inform Wave 5 before building heavy stateful features. Also start the architecture spike for the `nixner` server split (Wave 5 Track 4) here.*
+
+- [ ] `[Research]` **Obsidian memory sync / RAG integration.** *(Informs Wave 5 Track 3 scoped projects.)*
+  - Research whether syncing `hey-computer` memory to Obsidian or adding a RAG-style layer makes sense for deeper vault integration.
+- [ ] `[Research]` **Browser extension (Chromium / Firefox) for live browser context.**
+  - Research a browser extension so `hey-computer` better understands active browser pages and context.
+
+---
+
+## Wave 5 — Huge Scope Epics
+
+*Multi-component epics, security/protocol boundary redesigns, and ML/audio/hardware work requiring upfront design planning. The 4 tracks below are independent subsystems and can run in parallel, with strict ordering inside Tracks 1 and 3.*
+
+### Track 1 — Messaging Write-Access *(strictly sequential)*
+
+- [ ] `[Upstream]` **1. WhatsApp message-to-self replies.** *(Solve `baileys-reader` write path, JID write-locking, and sent-ID echo suppression with smallest blast radius first.)*
+  - Allow the agent to respond to Marius's own messages via WhatsApp (evaluate whitelisting self-chat so outbound write is enabled strictly for self-messages — requires breaking `baileys-reader`'s strictly read-only invariant, JID write-locking, and sent-ID echo suppression).
+- [ ] `[Upstream]` **2. Enable write access for suggested replies (WhatsApp/Signal).** *(Depends on Track 1.1.)*
+
+### Track 2 — Voice Frontend *(independent repo — parallelizable with any track)*
 
 - [ ] `[npu-dictate]` `[Config]` **Hotword detection & TTS barge-in.**
   - Always-on, local detection of `"Hey Computer"`, then recording until silence (VAD) and transcribing with the existing `npu-dictate` backend.
@@ -88,22 +128,21 @@
   - Requirements: keep audio strictly local until the hotword fires; visible Waybar mic indicator; mute toggle; pause while another app holds the mic (calls) or while media is playing to avoid false triggers.
   - **TTS barge-in:** Interrupt active TTS playback immediately once speaking/wake-word fires via `hey-computer cancel` / `quiet-speech` (post-turn TTS cancellation and push-to-talk key-down silence are already wired; gate hotword barge-in via PipeWire `module-echo-cancel` / headphones or wake-word-only detection during TTS playback to avoid speaker self-triggers).
   - Measure the false-accept rate on real German and English speech before trusting it.
-- [ ] `[Upstream]` **WhatsApp message-to-self replies.**
-  - Allow the agent to respond to Marius's own messages via WhatsApp (evaluate whitelisting self-chat so outbound write is enabled strictly for self-messages — requires breaking `baileys-reader`'s strictly read-only invariant, JID write-locking, and sent-ID echo suppression).
-- [ ] `[Upstream]` **Enable write access for suggested replies (WhatsApp/Signal).**
-- [ ] `[Upstream]` `[Config]` **Bidirectional `claude-code` / `agy` integration.**
+
+### Track 3 — Scoped Context & Coding-Agent Orchestration
+
+- [ ] `[Upstream]` `[Config]` `[Obsidian]` **Support for projects with scoped context.** *(Best after Wave 1 memory editing & Wave 4 Obsidian RAG spike.)*
+  - Add first-class project support with per-project scoped memory, TODOs, Obsidian notes/folders, etc.
+- [ ] `[Upstream]` `[Config]` **Bidirectional `claude-code` / `agy` integration.** *(Can run in parallel with scoped projects, though knowing the project-scoping model first makes `~/Projects` orchestration cleaner.)*
   - **Coding agent → `hey-computer`:** Let `claude-code` / `agy` delegate to `hey-computer` (saving TODOs, reading Obsidian, etc.) without polluting the coding agent's context; consider moving Slack out of there too.
   - **`hey-computer` → coding agent:** Let `hey-computer`'s agent start and orchestrate `claude-code` / `agy` sessions in `~/Projects` and `~/NixConfig`.
   - **GitLab MR review & pipeline diagnosis (`rofi-gitlab-search.nix`):** Add actions on `SUPER+SHIFT+g` (Summarize & Review MR with diff/risks/Linear context/unresolved threads, and Diagnose Failed Pipeline from CI logs) powered by the `claude-code` / `agy` coding integration.
+
+### Track 4 — Server Split & Satellites *(research spike can start in Wave 4)*
+
 - [ ] `[Upstream]` `[Research]` **Move background work to a server application hosted on `nixner`.**
   - [ ] *Unblocks:* Raspberry Pi or similar low-powered (possibly ARM-based) satellite device with on-device hotword detection, STT, and TTS models — research viable hardware and models.
   - [ ] *Unblocks:* Phone support (and potentially wearables / ITO).
-- [ ] `[Upstream]` `[Config]` `[Obsidian]` **Support for projects with scoped context.**
-  - Add first-class project support with per-project scoped memory, TODOs, Obsidian notes/folders, etc.
-- [ ] `[Research]` **Obsidian memory sync / RAG integration.**
-  - Research whether syncing `hey-computer` memory to Obsidian or adding a RAG-style layer makes sense for deeper vault integration.
-- [ ] `[Research]` **Browser extension (Chromium / Firefox) for live browser context.**
-  - Research a browser extension so `hey-computer` better understands active browser pages and context.
 
 ---
 
@@ -111,6 +150,8 @@
 
 *Temporarily deferred for now.*
 
+- [ ] `[Obsidian]` **Structure `hey-computer` ideas better in Obsidian.**
+  - Organize `hey-computer` notes/ideas into a cleaner structure inside the vault.
 - [ ] `[Upstream]` **Auto-fix failed widget creations before rendering.**
   - When widget creation fails, render/validate it and auto-fix any errors before displaying it instead of showing an error.
 - [ ] `[Config]` **Disable `hey-computer` in super-light performance mode.**
