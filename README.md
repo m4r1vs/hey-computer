@@ -493,6 +493,15 @@ suppressed_days = 7                 # prune suppressed heartbeat turns older tha
 # thinking_label = "Pondering Hard…"  # optional custom progress notification summary
 # mcp_servers = ["nixos"]             # omit to inherit all enabled [mcp.*] servers; [] allows none
 
+# [profiles.carbon]
+# model = "gemini-4-carbon"
+# thought_level = "high"
+# inactivity_timeout_secs = 120
+# max_turn_secs = 900
+# max_tool_calls = 50
+# max_repeat_tool_calls = 3
+# thinking_label = "Diving deep into this rabbit hole..."
+
 # MCP servers written to `<agent_dir>/config/mcp_config.json` (mode 0600) so
 # `agy acp` loads their schemas lazily via `call_mcp_tool` without truncating
 # large tool sets.
@@ -670,7 +679,7 @@ for dark/light portal updates):
   `~/.theme/palette.json` (`--primary-color`, `--secondary-color`, WCAG
   `--on-primary-color`).
 - **Follow-ups, Recall, Memory, Vault & Widgets:** Bottom `"Ask Computer"` composer
-  (`/`) streaming follow-ups over `hey-computer.sock` (`stream: true`,
+  (`i` / `c`, with profile selector pill `Auto` / `Fast` / `Deep` / `Carbon` and leading `/fast`, `/deep` / `/d`, `/carbon` / `/c` slash prefixes) streaming follow-ups over `hey-computer.sock` (`stream: true`,
   `reply_to: ID`, resuming expired sessions from `history.db`), slide-over
   SQLite FTS5 **History, Schedules & Memory** drawer (`h`, or `M` / `--memory` to edit writable memory directly with live character meter and collapsible read-only sources), **Save to Vault** (`v` →
   `<vault>/Journal/YYYY-MM-DD.md` in local time), curated MCP cards (Calendar,

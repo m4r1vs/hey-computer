@@ -63,6 +63,11 @@
         thought_level = "low";
         mcp_servers = [];
       };
+      profiles.carbon = {
+        model = "gemini-4-carbon";
+        thought_level = "high";
+        thinking_label = "Diving deep into this rabbit hole...";
+      };
       routing = {
         enabled = true;
         fast_profile = "lean";
@@ -460,6 +465,15 @@
   "googleWorkspace installs google-workspace-auth and creates credentialsDir activation";
   assert lib.assertMsg (!(builtins.tryEval withGoogleWorkspaceMissingPkg.programs.hey-computer.settings).success)
   "googleWorkspace.enable without a package fails the module assertion";
+  assert lib.assertMsg (
+    (settingsOf full).profiles.carbon
+    == {
+      model = "gemini-4-carbon";
+      thought_level = "high";
+      thinking_label = "Diving deep into this rabbit hole...";
+    }
+  )
+  "profiles.carbon forwards model, thought_level, and thinking_label";
   assert lib.assertMsg (!((settingsOf full) ? subagents))
   "unset subagents.* options keep settings free of [subagents]";
   assert lib.assertMsg (

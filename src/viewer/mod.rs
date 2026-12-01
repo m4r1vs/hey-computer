@@ -16,7 +16,7 @@ pub mod palette;
 pub mod stream;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -785,6 +785,8 @@ pub fn run() -> Result<()> {
     let initial_palette = load_wallpaper_palette();
     let today_journal = format!("Journal/{}.md", store::local_today_ymd());
     let activated_day_plan_dates = load_activated_day_plan_dates(state_dir.as_deref());
+    let available_profiles = build_available_profiles(&config);
+    let profile_thinking_labels = build_profile_thinking_labels(&config);
 
     let boot_payload = json!({
         "theme": theme_mode_str,
@@ -796,6 +798,8 @@ pub fn run() -> Result<()> {
         "openHistory": cli.history || cli.recall.is_some(),
         "openMemory": cli.memory,
         "recallQuery": initial_recall_query,
+        "availableProfiles": available_profiles,
+        "profileThinkingLabels": profile_thinking_labels,
         "initialFindQuery": cli.initial_find.as_deref().unwrap_or(""),
         "initialScrollY": initial_scroll_y,
         "initialView": initial_view,
@@ -3231,6 +3235,42 @@ fn mime_for_path(rel: &str) -> &'static str {
     }
 }
 
+pub fn build_available_profiles(config: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    for preferred in ["fast", "deep", "carbon"] {
+        if config.profiles.contains_key(preferred) && !preferred.starts_with("notify-") {
+            out.push(preferred.to_string());
+        }
+    }
+    for name in config.profiles.keys() {
+        if name != "default" && !name.starts_with("notify-") && !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+fn build_profile_thinking_labels(config: &Config) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for (name, profile) in &config.profiles {
+        if let Some(label) = profile
+            .thinking_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            labels.insert(name.clone(), label.to_string());
+        }
+    }
+    labels
+        .entry("carbon".to_string())
+        .or_insert_with(|| "Diving deep into this rabbit hole...".to_string());
+    labels
+        .entry("deep".to_string())
+        .or_insert_with(|| "Pondering Hard…".to_string());
+    labels
+}
+
 fn effective_memory_config(state: &AppState) -> Config {
     let mut cfg = state.config.clone();
     if let Some(ref dir) = state.state_dir {
@@ -3486,9 +3526,9 @@ mod tests {
     use super::palette::parse_palette_json;
     use super::stream::normalize_ask_profile;
     use super::{
-        Cli, DEFAULT_APP_ID, ForceTheme, build_shell_html, escape_json_for_inline_script, gio,
-        is_valid_app_id, memory_snapshot_payload, parse_optional_u64, safe_join_asset,
-        smartcase_find_options,
+        Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles, build_profile_thinking_labels,
+        build_shell_html, escape_json_for_inline_script, gio, is_valid_app_id,
+        memory_snapshot_payload, parse_optional_u64, safe_join_asset, smartcase_find_options,
     };
     use clap::Parser;
     use hey_computer::config::{Config, History as HistoryConfig};
@@ -4631,7 +4671,47 @@ mod tests {
     }
 
     #[test]
-    fn builds_memory_snapshot_payload() {
+    fn builds_viewer_profile_metadata_and_memory_payload() {
+        use hey_computer::config::Profile;
+
+        let mut cfg = Config::default();
+        cfg.profiles
+            .insert("research".to_string(), Profile::default());
+        cfg.profiles
+            .insert("carbon".to_string(), Profile::default());
+        cfg.profiles.insert(
+            "deep".to_string(),
+            Profile {
+                thinking_label: Some("Custom Deep…".to_string()),
+                ..Profile::default()
+            },
+        );
+        cfg.profiles.insert("fast".to_string(), Profile::default());
+        cfg.profiles
+            .insert("notify-triage".to_string(), Profile::default());
+
+        assert_eq!(
+            build_available_profiles(&cfg),
+            vec!["fast", "deep", "carbon", "research"]
+        );
+
+        let labels = build_profile_thinking_labels(&cfg);
+        assert_eq!(
+            labels.get("carbon").map(String::as_str),
+            Some("Diving deep into this rabbit hole...")
+        );
+        assert_eq!(labels.get("deep").map(String::as_str), Some("Custom Deep…"));
+
+        let default_labels = build_profile_thinking_labels(&Config::default());
+        assert_eq!(
+            default_labels.get("carbon").map(String::as_str),
+            Some("Diving deep into this rabbit hole...")
+        );
+        assert_eq!(
+            default_labels.get("deep").map(String::as_str),
+            Some("Pondering Hard…")
+        );
+
         let snap = hey_computer::memory::MemorySnapshot {
             read_only: vec![hey_computer::memory::ReadOnlyMemoryFile {
                 path: PathBuf::from("/etc/mem.md"),

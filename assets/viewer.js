@@ -706,6 +706,41 @@
     const initialView = boot.initialView || boot.viewMode || "thread";
     const scheduleDetail = normalizeScheduleDetail(boot.scheduleDetail, dropCap);
 
+    const rawProfiles = Array.isArray(boot.availableProfiles || boot.available_profiles)
+      ? (boot.availableProfiles || boot.available_profiles)
+      : [];
+    const availableProfiles = [];
+    rawProfiles.forEach(function (name) {
+      const clean = String(name || "").trim();
+      if (
+        clean &&
+        clean !== "auto" &&
+        clean !== "default" &&
+        clean.indexOf("notify-") !== 0 &&
+        availableProfiles.indexOf(clean) === -1
+      ) {
+        availableProfiles.push(clean);
+      }
+    });
+
+    const rawThinking =
+      boot.profileThinkingLabels || boot.profile_thinking_labels || {};
+    const profileThinkingLabels = {};
+    if (rawThinking && typeof rawThinking === "object") {
+      Object.keys(rawThinking).forEach(function (k) {
+        const val = String(rawThinking[k] || "").trim();
+        if (k && val) {
+          profileThinkingLabels[k] = val;
+        }
+      });
+    }
+    if (!profileThinkingLabels.carbon) {
+      profileThinkingLabels.carbon = "Diving deep into this rabbit hole...";
+    }
+    if (!profileThinkingLabels.deep) {
+      profileThinkingLabels.deep = "Pondering Hard…";
+    }
+
     return {
       theme: VALID_THEMES.indexOf(bootTheme) !== -1 ? bootTheme : "auto",
       systemDark:
@@ -731,6 +766,9 @@
       )
         ? (boot.activatedDayPlanDates || boot.activated_day_plan_dates).slice()
         : [],
+      availableProfiles: availableProfiles,
+      profileThinkingLabels: profileThinkingLabels,
+      selectedProfile: "auto",
       thread: thread,
       latestTurnId: latestTurnId,
       history: Array.isArray(boot.history || boot.recentTurns || boot.recent_turns)
@@ -776,6 +814,33 @@
 
   const DEFAULT_COMPOSER_PLACEHOLDER =
     "Ask Computer a follow-up… (i to focus, Ctrl+Enter to send, Esc for Normal)";
+
+  function thinkingLabelForProfile(profile) {
+    const raw = String(profile || "").trim();
+    const lower = raw.toLowerCase();
+    const labels = state.profileThinkingLabels || {};
+    if (raw && typeof labels[raw] === "string" && labels[raw].trim()) {
+      return labels[raw];
+    }
+    if (lower && typeof labels[lower] === "string" && labels[lower].trim()) {
+      return labels[lower];
+    }
+    if (lower === "carbon") {
+      return "Diving deep into this rabbit hole...";
+    }
+    if (lower === "deep") {
+      return "Pondering Hard…";
+    }
+    return "Thinking…";
+  }
+
+  function formatProfileLabel(profile) {
+    const p = String(profile || "auto").trim();
+    if (!p || p.toLowerCase() === "auto" || p.toLowerCase() === "default") {
+      return "Auto";
+    }
+    return p.charAt(0).toUpperCase() + p.slice(1);
+  }
 
   function updateActivatedDayPlanDates(dates) {
     if (Array.isArray(dates)) {
@@ -1699,7 +1764,11 @@
     if (isStreaming) {
       streamIndicator = el("span", "streaming-indicator");
       streamIndicator.appendChild(el("span", "streaming-dot"));
-      streamStatusSpan = el("span", "", "Thinking…");
+      streamStatusSpan = el(
+        "span",
+        "",
+        thinkingLabelForProfile(turn.profile || turn.badge)
+      );
       streamIndicator.appendChild(streamStatusSpan);
       metaRight.appendChild(streamIndicator);
     }
@@ -2326,6 +2395,7 @@
 
     clearEmptyPlaceholder();
 
+    const initialThinking = thinkingLabelForProfile(profile);
     const tempTurn = {
       id: "stream-" + Date.now(),
       turnId: null,
@@ -2342,7 +2412,10 @@
       createdAt: "Just now",
       widgets: [],
       toolCalls: [],
-      html: '<div class="markdown-content"><p><em>Thinking…</em></p></div>',
+      html:
+        '<div class="markdown-content"><p><em>' +
+        escapeHtml(initialThinking) +
+        "</em></p></div>",
       markdown: ""
     };
 
@@ -2406,6 +2479,7 @@
         renderActiveThread(null, { preserveScroll: true });
       }
       clearEmptyPlaceholder();
+      const optThinking = thinkingLabelForProfile(ev.profile || ev.badge);
       const tempTurn = {
         id: "stream-" + Date.now(),
         turnId: null,
@@ -2422,7 +2496,10 @@
         createdAt: ev.createdAt || "Just now",
         widgets: [],
         toolCalls: [],
-        html: '<div class="markdown-content"><p><em>Thinking…</em></p></div>',
+        html:
+          '<div class="markdown-content"><p><em>' +
+          escapeHtml(optThinking) +
+          "</em></p></div>",
         markdown: ""
       };
       const refs = createTurnElement(tempTurn, true);
@@ -2459,7 +2536,9 @@
         activeStreamRef.refs.tsSpan.textContent = activeStreamRef.turn.createdAt;
       }
       if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
+        activeStreamRef.refs.streamStatusSpan.textContent = thinkingLabelForProfile(
+          activeStreamRef.turn.profile || activeStreamRef.turn.badge
+        );
       }
       populateTurnInfoStrip(activeStreamRef.refs.infoStrip, activeStreamRef.turn);
       return;
@@ -2477,6 +2556,7 @@
       renderActiveThread(null, { preserveScroll: true });
     }
     clearEmptyPlaceholder();
+    const startThinking = thinkingLabelForProfile(ev.profile || ev.badge);
     const turn = {
       id: String(incomingId),
       turnId: parsedNum,
@@ -2493,7 +2573,10 @@
       createdAt: ev.createdAt || ev.created_at || "Just now",
       widgets: [],
       toolCalls: [],
-      html: '<div class="markdown-content"></div>',
+      html:
+        '<div class="markdown-content"><p><em>' +
+        escapeHtml(startThinking) +
+        "</em></p></div>",
       markdown: ""
     };
     const refs = createTurnElement(turn, true);
@@ -2510,9 +2593,15 @@
 
   function handleStreamProgress(ev) {
     if (!activeStreamRef) return;
-    const statusText = String(ev.status || "").trim();
-    if (statusText && activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = statusText;
+    const rawStatus = String(ev.status || "").trim();
+    if (activeStreamRef.refs.streamStatusSpan) {
+      if (!rawStatus || rawStatus === "Thinking…") {
+        activeStreamRef.refs.streamStatusSpan.textContent = thinkingLabelForProfile(
+          activeStreamRef.turn.profile || activeStreamRef.turn.badge
+        );
+      } else {
+        activeStreamRef.refs.streamStatusSpan.textContent = rawStatus;
+      }
     }
   }
 
@@ -2520,6 +2609,7 @@
     if (!activeStreamRef) {
       handleStreamStart(ev);
     }
+    const hadText = Boolean(activeStreamRef.rawBuffer);
     const html = ev.html || ev.renderedHtml || ev.rendered_html || ev.answerHtml || "";
     const fullMd = ev.markdown || ev.accumulated || "";
     const delta = ev.chunk || ev.delta || ev.text || "";
@@ -2528,6 +2618,10 @@
       activeStreamRef.rawBuffer = fullMd;
     } else if (delta) {
       activeStreamRef.rawBuffer += delta;
+    }
+
+    if (!hadText && activeStreamRef.rawBuffer && activeStreamRef.refs.streamStatusSpan) {
+      activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
     }
 
     activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
@@ -3636,6 +3730,35 @@
       }
     });
 
+    const composerProfiles = ["auto"].concat(state.availableProfiles || []);
+    const profilePill = el(
+      "button",
+      "composer-profile-pill",
+      formatProfileLabel(state.selectedProfile)
+    );
+    profilePill.type = "button";
+    profilePill.dataset.badge = state.selectedProfile || "auto";
+    profilePill.title =
+      composerProfiles.length > 1
+        ? "Profile: " +
+          formatProfileLabel(state.selectedProfile) +
+          " (click to cycle, or prefix /fast, /deep, /d, /carbon, /c)"
+        : "Profile: Auto (prefix /fast, /deep, /d, /carbon, /c)";
+    profilePill.disabled = composerProfiles.length <= 1;
+    profilePill.addEventListener("click", function () {
+      if (composerProfiles.length <= 1) return;
+      const curIdx = composerProfiles.indexOf(state.selectedProfile);
+      const nextProfile = composerProfiles[(curIdx + 1) % composerProfiles.length];
+      state.selectedProfile = nextProfile;
+      profilePill.textContent = formatProfileLabel(nextProfile);
+      profilePill.dataset.badge = nextProfile;
+      profilePill.title =
+        "Profile: " +
+        formatProfileLabel(nextProfile) +
+        " (click to cycle, or prefix /fast, /deep, /d, /carbon, /c)";
+    });
+    dom.profilePill = profilePill;
+
     const sendBtn = el("button", "composer-send-btn", "Send ↵");
     sendBtn.type = "submit";
     dom.sendBtn = sendBtn;
@@ -3645,12 +3768,38 @@
       if (activeStreamRef) return;
       const val = textarea.value.trim();
       if (!val) return;
+      let resolvedProfile =
+        state.selectedProfile && state.selectedProfile !== "auto"
+          ? state.selectedProfile
+          : undefined;
+      let promptText = val;
+      const slashMatch = val.match(/^\/(carbon|c|deep|d|fast)(?:\s+([\s\S]*))?$/i);
+      if (slashMatch) {
+        const alias = slashMatch[1].toLowerCase();
+        const rest = String(slashMatch[2] || "").trim();
+        if (!rest) {
+          showToast("Enter a prompt after /" + alias, "warn");
+          return;
+        }
+        if (alias === "carbon" || alias === "c") {
+          resolvedProfile = "carbon";
+        } else if (alias === "deep" || alias === "d") {
+          resolvedProfile = "deep";
+        } else if (alias === "fast") {
+          resolvedProfile = "fast";
+        }
+        promptText = rest;
+      }
       textarea.value = "";
       autoResizeComposer();
-      window.sendPrompt(val);
+      window.sendPrompt(
+        promptText,
+        resolvedProfile ? { profile: resolvedProfile } : undefined
+      );
     });
 
     composerCard.appendChild(textarea);
+    composerCard.appendChild(profilePill);
     composerCard.appendChild(sendBtn);
     composerDock.appendChild(composerCard);
     document.body.appendChild(composerDock);

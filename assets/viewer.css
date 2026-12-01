@@ -670,6 +670,12 @@ body.show-turn-info .turn-info-strip {
   background-color: rgba(var(--fx-purple-rgb), 0.09);
 }
 
+.profile-badge[data-badge="carbon"] {
+  color: var(--fx-magenta);
+  border-color: rgba(var(--fx-magenta-rgb), 0.34);
+  background-color: rgba(var(--fx-magenta-rgb), 0.1);
+}
+
 .profile-badge[data-badge="fast"] {
   color: var(--fx-cyan);
   border-color: rgba(var(--fx-cyan-rgb), 0.3);
@@ -2732,6 +2738,58 @@ math * {
   opacity: 0.52;
   cursor: default;
   filter: none;
+}
+
+.composer-profile-pill {
+  appearance: none;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--bg-color), 0.72);
+  color: rgb(var(--secondary-text-color));
+  padding: 0.34rem 0.62rem;
+  border-radius: 999px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  align-self: center;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.composer-profile-pill:hover:not(:disabled) {
+  border-color: var(--card-border-strong);
+  color: rgb(var(--primary-text-color));
+}
+
+.composer-profile-pill:disabled {
+  opacity: 0.75;
+  cursor: default;
+}
+
+.composer-profile-pill[data-badge="auto"] {
+  color: rgb(var(--primary-color));
+  border-color: rgba(var(--primary-color), 0.32);
+  background-color: rgba(var(--primary-color), 0.09);
+}
+
+.composer-profile-pill[data-badge="fast"] {
+  color: var(--fx-cyan);
+  border-color: rgba(var(--fx-cyan-rgb), 0.34);
+  background-color: rgba(var(--fx-cyan-rgb), 0.09);
+}
+
+.composer-profile-pill[data-badge="deep"] {
+  color: var(--fx-purple);
+  border-color: rgba(var(--fx-purple-rgb), 0.34);
+  background-color: rgba(var(--fx-purple-rgb), 0.09);
+}
+
+.composer-profile-pill[data-badge="carbon"] {
+  color: var(--fx-magenta);
+  border-color: rgba(var(--fx-magenta-rgb), 0.36);
+  background-color: rgba(var(--fx-magenta-rgb), 0.11);
 }
 
 /* ==========================================================================
