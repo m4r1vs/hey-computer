@@ -30,8 +30,6 @@
 
 ### Desktop UX, Launchers, Shell & Editor Integrations
 
-- [ ] `[Upstream]` `[Config]` **Toggle a dedicated workspace for `hey-computer` on `Super+Ctrl+A`.**
-  - Make `Super+Ctrl+A` toggle a persistent workspace (e.g., Hyprland special workspace) so bringing up the viewer is instant and ongoing thinking/streaming continues uninterrupted when toggled off.
 - [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).**
   - Extend `home-manager/scripts/rofi-ask.nix` to read `HEY_COMPUTER_ATTACH_FILE` (newline/colon-separated paths → repeatable `-f`), `HEY_COMPUTER_ATTACH_IMAGE` (paths → repeatable `-i`), and `HEY_COMPUTER_PROMPT_PREFIX` (contextual placeholder) so screenshots, Tmux panes, and Yazi can invoke a universal **"Ask Computer about *this*"** popup.
 - [ ] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
@@ -124,6 +122,8 @@
 
 ## Completed
 
+- [x] `[Upstream]` `[Config]` **Toggle a dedicated workspace for `hey-computer` on `Super+Ctrl+A`.**
+  - Placed `hey_computer.answer` on Hyprland's `special:hey_computer` workspace with a `window.open` reveal safety net and updated `toggleHeyComputerViewer` (`SUPER + CTRL + a`) to toggle the special workspace without closing the viewer window so live thinking/streaming continues uninterrupted.
 - [x] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
   - Indent nested TODOs and checkboxes in general with proper tabs (`\t`) rather than two spaces (`src/viewer/mod.rs`, `skills/day-plan/SKILL.md`, `assets/viewer.css`, and `~/NixConfig/home-manager/modules/hey-computer.nix`).
 - [x] `[Config]` **Deduplicate proactive prompt files in `~/NixConfig`.**
