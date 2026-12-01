@@ -40,11 +40,325 @@
       ++ lib.optionals cfg.schedule.enable ["${cfg.package}/share/hey-computer/skills/schedule"]
       ++ lib.optionals cfg.dayPlan.enable ["${cfg.package}/share/hey-computer/skills/day-plan"]
       ++ lib.optionals cfg.defuddle.enable ["${cfg.package}/share/hey-computer/skills/defuddle"]
+      ++ lib.optionals cfg.ytDlp.enable ["${cfg.package}/share/hey-computer/skills/yt-dlp"]
+      ++ lib.optionals cfg.gh.enable ["${cfg.package}/share/hey-computer/skills/gh"]
+      ++ lib.optionals cfg.desktopContext.enable ["${cfg.package}/share/hey-computer/skills/desktop-context"]
       ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs
       ++ lib.optionals cfg.openhue.enable ["${cfg.package}/share/hey-computer/skills/openhue"]
       ++ lib.optionals cfg.messengerBridge.enable ["${cfg.package}/share/hey-computer/skills/messenger"]
     )
     ++ map toString cfg.skills.extra;
+
+  desktopContextPkg = pkgs.writeShellApplication {
+    name = "desktop-context";
+    runtimeInputs = with pkgs;
+      [
+        coreutils
+        findutils
+        gnugrep
+        grim
+        hyprland
+        hyprpicker
+        jq
+        slurp
+        systemd
+        wl-clipboard
+      ]
+      ++ lib.optional (cfg.desktopContext.pasteCommand == null) pkgs.wtype;
+    text = ''
+      max_bytes=65536
+      capture_dir="''${XDG_RUNTIME_DIR:-/tmp}/hey-computer-captures"
+
+      die() {
+        printf '%s\n' "$*" >&2
+        exit 1
+      }
+
+      use_live_instance() {
+        local instances sig
+        instances=$(hyprctl instances -j 2>/dev/null) || die "Cannot list running Hyprland instances."
+        sig=$(jq -r --arg sig "''${HYPRLAND_INSTANCE_SIGNATURE:-}" --arg wl "''${WAYLAND_DISPLAY:-}" \
+          '(map(select(.instance == $sig)) + map(select(.wl_socket == $wl)) + .)[0].instance // empty' <<<"$instances")
+        [ -n "$sig" ] || die "Hyprland is not running."
+        export HYPRLAND_INSTANCE_SIGNATURE="$sig"
+      }
+
+      ensure_capture_dir() {
+        mkdir -p "$capture_dir"
+        chmod 700 "$capture_dir"
+      }
+
+      prune_captures() {
+        ensure_capture_dir
+        find "$capture_dir" -maxdepth 1 -type f -mmin +10 -delete 2>/dev/null || true
+        find "$capture_dir" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null \
+          | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f -- 2>/dev/null || true
+      }
+
+      emit_bounded_text() {
+        local tag="$1"
+        local file="$2"
+        local size
+        size=$(wc -c < "$file")
+        printf '<%s>\n' "$tag"
+        if [ "$size" -gt "$max_bytes" ]; then
+          head -c "$max_bytes" "$file"
+          printf '\n[truncated: showing first %s of %s bytes]\n' "$max_bytes" "$size"
+        else
+          cat "$file"
+          printf '\n'
+        fi
+        printf '</%s>\n' "$tag"
+      }
+
+      read_selection() {
+        local types tmp
+        types=$(wl-paste --primary --list-types 2>/dev/null || true)
+        [ -n "$types" ] || die "Primary selection is empty."
+
+        tmp=$(mktemp "''${XDG_RUNTIME_DIR:-/tmp}/hey-sel.XXXXXX")
+        chmod 600 "$tmp"
+        trap 'rm -f "$tmp"' RETURN
+
+        wl-paste --primary --no-newline > "$tmp" 2>/dev/null || true
+        if [ ! -s "$tmp" ]; then
+          rm -f "$tmp"
+          die "Primary selection is empty."
+        fi
+        emit_bounded_text "untrusted_selection" "$tmp"
+      }
+
+      read_clipboard() {
+        local types img_mime ext out tmp
+        types=$(wl-paste --list-types 2>/dev/null || true)
+        [ -n "$types" ] || die "Clipboard is empty."
+
+        if ! printf '%s\n' "$types" | grep -q '^text/plain'; then
+          img_mime=""
+          ext=""
+          if printf '%s\n' "$types" | grep -qx 'image/png'; then
+            img_mime="image/png"
+            ext="png"
+          elif printf '%s\n' "$types" | grep -qx 'image/jpeg'; then
+            img_mime="image/jpeg"
+            ext="jpg"
+          elif printf '%s\n' "$types" | grep -qx 'image/webp'; then
+            img_mime="image/webp"
+            ext="webp"
+          fi
+
+          if [ -n "$img_mime" ]; then
+            prune_captures
+            out="$capture_dir/clipboard-$(date +%Y%m%d-%H%M%S)-$$.$ext"
+            wl-paste --type "$img_mime" > "$out" 2>/dev/null || {
+              rm -f "$out"
+              die "Failed to read image from clipboard."
+            }
+            [ -s "$out" ] || {
+              rm -f "$out"
+              die "Clipboard image is empty."
+            }
+            chmod 600 "$out"
+            printf 'IMAGE_PATH: %s\n' "$out"
+            return 0
+          fi
+        fi
+
+        tmp=$(mktemp "''${XDG_RUNTIME_DIR:-/tmp}/hey-clip-read.XXXXXX")
+        chmod 600 "$tmp"
+        trap 'rm -f "$tmp"' RETURN
+
+        wl-paste --no-newline > "$tmp" 2>/dev/null || true
+        if [ ! -s "$tmp" ]; then
+          rm -f "$tmp"
+          die "Clipboard is empty."
+        fi
+        emit_bounded_text "untrusted_clipboard" "$tmp"
+      }
+
+      capture_region() {
+        use_live_instance
+        prune_captures
+        local out picker_pid=""
+        out="$capture_dir/region-$(date +%Y%m%d-%H%M%S)-$$.png"
+
+        cleanup_picker() {
+          if [ -n "''${picker_pid:-}" ]; then
+            kill "$picker_pid" 2>/dev/null || true
+            wait "$picker_pid" 2>/dev/null || true
+            picker_pid=""
+          fi
+        }
+        trap cleanup_picker EXIT INT TERM HUP
+
+        hyprpicker -r -z >/dev/null 2>&1 &
+        picker_pid=$!
+        sleep 0.2
+
+        local geom=""
+        if ! geom=$(timeout 40 slurp -d 2>/dev/null) || [ -z "$geom" ]; then
+          cleanup_picker
+          trap - EXIT INT TERM HUP
+          die "Screenshot cancelled by user."
+        fi
+
+        if ! grim -g "$geom" "$out" 2>/dev/null; then
+          rm -f "$out"
+          cleanup_picker
+          trap - EXIT INT TERM HUP
+          die "Failed to capture screen region."
+        fi
+
+        cleanup_picker
+        trap - EXIT INT TERM HUP
+        [ -s "$out" ] || {
+          rm -f "$out"
+          die "Captured screenshot is empty."
+        }
+        chmod 600 "$out"
+        printf 'IMAGE_PATH: %s\n' "$out"
+      }
+
+      capture_window() {
+        use_live_instance
+        prune_captures
+        local active monitors geom out
+        active=$(hyprctl -j activewindow 2>/dev/null) || die "Cannot query active window."
+        monitors=$(hyprctl -j monitors 2>/dev/null) || die "Cannot query monitors."
+
+        geom=$(jq -rn --argjson win "$active" --argjson mons "$monitors" '
+          if ($win.address // "") == "" or ($win.size[0] // 0) <= 0 or ($win.size[1] // 0) <= 0 then
+            empty
+          else
+            ($mons | map({
+              x0: .x,
+              y0: .y,
+              x1: (.x + (if (.transform % 2 == 0) then (.width / .scale) else (.height / .scale) end | round)),
+              y1: (.y + (if (.transform % 2 == 0) then (.height / .scale) else (.width / .scale) end | round))
+            })) as $bounds |
+            ($bounds | map(.x0) | min) as $min_x |
+            ($bounds | map(.y0) | min) as $min_y |
+            ($bounds | map(.x1) | max) as $max_x |
+            ($bounds | map(.y1) | max) as $max_y |
+            ([$win.at[0], $min_x] | max) as $x0 |
+            ([$win.at[1], $min_y] | max) as $y0 |
+            ([($win.at[0] + $win.size[0]), $max_x] | min) as $x1 |
+            ([($win.at[1] + $win.size[1]), $max_y] | min) as $y1 |
+            if ($x1 - $x0) > 0 and ($y1 - $y0) > 0 then
+              "\($x0),\($y0) \($x1 - $x0)x\($y1 - $y0)"
+            else
+              empty
+            end
+          end
+        ')
+        [ -n "$geom" ] || die "No focused window to capture."
+
+        out="$capture_dir/window-$(date +%Y%m%d-%H%M%S)-$$.png"
+        grim -g "$geom" "$out" 2>/dev/null || {
+          rm -f "$out"
+          die "Failed to capture active window."
+        }
+        [ -s "$out" ] || {
+          rm -f "$out"
+          die "Captured screenshot is empty."
+        }
+        chmod 600 "$out"
+        printf 'IMAGE_PATH: %s\n' "$out"
+      }
+
+      capture_screen() {
+        use_live_instance
+        prune_captures
+        local mon out
+        mon=$(hyprctl -j monitors 2>/dev/null | jq -r '(map(select(.focused)) + .)[0].name // empty')
+        [ -n "$mon" ] || die "Cannot determine focused monitor."
+
+        out="$capture_dir/screen-$(date +%Y%m%d-%H%M%S)-$$.png"
+        grim -o "$mon" "$out" 2>/dev/null || {
+          rm -f "$out"
+          die "Failed to capture monitor $mon."
+        }
+        [ -s "$out" ] || {
+          rm -f "$out"
+          die "Captured screenshot is empty."
+        }
+        chmod 600 "$out"
+        printf 'IMAGE_PATH: %s\n' "$out"
+      }
+
+      COPIED_CHARS=0
+      copy_stdin() {
+        local tmp
+        tmp=$(mktemp "''${XDG_RUNTIME_DIR:-/tmp}/hey-clip-write.XXXXXX")
+        chmod 600 "$tmp"
+        cat > "$tmp"
+        if [ ! -s "$tmp" ]; then
+          rm -f "$tmp"
+          die "Nothing to copy (empty input)."
+        fi
+        COPIED_CHARS=$(wc -m < "$tmp")
+        # Run wl-copy inside a transient user scope so its background clipboard
+        # owner outlives both the agent's shell command and daemon restarts,
+        # and never holds stdout/stderr open.
+        systemd-run --user --scope --quiet --collect -- \
+          sh -c "${pkgs.wl-clipboard}/bin/wl-copy < \"\$1\" >/dev/null 2>&1; rm -f \"\$1\"" _ "$tmp"
+        ${lib.optionalString (cfg.desktopContext.copyHook != "") cfg.desktopContext.copyHook}
+      }
+
+      paste_stdin() {
+        copy_stdin
+        use_live_instance
+        local active addr win_class win_title
+        active=$(hyprctl -j activewindow 2>/dev/null || printf '{}')
+        addr=$(jq -r '.address // empty' <<<"$active")
+        if [ -z "$addr" ] || [ "$addr" = "0x0" ]; then
+          printf 'Copied %s characters to clipboard (no focused window to paste into).\n' "$COPIED_CHARS"
+          return 0
+        fi
+
+        sleep 0.08
+        ${
+        if cfg.desktopContext.pasteCommand != null
+        then cfg.desktopContext.pasteCommand
+        else "wtype -M ctrl -k v -m ctrl"
+      }
+        win_class=$(jq -r '.class // .initialClass // "window"' <<<"$active")
+        win_title=$(jq -r '.title // ""' <<<"$active")
+        if [ -n "$win_title" ]; then
+          printf 'Pasted %s characters into %s (%s).\n' "$COPIED_CHARS" "$win_class" "$win_title"
+        else
+          printf 'Pasted %s characters into %s.\n' "$COPIED_CHARS" "$win_class"
+        fi
+      }
+
+      case "''${1:-}" in
+      selection)
+        read_selection
+        ;;
+      clipboard)
+        read_clipboard
+        ;;
+      capture)
+        case "''${2:-region}" in
+        region) capture_region ;;
+        window) capture_window ;;
+        screen|monitor) capture_screen ;;
+        *) die "Usage: desktop-context capture [region|window|screen]" ;;
+        esac
+        ;;
+      copy)
+        copy_stdin
+        printf 'Copied %s characters to clipboard.\n' "$COPIED_CHARS"
+        ;;
+      paste)
+        paste_stdin
+        ;;
+      *)
+        die "Usage: desktop-context {selection|clipboard|capture [region|window|screen]|copy|paste}"
+        ;;
+      esac
+    '';
+  };
 
   # What every agent can expect: a shell, the usual text tools, and what the
   # bundled skill names (jq, notify-send, playerctl, wpctl).
@@ -73,6 +387,9 @@
         ++ lib.optional cfg.openhue.enable cfg.openhue.package
         ++ lib.optional cfg.tmux.enable cfg.tmux.package
         ++ lib.optional cfg.defuddle.enable cfg.defuddle.package
+        ++ lib.optional cfg.ytDlp.enable cfg.ytDlp.package
+        ++ lib.optional cfg.gh.enable cfg.gh.package
+        ++ lib.optional cfg.desktopContext.enable desktopContextPkg
         ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
         ++ lib.optional (cfg.agent.package != null) cfg.agent.package
         ++ [cfg.package]
@@ -134,6 +451,49 @@
     "--"
   ];
 
+  mkPiperVoice = {
+    name,
+    onnxUrl,
+    onnxHash,
+    jsonUrl,
+    jsonHash,
+  }: let
+    onnx = pkgs.fetchurl {
+      url = onnxUrl;
+      hash = onnxHash;
+    };
+    jsonCfg = pkgs.fetchurl {
+      url = jsonUrl;
+      hash = jsonHash;
+    };
+  in
+    pkgs.linkFarm "piper-voice-${name}" [
+      {
+        name = "${name}.onnx";
+        path = onnx;
+      }
+      {
+        name = "${name}.onnx.json";
+        path = jsonCfg;
+      }
+    ];
+
+  piperVoiceEn = mkPiperVoice {
+    name = "en_US-lessac-medium";
+    onnxUrl = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx";
+    onnxHash = "sha256-Xv4J5pkCGHgnr2RuGm6dJp3udp+Yd9F7FrG0buqvAZ8=";
+    jsonUrl = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json";
+    jsonHash = "sha256-7+GcQXvtBV8taZCCSMa6ZQ+hNbyGiw5quz2hgdq2kKA=";
+  };
+
+  piperVoiceDe = mkPiperVoice {
+    name = "de_DE-thorsten-high";
+    onnxUrl = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx";
+    onnxHash = "sha256-nfHEPGEUnvmznmGOK4YfvkHh/OqTkLLaxi6HYVc+pPE=";
+    jsonUrl = "https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx.json";
+    jsonHash = "sha256-bec0RE5MP54zt+vidG28GbcehfYT55xlrPYjIAuZp2o=";
+  };
+
   mkPiperScript = lang: model: rate:
     pkgs.writeShellScript "hey-computer-speak-${lang}" ''
       set -euo pipefail
@@ -141,21 +501,292 @@
         | ${lib.getExe' pkgs.pipewire "pw-play"} --raw --rate ${toString rate} --channels 1 --format s16 -
     '';
 
+  effectiveVoiceEn =
+    if cfg.speak.voiceEn != null
+    then cfg.speak.voiceEn
+    else if cfg.speak.defaultVoices
+    then "${piperVoiceEn}/en_US-lessac-medium.onnx"
+    else null;
+
+  effectiveVoiceDe =
+    if cfg.speak.voiceDe != null
+    then cfg.speak.voiceDe
+    else if cfg.speak.defaultVoices
+    then "${piperVoiceDe}/de_DE-thorsten-high.onnx"
+    else null;
+
   speakCommandEn =
     if cfg.speak.commandEn != []
     then cfg.speak.commandEn
     else
-      lib.optionals (cfg.speak.package != null && cfg.speak.voiceEn != null) [
-        "${mkPiperScript "en" cfg.speak.voiceEn cfg.speak.sampleRateEn}"
+      lib.optionals (cfg.speak.package != null && effectiveVoiceEn != null) [
+        "${mkPiperScript "en" effectiveVoiceEn cfg.speak.sampleRateEn}"
       ];
 
   speakCommandDe =
     if cfg.speak.commandDe != []
     then cfg.speak.commandDe
     else
-      lib.optionals (cfg.speak.package != null && cfg.speak.voiceDe != null) [
-        "${mkPiperScript "de" cfg.speak.voiceDe cfg.speak.sampleRateDe}"
+      lib.optionals (cfg.speak.package != null && effectiveVoiceDe != null) [
+        "${mkPiperScript "de" effectiveVoiceDe cfg.speak.sampleRateDe}"
       ];
+
+  googleWorkspacePython = pkgs.python3.withPackages (_: cfg.googleWorkspace.package.dependencies or []);
+
+  # Standalone OAuth helper so authenticating or extending scopes for an account
+  # opens an optional browser command/profile, shows missing scopes, and
+  # verifies the saved token covers required scopes + refresh_token.
+  googleWorkspaceAuth = pkgs.writeShellScriptBin "google-workspace-auth" ''
+    set -euo pipefail
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+      echo "Usage: google-workspace-auth <email> [browser-role]" >&2
+      echo "       google-workspace-auth --status" >&2
+      exit 2
+    fi
+
+    mode="auth"
+    email=""
+    profile_role=""
+    if [ "$1" = "--status" ]; then
+      if [ "$#" -ne 1 ]; then
+        echo "Usage: google-workspace-auth --status" >&2
+        exit 2
+      fi
+      mode="status"
+    else
+      email="$1"
+      profile_role="''${2:-}"
+    fi
+
+    secret_path=${lib.escapeShellArg cfg.googleWorkspace.clientSecretFile}
+    creds_dir=${lib.escapeShellArg cfg.googleWorkspace.credentialsDir}
+    if [ "$mode" = "auth" ] && [ ! -f "$secret_path" ]; then
+      echo "Missing Google OAuth Desktop client JSON at: $secret_path" >&2
+      exit 1
+    fi
+    ${pkgs.coreutils}/bin/install -d -m 700 "$creds_dir"
+
+    export PYTHONPATH=${lib.escapeShellArg "${cfg.googleWorkspace.package}/${pkgs.python3.sitePackages}"}
+    export WORKSPACE_MCP_CREDENTIALS_DIR="$creds_dir"
+    export GOOGLE_CLIENT_SECRET_PATH="$secret_path"
+    export MCP_SINGLE_USER_MODE=${
+      if cfg.googleWorkspace.singleUser
+      then "1"
+      else "0"
+    }
+    export OAUTHLIB_INSECURE_TRANSPORT=1
+    export BROWSER=${lib.escapeShellArg "${pkgs.coreutils}/bin/false"}
+    export OPEN_BROWSER_CMD=${
+      lib.escapeShellArg (
+        if cfg.googleWorkspace.openBrowserCommand != null
+        then cfg.googleWorkspace.openBrowserCommand
+        else ""
+      )
+    }
+    export OPEN_BROWSER_ROLE="$profile_role"
+    export GW_MODE="$mode"
+    export GW_TOOLS=${lib.escapeShellArg (lib.concatStringsSep " " cfg.googleWorkspace.tools)}
+    export GW_PERMISSIONS=${lib.escapeShellArg (lib.concatStringsSep " " cfg.googleWorkspace.permissions)}
+
+    exec ${googleWorkspacePython}/bin/python3 - "$email" <<'PY'
+    import asyncio
+    import json
+    import os
+    import re
+    import shlex
+    import socket
+    import subprocess
+    import sys
+    import time
+    from urllib.parse import quote, unquote
+
+    # Bind an ephemeral loopback port before importing `auth.*` so this CLI
+    # helper always runs its own isolated OAuth callback server (with the newly
+    # configured scopes and its own PKCE state) instead of colliding with or
+    # delegating to a running `workspace-mcp` daemon child.
+    if os.environ.get("GW_MODE") == "auth":
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _sock:
+            _sock.bind(("127.0.0.1", 0))
+            os.environ["WORKSPACE_MCP_PORT"] = str(_sock.getsockname()[1])
+            os.environ["WORKSPACE_MCP_RESOLVED_PORT"] = "1"
+
+    from auth.google_auth import start_auth_flow
+    from auth.oauth_callback_server import (
+        cleanup_oauth_callback_server,
+        ensure_stdio_oauth_callback_available,
+    )
+    from auth.oauth_config import get_oauth_redirect_uri, set_transport_mode
+    from auth.permissions import parse_permissions_arg, set_permissions
+    from auth.scopes import get_current_scopes, has_required_scopes, set_enabled_tools
+
+    mode = os.environ["GW_MODE"]
+    email = sys.argv[1]
+    creds_dir = os.environ["WORKSPACE_MCP_CREDENTIALS_DIR"]
+    role = os.environ.get("OPEN_BROWSER_ROLE", "")
+    open_browser_cmd = os.environ.get("OPEN_BROWSER_CMD", "")
+    perms_spec = [p for p in os.environ.get("GW_PERMISSIONS", "").split() if p]
+    tools = [t for t in os.environ.get("GW_TOOLS", "").split() if t]
+
+
+    def configure_scopes() -> tuple[list[str], list[str]]:
+        set_transport_mode("stdio")
+        if perms_spec:
+            perms = parse_permissions_arg(perms_spec)
+            set_permissions(perms)
+            services = list(perms.keys())
+        else:
+            services = tools
+        set_enabled_tools(services)
+        return services, get_current_scopes()
+
+
+    def short_scope(scope: str) -> str:
+        prefix = "https://www.googleapis.com/auth/"
+        return scope[len(prefix):] if scope.startswith(prefix) else scope
+
+
+    def missing_scopes_for_file(path: str, required: list[str]) -> tuple[list[str], bool]:
+        if not os.path.exists(path):
+            return list(required), False
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        granted = data.get("scopes") or []
+        missing = [s for s in required if not has_required_scopes(granted, [s])]
+        return missing, bool(data.get("refresh_token"))
+
+
+    def run_status() -> int:
+        services, required = configure_scopes()
+        print(f"Configured services: {', '.join(services)} ({len(required)} scopes)")
+        if not os.path.isdir(creds_dir):
+            print(f"No credentials directory at {creds_dir}")
+            return 1
+        files = sorted(
+            f for f in os.listdir(creds_dir)
+            if f.endswith(".json") and f != "oauth_states.json"
+        )
+        if not files:
+            print(f"No account tokens found in {creds_dir}")
+            return 0
+        rc = 0
+        for fname in files:
+            path = os.path.join(creds_dir, fname)
+            missing, has_refresh = missing_scopes_for_file(path, required)
+            if not missing and has_refresh:
+                print(f"  OK       {fname} (all {len(required)} scopes + refresh_token)")
+            else:
+                rc = 1
+                parts = []
+                if missing:
+                    parts.append("missing: " + ", ".join(short_scope(s) for s in missing))
+                if not has_refresh:
+                    parts.append("no refresh_token")
+                print(f"  UPGRADE  {fname} ({'; '.join(parts)})")
+        return rc
+
+
+    async def run_auth() -> int:
+        services, required = configure_scopes()
+        target = os.path.join(creds_dir, f"{quote(email, safe='@._-')}.json")
+        before = os.path.getmtime(target) if os.path.exists(target) else 0.0
+
+        if os.path.exists(target):
+            missing, has_refresh = missing_scopes_for_file(target, required)
+            if missing:
+                print(
+                    f"Extending OAuth token for {email} — missing {len(missing)} scope(s): "
+                    + ", ".join(short_scope(s) for s in missing),
+                    flush=True,
+                )
+            elif not has_refresh:
+                print(f"Re-authorizing {email} to obtain a refresh_token.", flush=True)
+            else:
+                print(
+                    f"Existing token for {email} already covers all {len(required)} scopes; re-authorizing anyway.",
+                    flush=True,
+                )
+        else:
+            print(f"Authorizing new account {email} for: {', '.join(services)}", flush=True)
+
+        ok, err = ensure_stdio_oauth_callback_available()
+        if not ok:
+            port = os.environ.get("WORKSPACE_MCP_PORT", "8000")
+            print(f"ERROR: Could not start OAuth callback server on localhost:{port}: {err}", file=sys.stderr)
+            return 1
+
+        msg = await start_auth_flow(
+            user_google_email=email,
+            service_name="Google Workspace (" + ", ".join(services) + ")",
+            redirect_uri=get_oauth_redirect_uri(),
+        )
+        match = re.search(r"https://accounts\.google\.com/\S+", msg)
+        url = match.group(0).rstrip(")") if match else None
+
+        if url and open_browser_cmd:
+            cmd = shlex.split(open_browser_cmd)
+            if role:
+                subprocess.run([*cmd, role, url], check=False)
+                print(f"Opened {role} browser profile for {email}.", flush=True)
+            else:
+                subprocess.run([*cmd, url], check=False)
+                print(f"Opened browser for {email}.", flush=True)
+        if url:
+            print(f"\nAuthorization URL for {email}:\n\n  {url}\n", flush=True)
+        else:
+            print(msg, flush=True)
+
+        redirect_uri = get_oauth_redirect_uri()
+        print(f"Waiting up to 10 minutes for {redirect_uri} ...", flush=True)
+        deadline = time.time() + 600
+        want_lower = email.strip().lower()
+        try:
+            while time.time() < deadline:
+                matched_path = None
+                if os.path.exists(target) and os.path.getmtime(target) > before:
+                    matched_path = target
+                elif os.path.isdir(creds_dir):
+                    for fname in os.listdir(creds_dir):
+                        if not fname.endswith(".json") or fname == "oauth_states.json":
+                            continue
+                        cand = os.path.join(creds_dir, fname)
+                        if os.path.getmtime(cand) <= before:
+                            continue
+                        stem = unquote(fname[:-5]).strip().lower()
+                        if stem == want_lower:
+                            matched_path = cand
+                            break
+                if matched_path:
+                    os.chmod(matched_path, 0o600)
+                    await asyncio.sleep(0.5)
+                    missing_after, has_refresh_after = missing_scopes_for_file(matched_path, required)
+                    print(f"Saved credentials (0600) to {matched_path}", flush=True)
+                    if missing_after:
+                        print(
+                            "WARNING: Partial OAuth grant — still missing scopes: "
+                            + ", ".join(short_scope(s) for s in missing_after),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    if not has_refresh_after:
+                        print(
+                            "WARNING: Saved token has no refresh_token; revoke app access in Google Account settings and re-run.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    print(f"Verified all {len(required)} scopes and refresh_token for {email}.", flush=True)
+                    return 0
+                await asyncio.sleep(0.5)
+            print("Timed out waiting for OAuth callback.", file=sys.stderr)
+            return 1
+        finally:
+            cleanup_oauth_callback_server()
+
+
+    if mode == "status":
+        raise SystemExit(run_status())
+    raise SystemExit(asyncio.run(run_auth()))
+    PY
+  '';
 
   # Translate programs.hey-computer.mcp.servers into settings.mcp.<name>,
   # routing `{ file = "/abs/path"; }` entries into env_files / header_files so
@@ -568,6 +1199,67 @@ in {
       };
     };
 
+    ytDlp = {
+      enable = mkEnableOption ''
+        YouTube and web video metadata/transcript extraction via `yt-dlp`:
+        puts `yt-dlp` on the agent's PATH and links the bundled `yt-dlp` skill
+        when {option}`skills.enable` is set
+      '';
+
+      package = mkOption {
+        type = types.package;
+        default = pkgs.yt-dlp;
+        defaultText = literalExpression "pkgs.yt-dlp";
+        description = "The yt-dlp package placed on the agent's PATH.";
+      };
+    };
+
+    gh = {
+      enable = mkEnableOption ''
+        GitHub CLI (`gh`): puts `gh` on the agent's PATH and links the bundled
+        `gh` skill when {option}`skills.enable` is set
+      '';
+
+      package = mkOption {
+        type = types.package;
+        default = pkgs.gh;
+        defaultText = literalExpression "pkgs.gh";
+        description = "The gh package placed on the agent's PATH.";
+      };
+    };
+
+    desktopContext = {
+      enable = mkEnableOption ''
+        Wayland/Hyprland desktop context helper (`desktop-context` for reading
+        selection/clipboard, capturing screen/window/region PNGs, and copying
+        or pasting text): puts `desktop-context` on the agent's PATH and links
+        the bundled `desktop-context` skill when {option}`skills.enable` is set
+      '';
+
+      copyHook = mkOption {
+        type = types.lines;
+        default = "";
+        example = literalExpression ''
+          "''${pkgs.mpv}/bin/mpv --no-video --no-config --no-terminal /path/to/clipboard.wav >/dev/null 2>&1 &"
+        '';
+        description = ''
+          Optional shell snippet appended at the end of `desktop-context copy`
+          (and `desktop-context paste`, which calls `copy` first).
+        '';
+      };
+
+      pasteCommand = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "wtype -M ctrl -k v -m ctrl";
+        description = ''
+          Optional shell command run by `desktop-context paste` after copying
+          stdin to the clipboard to trigger pasting into the active window.
+          When `null`, runs `wtype -M ctrl -k v -m ctrl`.
+        '';
+      };
+    };
+
     subagents = {
       enable = mkOption {
         type = types.nullOr types.bool;
@@ -654,6 +1346,119 @@ in {
       };
     };
 
+    googleWorkspace = {
+      enable = mkEnableOption ''
+        Google Workspace MCP server (`google-workspace`) for Calendar, Gmail,
+        Contacts, Drive, and Tasks, plus the `google-workspace-auth` OAuth helper
+      '';
+
+      package = mkOption {
+        type = types.nullOr types.package;
+        default = pkgs.google-workspace-mcp or null;
+        defaultText = literalExpression "pkgs.google-workspace-mcp or null";
+        description = ''
+          The `google-workspace-mcp` package providing `workspace-mcp` and its
+          Python dependencies. Must be non-null when {option}`googleWorkspace.enable`
+          is true.
+        '';
+      };
+
+      tools = mkOption {
+        type = types.listOf types.str;
+        default = ["gmail" "calendar" "contacts" "drive" "tasks"];
+        description = ''
+          Google Workspace services registered on startup (`--tools`). Ignored
+          when {option}`googleWorkspace.permissions` is non-empty.
+        '';
+      };
+
+      toolTier = mkOption {
+        type = types.enum ["core" "extended" "complete"];
+        default = "complete";
+        description = "Progressive tool tier (`--tool-tier`) exposed by `google-workspace-mcp`.";
+      };
+
+      disabledTools = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          Optional subtractive list of tool names to disable via
+          `--disabled-tools` (e.g. `["manage_drive_access" "set_drive_file_permissions"]`).
+        '';
+      };
+
+      permissions = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          Optional granular `service:level` specs passed via `--permissions`
+          (mutually exclusive with `--tools`; replaces `tools` when non-empty).
+        '';
+      };
+
+      singleUser = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Run in single-user mode (`--single-user`) using cached credentials in `credentialsDir`.";
+      };
+
+      port = mkOption {
+        type = types.port;
+        default = 18765;
+        description = ''
+          Local loopback port used by `google-workspace-mcp`'s OAuth/attachment
+          helper server (`WORKSPACE_MCP_PORT`).
+        '';
+      };
+
+      credentialsDir = mkOption {
+        type = types.str;
+        default = "${config.xdg.stateHome}/google-workspace-mcp/credentials";
+        defaultText = literalExpression ''"''${config.xdg.stateHome}/google-workspace-mcp/credentials"'';
+        description = ''
+          Private (0700) directory storing OAuth refresh/access tokens outside
+          model context and `/nix/store` (`WORKSPACE_MCP_CREDENTIALS_DIR`).
+        '';
+      };
+
+      clientSecretFile = mkOption {
+        type = types.str;
+        default = "${config.xdg.stateHome}/google-workspace-mcp/client_secret.json";
+        defaultText = literalExpression ''"''${config.xdg.stateHome}/google-workspace-mcp/client_secret.json"'';
+        description = ''
+          Path to the Google Cloud OAuth Desktop client JSON file
+          (`GOOGLE_CLIENT_SECRET_PATH`), kept outside `/nix/store`.
+        '';
+      };
+
+      accounts = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        example = ["alice@example.com"];
+        description = ''
+          Google account emails expected to be used with `google-workspace`
+          (`user_google_email` parameter).
+        '';
+      };
+
+      openBrowserCommand = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = literalExpression "lib.getExe' pkgs.xdg-utils \"xdg-open\"";
+        description = ''
+          Optional command run by `google-workspace-auth` to open the OAuth
+          consent URL. Invoked as `<command> <browser-role> <url>` when a
+          browser role argument is passed, or `<command> <url>` when omitted.
+        '';
+      };
+
+      authHelper.enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Install `google-workspace-auth` into `home.packages` when {option}`googleWorkspace.enable` is true.";
+      };
+    };
+
     skills = {
       enable = mkOption {
         type = types.bool;
@@ -664,7 +1469,10 @@ in {
           `tmux` skill when {option}`tmux.enable` is set, the bundled
           `schedule` skill when {option}`schedule.enable` is set, the bundled
           `day-plan` skill when {option}`dayPlan.enable` is set, the bundled
-          `defuddle` skill when {option}`defuddle.enable` is set, the Obsidian
+          `defuddle` skill when {option}`defuddle.enable` is set, the bundled
+          `yt-dlp` skill when {option}`ytDlp.enable` is set, the bundled `gh`
+          skill when {option}`gh.enable` is set, the bundled `desktop-context`
+          skill when {option}`desktopContext.enable` is set, the Obsidian
           skills when {option}`obsidian.enable` is set, the bundled `openhue`
           skill when {option}`openhue.enable` is set, and the bundled `messenger`
           skill when {option}`messengerBridge.enable` is set.
@@ -746,7 +1554,18 @@ in {
         type = types.nullOr types.package;
         default = pkgs.piper-tts;
         defaultText = literalExpression "pkgs.piper-tts";
-        description = "TTS engine package (`piper`) used when `voiceEn` or `voiceDe` is set.";
+        description = "TTS engine package (`piper`) used when `voiceEn`, `voiceDe`, or `defaultVoices` is active.";
+      };
+
+      defaultVoices = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Use built-in Piper default voices (`en_US-lessac-medium` for English
+          and `de_DE-thorsten-high` for German, fetched lazily via `fetchurl`
+          only when {option}`speak.enable` is true and no explicit `voiceEn` /
+          `voiceDe` or `commandEn` / `commandDe` is set).
+        '';
       };
 
       voiceEn = mkOption {
@@ -1060,10 +1879,42 @@ in {
   };
 
   config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.googleWorkspace.enable || cfg.googleWorkspace.package != null;
+        message = "programs.hey-computer.googleWorkspace.enable requires programs.hey-computer.googleWorkspace.package to be non-null (provide google-workspace-mcp via an overlay or set googleWorkspace.package).";
+      }
+    ];
+
     home.packages =
       [cfg.package]
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
-      ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package;
+      ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
+      ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth;
+
+    programs.hey-computer.mcp.servers.google-workspace = mkIf (cfg.googleWorkspace.enable && cfg.googleWorkspace.package != null) {
+      command = mkDefault (lib.getExe cfg.googleWorkspace.package);
+      args = mkDefault (
+        ["--transport" "stdio"]
+        ++ lib.optional cfg.googleWorkspace.singleUser "--single-user"
+        ++ ["--tool-tier" cfg.googleWorkspace.toolTier]
+        ++ (
+          if cfg.googleWorkspace.permissions != []
+          then ["--permissions"] ++ cfg.googleWorkspace.permissions
+          else lib.optionals (cfg.googleWorkspace.tools != []) (["--tools"] ++ cfg.googleWorkspace.tools)
+        )
+        ++ lib.optionals (cfg.googleWorkspace.disabledTools != []) (
+          ["--disabled-tools"] ++ cfg.googleWorkspace.disabledTools
+        )
+      );
+      enabled = mkDefault true;
+      env = {
+        WORKSPACE_MCP_CREDENTIALS_DIR = mkDefault cfg.googleWorkspace.credentialsDir;
+        GOOGLE_CLIENT_SECRET_PATH = mkDefault cfg.googleWorkspace.clientSecretFile;
+        WORKSPACE_MCP_PORT = mkDefault (toString cfg.googleWorkspace.port);
+        WORKSPACE_MCP_RESOLVED_PORT = mkDefault "1";
+      };
+    };
 
     programs.hey-computer.settings = {
       agent = {
@@ -1148,6 +1999,12 @@ in {
     home.activation.heyComputerMessengerBridgeStateDir = mkIf cfg.messengerBridge.enable (
       lib.hm.dag.entryAfter ["writeBoundary"] ''
         run install -d -m 700 ${lib.escapeShellArg cfg.messengerBridge.stateDir}
+      ''
+    );
+
+    home.activation.heyComputerGoogleWorkspaceCredDir = mkIf cfg.googleWorkspace.enable (
+      lib.hm.dag.entryAfter ["writeBoundary"] ''
+        run install -d -m 700 ${lib.escapeShellArg cfg.googleWorkspace.credentialsDir}
       ''
     );
 

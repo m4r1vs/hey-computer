@@ -8,12 +8,13 @@
 }: let
   inherit (pkgs) lib;
 
-  # Stand-ins for the unfree agent, Obsidian, openhue, piper, and bridge packages.
+  # Stand-ins for the unfree agent, Obsidian, openhue, piper, bridge, and google-workspace packages.
   stubAgent = pkgs.writeShellScriptBin "agy" ''echo "agy stub: $*"'';
   stubObsidian = pkgs.writeShellScriptBin "obsidian-cli" ''echo "obsidian-cli stub: $*"'';
   stubOpenhue = pkgs.writeShellScriptBin "openhue" ''echo "openhue stub: $*"'';
   stubPiper = pkgs.writeShellScriptBin "piper" ''cat >/dev/null'';
   stubBridge = pkgs.writeShellScriptBin "hey-computer-bridge" ''echo "bridge stub: $*"'';
+  stubGoogleWorkspace = pkgs.writeShellScriptBin "workspace-mcp" ''echo "workspace-mcp stub: $*"'';
 
   evaluateWith = extraModule: settings:
     (home-manager.lib.homeManagerConfiguration {
@@ -206,6 +207,64 @@
     defuddle.enable = false;
   };
 
+  withTools = evaluate {
+    ytDlp.enable = true;
+    gh.enable = true;
+    desktopContext = {
+      enable = true;
+      copyHook = "printf '' >/dev/null";
+      pasteCommand = "true";
+    };
+  };
+
+  withDesktopContextDefaultPaste = evaluate {
+    desktopContext.enable = true;
+  };
+
+  withDefaultVoices = evaluate {
+    speak = {
+      enable = true;
+      package = stubPiper;
+    };
+  };
+
+  withNoDefaultVoices = evaluate {
+    speak = {
+      enable = true;
+      defaultVoices = false;
+      package = stubPiper;
+    };
+  };
+
+  withGoogleWorkspace = evaluate {
+    googleWorkspace = {
+      enable = true;
+      package = stubGoogleWorkspace;
+      tools = ["gmail" "calendar"];
+      toolTier = "extended";
+      disabledTools = ["send_gmail_message"];
+      singleUser = true;
+      port = 18766;
+      credentialsDir = "/home/alice/.local/state/google-workspace-mcp/credentials";
+      clientSecretFile = "/home/alice/.local/state/google-workspace-mcp/client_secret.json";
+      accounts = ["alice@example.com"];
+      openBrowserCommand = "/bin/true";
+    };
+  };
+
+  withGoogleWorkspacePerms = evaluate {
+    googleWorkspace = {
+      enable = true;
+      package = stubGoogleWorkspace;
+      permissions = ["gmail:read" "calendar:write"];
+      singleUser = false;
+    };
+  };
+
+  withGoogleWorkspaceMissingPkg = evaluate {
+    googleWorkspace.enable = true;
+  };
+
   withSubagents = evaluate {
     subagents = {
       enable = true;
@@ -333,6 +392,74 @@
     && !(lib.any (e: lib.hasPrefix "PATH=" e && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.defuddle}/bin") (builtins.unsafeDiscardStringContext e)) noDefuddle.systemd.user.services.hey-computer.Service.Environment)
   )
   "defuddle.enable = false omits the bundled defuddle skill and removes defuddle from agentPath";
+  assert lib.assertMsg (
+    !(lib.any (lib.hasSuffix "/skills/yt-dlp") (settingsOf custom).instructions.skills)
+    && !(lib.any (lib.hasSuffix "/skills/gh") (settingsOf custom).instructions.skills)
+    && !(lib.any (lib.hasSuffix "/skills/desktop-context") (settingsOf custom).instructions.skills)
+  )
+  "ytDlp, gh, and desktopContext default to disabled";
+  assert lib.assertMsg (
+    lib.length (settingsOf withTools).instructions.skills
+    == 9
+    && lib.any (lib.hasSuffix "/skills/yt-dlp") (settingsOf withTools).instructions.skills
+    && lib.any (lib.hasSuffix "/skills/gh") (settingsOf withTools).instructions.skills
+    && lib.any (lib.hasSuffix "/skills/desktop-context") (settingsOf withTools).instructions.skills
+  )
+  "ytDlp, gh, and desktopContext link their bundled skills when enabled";
+  assert lib.assertMsg (
+    lib.any (
+      e:
+        lib.hasPrefix "PATH=" e
+        && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.yt-dlp}/bin") (builtins.unsafeDiscardStringContext e)
+        && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.gh}/bin") (builtins.unsafeDiscardStringContext e)
+        && lib.hasInfix "desktop-context" (builtins.unsafeDiscardStringContext e)
+    )
+    withTools.systemd.user.services.hey-computer.Service.Environment
+  )
+  "ytDlp, gh, and desktopContext are placed on agentPath when enabled";
+  assert lib.assertMsg (
+    lib.any (e: lib.hasPrefix "PATH=" e && lib.hasInfix "desktop-context" (builtins.unsafeDiscardStringContext e))
+    withDesktopContextDefaultPaste.systemd.user.services.hey-computer.Service.Environment
+  )
+  "desktopContext with default pasteCommand builds and enters agentPath";
+  assert lib.assertMsg (
+    (settingsOf withDefaultVoices).present.speak.command_en
+    != []
+    && lib.hasInfix "hey-computer-speak-en" (lib.head (settingsOf withDefaultVoices).present.speak.command_en)
+    && (settingsOf withDefaultVoices).present.speak.command_de != []
+    && lib.hasInfix "hey-computer-speak-de" (lib.head (settingsOf withDefaultVoices).present.speak.command_de)
+  )
+  "speak.defaultVoices = true generates EN/DE Piper commands when voiceEn/voiceDe are null";
+  assert lib.assertMsg (
+    !((settingsOf withNoDefaultVoices).present.speak ? command_en)
+    && !((settingsOf withNoDefaultVoices).present.speak ? command_de)
+  )
+  "speak.defaultVoices = false omits EN/DE Piper commands when voiceEn/voiceDe are null";
+  assert lib.assertMsg (
+    (settingsOf withGoogleWorkspace).mcp ? google-workspace
+    && (settingsOf withGoogleWorkspace).mcp.google-workspace.command == "${stubGoogleWorkspace}/bin/workspace-mcp"
+    && (settingsOf withGoogleWorkspace).mcp.google-workspace.args == ["--transport" "stdio" "--single-user" "--tool-tier" "extended" "--tools" "gmail" "calendar" "--disabled-tools" "send_gmail_message"]
+    && (settingsOf withGoogleWorkspace).mcp.google-workspace.env
+    == {
+      WORKSPACE_MCP_CREDENTIALS_DIR = "/home/alice/.local/state/google-workspace-mcp/credentials";
+      GOOGLE_CLIENT_SECRET_PATH = "/home/alice/.local/state/google-workspace-mcp/client_secret.json";
+      WORKSPACE_MCP_PORT = "18766";
+      WORKSPACE_MCP_RESOLVED_PORT = "1";
+    }
+  )
+  "googleWorkspace forwards MCP server config into settings.mcp.google-workspace";
+  assert lib.assertMsg (
+    (settingsOf withGoogleWorkspacePerms).mcp.google-workspace.args
+    == ["--transport" "stdio" "--tool-tier" "complete" "--permissions" "gmail:read" "calendar:write"]
+  )
+  "googleWorkspace.permissions replaces --tools and respects singleUser = false";
+  assert lib.assertMsg (
+    lib.any (p: (p.name or "") == "google-workspace-auth") withGoogleWorkspace.home.packages
+    && withGoogleWorkspace.home.activation ? heyComputerGoogleWorkspaceCredDir
+  )
+  "googleWorkspace installs google-workspace-auth and creates credentialsDir activation";
+  assert lib.assertMsg (!(builtins.tryEval withGoogleWorkspaceMissingPkg.programs.hey-computer.settings).success)
+  "googleWorkspace.enable without a package fails the module assertion";
   assert lib.assertMsg (!((settingsOf full) ? subagents))
   "unset subagents.* options keep settings free of [subagents]";
   assert lib.assertMsg (
@@ -383,9 +510,13 @@
   bridgeConfigFile = full.xdg.configFile."hey-computer/bridge.toml".source;
   bareConfig = bare.xdg.configFile."hey-computer/config.toml".source;
   memoryConfig = withMemory.xdg.configFile."hey-computer/config.toml".source;
+  googleWorkspaceConfig = withGoogleWorkspace.xdg.configFile."hey-computer/config.toml".source;
+  googleWorkspaceAuthPkg = lib.findFirst (p: (p.name or "") == "google-workspace-auth") null withGoogleWorkspace.home.packages;
   unit = full.xdg.configFile."systemd/user/hey-computer.service".source;
   secureTmuxUnit = withSecureTmux.xdg.configFile."systemd/user/hey-computer.service".source;
   bridgeUnit = full.xdg.configFile."systemd/user/hey-computer-messenger-bridge.service".source;
+  toolsUnit = withTools.xdg.configFile."systemd/user/hey-computer.service".source;
+  defaultPasteUnit = withDesktopContextDefaultPaste.xdg.configFile."systemd/user/hey-computer.service".source;
   package = full.programs.hey-computer.package;
 in
   assert evaluated;
@@ -399,6 +530,10 @@ in
       $hc --config ${subagentsConfig} debug config > /dev/null
       $hc --config ${bareConfig} debug config > /dev/null
       $hc --config ${memoryConfig} debug config > /dev/null
+      $hc --config ${googleWorkspaceConfig} debug config > /dev/null
+
+      test -x "${googleWorkspaceAuthPkg}/bin/google-workspace-auth" || { echo "missing google-workspace-auth binary" >&2; exit 1; }
+      ${pkgs.bash}/bin/bash -n "${googleWorkspaceAuthPkg}/bin/google-workspace-auth"
 
       # The agent's directory as the daemon prepares it.
       export XDG_STATE_HOME=$TMPDIR/state
@@ -455,5 +590,14 @@ in
       for tool in hey-computer hey-computer-bridge tmux defuddle hello jq notify-send playerctl wpctl bash rg curl; do
         command -v $tool > /dev/null || { echo "$tool is not on the agent's PATH" >&2; exit 1; }
       done
+
+      tools_path=$(sed -n 's/^Environment=PATH=//p' ${toolsUnit})
+      default_paste_path=$(sed -n 's/^Environment=PATH=//p' ${defaultPasteUnit})
+      PATH=$tools_path
+      for tool in yt-dlp gh desktop-context; do
+        command -v $tool > /dev/null || { echo "$tool is not on the tools agent's PATH" >&2; exit 1; }
+      done
+      PATH=$default_paste_path
+      command -v desktop-context > /dev/null || { echo "desktop-context is not on the default-paste agent's PATH" >&2; exit 1; }
       touch $out
     ''

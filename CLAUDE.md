@@ -154,7 +154,7 @@ subcommand is a client.
   `env_files`/`header_files`, skills, viewer launched via
   `systemd-run --user --scope`, service with `NoNewPrivileges`). `nix/module-check.nix`
   evaluates it in a minimal Home Manager configuration (`checks.module`).
-- `skills/{hyprland-desktop,openhue,recall,tmux,schedule,day-plan,defuddle}`: bundled skills installed to
+- `skills/{hyprland-desktop,openhue,recall,tmux,schedule,day-plan,defuddle,yt-dlp,gh,desktop-context}`: bundled skills installed to
   `$out/share/hey-computer/skills`. Write only what has been checked against a
   real system; say so where something comes from `--help` alone.
 

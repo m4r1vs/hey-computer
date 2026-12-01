@@ -19,7 +19,7 @@
 
 *Do these first so later waves are unblocked and don't get refactored twice. **Parallelism:** `rofi-ask.nix`, Obsidian structuring, and the upstream Rust parts of memory editing / `"carbon"` can run in parallel; serialize Nix consolidation with the Nix-module edits for `defuddle`, memory editing, and `"carbon"`.*
 
-- [ ] `[Upstream]` `[Config]` **Consolidate Nix definitions into `hey-computer`.**
+- [x] `[Upstream]` `[Config]` **Consolidate Nix definitions into `hey-computer`.**
   - Move `hey-computer`-related Nix definitions currently living in `~/NixConfig` into the `hey-computer` repository where it makes sense. *(Establishes the upstream vs. `NixConfig` boundary before adding Wave 2–3 integrations.)*
 - [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).** *(Unblocks Wave 2a: `screenshot.nix`, `tmux.nix`, `yazi/default.nix`.)*
   - Extend `home-manager/scripts/rofi-ask.nix` to read `HEY_COMPUTER_ATTACH_FILE` (newline/colon-separated paths → repeatable `-f`), `HEY_COMPUTER_ATTACH_IMAGE` (paths → repeatable `-i`), and `HEY_COMPUTER_PROMPT_PREFIX` (contextual placeholder) so screenshots, Tmux panes, and Yazi can invoke a universal **"Ask Computer about *this*"** popup.
