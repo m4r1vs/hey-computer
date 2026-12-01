@@ -12,6 +12,12 @@
 
 ### Core, Viewer & Packaging
 
+- [ ] `[Upstream]` **Hide all remaining system-generated prompts in the `hey-computer` viewer UI.**
+  - Extend the scheduled/notification prompt-hiding fix so all synthetic/system prompts (e.g., when confirming the `day_plan` widget or triggering interactive widget actions) are hidden in the GTK viewer instead of showing raw prompt text.
+- [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
+  - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
+- [ ] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
+  - Indent nested TODOs and checkboxes in general with proper tabs rather than two spaces (e.g., in `skills/day-plan` and Obsidian checklist output) so nesting is visually clear.
 - [ ] `[Upstream]` **Auto-fix failed widget creations before rendering.**
   - When widget creation fails, render/validate it and auto-fix any errors before displaying it instead of showing an error.
 - [ ] `[Upstream]` **Share / export answers in multiple formats.**
@@ -30,6 +36,8 @@
 
 ### Desktop UX, Launchers, Shell & Editor Integrations
 
+- [ ] `[Upstream]` `[Config]` **Toggle a dedicated workspace for `hey-computer` on `Super+Ctrl+A`.**
+  - Make `Super+Ctrl+A` toggle a persistent workspace (e.g., Hyprland special workspace) so bringing up the viewer is instant and ongoing thinking/streaming continues uninterrupted when toggled off.
 - [ ] `[Config]` **Context-attached `rofi-ask` (`rofi-ask.nix`).**
   - Extend `home-manager/scripts/rofi-ask.nix` to read `HEY_COMPUTER_ATTACH_FILE` (newline/colon-separated paths → repeatable `-f`), `HEY_COMPUTER_ATTACH_IMAGE` (paths → repeatable `-i`), and `HEY_COMPUTER_PROMPT_PREFIX` (contextual placeholder) so screenshots, Tmux panes, and Yazi can invoke a universal **"Ask Computer about *this*"** popup.
 - [ ] `[Config]` **One-click "Ask Computer" toast action on `screenshot.nix` (`SUPER+s` / `SUPER+SHIFT+s`).**
@@ -102,6 +110,8 @@
 - [ ] `[Upstream]` `[Research]` **Move background work to a server application hosted on `nixner`.**
   - [ ] *Unblocks:* Raspberry Pi or similar low-powered (possibly ARM-based) satellite device with on-device hotword detection, STT, and TTS models — research viable hardware and models.
   - [ ] *Unblocks:* Phone support (and potentially wearables / ITO).
+- [ ] `[Upstream]` `[Config]` `[Obsidian]` **Support for projects with scoped context.**
+  - Add first-class project support with per-project scoped memory, TODOs, Obsidian notes/folders, etc.
 - [ ] `[Research]` **Obsidian memory sync / RAG integration.**
   - Research whether syncing `hey-computer` memory to Obsidian or adding a RAG-style layer makes sense for deeper vault integration.
 - [ ] `[Research]` **Browser extension (Chromium / Firefox) for live browser context.**
