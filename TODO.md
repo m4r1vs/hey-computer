@@ -70,16 +70,16 @@
 
 ### 3a. Standalone Tools, Helpers & Proactive Workflows *(parallelizable)*
 
-- [ ] `[Tool]` `[Config]` **Soccer matchday awareness (`golazo`).**
-  - Expose a plain/JSON CLI subcommand in `golazo` + lightweight pre-collector to surface FC St. Pauli / Bundesliga kickoff times in weekend Morning Briefs and answer matchday questions without web search.
-- [ ] `[Config]` **Newsboat RSS digest (`newsboat.nix`).**
-  - Add a read-only `newsboat-unread` helper querying `~/.local/share/newsboat/cache.db` for RSS Q&A, optional weekend reading digests, and chaining YouTube RSS items into the `yt-dlp` skill.
-- [ ] `[Config]` `[Obsidian]` **Tornqvist Coffee integration.** *(Benefits from Wave 1 `defuddle`.)*
-  - Auto-inject coffees into an Obsidian template with empty picture and empty notes, pulling info from the roaster's website as well.
-- [ ] `[Config]` **Zero-token pre-meeting dossier (`waybar-gcal` cache).**
-  - Run a 5-minute 0-token pre-collector reading `$XDG_RUNTIME_DIR/waybar-gcal/events.tsv` (zero API calls); 5–10 minutes before non-routine events (skipping the 10:00 Daily covered by `pre-daily`), wake `hey-computer` to gather relevant Gmail/Slack/Linear/Obsidian context on the topic or attendees.
-- [ ] `[Config]` **End-of-day journal & task wrap-up.**
-  - Companion to the Morning Brief in `Journal/YYYY-MM-DD.md`: around ~17:45 on workdays (or on demand via *"wrap up my day"*), synthesize `hey-computer recall --on today`, today's Linear/GitLab activity, and local git commits into an idempotent `## Evening Wrap-Up` section and review carried-over `- [ ]` tasks.
+- [x] `[Tool]` `[Config]` **Soccer matchday awareness (`golazo`).**
+  - Added `golazo table` (`standings` alias), `MockStandings`, `--status`/`--timeout` on `golazo matchday`, `WaitContext` + BiDi live-time sanitization in `golazo`, zero-LLM `hey-computer-proactive matchday` pre-collector (`matchday.json` cache), and `golazo/SKILL.md` + `extraPackages` wiring in `hey-computer.nix` (morning brief prompt wiring reserved for Wave 3b).
+- [x] `[Config]` **Newsboat RSS integration (`newsboat.nix`).**
+  - Kept `~/.config/newsboat/urls` mutable (opt-in `starterUrls` activation only when missing, gated on `host.isDev` for `yannix`), added `newsboat-ctl` (`add`/`remove`/`feeds`/`reload` with autodiscovery, YouTube channel resolution & lock-PID checks + `?mode=ro` SQLite `unread`/`items`/`search`/`show`), wired `newsboat/SKILL.md` (`yt-dlp` & `defuddle` chaining), and seeded NDR Hamburg live in `~/.config/newsboat/urls` + `cache.db`.
+- [x] `[Config]` `[Obsidian]` **Tornqvist Coffee integration.** *(Benefits from Wave 1 `defuddle`.)*
+  - Added `tornqvist-seasonal` scraping & serialization script for `https://seasonal.tornqvistcoffee.com/` (`S-YY.MM` normalization, German/typo `Index` normalization, `--no-brew`), `coffee/SKILL.md` (`defuddle` roaster enrichment, idempotent German `Templates/Kaffee Template.md` injection with blank picture & empty `Notizen`), and `tornqvist-monthly` scheduler (`15 10,16 1-7,25-31 * *`) starting on the 25th of the prior month and automatically stopping once imported via `mark-tornqvist-imported`.
+- [x] `[Config]` **Zero-token pre-meeting dossier (`waybar-gcal` cache).**
+  - Added 5-minute 0-token `collect-pre-meeting` reading `$XDG_RUNTIME_DIR/waybar-gcal/events.tsv` locally (0 API calls, 5–11m lookahead, filtering 10:00 Daily/`Arbeit`/`Focus:`/`[hey-computer:day-plan:...]`/routine blocks, `pre-meeting-seen.json` dedup), `preMeeting` prompt with strict personal vs work privacy boundary, `pre-meeting` (`profile = "fast"`) job, and Rofi schedule/history icons.
+- [x] `[Config]` **End-of-day journal & task wrap-up.**
+  - Added `work_windows`-aware `evening-wrapup` job (`collect-evening-wrapup`) + on-demand `evening-wrapup/SKILL.md` (*"wrap up my day"*), `gather-evening-wrapup` (`git-common-dir`-deduped daily commits, bounded `recall --on today`, `day-plan` & journal diff), and atomic `write-evening-wrapup` updating `## Evening Wrap-Up` idempotently (plain `- ` bullets only to prevent rollover duplication) while stamping shared state and cancelling remaining `day-plan-checkin-*` jobs.
 
 ### 3b. `spotify_player` & Morning Brief Wiring *(serialize edits to `hey-computer-prompts.nix` / `hey-computer-proactive.nix`)*
 
