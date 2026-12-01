@@ -44,8 +44,8 @@
   - Route Wolfram|Alpha misses (and `SKIP_WOLFRAM=1` inputs like `How`/`paste`/`.`) to `hey-computer ask --source typed` (or `--profile fast --new --print` to populate Rofi's Copy / Type / Paste rows inline) instead of opening `chatgpt.com` in Brave.
 - [ ] `[Config]` **Context-aware LLM mode in `rofi-translate.nix` (`SUPER+SHIFT+t`).**
   - Keep `translate-shell` (`trans -b`) for instant single-word lookups, and add smart prefixes (`polish:`, `slack:`, `de!:`) or multi-sentence clipboard fallback calling `hey-computer ask --profile fast --new --print`.
-- [ ] `[Config]` **Smart ticket extraction & quick brief in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
-  - Extract `[A-Z]{2,10}-[0-9]+` even from branch names or surrounding text, and add a `--action="brief=Brief in Computer"` toast action to fetch the Linear ticket + linked GitLab MRs + Slack mentions into a background brief.
+- [ ] `[Config]` **Quick brief toast action in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
+  - Add a `--action="brief=Brief in Computer"` toast action to fetch the Linear ticket + linked GitLab MRs + Slack mentions into a background brief.
 - [ ] `[Config]` **Webcam-aware meeting mode (`webcam-privacy.nix`).**
   - On `/dev/video*` open, immediately run `waybar-hey-computer quiet-speech` and pause `hey-computer speak` so TTS never talks over a call; optionally enable SwayNC DND; if `location == "home"`, bump `Marius' Room` `Desk` Hue lamp brightness and restore state on camera close.
 - [ ] `[Config]` **Phone bridge via KDE Connect (`kdeconnect.nix`).**
@@ -128,6 +128,8 @@
 
 ## Completed
 
+- [x] `[Config]` **Smart ticket extraction in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
+  - Extract `[A-Z]{2,10}-[0-9]+` (including lowercase git branch names normalized to uppercase) from branch names, URLs, or surrounding clipboard text.
 - [x] `[Upstream]` **Hide system prompts in the GTK viewer for scheduled & notification runs.**
   - Morning brief and other scheduled/repeating actions display the full system prompt covering most of the screen when opened in the GTK viewer — hide it entirely for scheduled/repeating runs.
   - Notification-acting has the same issue: a simple notification shows the full `<notification_task>` + `<untrusted_notification>` + `<untrusted_chat_context>` prompt wrapper (see Obsidian note `[[Hey Computer Notification Prompt Bug]]`).
