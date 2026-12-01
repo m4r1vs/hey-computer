@@ -25,8 +25,6 @@
   - Integrate `defuddle` for cleaner web page extraction.
 - [ ] `[Upstream]` `[Config]` **Consolidate Nix definitions into `hey-computer`.**
   - Move `hey-computer`-related Nix definitions currently living in `~/NixConfig` into the `hey-computer` repository where it makes sense.
-- [ ] `[Config]` **Deduplicate proactive prompt files in `~/NixConfig`.**
-  - Extract duplicated `morningDigestPromptFile` and `preDailyPromptFile` between `home-manager/scripts/hey-computer-proactive.nix` and `home-manager/modules/hey-computer.nix` to a single shared source before adding more proactive jobs.
 - [ ] `[Config]` **Maintain downstream host (`yannix`) gating for all new NixConfig integrations.**
   - Keep all new dev/work/personal integrations (keybinds, Rofi actions, shell/editor hooks) gated behind `hasHeyComputer` or `host.isDev` per `NixConfig/CLAUDE.md`.
 - [ ] `[Obsidian]` **Structure `hey-computer` ideas better in Obsidian.**
@@ -128,6 +126,8 @@
 
 ## Completed
 
+- [x] `[Config]` **Deduplicate proactive prompt files in `~/NixConfig`.**
+  - Verified `morningDigest` and `preDaily` prompts are centralized in `home-manager/modules/hey-computer-prompts.nix` (`programs.configured.hey-computer.proactive.prompts`) and consumed by both `home-manager/modules/hey-computer.nix` and `home-manager/scripts/hey-computer-proactive.nix` with no remaining duplicates.
 - [x] `[Config]` **Smart ticket extraction in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**
   - Extract `[A-Z]{2,10}-[0-9]+` (including lowercase git branch names normalized to uppercase) from branch names, URLs, or surrounding clipboard text.
 - [x] `[Upstream]` **Hide system prompts in the GTK viewer for scheduled & notification runs.**
