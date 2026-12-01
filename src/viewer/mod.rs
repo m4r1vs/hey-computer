@@ -2390,7 +2390,7 @@ fn format_day_plan_confirm_prompt(payload: &Value, now_local: (&str, u32, u32)) 
             if let Some(subs) = item.get("subtasks").and_then(Value::as_array) {
                 for sub in subs {
                     if let Some(st) = sub.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        block.push_str(&format!("\n  - [ ] {st}"));
+                        block.push_str(&format!("\n\t- [ ] {st}"));
                     }
                 }
             }
@@ -3456,6 +3456,23 @@ mod tests {
         assert!(!is_done2);
         assert_eq!(unchecked, "# Journal\n\n- [ ] Send summary #studio\n");
 
+        let with_nested = "- [ ] Parent task\n\t- [ ] Nested subtask\n\t\t- [ ] Deep subtask\n";
+        let (nested_done, is_nested_done) =
+            toggle_journal_task_line(with_nested, "Nested subtask", None).expect("toggle nested");
+        assert!(is_nested_done);
+        assert_eq!(
+            nested_done,
+            "- [ ] Parent task\n\t- [x] Nested subtask\n\t\t- [ ] Deep subtask\n"
+        );
+        let (deep_done, is_deep_done) =
+            toggle_journal_task_line(&nested_done, "Deep subtask", Some(true))
+                .expect("toggle deep");
+        assert!(is_deep_done);
+        assert_eq!(
+            deep_done,
+            "- [ ] Parent task\n\t- [x] Nested subtask\n\t\t- [x] Deep subtask\n"
+        );
+
         let dir = temp_test_dir("vault");
         let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Review MR")
             .expect("save task to vault");
@@ -3951,7 +3968,14 @@ mod tests {
         assert!(confirm.contains("Robin"), "{confirm}");
         assert!(!confirm.contains("Sam"), "{confirm}");
         assert!(confirm.contains("Fix integration test"), "{confirm}");
-        assert!(confirm.contains("Reproduce locally"), "{confirm}");
+        assert!(
+            confirm.contains("\n\t- [ ] Reproduce locally\n\t- [ ] Push fix\n"),
+            "subtasks must be indented with tabs: {confirm}"
+        );
+        assert!(
+            !confirm.contains("\n  - [ ] "),
+            "subtasks must not use two-space indentation: {confirm}"
+        );
         assert!(!confirm.contains("Unselected backlog task"), "{confirm}");
         assert!(confirm.contains("Focus: Auth Fix"), "{confirm}");
         assert!(!confirm.contains("Skipped block"), "{confirm}");

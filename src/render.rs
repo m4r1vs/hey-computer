@@ -378,4 +378,37 @@ mod tests {
         assert!(html.contains("image: Graph"));
         assert!(!html.contains("<script>"));
     }
+
+    #[test]
+    fn renders_tab_indented_nested_task_lists() {
+        let md = "- [ ] Parent task\n\t- [ ] Child subtask\n\t\t- [x] Deep subtask\n\t- [x] Done child\n- [ ] Sibling task\n";
+        let html = render_markdown(md);
+        // Tab-indented sub-checkboxes must parse as nested <ul> task lists, never indented code blocks.
+        assert!(
+            !html.contains("<pre"),
+            "tab indent became code block: {html}"
+        );
+        assert_eq!(
+            html.matches("<ul>").count(),
+            3,
+            "expected 3 nested <ul> levels (parent, child, deep): {html}"
+        );
+        assert_eq!(
+            html,
+            "<div class=\"markdown-content\"><ul>\n\
+             <li><input disabled=\"\" type=\"checkbox\"/>\nParent task\n\
+             <ul>\n\
+             <li><input disabled=\"\" type=\"checkbox\"/>\nChild subtask\n\
+             <ul>\n\
+             <li><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\nDeep subtask</li>\n\
+             </ul>\n\
+             </li>\n\
+             <li><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\nDone child</li>\n\
+             </ul>\n\
+             </li>\n\
+             <li><input disabled=\"\" type=\"checkbox\"/>\nSibling task</li>\n\
+             </ul>\n\
+             </div>"
+        );
+    }
 }

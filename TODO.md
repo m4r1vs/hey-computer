@@ -16,8 +16,6 @@
   - Extend the scheduled/notification prompt-hiding fix so all synthetic/system prompts (e.g., when confirming the `day_plan` widget or triggering interactive widget actions) are hidden in the GTK viewer instead of showing raw prompt text.
 - [ ] `[Upstream]` `[Config]` **Support editing `hey-computer` memory directly (and map `"lumms"` → Elsa).**
   - Add a straightforward way to edit/manage `hey-computer` memory entries directly, and record that `"lumms"` is Elsa (Marius's sister).
-- [ ] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
-  - Indent nested TODOs and checkboxes in general with proper tabs rather than two spaces (e.g., in `skills/day-plan` and Obsidian checklist output) so nesting is visually clear.
 - [ ] `[Upstream]` **Share / export answers in multiple formats.**
   - Add ability to share/export answers as Markdown (and other formats), including via a keyboard shortcut.
 - [ ] `[Upstream]` **Add third model `"carbon"` for even deeper thoughts.**
@@ -126,6 +124,8 @@
 
 ## Completed
 
+- [x] `[Upstream]` `[Config]` **Use tabs instead of two spaces for nested Markdown checkboxes / TODOs.**
+  - Indent nested TODOs and checkboxes in general with proper tabs (`\t`) rather than two spaces (`src/viewer/mod.rs`, `skills/day-plan/SKILL.md`, `assets/viewer.css`, and `~/NixConfig/home-manager/modules/hey-computer.nix`).
 - [x] `[Config]` **Deduplicate proactive prompt files in `~/NixConfig`.**
   - Verified `morningDigest` and `preDaily` prompts are centralized in `home-manager/modules/hey-computer-prompts.nix` (`programs.configured.hey-computer.proactive.prompts`) and consumed by both `home-manager/modules/hey-computer.nix` and `home-manager/scripts/hey-computer-proactive.nix` with no remaining duplicates.
 - [x] `[Config]` **Smart ticket extraction in `open-linear-ticket.nix` (`SUPER+SHIFT+x`).**

@@ -807,6 +807,11 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
   margin: 0 0 1.2rem 0;
 }
 
+.markdown-content li > ul,
+.markdown-content li > ol {
+  margin: 0.32rem 0 0.2rem 0;
+}
+
 .markdown-content li + li {
   margin-top: 0.42rem;
 }
@@ -814,6 +819,11 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
 .markdown-content li > p {
   margin-bottom: 0.45rem;
   text-align: left;
+}
+
+.markdown-content li:has(> input[type="checkbox"]),
+.markdown-content li:has(> p > input[type="checkbox"]) {
+  list-style: none;
 }
 
 .markdown-content input[type="checkbox"] {

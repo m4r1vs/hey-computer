@@ -150,7 +150,7 @@ Execute these six steps only after the user clicks **Confirm & Activate Plan** o
    - Include the idempotency marker `[hey-computer:day-plan:YYYY-MM-DD:<block-id>]` in every created event's description (if an event with that marker already exists on that date, update it in place instead of creating a duplicate).
 2. **Idempotently update today's daily note (if `dailyNote.enabled`):**
    - Support frontmatter-first daily notes where top-level `- [ ]` checkboxes sit directly below YAML frontmatter (`--- ... ---`) without assuming a `# TODOs` heading.
-   - If `dailyNote.syncTodos` is true, prepend/merge deduplicated top-level `- [ ]` tasks (including 2-space indented `- [ ]` sub-TODOs and selected reply follow-up items) into the top task list without duplicating items already present.
+   - If `dailyNote.syncTodos` is true, prepend/merge deduplicated top-level `- [ ]` tasks (including tab-indented `\t- [ ]` sub-TODOs and selected reply follow-up items) into the top task list without duplicating items already present. Always indent nested Markdown checkboxes / sub-TODOs with tabs (`\t`), never two spaces.
    - If `dailyNote.writeDayPlan` is true, idempotently write or replace the `## Day Plan` section (summarizing the *Roter Faden*, focus blocks, and selected priorities).
    - Strictly preserve YAML frontmatter, existing carried-over `- [ ]` tasks, and any `## Morning Brief` section.
 3. **Create approved external dated/timed tasks (`destination == "gtasks"`):**
@@ -167,7 +167,7 @@ Execute these six steps only after the user clicks **Confirm & Activate Plan** o
   "planned_items": [
     "- [ ] Reply to Alice (Slack DM): webhook payload backwards compatibility",
     "- [ ] Unblock & merge !108 (Token refresh)",
-    "  - [ ] Reproduce failing integration job locally"
+    "\t- [ ] Reproduce failing integration job locally"
   ],
   "pre_daily_sync": true,
   "calendar_event_ids": {
