@@ -368,7 +368,11 @@ pub enum Request {
     },
     /// Atomically tag (or clear) `project_slug` across every turn of a conversation.
     TagConversationProject {
-        conversation_id: u64,
+        /// Target root conversation ID; when omitted, the daemon resolves the
+        /// active in-flight conversation (falling back to the follow-up window
+        /// or latest visible turn).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_slug: Option<String>,
     },
@@ -787,11 +791,19 @@ mod tests {
                 automated: false,
             },
             Request::TagConversationProject {
-                conversation_id: 12,
+                conversation_id: Some(12),
                 project_slug: Some("meetovo-mcp".to_string()),
             },
             Request::TagConversationProject {
-                conversation_id: 12,
+                conversation_id: Some(12),
+                project_slug: None,
+            },
+            Request::TagConversationProject {
+                conversation_id: None,
+                project_slug: Some("meetovo-mcp".to_string()),
+            },
+            Request::TagConversationProject {
+                conversation_id: None,
                 project_slug: None,
             },
             Request::ProjectsReload,

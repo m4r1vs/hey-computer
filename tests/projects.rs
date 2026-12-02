@@ -564,7 +564,12 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
     let agent = load_agent_config(&state_dir, "meetovo-mcp").unwrap();
     assert_eq!(agent.preferred_cli.as_deref(), Some("claude"));
     assert!(agent.workflow_instructions.contains("CLAUDE.md"));
-    assert!(agent.workflow_instructions.contains("dev worktree add"));
+    assert!(agent.workflow_instructions.contains("worktrees"));
+    assert!(
+        !agent.workflow_instructions.contains("dev worktree add"),
+        "expected clean pointer without clipped CLAUDE.md excerpt: {}",
+        agent.workflow_instructions
+    );
 
     // Add a doc and a sub-page and a malicious prompt-injection attempt in hub note.
     std::fs::write(
@@ -847,5 +852,39 @@ async fn partitioned_distill_resolves_independent_project_memory_and_scopes_turn
     )));
 
     let _ = std::fs::set_permissions(&global_ro, Permissions::from_mode(0o600));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_project_explicit_workflow_overrides_auto_discovery() {
+    let dir = scratch_dir("explicit-workflow");
+    let vault = dir.join("vault");
+    let state_dir = dir.join("state");
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(repo_dir.join("CLAUDE.md"), "# Repo Rules\nSome details\n").unwrap();
+
+    let cfg = test_config(&vault, &state_dir);
+    let created = create_project(
+        &cfg,
+        &state_dir,
+        CreateProjectOpts {
+            title: "Explicit Workflow".to_string(),
+            slug: Some("explicit-wf".to_string()),
+            status: ProjectStatus::Active,
+            paths: vec![repo_dir.to_string_lossy().into_owned()],
+            workflow_instructions: Some("Run cargo nextest before merging.".to_string()),
+            ..CreateProjectOpts::default()
+        },
+    )
+    .unwrap();
+    let agent = load_agent_config(&state_dir, &created.slug).unwrap();
+    assert_eq!(
+        agent.workflow_instructions,
+        "Run cargo nextest before merging."
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

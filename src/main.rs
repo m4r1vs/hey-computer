@@ -516,10 +516,15 @@ enum ProjectsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Tag the active (or specified) conversation with a project slug and print its loaded context.
+    /// Tag the active (or specified) conversation with a project slug (or clear it with `--clear`).
     Switch {
-        slug: String,
-        /// Conversation ID to tag (defaults to `$HEY_COMPUTER_CONVERSATION_ID` or latest visible turn).
+        /// Project slug to switch into (omit when using `--clear`).
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        slug: Option<String>,
+        /// Remove any project tag from the conversation instead of switching into a project.
+        #[arg(long)]
+        clear: bool,
+        /// Conversation ID to tag (defaults to the active in-flight conversation in the daemon).
         #[arg(long, value_name = "ID")]
         conversation_id: Option<u64>,
         /// Emit structured JSON.
@@ -3296,6 +3301,16 @@ async fn notify_projects_reload(socket: &Path) {
     let _ = ipc::request(socket, &Request::ProjectsReload).await;
 }
 
+fn parse_conversation_id_from_tag_message(message: &str) -> Option<u64> {
+    let rest = message.split("conversation #").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
 #[derive(serde::Serialize)]
 struct ProjectListItem {
     #[serde(flatten)]
@@ -3515,65 +3530,104 @@ async fn projects_cmd(
         }
         ProjectsCommand::Switch {
             slug,
+            clear,
             conversation_id,
             json,
         } => {
-            let project = projects::get_project(config, &state_dir, &slug)?
-                .ok_or_else(|| anyhow::anyhow!("project `{slug}` not found"))?;
-            let conv_id = if let Some(id) = conversation_id {
-                id
-            } else if let Ok(raw) = std::env::var("HEY_COMPUTER_CONVERSATION_ID")
-                && let Ok(parsed) = raw.trim().parse::<u64>()
-            {
-                parsed
-            } else if let Some(last) = store::load_last_for_lane(&state_dir, None)? {
-                store::get_turn(&state_dir, last.id)?
-                    .and_then(|t| t.conversation_id.or(Some(t.id)))
-                    .unwrap_or(last.id)
+            let target_slug = if clear {
+                None
             } else {
-                anyhow::bail!("no active conversation found; pass --conversation-id <ID>");
+                let raw_slug = slug.ok_or_else(|| {
+                    anyhow::anyhow!("project slug is required unless --clear is passed")
+                })?;
+                let project = projects::get_project(config, &state_dir, &raw_slug)?
+                    .ok_or_else(|| anyhow::anyhow!("project `{raw_slug}` not found"))?;
+                Some(project.slug)
             };
 
-            match ipc::request(
+            let (daemon_message, resolved_conv_id) = match ipc::request(
                 socket,
                 &Request::TagConversationProject {
-                    conversation_id: conv_id,
-                    project_slug: Some(project.slug.clone()),
+                    conversation_id,
+                    project_slug: target_slug.clone(),
                 },
             )
             .await
             {
-                Ok(Reply::Ok { .. }) => {}
+                Ok(Reply::Ok { message }) => {
+                    let resolved = conversation_id
+                        .or_else(|| parse_conversation_id_from_tag_message(&message));
+                    (message, resolved)
+                }
                 Ok(other) => return unexpected(other),
                 Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
-                    store::tag_conversation_project(&state_dir, conv_id, Some(&project.slug))?;
+                    let conv_id = if let Some(id) = conversation_id {
+                        id
+                    } else if let Some(last) = store::load_last_for_lane(&state_dir, None)? {
+                        store::get_turn(&state_dir, last.id)?
+                            .and_then(|t| t.conversation_id.or(Some(t.id)))
+                            .unwrap_or(last.id)
+                    } else {
+                        anyhow::bail!("no active conversation found; pass --conversation-id <ID>");
+                    };
+                    let n = store::tag_conversation_project(
+                        &state_dir,
+                        conv_id,
+                        target_slug.as_deref(),
+                    )?;
+                    let message = match target_slug.as_deref() {
+                        Some(slug) => format!(
+                            "tagged conversation #{conv_id} with project `{slug}` ({n} turn(s))"
+                        ),
+                        None => {
+                            format!("cleared project tag on conversation #{conv_id} ({n} turn(s))")
+                        }
+                    };
+                    (message, Some(conv_id))
                 }
                 Err(e) => return Err(e),
-            }
+            };
 
-            let (trusted, untrusted) =
-                projects::render_project_turn_context(config, &state_dir, &project.slug)?;
-            if json {
+            if let Some(slug) = target_slug {
+                let (trusted, untrusted) =
+                    projects::render_project_turn_context(config, &state_dir, &slug)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "conversation_id": resolved_conv_id,
+                            "project_slug": slug,
+                            "message": daemon_message,
+                            "trusted_context": trusted,
+                            "untrusted_vault": untrusted,
+                        }))?
+                    );
+                } else {
+                    if let Some(cid) = resolved_conv_id {
+                        println!("switched conversation #{cid} to project `{slug}`");
+                    } else {
+                        println!("{daemon_message}");
+                    }
+                    if !trusted.is_empty() {
+                        println!("\n{trusted}");
+                    }
+                    if !untrusted.is_empty() {
+                        println!("\n{untrusted}");
+                    }
+                }
+            } else if json {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
-                        "conversation_id": conv_id,
-                        "project_slug": project.slug,
-                        "trusted_context": trusted,
-                        "untrusted_vault": untrusted,
+                        "conversation_id": resolved_conv_id,
+                        "project_slug": serde_json::Value::Null,
+                        "message": daemon_message,
                     }))?
                 );
+            } else if let Some(cid) = resolved_conv_id {
+                println!("cleared project tag on conversation #{cid}");
             } else {
-                println!(
-                    "switched conversation #{conv_id} to project `{}`",
-                    project.slug
-                );
-                if !trusted.is_empty() {
-                    println!("\n{trusted}");
-                }
-                if !untrusted.is_empty() {
-                    println!("\n{untrusted}");
-                }
+                println!("{daemon_message}");
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -445,7 +445,7 @@ pub fn tag_conversation_project(
         .build()?;
     rt.block_on(async move {
         let req = Request::TagConversationProject {
-            conversation_id,
+            conversation_id: Some(conversation_id),
             project_slug,
         };
         match ipc::request(path, &req).await? {

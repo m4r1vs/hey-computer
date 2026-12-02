@@ -25,7 +25,18 @@ hey-computer projects show <slug> --json
 # Switch the current conversation thread into a project (tags active thread + prints context)
 hey-computer projects switch <slug>
 
+# Clear any project tag from the current conversation thread
+hey-computer projects switch --clear
+
+# Explicitly target a conversation ID (interactive turns resolve automatically;
+# concurrent background turns can pass `conversation_id` from `[Turn metadata: ...]`)
+hey-computer projects switch <slug> --conversation-id <ID>
+hey-computer projects switch --clear --conversation-id <ID>
+
 # Create a new project (writes Obsidian hub note + private agent.toml, memory.md, docs/)
+# Tip: after creating a repo-backed project, inspect its CLAUDE.md/AGENTS.md and
+# refine `workflow_instructions` via `hey-computer projects set <slug> --workflow "..."`
+# if repo-specific build/test commands or worktree guardrails should be surfaced directly.
 hey-computer projects create "<Title>" \
   --status active \
   --path ~/Projects/org/repo \
@@ -34,7 +45,7 @@ hey-computer projects create "<Title>" \
 
 # Update lifecycle metadata surgically (preserves Obsidian comments, key order, and body)
 hey-computer projects set <slug> --status done
-hey-computer projects set <slug> --pinned true
+hey-computer projects set <slug> --pin true
 hey-computer projects set <slug> --status active
 
 # Rename a project's immutable slug across Obsidian, private state dir, and SQLite history
@@ -54,8 +65,9 @@ hey-computer projects doctor
 ## Mid-Conversation Project Switching
 
 When an unscoped conversation turns out to belong to a project listed in the **Active Projects Index**:
-1. Run `hey-computer projects switch <slug>` immediately to re-tag the active thread and load `<project_context>` + `<untrusted_project_vault>` in the same turn.
-2. If no project matches and the user asks to track a new multi-step initiative, create one with `hey-computer projects create`.
+1. Run `hey-computer projects switch <slug>` immediately to re-tag the active thread and load `<project_context>` + `<untrusted_project_vault>` in the same turn. Interactive turns resolve the active `conversation_id` automatically; when running in a concurrent background turn, pass `--conversation-id <ID>` from `[Turn metadata: conversation_id=..., turn_id=...]`.
+2. To remove a project tag from the active (or specified) conversation, run `hey-computer projects switch --clear` (with optional `--conversation-id <ID>`).
+3. If no project matches and the user asks to track a new multi-step initiative, create one with `hey-computer projects create` (and optionally refine `workflow_instructions` via `hey-computer projects set <slug> --workflow "..."` after inspecting `CLAUDE.md`/`AGENTS.md`).
 
 ---
 

@@ -735,17 +735,23 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             project_slug,
         } => {
             match handle
-                .tag_conversation_project(conversation_id, project_slug)
+                .tag_conversation_project(conversation_id, project_slug.clone())
                 .await
             {
-                Ok(n) => {
-                    send(
-                        &mut write,
-                        &Reply::Ok {
-                            message: format!("tagged {n} turn(s)"),
-                        },
-                    )
-                    .await
+                Ok((resolved_cid, n)) => {
+                    let message = match project_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(slug) => format!(
+                            "tagged conversation #{resolved_cid} with project `{slug}` ({n} turn(s))"
+                        ),
+                        None => format!(
+                            "cleared project tag on conversation #{resolved_cid} ({n} turn(s))"
+                        ),
+                    };
+                    send(&mut write, &Reply::Ok { message }).await
                 }
                 Err(e) => {
                     send(
@@ -1534,7 +1540,7 @@ while IFS= read -r line; do
       echo "$turn_n" > "${state_dir}/turns_${sid}"
       printf 'prompt %s t%s :: %s\n' "$sid" "$turn_n" "$line" >> "$log_path"
       case "$line" in
-        *'"text":"TRIGGER_WIDGET_CARD"'*)
+        *TRIGGER_WIDGET_CARD'"'*)
           tc_id="tc_${seq}_${turn_n}"
           tc=$(printf '{"sessionUpdate":"tool_call","toolCallId":"%s","name":"call_mcp_tool","kind":"execute","status":"pending","rawInput":{"ServerName":"mcp-ui","ToolName":"show_widget","Arguments":{"id":"w-board","kind":"transit_board","title":"U3 Borgweg","data":{"departures":[{"line":"U3","inMin":4}]}}}}' "$tc_id")
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"

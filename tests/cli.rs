@@ -1160,5 +1160,35 @@ fn projects_and_coding_cli_smoke() {
     let sessions: serde_json::Value = serde_json::from_slice(&coding_status.stdout).unwrap();
     assert_eq!(sessions, serde_json::json!([]));
 
+    // `projects switch` requires either <slug> or --clear, and rejects both together.
+    let switch_missing = run(&["projects", "switch"]);
+    assert!(!switch_missing.status.success());
+
+    let switch_conflict = run(&["projects", "switch", "beta", "--clear"]);
+    assert!(!switch_conflict.status.success());
+    let conflict_stderr = String::from_utf8_lossy(&switch_conflict.stderr);
+    assert!(
+        conflict_stderr.contains("--clear") || conflict_stderr.contains("cannot be used with"),
+        "expected conflict error: {conflict_stderr}"
+    );
+
+    // Offline `projects switch --clear --conversation-id 1 --json` parses and runs cleanly.
+    let switch_clear = run(&[
+        "projects",
+        "switch",
+        "--clear",
+        "--conversation-id",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        switch_clear.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switch_clear.stderr)
+    );
+    let cleared_json: serde_json::Value = serde_json::from_slice(&switch_clear.stdout).unwrap();
+    assert_eq!(cleared_json["conversation_id"], 1);
+    assert!(cleared_json["project_slug"].is_null());
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

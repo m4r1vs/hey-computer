@@ -6605,7 +6605,7 @@ async fn project_context_injection_and_tag_conversation_project() {
     let tag_reply = ipc::request(
         &h.socket,
         &Request::TagConversationProject {
-            conversation_id: beta_conv_id,
+            conversation_id: Some(beta_conv_id),
             project_slug: Some("alpha".to_string()),
         },
     )
@@ -6630,4 +6630,501 @@ async fn project_context_injection_and_tag_conversation_project() {
 
     h.stop().await;
     let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
+    let vault_dir =
+        std::env::temp_dir().join(format!("hc-mid-switch-vault-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(vault_dir.join("Projects/Demo")).unwrap();
+    std::fs::write(
+        vault_dir.join("Projects/Demo/Demo.md"),
+        "---\ntype: project\nslug: demo\ntitle: Demo\nstatus: active\npinned: false\n---\n\n# Demo\n",
+    )
+    .unwrap();
+
+    let script = r#"{
+      "turns": [
+        {"match": "turn1_plain", "steps": [{"chunk": "turn1-ok"}]},
+        {"match": "turn2_switch", "steps": [{"chunk": "started"}, {"wait_for": "switched"}, "echo"]},
+        {"match": "release_switch", "steps": [{"signal": "switched"}, {"chunk": "released"}]},
+        {"match": "bg_switch", "steps": [{"chunk": "bg-started"}, {"wait_for": "bg_switched"}, {"chunk": " bg-done"}]},
+        {"match": "unblock_bg", "steps": [{"signal": "bg_switched"}, {"chunk": "bg-released"}]},
+        {"match": "turn3_followup", "steps": [{"chunk": "turn3-ok"}]}
+      ],
+      "default": ["echo"]
+    }"#;
+
+    let h = Harness::start(script, |c| {
+        c.instructions.vault = vault_dir.clone();
+        c.projects.enabled = true;
+        c.conversation.follow_up_secs = 30.0;
+        c.tasks.max_concurrent = 2;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Complete Turn 1 unscoped.
+    let t1_reply = h.ask("turn1_plain", true).await;
+    let t1_id = match t1_reply {
+        Reply::Answer {
+            id, project_slug, ..
+        } => {
+            assert_eq!(project_slug, None);
+            id
+        }
+        other => panic!("expected Answer for turn 1, got {other:?}"),
+    };
+
+    // 2. Start Turn 2 (new conversation) streaming so we catch it mid-turn.
+    let t2_req = Request::Ask {
+        text: "turn2_switch".to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: true,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (t2_id, mut t2_client) = ipc::ask_request(&h.socket, &t2_req).await.unwrap();
+    assert_ne!(t2_id, t1_id);
+    // Wait until the mock has actually started executing Turn 2.
+    let first_chunk = tokio::time::timeout(Duration::from_secs(10), t2_client.next(None))
+        .await
+        .expect("turn 2 chunk in time")
+        .unwrap();
+    assert!(
+        matches!(first_chunk, Reply::Chunk { ref text, .. } if text == "started"),
+        "expected first chunk, got {first_chunk:?}"
+    );
+
+    // 3. Send mid-turn TagConversationProject with conversation_id: None.
+    let tag_reply = ipc::request(
+        &h.socket,
+        &Request::TagConversationProject {
+            conversation_id: None,
+            project_slug: Some("demo".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    match tag_reply {
+        Reply::Ok { message } => {
+            assert!(
+                message.contains(&format!("conversation #{t2_id}")),
+                "expected resolved conversation #{t2_id} in message: {message}"
+            );
+        }
+        other => panic!("expected Ok reply, got {other:?}"),
+    }
+
+    // 4. Release Turn 2 via a background signal ask and read Turn 2's final Answer.
+    let rel_req = Request::Ask {
+        text: "release_switch".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: true,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, rel_reply) = h.ask_with(&rel_req).await;
+    assert_eq!(answer(&rel_reply), "released");
+
+    let t2_final = loop {
+        match tokio::time::timeout(Duration::from_secs(10), t2_client.next(None))
+            .await
+            .expect("turn 2 final reply in time")
+            .unwrap()
+        {
+            Reply::Chunk { .. } | Reply::Progress { .. } => continue,
+            other => break other,
+        }
+    };
+    match t2_final {
+        Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
+            text,
+            ..
+        } => {
+            assert_eq!(id, t2_id);
+            assert_eq!(conversation_id, Some(t2_id));
+            assert_eq!(project_slug.as_deref(), Some("demo"));
+            assert!(
+                text.contains(&format!(
+                    "[Turn metadata: conversation_id={t2_id}, turn_id={t2_id}]"
+                )),
+                "expected trusted turn metadata header in prompt: {text}"
+            );
+        }
+        other => panic!("expected Answer for turn 2, got {other:?}"),
+    }
+
+    // 5. Verify history.db: Turn 1 stays untagged, Turn 2 is tagged `demo`.
+    let state_dir = h.dir.join("state");
+    h.eventually("turn 2 persisted in history.db", || {
+        hey_computer::store::get_turn(&state_dir, t2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let db_t1 = hey_computer::store::get_turn(&state_dir, t1_id)
+        .unwrap()
+        .unwrap();
+    let db_t2 = hey_computer::store::get_turn(&state_dir, t2_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(db_t1.project_slug, None);
+    assert_eq!(db_t2.project_slug.as_deref(), Some("demo"));
+
+    // 6. Follow-up Turn 3 inherits `Some("demo")` on the same conversation.
+    let t3_reply = h.ask("turn3_followup", false).await;
+    match t3_reply {
+        Reply::Answer {
+            id: t3_id,
+            conversation_id,
+            project_slug,
+            ..
+        } => {
+            assert_eq!(conversation_id, Some(t2_id));
+            assert_eq!(project_slug.as_deref(), Some("demo"));
+            h.eventually("turn 3 persisted in history.db", || {
+                hey_computer::store::get_turn(&state_dir, t3_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+            })
+            .await;
+            let db_t3 = hey_computer::store::get_turn(&state_dir, t3_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(db_t3.project_slug.as_deref(), Some("demo"));
+        }
+        other => panic!("expected Answer for turn 3, got {other:?}"),
+    }
+
+    // 7. Mid-turn TagConversationProject on a background turn propagates onto its Reply::Answer.
+    let bg_req = Request::Ask {
+        text: "bg_switch".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: true,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: true,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (bg_id, mut bg_client) = ipc::ask_request(&h.socket, &bg_req).await.unwrap();
+    let bg_chunk = tokio::time::timeout(Duration::from_secs(10), bg_client.next(None))
+        .await
+        .expect("bg chunk in time")
+        .unwrap();
+    assert!(
+        matches!(bg_chunk, Reply::Chunk { ref text, .. } if text == "bg-started"),
+        "expected bg first chunk, got {bg_chunk:?}"
+    );
+    let bg_tag = ipc::request(
+        &h.socket,
+        &Request::TagConversationProject {
+            conversation_id: None,
+            project_slug: Some("demo".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(bg_tag, Reply::Ok { ref message } if message.contains(&format!("conversation #{bg_id}"))),
+        "expected background conversation #{bg_id} tagged: {bg_tag:?}"
+    );
+    let bg_rel_req = Request::Ask {
+        text: "unblock_bg".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: true,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, bg_rel_reply) = h.ask_with(&bg_rel_req).await;
+    assert_eq!(answer(&bg_rel_reply), "bg-released");
+    let bg_final = loop {
+        match tokio::time::timeout(Duration::from_secs(10), bg_client.next(None))
+            .await
+            .expect("bg final reply in time")
+            .unwrap()
+        {
+            Reply::Chunk { .. } | Reply::Progress { .. } => continue,
+            other => break other,
+        }
+    };
+    match bg_final {
+        Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
+            ..
+        } => {
+            assert_eq!(id, bg_id);
+            assert_eq!(conversation_id, Some(bg_id));
+            assert_eq!(project_slug.as_deref(), Some("demo"));
+        }
+        other => panic!("expected Answer for bg turn, got {other:?}"),
+    }
+
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_projects_switch_clear_overrides_initial_project() {
+    let vault_dir = std::env::temp_dir().join(format!("hc-mid-clear-vault-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(vault_dir.join("Projects/Demo")).unwrap();
+    std::fs::write(
+        vault_dir.join("Projects/Demo/Demo.md"),
+        "---\ntype: project\nslug: demo\ntitle: Demo\nstatus: active\npinned: false\n---\n\n# Demo\n",
+    )
+    .unwrap();
+
+    let script = r#"{
+      "turns": [
+        {"match": "scoped_turn", "steps": [{"chunk": "started"}, {"wait_for": "cleared"}, {"chunk": " done"}]},
+        {"match": "release_clear", "steps": [{"signal": "cleared"}, {"chunk": "released"}]},
+        {"match": "after_clear", "steps": [{"chunk": "followup-ok"}]}
+      ],
+      "default": ["echo"]
+    }"#;
+
+    let h = Harness::start(script, |c| {
+        c.instructions.vault = vault_dir.clone();
+        c.projects.enabled = true;
+        c.conversation.follow_up_secs = 30.0;
+        c.tasks.max_concurrent = 2;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    let req = Request::Ask {
+        text: "scoped_turn".to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: true,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: Some("demo".to_string()),
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (t1_id, mut client) = ipc::ask_request(&h.socket, &req).await.unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(10), client.next(None))
+        .await
+        .expect("chunk in time")
+        .unwrap();
+    assert!(
+        matches!(chunk, Reply::Chunk { ref text, .. } if text == "started"),
+        "expected first chunk, got {chunk:?}"
+    );
+
+    // Clear the project tag mid-turn.
+    let clear_reply = ipc::request(
+        &h.socket,
+        &Request::TagConversationProject {
+            conversation_id: None,
+            project_slug: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(clear_reply, Reply::Ok { ref message } if message.contains(&format!("conversation #{t1_id}"))),
+        "unexpected clear reply: {clear_reply:?}"
+    );
+
+    // Release Turn 1.
+    let rel_req = Request::Ask {
+        text: "release_clear".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: true,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, rel_reply) = h.ask_with(&rel_req).await;
+    assert_eq!(answer(&rel_reply), "released");
+
+    let final_reply = loop {
+        match tokio::time::timeout(Duration::from_secs(10), client.next(None))
+            .await
+            .expect("final reply in time")
+            .unwrap()
+        {
+            Reply::Chunk { .. } | Reply::Progress { .. } => continue,
+            other => break other,
+        }
+    };
+    match final_reply {
+        Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
+            ..
+        } => {
+            assert_eq!(id, t1_id);
+            assert_eq!(conversation_id, Some(t1_id));
+            assert_eq!(
+                project_slug, None,
+                "mid-turn --clear must override initial ask.project"
+            );
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    }
+
+    let state_dir = h.dir.join("state");
+    h.eventually("turn 1 persisted in history.db", || {
+        hey_computer::store::get_turn(&state_dir, t1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let db_t1 = hey_computer::store::get_turn(&state_dir, t1_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(db_t1.project_slug, None);
+
+    // Follow-up stays unscoped (None).
+    let t2_reply = h.ask("after_clear", false).await;
+    match t2_reply {
+        Reply::Answer {
+            conversation_id,
+            project_slug,
+            ..
+        } => {
+            assert_eq!(conversation_id, Some(t1_id));
+            assert_eq!(project_slug, None);
+        }
+        other => panic!("expected Answer for follow-up, got {other:?}"),
+    }
+
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&vault_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_start_discards_model_less_session_and_restarts_cleanly() {
+    let broken_script = r#"{"empty_initial_models": true, "default": ["echo"]}"#;
+    let h = Harness::start(broken_script, |c| {
+        c.agent.warm_start = true;
+        c.agent.model = "mock-large".to_string();
+        c.agent.restart_delay_secs = 0.35;
+    })
+    .await;
+
+    // Wait for the initial broken warm-start session to fail model setup.
+    h.wait_log("set-rejected model=mock-large (mock-1)").await;
+
+    // The conductor must stop the poisoned 0-model agent (AgentState::Down)
+    // instead of keeping it Ready with a broken spare session.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match ipc::request(&h.socket, &Request::Status).await.unwrap() {
+            Reply::Status(st) if st.agent == AgentState::Down => break,
+            other => {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected agent to transition to Down after model-less warm start, got {other:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    // Simulate DNS recovering before the scheduled restart brings up a healthy agent.
+    let healthy_script = r#"{
+      "empty_initial_models": false,
+      "turns": [
+        {"match": "recovered", "steps": [{"chunk": "model-ok"}]}
+      ],
+      "default": ["echo"]
+    }"#;
+    std::fs::write(h.dir.join("script.json"), healthy_script).unwrap();
+
+    // The conductor must automatically restart and open a healthy spare session.
+    h.eventually("scheduled restart opens healthy session", || {
+        h.log_count("start ") >= 2 && h.log_count("set model=mock-large (mock-1)") >= 1
+    })
+    .await;
+
+    let reply = h.ask("recovered", false).await;
+    assert_eq!(answer(&reply), "model-ok");
+
+    h.stop().await;
 }

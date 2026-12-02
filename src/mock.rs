@@ -58,6 +58,10 @@ pub struct Script {
     pub session_error: Option<String>,
     /// Reject `session/set_config_option` once a session has completed a turn.
     pub reject_mid_session_config: bool,
+    /// Simulate a startup DNS/network outage where `session/new` reports no
+    /// active `model` and `session/set_config_option("model", ...)` fails with
+    /// `"Unknown model ID"`.
+    pub empty_initial_models: bool,
     pub turns: Vec<TurnScript>,
     pub default: Vec<Step>,
 }
@@ -365,13 +369,18 @@ impl Mock {
                     "{prefix}-{}",
                     self.next_session.fetch_add(1, Ordering::Relaxed)
                 );
+                let initial_model = if self.script.empty_initial_models {
+                    ""
+                } else {
+                    "mock-large"
+                };
                 {
                     let mut state = self.state.lock().unwrap();
                     state.sessions.insert(session.clone(), 0);
                     state.session_config.insert(
                         session.clone(),
                         HashMap::from([
-                            ("model".to_string(), "mock-large".to_string()),
+                            ("model".to_string(), initial_model.to_string()),
                             ("thought_level".to_string(), "high".to_string()),
                             ("mode".to_string(), "auto".to_string()),
                         ]),
@@ -408,7 +417,7 @@ impl Mock {
                     json!({
                         "sessionId": session,
                         "configOptions": [
-                            {"id": "model", "currentValue": "mock-large"},
+                            {"id": "model", "currentValue": initial_model},
                             {"id": "thought_level", "currentValue": "high"},
                             {"id": "mode", "currentValue": "auto",
                              "options": [{"value": "default"}, {"value": "auto"}]},
@@ -423,6 +432,12 @@ impl Mock {
                     .unwrap_or("");
                 let key = params.get("configId").and_then(Value::as_str).unwrap_or("");
                 let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+                if self.script.empty_initial_models && key == "model" {
+                    self.log
+                        .line(&format!("set-rejected {key}={value} ({session})"));
+                    self.error(id, -32602, &format!("Unknown model ID: {value}"));
+                    return;
+                }
                 let rejected = {
                     let mut state = self.state.lock().unwrap();
                     let turns = state.sessions.get(session).copied().unwrap_or(0);
@@ -522,14 +537,22 @@ impl Mock {
                 }
             }
         };
+        // Strip the daemon's trusted `[Turn metadata: ...]` header line when
+        // logging and matching turn scripts so patterns like `"turn"` and log
+        // checks like `prompt mock-1 slow` match the prompt body, while
+        // `Step::Echo` still emits the full raw prompt sent over ACP.
+        let body = text
+            .strip_prefix("[Turn metadata: ")
+            .and_then(|rest| rest.split_once("]\n\n").map(|(_, b)| b))
+            .unwrap_or(&text);
         self.log
-            .line(&format!("prompt {session} {text}{attach_tag}"));
+            .line(&format!("prompt {session} {body}{attach_tag}"));
 
         let steps = self
             .script
             .turns
             .iter()
-            .find(|t| text.contains(&t.pattern))
+            .find(|t| body.contains(&t.pattern))
             .map(|t| t.steps.clone())
             .unwrap_or_else(|| self.script.default.clone());
 

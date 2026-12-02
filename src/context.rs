@@ -31,6 +31,13 @@ pub const VOICE_MODALITY_BLOCK: &str = "\
 This request was spoken via voice. Give a concise, natural spoken-friendly plain-text answer (1–3 sentences when possible). Do NOT call `show_widget` or create visualisations/widgets unless a visual or interactive surface is strictly necessary to answer the query.
 </modality>";
 
+/// Compact trusted metadata header giving the agent the current root
+/// `conversation_id` and `turn_id` (prepended to the turn prompt only,
+/// never saved to `turns.request`).
+pub fn format_turn_identity(conversation_id: u64, turn_id: u64) -> String {
+    format!("[Turn metadata: conversation_id={conversation_id}, turn_id={turn_id}]")
+}
+
 /// Return the trusted `<modality source="voice">` block when `source == Voice`.
 pub fn format_modality(source: InputSource) -> Option<&'static str> {
     match source {

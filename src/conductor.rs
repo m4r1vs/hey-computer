@@ -446,9 +446,9 @@ enum Message {
     },
     ReloadMemory(oneshot::Sender<()>),
     TagConversationProject {
-        conversation_id: u64,
+        conversation_id: Option<u64>,
         project_slug: Option<String>,
-        reply: oneshot::Sender<Result<usize>>,
+        reply: oneshot::Sender<Result<(u64, usize)>>,
     },
     Wake,
     Shutdown,
@@ -598,13 +598,14 @@ impl Handle {
     }
 
     /// Atomically tag (or clear) `project_slug` across every turn of
-    /// `conversation_id` in `history.db`, and propagate the tag onto the live
-    /// interactive `Conversation` when it matches `conversation_id`.
+    /// `conversation_id` (or the active in-flight conversation when omitted)
+    /// in `history.db`, and propagate the tag onto the live interactive
+    /// `Conversation` and in-flight turn overrides.
     pub async fn tag_conversation_project(
         &self,
-        conversation_id: u64,
+        conversation_id: Option<u64>,
         project_slug: Option<String>,
-    ) -> Result<usize> {
+    ) -> Result<(u64, usize)> {
         let normalized = match project_slug
             .as_deref()
             .map(str::trim)
@@ -1498,6 +1499,8 @@ impl Conductor {
             fg_active: None,
             fg_pending: None,
             bg_active: HashSet::new(),
+            bg_conv_ids: HashMap::new(),
+            in_flight_project_overrides: HashMap::new(),
             bg_queue: VecDeque::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),
@@ -1600,6 +1603,11 @@ struct Conductor {
     fg_active: Option<u64>,
     fg_pending: Option<Ask>,
     bg_active: HashSet<u64>,
+    /// Root conversation ID for each active non-restricted, non-caller background turn.
+    bg_conv_ids: HashMap<u64, u64>,
+    /// Mid-turn `projects switch` / `--clear` overrides keyed by root conversation ID,
+    /// consumed in `handle_finished` so live answers preserve explicit `None` clears.
+    in_flight_project_overrides: HashMap<u64, Option<String>>,
     bg_queue: VecDeque<Ask>,
     restricted_active: HashSet<u64>,
     restricted_queue: VecDeque<Ask>,
@@ -2251,30 +2259,57 @@ impl Conductor {
                         project_slug,
                         reply,
                     }) => {
-                        let result = if let Some(store) = &self.store {
-                            store
-                                .tag_conversation_project(conversation_id, project_slug.clone())
-                                .await
-                        } else if let Some(sd) = &self.state_dir {
-                            store::tag_conversation_project(
-                                sd,
-                                conversation_id,
-                                project_slug.as_deref(),
-                            )
-                        } else {
-                            Ok(0)
+                        let resolved = match conversation_id {
+                            Some(id) => Ok(id),
+                            None => self.resolve_active_conversation_id(),
                         };
-                        if result.is_ok()
-                            && let Some(conv) = &mut self.conversation
-                            && conv.conversation_id == conversation_id
-                        {
-                            conv.project_slug = project_slug.clone();
-                            if self.credential != Credential::ApiKey
-                                && let Ok(mut shared) = self.shared.lock()
-                            {
-                                shared.follow_up_project_slug = project_slug;
+                        let result = match resolved {
+                            Ok(resolved_cid) => {
+                                let db_res = if let Some(store) = &self.store {
+                                    store
+                                        .tag_conversation_project(
+                                            resolved_cid,
+                                            project_slug.clone(),
+                                        )
+                                        .await
+                                } else if let Some(sd) = &self.state_dir {
+                                    store::tag_conversation_project(
+                                        sd,
+                                        resolved_cid,
+                                        project_slug.as_deref(),
+                                    )
+                                } else {
+                                    Ok(0)
+                                };
+                                if db_res.is_ok() {
+                                    let is_fg_in_flight = self.fg_active.is_some()
+                                        && self
+                                            .conversation
+                                            .as_ref()
+                                            .is_some_and(|c| c.conversation_id == resolved_cid);
+                                    let is_bg_in_flight = self
+                                        .bg_conv_ids
+                                        .values()
+                                        .any(|&cid| cid == resolved_cid);
+                                    if is_fg_in_flight || is_bg_in_flight {
+                                        self.in_flight_project_overrides
+                                            .insert(resolved_cid, project_slug.clone());
+                                    }
+                                    if let Some(conv) = &mut self.conversation
+                                        && conv.conversation_id == resolved_cid
+                                    {
+                                        conv.project_slug = project_slug.clone();
+                                        if self.credential != Credential::ApiKey
+                                            && let Ok(mut shared) = self.shared.lock()
+                                        {
+                                            shared.follow_up_project_slug = project_slug;
+                                        }
+                                    }
+                                }
+                                db_res.map(|n| (resolved_cid, n))
                             }
-                        }
+                            Err(err) => Err(err),
+                        };
                         let _ = reply.send(result);
                     }
                     Some(Message::Wake) => {
@@ -2418,6 +2453,35 @@ impl Conductor {
             }
         }
         self.stop_agent().await;
+    }
+
+    fn resolve_active_conversation_id(&self) -> Result<u64> {
+        if self.fg_active.is_some()
+            && let Some(conv) = &self.conversation
+        {
+            return Ok(conv.conversation_id);
+        }
+        if self.bg_conv_ids.len() == 1
+            && let Some(&cid) = self.bg_conv_ids.values().next()
+        {
+            return Ok(cid);
+        }
+        if self.is_in_follow_up_window()
+            && let Some(conv) = &self.conversation
+        {
+            return Ok(conv.conversation_id);
+        }
+        if let Some(sd) = &self.state_dir
+            && let Some(last) = store::load_last_for_lane(sd, None)?
+        {
+            let root_cid = store::get_turn(sd, last.id)?
+                .and_then(|t| t.conversation_id.or(Some(t.id)))
+                .unwrap_or(last.id);
+            return Ok(root_cid);
+        }
+        Err(anyhow!(
+            "no active conversation found; pass --conversation-id <ID>"
+        ))
     }
 
     fn has_active_turns(&self) -> bool {
@@ -3396,12 +3460,14 @@ impl Conductor {
         let client = live.conn.client();
         let subscription = client.subscribe(&session);
 
+        let root_cid = conv_id.unwrap_or(ask.id);
         if ask.is_caller() {
             self.caller_active.insert(ask.id);
         } else if ask.is_restricted_bg() {
             self.restricted_active.insert(ask.id);
         } else if ask.background {
             self.bg_active.insert(ask.id);
+            self.bg_conv_ids.insert(ask.id, root_cid);
             self.publish_bg_running();
         } else {
             self.fg_active = Some(ask.id);
@@ -3613,10 +3679,15 @@ impl Conductor {
                     ask.orchestrated_session_id.as_deref(),
                 )
             });
+            let turn_identity = (!ask.restricted && !ask.is_caller())
+                .then(|| context::format_turn_identity(root_cid, ask.id));
             let modality_header = (!ask.restricted && !ask.is_caller())
                 .then(|| context::format_modality(ask.source))
                 .flatten();
             let mut header_parts: Vec<&str> = Vec::new();
+            if let Some(ti) = turn_identity.as_deref() {
+                header_parts.push(ti);
+            }
             for block in &project_blocks {
                 header_parts.push(block.as_str());
             }
@@ -3709,21 +3780,35 @@ impl Conductor {
             self.restricted_active.remove(&ask.id);
         } else if ask.background {
             self.bg_active.remove(&ask.id);
+            self.bg_conv_ids.remove(&ask.id);
             self.publish_bg_running();
         } else if self.fg_active == Some(ask.id) {
             self.fg_active = None;
         }
 
-        let effective_project = if !ask.background
+        let root_cid = conv_id.unwrap_or(ask.id);
+        let effective_project =
+            if let Some(override_slug) = self.in_flight_project_overrides.remove(&root_cid) {
+                override_slug
+            } else if !ask.background
+                && !ask.restricted
+                && !ask.is_caller()
+                && let Some(conv) = &self.conversation
+                && conv.session == session
+            {
+                conv.project_slug.clone()
+            } else {
+                ask.project.clone()
+            };
+
+        if !ask.background
             && !ask.restricted
             && !ask.is_caller()
-            && let Some(conv) = &self.conversation
+            && let Some(conv) = &mut self.conversation
             && conv.session == session
         {
-            conv.project_slug.clone().or_else(|| ask.project.clone())
-        } else {
-            ask.project.clone()
-        };
+            conv.project_slug = effective_project.clone();
+        }
 
         if let Outcome::Answer {
             conversation_id,
@@ -4466,9 +4551,22 @@ impl Conductor {
                     });
                 }
             }
-            Err(Outcome::Failed { message, .. }) => {
+            Err(Outcome::Failed {
+                reason, message, ..
+            }) => {
                 if self.live.is_some() {
                     tracing::warn!("the agent is up but cannot open a session: {message}");
+                    if reason == FailReason::AgentError
+                        && !self.has_active_turns()
+                        && self
+                            .live
+                            .as_ref()
+                            .is_some_and(|l| l.agent_defaults.0.is_empty())
+                    {
+                        self.stop_agent().await;
+                        self.schedule_restart();
+                        return;
+                    }
                 } else {
                     tracing::warn!("warm start could not open a session: {message}");
                 }
@@ -5320,12 +5418,13 @@ impl Conductor {
         };
         let session = session.to_string();
 
+        let initial_model = config_option(&result, "model").unwrap_or_default();
         if let Some(live) = &mut self.live
             && live.agent_defaults.0.is_empty()
             && live.agent_defaults.1.is_empty()
         {
             live.agent_defaults = (
-                config_option(&result, "model").unwrap_or_default(),
+                initial_model.clone(),
                 config_option(&result, "thought_level").unwrap_or_default(),
             );
         }
@@ -5342,6 +5441,7 @@ impl Conductor {
         {
             options.push(("mode", "default".to_string()));
         }
+        let mut model_set_failed = false;
         let live = self.live.as_ref().expect("checked above");
         for (key, value) in options {
             let set = live
@@ -5354,7 +5454,23 @@ impl Conductor {
                 .await;
             if let Err(e) = set {
                 tracing::warn!("cannot set {key} to {value}: {e}");
+                if key == "model" {
+                    model_set_failed = true;
+                }
             }
+        }
+        if model_set_failed && initial_model.is_empty() {
+            drop(
+                live.conn
+                    .start_call("session/close", json!({"sessionId": session})),
+            );
+            tracing::warn!(
+                "session opened with no active model (model fetch failed); discarding session"
+            );
+            return Err(Outcome::failed(
+                FailReason::AgentError,
+                "the assistant has no active model available yet",
+            ));
         }
         tracing::info!("session ready in {:.2} s", started.elapsed().as_secs_f64());
         Ok(session)
@@ -6985,6 +7101,8 @@ mod tests {
             fg_active: None,
             fg_pending: None,
             bg_active: HashSet::new(),
+            bg_conv_ids: HashMap::new(),
+            in_flight_project_overrides: HashMap::new(),
             bg_queue: VecDeque::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),

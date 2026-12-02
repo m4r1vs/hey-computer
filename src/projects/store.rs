@@ -27,7 +27,6 @@ use crate::store;
 
 const AGENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 const MAX_HUB_READ_BYTES: usize = 256 * 1024;
-const MAX_WORKFLOW_EXCERPT_CHARS: usize = 400;
 
 /// Strictly agent-facing configuration stored in `<state_dir>/projects/<slug>/agent.toml`
 /// (mode `0600`). Never duplicates Obsidian frontmatter fields.
@@ -1024,20 +1023,11 @@ fn discover_repo_workflow_summary(default_cwd: Option<&str>, paths: &[String]) -
             if let Ok(meta) = std::fs::symlink_metadata(&doc_path)
                 && !meta.file_type().is_symlink()
                 && meta.is_file()
-                && let Ok(content) = read_regular_utf8_trimmed(&doc_path, 4 * 1024)
             {
-                let summary_lines: Vec<&str> = content
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(8)
-                    .collect();
-                let excerpt = truncate_chars(&summary_lines.join("\n"), MAX_WORKFLOW_EXCERPT_CHARS);
-                return if excerpt.is_empty() {
-                    format!("Follow {}.", doc_path.display())
-                } else {
-                    format!("Follow {}.\n{excerpt}", doc_path.display())
-                };
+                return format!(
+                    "Follow {} (read it before making changes; do not create git worktrees unless instructed there or requested).",
+                    doc_path.display()
+                );
             }
         }
     }
