@@ -3326,7 +3326,15 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     assert_eq!(final_answer, "Here is your agenda.");
     assert_eq!(streamed_widgets.len(), 1);
 
-    let stored = hey_computer::store::get_turn(&h.dir.join("state"), agenda_id)
+    let state_dir = h.dir.join("state");
+    h.eventually("agenda turn persisted in db", || {
+        hey_computer::store::get_turn(&state_dir, agenda_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let stored = hey_computer::store::get_turn(&state_dir, agenda_id)
         .unwrap()
         .unwrap();
     assert_eq!(stored.widgets.len(), 1);
