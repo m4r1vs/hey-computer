@@ -90,8 +90,10 @@ pub enum Presentation {
         widgets: Vec<WidgetSpec>,
         icons: Vec<String>,
     },
-    /// Start streaming speech/earcons for a voice-originated foreground turn.
-    SpeechStart { id: u64 },
+    /// Start streaming speech/earcons for a voice-originated turn.
+    /// When `force` is true (voice/wakeword turns), TTS speaks immediately even
+    /// if the runtime `speak_enabled` toggle was switched off.
+    SpeechStart { id: u64, force: bool },
     /// Streamed text chunk for sentence-level TTS on a voice-originated turn.
     SpeechChunk { id: u64, delta: String },
     /// Finalize speech streaming for a completed voice-originated turn.
@@ -1078,13 +1080,14 @@ impl Recorder {
 impl Presenter for Recorder {
     fn present(&self, item: Presentation) {
         match &item {
-            Presentation::SpeechStart { id } if self.speak_enabled.load(Ordering::SeqCst) => {
+            Presentation::SpeechStart { id, force }
+                if *force || self.speak_enabled.load(Ordering::SeqCst) =>
+            {
                 self.active_speech_id.store(*id, Ordering::SeqCst);
                 self.speaking.store(true, Ordering::SeqCst);
             }
             Presentation::SpeechChunk { id, delta }
-                if self.speak_enabled.load(Ordering::SeqCst)
-                    && self.active_speech_id.load(Ordering::SeqCst) == *id =>
+                if self.active_speech_id.load(Ordering::SeqCst) == *id =>
             {
                 if is_rich(delta) {
                     self.speaking.store(false, Ordering::SeqCst);
@@ -1337,23 +1340,26 @@ impl Desktop {
 impl Presenter for Desktop {
     fn present(&self, item: Presentation) {
         match item {
-            Presentation::SpeechStart { id } => {
-                if !self.speech.can_speak() {
+            Presentation::SpeechStart { id, force } => {
+                if !self.speech.can_speak_for(force) {
                     return;
                 }
                 self.speech.kill_active_pgid();
                 let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                self.speech
+                    .active_turn_forced
+                    .store(force, Ordering::SeqCst);
                 self.speech.active_turn_id.store(id, Ordering::SeqCst);
                 self.speech.speaking.store(false, Ordering::SeqCst);
                 if let Ok(q) = self.speech_queue.lock()
                     && let Some(tx) = q.as_ref()
                 {
-                    let _ = tx.send(SpeechCmd::Start { id, epoch });
+                    let _ = tx.send(SpeechCmd::Start { id, epoch, force });
                 }
                 return;
             }
             Presentation::SpeechChunk { id, delta } => {
-                if !self.speech.can_speak()
+                if !self.speech.can_speak_active()
                     || self.speech.active_turn_id.load(Ordering::SeqCst) != id
                 {
                     return;
@@ -1418,6 +1424,9 @@ impl Presenter for Desktop {
             return None;
         }
         let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.speech
+            .active_turn_forced
+            .store(false, Ordering::SeqCst);
         self.speech.speaking.store(false, Ordering::SeqCst);
         self.speech.kill_active_pgid();
         if let Ok(q) = self.speech_queue.lock()
@@ -4160,6 +4169,7 @@ struct SpeechShared {
     config: SpeakConfig,
     limits: Limits,
     speak_enabled: AtomicBool,
+    active_turn_forced: AtomicBool,
     speaking: AtomicBool,
     active_turn_id: AtomicU64,
     epoch: AtomicU64,
@@ -4172,6 +4182,7 @@ impl SpeechShared {
             config: config.clone(),
             limits,
             speak_enabled: AtomicBool::new(config.enabled),
+            active_turn_forced: AtomicBool::new(false),
             speaking: AtomicBool::new(false),
             active_turn_id: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -4179,11 +4190,15 @@ impl SpeechShared {
         }
     }
 
-    fn can_speak(&self) -> bool {
-        self.speak_enabled.load(Ordering::SeqCst)
+    fn can_speak_for(&self, force: bool) -> bool {
+        (force || self.speak_enabled.load(Ordering::SeqCst))
             && (has_tts_command(&self.config)
                 || !self.config.earcon_start.is_empty()
                 || !self.config.earcon_done.is_empty())
+    }
+
+    fn can_speak_active(&self) -> bool {
+        self.can_speak_for(self.active_turn_forced.load(Ordering::SeqCst))
     }
 
     fn kill_active_pgid(&self) {
@@ -4201,6 +4216,7 @@ enum SpeechCmd {
     Start {
         id: u64,
         epoch: u64,
+        force: bool,
     },
     Chunk {
         id: u64,
@@ -4258,8 +4274,8 @@ enum DuckState {
     #[default]
     Idle,
     PausedPlayers(Vec<String>),
-    LoweredPamixer(u32),
-    LoweredWpctl(String),
+    LoweredStreams(Vec<(String, String)>),
+    LoweredPlayers(Vec<(String, String)>),
 }
 
 async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedReceiver<SpeechCmd>) {
@@ -4318,12 +4334,13 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
             if let Some((done_id, done_epoch, play_done_earcon)) = completed_turn {
                 turn = None;
                 shared.speaking.store(false, Ordering::SeqCst);
-                let _ = shared.active_turn_id.compare_exchange(
-                    done_id,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                if shared
+                    .active_turn_id
+                    .compare_exchange(done_id, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    shared.active_turn_forced.store(false, Ordering::SeqCst);
+                }
                 if play_done_earcon
                     && !shared.config.earcon_done.is_empty()
                     && shared.epoch.load(Ordering::SeqCst) == done_epoch
@@ -4395,8 +4412,8 @@ async fn handle_speech_cmd(
 ) {
     let current_epoch = shared.epoch.load(Ordering::SeqCst);
     match cmd {
-        SpeechCmd::Start { id, epoch } => {
-            if epoch != current_epoch || !shared.can_speak() {
+        SpeechCmd::Start { id, epoch, force } => {
+            if epoch != current_epoch || !shared.can_speak_for(force) {
                 return;
             }
             kill_running_tts(shared, running_tts).await;
@@ -4446,7 +4463,7 @@ async fn handle_speech_cmd(
             });
         }
         SpeechCmd::Chunk { id, delta, epoch } => {
-            if epoch != current_epoch || !shared.can_speak() {
+            if epoch != current_epoch || !shared.can_speak_active() {
                 return;
             }
             let Some(t) = turn.as_mut() else {
@@ -4826,36 +4843,146 @@ where
             }
         }
         MediaDuck::Lower => {
-            if let Some(vol_out) = run("pamixer", &["--get-volume"]).await
-                && let Ok(vol) = vol_out.trim().parse::<u32>()
-            {
-                if vol > 0 {
-                    let ducked = ((vol * 35) / 100).to_string();
-                    if run("pamixer", &["--set-volume", &ducked]).await.is_some() {
-                        *state = DuckState::LoweredPamixer(vol);
+            // Duck only active media playback streams (never `@DEFAULT_AUDIO_SINK@`
+            // or `pamixer`, which would lower our own TTS voice too!).
+            if let Some(status_out) = run("wpctl", &["status"]).await {
+                let mut lowered = Vec::new();
+                for node_id in parse_active_pipewire_playback_streams(&status_out) {
+                    if let Some(wp_out) = run("wpctl", &["get-volume", &node_id]).await
+                        && !wp_out.contains("[MUTED]")
+                        && let Some(num) = wp_out
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|t| t.parse::<f64>().ok())
+                        && num > 0.0
+                    {
+                        let orig = format!("{num:.2}");
+                        let ducked = format!("{:.2}", num * 0.28);
+                        if run("wpctl", &["set-volume", &node_id, &ducked])
+                            .await
+                            .is_some()
+                        {
+                            lowered.push((node_id, orig));
+                        }
                     }
+                }
+                if !lowered.is_empty() {
+                    *state = DuckState::LoweredStreams(lowered);
                 }
                 return;
             }
-            if let Some(wp_out) = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]).await
-                && !wp_out.contains("[MUTED]")
-                && let Some(num) = wp_out
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|t| t.parse::<f64>().ok())
-                && num > 0.0
-            {
-                let orig = format!("{num:.2}");
-                let ducked = format!("{:.2}", num * 0.35);
-                if run("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &ducked])
-                    .await
-                    .is_some()
-                {
-                    *state = DuckState::LoweredWpctl(orig);
+            if let Some(list) = run("playerctl", &["-l"]).await {
+                let mut lowered = Vec::new();
+                for raw in list.lines() {
+                    let player = raw.trim();
+                    if player.is_empty() {
+                        continue;
+                    }
+                    if let Some(status) = run("playerctl", &["-p", player, "status"]).await
+                        && status.trim() == "Playing"
+                        && let Some(vol_out) = run("playerctl", &["-p", player, "volume"]).await
+                        && let Ok(vol) = vol_out.trim().parse::<f64>()
+                        && vol > 0.0
+                    {
+                        let orig = format!("{vol:.2}");
+                        let ducked = format!("{:.2}", vol * 0.28);
+                        if run("playerctl", &["-p", player, "volume", &ducked])
+                            .await
+                            .is_some()
+                        {
+                            lowered.push((player.to_string(), orig));
+                        }
+                    }
+                }
+                if !lowered.is_empty() {
+                    *state = DuckState::LoweredPlayers(lowered);
                 }
             }
         }
     }
+}
+
+/// Extract PipeWire node IDs of active audio playback streams (`output_* > ... [active]`)
+/// from `wpctl status`, skipping our own TTS / capture / filter streams.
+fn parse_active_pipewire_playback_streams(wpctl_status: &str) -> Vec<String> {
+    let mut in_audio = false;
+    let mut in_streams = false;
+    let mut current: Option<(String, bool)> = None;
+    let mut out = Vec::new();
+
+    let flush = |current: &mut Option<(String, bool)>, out: &mut Vec<String>| {
+        if let Some((id, is_active_playback)) = current.take()
+            && is_active_playback
+        {
+            out.push(id);
+        }
+    };
+
+    for raw in wpctl_status.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "Audio" {
+            in_audio = true;
+            in_streams = false;
+            continue;
+        }
+        if in_audio && matches!(trimmed, "Video" | "Settings") {
+            flush(&mut current, &mut out);
+            break;
+        }
+        if !in_audio {
+            continue;
+        }
+        if trimmed.ends_with("Streams:") {
+            in_streams = true;
+            continue;
+        }
+        if !in_streams {
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut current, &mut out);
+            continue;
+        }
+        // Port lines under a stream contain `>` (playback) or `<` (capture), or have
+        // deeper indentation than the stream header (`128. spotify_player`).
+        if trimmed.contains('>') || trimmed.contains('<') {
+            if let Some((_, ref mut active_pb)) = current
+                && trimmed.contains('>')
+                && trimmed.contains("[active]")
+            {
+                *active_pb = true;
+            }
+            continue;
+        }
+        // Stream header line: `<id>. <name>` (e.g. `128. spotify_player`).
+        if let Some((id_part, name_part)) = trimmed.split_once('.') {
+            let id_trim = id_part.trim();
+            let name_trim = name_part.trim();
+            if !id_trim.is_empty() && id_trim.bytes().all(|b| b.is_ascii_digit()) {
+                // Skip port-only lines without `>`/`<` (e.g. `118. monitor_FR`).
+                if name_trim.starts_with("monitor_")
+                    || name_trim.starts_with("input_")
+                    || name_trim.starts_with("output_")
+                {
+                    continue;
+                }
+                flush(&mut current, &mut out);
+                let lower = name_trim.to_ascii_lowercase();
+                let is_ignored = matches!(
+                    lower.as_str(),
+                    "pw-play" | "pw-cat" | "piper" | "hey-computer" | "cava" | "speech-dispatcher"
+                ) || lower.starts_with("effect_output")
+                    || lower.starts_with("echo-cancel")
+                    || lower.starts_with("hey_computer")
+                    || lower.starts_with("hey-computer");
+                if !is_ignored {
+                    current = Some((id_trim.to_string(), false));
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut out);
+    out
 }
 
 async fn restore_media(state: &mut DuckState) {
@@ -4882,12 +5009,15 @@ where
                 let _ = run("playerctl", &["-p", &player, "play"]).await;
             }
         }
-        DuckState::LoweredPamixer(vol) => {
-            let s = vol.to_string();
-            let _ = run("pamixer", &["--set-volume", &s]).await;
+        DuckState::LoweredStreams(streams) => {
+            for (node_id, orig) in streams {
+                let _ = run("wpctl", &["set-volume", &node_id, &orig]).await;
+            }
         }
-        DuckState::LoweredWpctl(orig) => {
-            let _ = run("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &orig]).await;
+        DuckState::LoweredPlayers(players) => {
+            for (player, orig) in players {
+                let _ = run("playerctl", &["-p", &player, "volume", &orig]).await;
+            }
         }
     }
 }
@@ -6590,7 +6720,10 @@ mod tests {
         };
 
         let desktop = Desktop::spawn(&config, dir.join("answers"));
-        desktop.present(Presentation::SpeechStart { id: 10 });
+        desktop.present(Presentation::SpeechStart {
+            id: 10,
+            force: false,
+        });
         desktop.present(Presentation::SpeechChunk {
             id: 10,
             delta: "Es ist 14:32 Uhr. ".to_string(),
@@ -6635,7 +6768,10 @@ mod tests {
         ];
 
         let desktop2 = Desktop::spawn(&cutoff_cfg, dir.join("answers2"));
-        desktop2.present(Presentation::SpeechStart { id: 20 });
+        desktop2.present(Presentation::SpeechStart {
+            id: 20,
+            force: false,
+        });
         desktop2.present(Presentation::SpeechChunk {
             id: 20,
             delta: "Here is the snippet you asked for. ".to_string(),
@@ -6678,7 +6814,10 @@ mod tests {
             "sh".to_string(),
         ];
         let desktop_w = Desktop::spawn(&widget_cfg, dir.join("answers_w"));
-        desktop_w.present(Presentation::SpeechStart { id: 25 });
+        desktop_w.present(Presentation::SpeechStart {
+            id: 25,
+            force: true,
+        });
         desktop_w.present(Presentation::SpeechFinish {
             id: 25,
             full_text: "Here is your **day plan** for today. You have three meetings.\n\n| Time | Event |\n|---|---|\n| 10:00 | Standup |".to_string(),
@@ -6734,7 +6873,10 @@ mod tests {
         ];
 
         let desktop3 = Desktop::spawn(&cancel_cfg, dir.join("answers3"));
-        desktop3.present(Presentation::SpeechStart { id: 77 });
+        desktop3.present(Presentation::SpeechStart {
+            id: 77,
+            force: false,
+        });
         desktop3.present(Presentation::SpeechChunk {
             id: 77,
             delta: "First spoken sentence. Second spoken sentence.".to_string(),
@@ -6835,21 +6977,40 @@ mod tests {
             ]
         );
 
-        // 2. MediaDuck::Lower falls back to `wpctl` when `pamixer` is absent and restores exact volume.
+        // 2. MediaDuck::Lower ducks ONLY active PipeWire playback streams (never
+        //    `@DEFAULT_AUDIO_SINK@` or `pamixer`, and never `pw-play`/`pw-cat`),
+        //    and restores their exact original volume.
+        let wpctl_status_sample = "\
+Audio
+ ├─ Sinks:
+ │  *   88. Desktop Stereo                      [vol: 0.44]
+ │
+ └─ Streams:
+       128. spotify_player
+            129. output_FL       > Desktop Stereo:playback_FL\t[active]
+            130. output_FR       > Desktop Stereo:playback_FR\t[active]
+       131. pw-play
+            132. output_MONO     > Desktop Stereo:playback_FL\t[active]
+        99. pw-cat
+            115. input_FL        < Built-in Microphone:capture_MONO\t[active]
+
+Video
+ └─ Streams:
+";
         let wp_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mut wp_state = DuckState::Idle;
         {
             let wp_calls = Arc::clone(&wp_calls);
+            let status_owned = wpctl_status_sample.to_string();
             duck_media_with(MediaDuck::Lower, &mut wp_state, move |prog, args| {
                 let call = format!("{prog} {}", args.join(" "));
                 wp_calls.lock().unwrap().push(call.clone());
+                let status_owned = status_owned.clone();
                 async move {
                     match call.as_str() {
-                        "pamixer --get-volume" => None,
-                        "wpctl get-volume @DEFAULT_AUDIO_SINK@" => {
-                            Some("Volume: 0.80\n".to_string())
-                        }
-                        "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.28" => Some(String::new()),
+                        "wpctl status" => Some(status_owned),
+                        "wpctl get-volume 128" => Some("Volume: 1.00\n".to_string()),
+                        "wpctl set-volume 128 0.28" => Some(String::new()),
                         _ => None,
                     }
                 }
@@ -6868,12 +7029,64 @@ mod tests {
         assert_eq!(
             *wp_calls.lock().unwrap(),
             vec![
-                "pamixer --get-volume",
-                "wpctl get-volume @DEFAULT_AUDIO_SINK@",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.28",
-                "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.80",
+                "wpctl status",
+                "wpctl get-volume 128",
+                "wpctl set-volume 128 0.28",
+                "wpctl set-volume 128 1.00",
             ]
         );
+
+        // 3. When no playback streams are active, MediaDuck::Lower does zero volume changes.
+        let idle_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut idle_state = DuckState::Idle;
+        {
+            let idle_calls = Arc::clone(&idle_calls);
+            duck_media_with(MediaDuck::Lower, &mut idle_state, move |prog, args| {
+                let call = format!("{prog} {}", args.join(" "));
+                idle_calls.lock().unwrap().push(call.clone());
+                async move {
+                    match call.as_str() {
+                        "wpctl status" => Some("Audio\n └─ Streams:\n        99. pw-cat\n            115. input_FL < Mic\t[active]\n".to_string()),
+                        _ => None,
+                    }
+                }
+            })
+            .await;
+        }
+        assert_eq!(*idle_calls.lock().unwrap(), vec!["wpctl status"]);
+        assert!(matches!(idle_state, DuckState::Idle));
+
+        // 4. Forced voice turn (`force: true`) speaks even when `speak_enabled == false`.
+        let dir = std::env::temp_dir().join(format!("hc-force-speak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let force_log = dir.join("force.log");
+        let mut f_cfg = PresentConfig::default();
+        f_cfg.speak.enabled = false;
+        f_cfg.speak.command_de = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf 'forced:%s\\n' \"$(cat)\" >> '{}'",
+                force_log.display()
+            ),
+            "sh".to_string(),
+        ];
+        let desktop_f = Desktop::spawn(&f_cfg, dir.join("answers_f"));
+        assert_eq!(desktop_f.speak_status(), (false, false));
+        desktop_f.present(Presentation::SpeechStart {
+            id: 91,
+            force: true,
+        });
+        desktop_f.present(Presentation::SpeechFinish {
+            id: 91,
+            full_text: "Es ist 19 Uhr 52.".to_string(),
+            has_widgets: false,
+        });
+        desktop_f.finish().await;
+        let f_out = std::fs::read_to_string(&force_log).unwrap_or_default();
+        assert!(f_out.contains("forced:Es ist 19 Uhr 52."), "{f_out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

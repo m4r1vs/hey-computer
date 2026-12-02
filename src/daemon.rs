@@ -1821,11 +1821,9 @@ done
             })
             .await
             .unwrap();
-        assert!(
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::SpeechStart { id } if *id == voice_id))
-        );
+        assert!(items.iter().any(
+            |i| matches!(i, Presentation::SpeechStart { id, force: true } if *id == voice_id)
+        ));
         assert!(
             items
                 .iter()

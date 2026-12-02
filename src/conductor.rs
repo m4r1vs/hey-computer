@@ -1704,7 +1704,7 @@ struct TurnContext<'a> {
     budgets: Budgets,
     progress: Option<&'a Arc<dyn Presenter>>,
     speech: Option<&'a Arc<dyn Presenter>>,
-    voice_stop: Option<&'a Arc<dyn Presenter>>,
+    force_speech: bool,
     stream_tx: Option<&'a mpsc::UnboundedSender<Reply>>,
     delegate_state: Option<&'a Arc<ParentDelegateState>>,
     agent_dir: Option<&'a Path>,
@@ -2884,7 +2884,7 @@ impl Conductor {
                 budgets,
                 progress: None,
                 speech: None,
-                voice_stop: None,
+                force_speech: false,
                 stream_tx: None,
                 delegate_state: None,
                 agent_dir: agent_dir.as_deref(),
@@ -3605,9 +3605,7 @@ impl Conductor {
             && (ask.source == InputSource::Voice || !self.config.present.speak.voice_only);
         ask.speech_started = emit_speech;
         let speech_presenter = emit_speech.then(|| Arc::clone(&self.presenter));
-        let voice_stop_presenter = (emit_speech
-            || (!ask.restricted && !ask.is_caller() && ask.source == InputSource::Voice))
-            .then(|| Arc::clone(&self.presenter));
+        let force_speech = ask.source == InputSource::Voice;
         let stream_tx = match &ask.sink {
             Sink::Stream(tx) => Some(tx.clone()),
             Sink::Present | Sink::Client(_) => None,
@@ -3797,7 +3795,7 @@ impl Conductor {
                 budgets,
                 progress: presenter.as_ref(),
                 speech: speech_presenter.as_ref(),
-                voice_stop: voice_stop_presenter.as_ref(),
+                force_speech,
                 stream_tx: stream_tx.as_ref(),
                 delegate_state: delegate_state.as_ref(),
                 agent_dir: agent_dir.as_deref(),
@@ -4278,7 +4276,7 @@ impl Conductor {
             budgets,
             progress: None,
             speech: None,
-            voice_stop: None,
+            force_speech: false,
             stream_tx: None,
             delegate_state: None,
             agent_dir: None,
@@ -4825,7 +4823,7 @@ impl Conductor {
                 budgets,
                 progress: None,
                 speech: None,
-                voice_stop: None,
+                force_speech: false,
                 stream_tx: None,
                 delegate_state: None,
                 agent_dir: None,
@@ -5904,7 +5902,10 @@ async fn turn(
     let id = ctx.id;
     let started = Instant::now();
     if let Some(sp) = ctx.speech {
-        sp.present(Presentation::SpeechStart { id });
+        sp.present(Presentation::SpeechStart {
+            id,
+            force: ctx.force_speech,
+        });
     }
     let mut response = client.start_call(
         "session/prompt",
@@ -6013,9 +6014,6 @@ async fn turn(
         if let Some(widget) = pending_widgets.remove(tc_id)
             && committed_widgets.insert(tc_id.to_string())
         {
-            if let Some(vp) = ctx.voice_stop {
-                vp.stop_speech(Some(id));
-            }
             if let Some(tx) = ctx.stream_tx {
                 let _ = tx.send(Reply::Widget {
                     id,
@@ -6872,8 +6870,8 @@ mod tests {
 
     impl Presenter for MockSpeechPresenter {
         fn present(&self, item: Presentation) {
-            if let Presentation::SpeechStart { id } = &item
-                && self.enabled.load(std::sync::atomic::Ordering::SeqCst)
+            if let Presentation::SpeechStart { id, force } = &item
+                && (*force || self.enabled.load(std::sync::atomic::Ordering::SeqCst))
             {
                 self.speaking
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7683,7 +7681,7 @@ done
         assert!(
             items
                 .iter()
-                .any(|i| matches!(i, Presentation::SpeechStart { id } if *id == v1))
+                .any(|i| matches!(i, Presentation::SpeechStart { id, force: true } if *id == v1))
         );
         assert!(
             items

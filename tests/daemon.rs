@@ -3529,7 +3529,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     assert!(
         !items_after_typed.iter().any(|i| matches!(
             i,
-            Presentation::SpeechStart { id }
+            Presentation::SpeechStart { id, .. }
                 | Presentation::SpeechChunk { id, .. }
                 | Presentation::SpeechFinish { id, .. }
                 if *id == typed_id
@@ -3586,7 +3586,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     assert!(
         items_after_voice
             .iter()
-            .any(|i| matches!(i, Presentation::SpeechStart { id } if *id == voice_id))
+            .any(|i| matches!(i, Presentation::SpeechStart { id, force: true } if *id == voice_id))
             && items_after_voice
                 .iter()
                 .any(|i| matches!(i, Presentation::SpeechChunk { id, .. } if *id == voice_id))
