@@ -118,12 +118,11 @@
 
 ### Track 2 — Voice Frontend *(independent repo — parallelizable with any track)*
 
-- [ ] `[npu-dictate]` `[Config]` **Hotword detection & TTS barge-in.**
-  - Always-on, local detection of `"Hey Computer"`, then recording until silence (VAD) and transcribing with the existing `npu-dictate` backend.
-  - Evaluate small wake-word models such as `openWakeWord` (custom phrase training) running on CPU or NPU; likely belongs in `npu-dictate` rather than `hey-computer`, with no daemon dependencies.
-  - Requirements: keep audio strictly local until the hotword fires; visible Waybar mic indicator; mute toggle; pause while another app holds the mic (calls) or while media is playing to avoid false triggers.
-  - **TTS barge-in:** Interrupt active TTS playback immediately once speaking/wake-word fires via `hey-computer cancel` / `quiet-speech` (post-turn TTS cancellation and push-to-talk key-down silence are already wired; gate hotword barge-in via PipeWire `module-echo-cancel` / headphones or wake-word-only detection during TTS playback to avoid speaker self-triggers).
-  - Measure the false-accept rate on real German and English speech before trusting it.
+- [x] `[npu-dictate]` `[Config]` **Hotword detection & TTS barge-in.** *(v1 shipped: `npu-dictate` `0f642f8`, `hey-computer` `1858325`; pending user voice enrollment via `npu-dictate wake enroll` + real-speech FAR calibration.)*
+  - Always-on, local Option A `openWakeWord` 8-phrase DE/EN detection (`Hey/Moin/Hallo/Hi Computer`, `Hey/Hallo/Moin/Ey Puter`) with `Silero VAD` endpointing, `WeSpeaker` (`wespeaker_en_voxceleb_CAM++`) speaker verification, 3 s pre-roll ring buffer for zero-pause fluent utterances, and bottom-center `zwlr_layer_shell_v1` Siri/Hey-Google glowing visualizer overlay inside `npu-dictate`.
+  - PipeWire `libpipewire-module-echo-cancel` (`aec/libspa-aec-webrtc`, `monitor.mode = true`, `priority.session = 500`) pinned to the integrated laptop microphone (`hey_computer_aec.source`) so music/YouTube on any speaker stays playing while listening; auto-pauses when another app holds the mic (calls); manual toggle (`npu-dictate wake toggle` / Hyprland bind) closing capture cleanly for Waybar's `privacy` indicator.
+  - **Voice conversation & TTS barge-in:** `hey-computer` `--voice` defaults to background + new thread + `fast`-by-default routing with automatic escalation, speaks lead summaries alongside auto-opened `hey-computer-viewer` visualizations (`mediaDuck = "lower"`), supports live AEC + speaker-verified barge-in during TTS (`Request::Cancel`), and keeps a 5 s wakeword-free follow-up window with DE/EN stop phrases.
+  - [ ] *Follow-up:* Run `npu-dictate wake enroll` to record personal voice/dialect samples, fine-tune personal `.onnx` heads + `voiceprint.json`, and measure real German/English false-accept rate.
 
 ### Track 3 — Scoped Context & Coding-CLI Orchestration
 
