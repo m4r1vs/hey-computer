@@ -44,6 +44,9 @@ hey-computer coding send <session-id> "Also add a regression test for empty inpu
 hey-computer coding status
 hey-computer coding status <session-id>
 
+# Wait for one or more orchestrated coding sessions to finish running (no hand-rolled polling loop needed)
+hey-computer coding wait <id1> [id2 ...] [--poll-secs 2.0] [--json]
+
 # Hand live control to the user (flushes transcript, opens `claude/agy --resume` in tmux, focuses Ghostty)
 hey-computer coding takeover <session-id>
 
@@ -66,7 +69,7 @@ hey-computer coding jump <cli> <conv-id>
 ## Orchestration Best Practices
 
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
-- **Parallelize independent work:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks, then poll with `hey-computer coding status`.
+- **Parallelize independent work:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks, then wait for them cleanly with `hey-computer coding wait <id1> <id2> ... --json` (or inspect with `hey-computer coding status`).
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
   - When the user says *"take it back and finish tests"* (or presses the tmux handback keybind), `hey-computer coding handback` closes the TUI cleanly, captures a summary of what the user did interactively, and resumes the exact conversation ID under the orchestrator.

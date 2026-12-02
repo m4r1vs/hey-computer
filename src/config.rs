@@ -243,7 +243,7 @@ pub struct Profile {
     /// Overrides `agent.thought_level` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_level: Option<String>,
-    /// Overrides `agent.inactivity_timeout_secs` when set (must be positive).
+    /// Overrides `agent.inactivity_timeout_secs` when set (0 disables the timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inactivity_timeout_secs: Option<f64>,
     /// Overrides `agent.max_turn_secs` when set (0 disables the cap).
@@ -352,7 +352,7 @@ pub struct ResolvedProfile {
     pub name: Option<String>,
     pub model: String,
     pub thought_level: String,
-    pub inactivity: Duration,
+    pub inactivity: Option<Duration>,
     pub max_turn: Option<Duration>,
     pub max_tool_calls: Option<usize>,
     pub max_repeat_tool_calls: Option<usize>,
@@ -935,22 +935,23 @@ pub fn secs(value: f64) -> Option<Duration> {
 const HIGH_THOUGHT_MIN_INACTIVITY: Duration = Duration::from_secs(120);
 
 fn default_inactivity_for_thought_level(
-    base: Duration,
+    base: Option<Duration>,
     thought_level: &str,
     max_turn: Option<Duration>,
-) -> Duration {
+) -> Option<Duration> {
+    let base = base?;
     let is_high = matches!(
         thought_level.trim().to_ascii_lowercase().as_str(),
         "high" | "xhigh" | "max"
     );
     if !is_high {
-        return base;
+        return Some(base);
     }
     let raised = base.max(HIGH_THOUGHT_MIN_INACTIVITY);
-    match max_turn {
+    Some(match max_turn {
         Some(cap) => raised.min(cap.max(base)),
         None => raised,
-    }
+    })
 }
 
 impl Config {
@@ -1024,11 +1025,6 @@ impl Config {
         if self.agent.restart_delay_secs > MAX_RESTART_DELAY_SECS {
             bail!(
                 "agent.restart_delay_secs must be at most {MAX_RESTART_DELAY_SECS}, the longest the back-off waits"
-            );
-        }
-        if self.agent.inactivity_timeout_secs == 0.0 {
-            bail!(
-                "agent.inactivity_timeout_secs must be positive: a stuck agent would hang forever"
             );
         }
         if !self.present.notifier.is_empty() && self.present.notifier[0].is_empty() {
@@ -1150,10 +1146,10 @@ impl Config {
                 bail!("profiles.{name}: \"default\" is reserved for the base [agent] settings");
             }
             if let Some(v) = profile.inactivity_timeout_secs
-                && (!v.is_finite() || v <= 0.0 || v > MAX_SECS)
+                && (!v.is_finite() || v < 0.0 || v > MAX_SECS)
             {
                 bail!(
-                    "profiles.{name}.inactivity_timeout_secs must be positive and at most {MAX_SECS} seconds, not {v}"
+                    "profiles.{name}.inactivity_timeout_secs must be between 0 and {MAX_SECS} seconds, not {v}"
                 );
             }
             if let Some(v) = profile.max_turn_secs
@@ -1311,10 +1307,11 @@ impl Config {
             );
         }
         if !self.subagents.max_turn_secs.is_finite()
-            || !(1.0..=3600.0).contains(&self.subagents.max_turn_secs)
+            || (self.subagents.max_turn_secs != 0.0
+                && !(1.0..=3600.0).contains(&self.subagents.max_turn_secs))
         {
             bail!(
-                "subagents.max_turn_secs must be between 1 and 3600 seconds, not {}",
+                "subagents.max_turn_secs must be 0 or between 1 and 3600 seconds, not {}",
                 self.subagents.max_turn_secs
             );
         }
@@ -1495,8 +1492,7 @@ impl Config {
         &self,
         name: Option<&str>,
     ) -> std::result::Result<ResolvedProfile, String> {
-        let base_inactivity =
-            secs(self.agent.inactivity_timeout_secs).unwrap_or(Duration::from_secs(45));
+        let base_inactivity = secs(self.agent.inactivity_timeout_secs);
         let all_enabled_mcp: Vec<String> = self
             .mcp
             .iter()
@@ -1564,12 +1560,10 @@ impl Config {
             .thought_level
             .clone()
             .unwrap_or_else(|| self.agent.thought_level.clone());
-        let inactivity = profile
-            .inactivity_timeout_secs
-            .and_then(secs)
-            .unwrap_or_else(|| {
-                default_inactivity_for_thought_level(base_inactivity, &thought_level, max_turn)
-            });
+        let inactivity = match profile.inactivity_timeout_secs {
+            Some(v) => secs(v),
+            None => default_inactivity_for_thought_level(base_inactivity, &thought_level, max_turn),
+        };
         Ok(ResolvedProfile {
             name: Some(name.to_string()),
             model: profile
@@ -1926,8 +1920,13 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
-        config.agent.inactivity_timeout_secs = 0.0;
+        config.agent.inactivity_timeout_secs = -1.0;
         assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.agent.inactivity_timeout_secs = 0.0;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.resolve_profile(None).unwrap().inactivity, None);
 
         let mut config = Config::default();
         config.instructions.vault = PathBuf::from("Notes");
@@ -2102,7 +2101,7 @@ mod tests {
         for bad in [
             "[profiles.default]\nthought_level = \"high\"\n",
             "[profiles.\"bad name\"]\nthought_level = \"high\"\n",
-            "[profiles.deep]\ninactivity_timeout_secs = 0\n",
+            "[profiles.deep]\ninactivity_timeout_secs = -1\n",
             "[profiles.deep]\nmax_turn_secs = -5\n",
             "[profiles.deep]\nthinking_label = \"   \"\n",
             "[profiles.deep]\nthinking_label = \"line1\\nline2\"\n",
@@ -2441,6 +2440,12 @@ mod tests {
             inactivity_timeout_secs = 180
             max_turn_secs = 900
 
+            [profiles.deep_unlimited]
+            model = "gemini-4-neon"
+            thought_level = "high"
+            inactivity_timeout_secs = 0
+            max_turn_secs = 0
+
             [profiles.fast]
             model = "gemini-4-hydrogen"
             thought_level = "low"
@@ -2450,16 +2455,42 @@ mod tests {
         parsed.validate().unwrap();
 
         let deep = parsed.resolve_profile(Some("deep")).unwrap();
-        assert_eq!(deep.inactivity, Duration::from_secs(120));
+        assert_eq!(deep.inactivity, Some(Duration::from_secs(120)));
 
         let deep_short = parsed.resolve_profile(Some("deep_short")).unwrap();
-        assert_eq!(deep_short.inactivity, Duration::from_secs(80));
+        assert_eq!(deep_short.inactivity, Some(Duration::from_secs(80)));
 
         let deep_explicit = parsed.resolve_profile(Some("deep_explicit")).unwrap();
-        assert_eq!(deep_explicit.inactivity, Duration::from_secs(180));
+        assert_eq!(deep_explicit.inactivity, Some(Duration::from_secs(180)));
+
+        let deep_unlimited = parsed.resolve_profile(Some("deep_unlimited")).unwrap();
+        assert_eq!(deep_unlimited.inactivity, None);
+        assert_eq!(deep_unlimited.max_turn, None);
 
         let fast = parsed.resolve_profile(Some("fast")).unwrap();
-        assert_eq!(fast.inactivity, Duration::from_secs(45));
+        assert_eq!(fast.inactivity, Some(Duration::from_secs(45)));
+
+        // When base [agent] disables inactivity (0), high-thought profiles inherit None unless overridden.
+        let base_off: Config = toml::from_str(
+            r#"
+            [agent]
+            inactivity_timeout_secs = 0
+            [profiles.deep]
+            thought_level = "high"
+            [profiles.fast]
+            inactivity_timeout_secs = 60
+            "#,
+        )
+        .unwrap();
+        base_off.validate().unwrap();
+        assert_eq!(
+            base_off.resolve_profile(Some("deep")).unwrap().inactivity,
+            None
+        );
+        assert_eq!(
+            base_off.resolve_profile(Some("fast")).unwrap().inactivity,
+            Some(Duration::from_secs(60))
+        );
     }
 
     #[test]
@@ -2512,6 +2543,7 @@ mod tests {
             deep_profile = "deep"
             [subagents]
             profile = "deep"
+            max_turn_secs = 0
             max_tool_calls = 0
             "#,
         )
@@ -2526,7 +2558,7 @@ mod tests {
             "[subagents]\nmax_concurrent = 17\n",
             "[subagents]\nmax_queued = 0\n",
             "[subagents]\nmax_queued = 65\n",
-            "[subagents]\nmax_turn_secs = 0\n",
+            "[subagents]\nmax_turn_secs = -1\n",
             "[subagents]\nmax_turn_secs = 0.5\n",
             "[subagents]\nmax_turn_secs = 3601\n",
             "[subagents]\nmax_tool_calls = 501\n",

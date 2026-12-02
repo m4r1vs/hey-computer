@@ -655,6 +655,18 @@ enum CodingCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Wait until one or more orchestrated coding sessions finish running.
+    Wait {
+        /// Managed session IDs to wait for.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Poll interval in seconds (clamped to 0.2..=30.0).
+        #[arg(long, default_value_t = 2.0)]
+        poll_secs: f64,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Take over an orchestrated session in an interactive tmux window.
     Takeover {
         id: String,
@@ -3128,12 +3140,8 @@ async fn ask(
     files: Vec<PathBuf>,
     images: Vec<PathBuf>,
 ) -> Result<ExitCode> {
-    if std::env::var_os("HEY_COMPUTER_AGENT_TURN").is_some_and(|v| !v.is_empty())
-        && caller.is_none()
-    {
-        eprintln!(
-            "hey-computer: refusing recursive `ask` inside an active agent turn without --caller"
-        );
+    if std::env::var_os("HEY_COMPUTER_AGENT_TURN").is_some_and(|v| !v.is_empty()) {
+        eprintln!("hey-computer: refusing recursive `ask` inside an active agent turn");
         return Ok(ExitCode::from(2));
     }
     let depth = match std::env::var("HEY_COMPUTER_DEPTH") {
@@ -3767,7 +3775,10 @@ fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()
         println!("{}", serde_json::to_string(payload)?);
         return Ok(());
     }
-    if let Some(arr) = payload.as_array() {
+    if let Some(arr) = payload
+        .as_array()
+        .or_else(|| payload.get("sessions").and_then(|v| v.as_array()))
+    {
         if arr.is_empty() {
             println!("no orchestrated coding sessions");
             return Ok(());
@@ -4039,6 +4050,80 @@ async fn coding_cmd(
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => Err(e),
+            }
+        }
+        CodingCommand::Wait {
+            ids,
+            poll_secs,
+            json,
+        } => {
+            let interval = if poll_secs.is_finite() {
+                poll_secs.clamp(0.2, 30.0)
+            } else {
+                2.0
+            };
+            let interval = std::time::Duration::from_secs_f64(interval);
+            loop {
+                let items: Vec<serde_json::Value> =
+                    match ipc::request(socket, &Request::CodingStatus { id: None }).await {
+                        Ok(Reply::CodingResult { payload }) => payload
+                            .as_array()
+                            .or_else(|| payload.get("sessions").and_then(|v| v.as_array()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        Ok(other) => return unexpected(other),
+                        Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                            let rows = store::list_coding_sessions(&state_dir, None, true)?;
+                            rows.into_iter()
+                                .map(|record| {
+                                    serde_json::to_value(coding::CodingSessionView {
+                                        record,
+                                        driver_attached: false,
+                                    })
+                                })
+                                .collect::<std::result::Result<Vec<_>, _>>()?
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                let mut matched = Vec::with_capacity(ids.len());
+                let mut missing = Vec::new();
+                for target_id in &ids {
+                    if let Some(item) = items
+                        .iter()
+                        .find(|v| v.get("id").and_then(|s| s.as_str()) == Some(target_id.as_str()))
+                    {
+                        matched.push(item.clone());
+                    } else {
+                        missing.push(target_id.as_str());
+                    }
+                }
+                if !missing.is_empty() {
+                    eprintln!(
+                        "hey-computer: coding session(s) not found: {}",
+                        missing.join(", ")
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+
+                let still_running = matched.iter().any(|item| {
+                    matches!(
+                        item.get("status").and_then(|s| s.as_str()),
+                        Some("spawning" | "running")
+                    )
+                });
+                if !still_running {
+                    if json {
+                        println!("{}", serde_json::to_string(&matched)?);
+                    } else {
+                        for item in &matched {
+                            print_coding_payload(item, false)?;
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                tokio::time::sleep(interval).await;
             }
         }
         CodingCommand::Takeover { id, json } => {
@@ -4323,6 +4408,16 @@ mod tests {
             vec!["hey-computer", "coding", "send", "s1", "keep", "going"],
             vec!["hey-computer", "coding", "status", "--json"],
             vec!["hey-computer", "coding", "status", "s1", "--json"],
+            vec![
+                "hey-computer",
+                "coding",
+                "wait",
+                "s1",
+                "s2",
+                "--poll-secs",
+                "1.5",
+                "--json",
+            ],
             vec!["hey-computer", "coding", "takeover", "s1"],
             vec![
                 "hey-computer",

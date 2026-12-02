@@ -997,25 +997,30 @@ fn memory_cli_path_add_show_json_and_edit() {
 }
 
 #[test]
-fn ask_rejects_agent_turn_without_caller_and_depth_two() {
+fn ask_rejects_agent_turn_and_depth_two() {
     let dir = scratch("ask-guards");
     let sock = dir.join("missing.sock");
 
-    // Inside an active agent turn without `--caller`: exit 2 before touching socket.
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
-        .arg("--socket")
-        .arg(&sock)
-        .args(["ask", "--print", "hello"])
-        .env("HEY_COMPUTER_AGENT_TURN", "1")
-        .env_remove("HEY_COMPUTER_DEPTH")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--caller"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // Inside an active agent turn: exit 2 before touching socket, even with `--caller`.
+    for args in [
+        vec!["ask", "--print", "hello"],
+        vec!["ask", "--print", "--caller", "agy", "hello"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+            .arg("--socket")
+            .arg(&sock)
+            .args(&args)
+            .env("HEY_COMPUTER_AGENT_TURN", "1")
+            .env_remove("HEY_COMPUTER_DEPTH")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("refusing recursive"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     // At depth >= 2: exit 2 even when `--caller` is set.
     let out_depth = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
@@ -1189,6 +1194,58 @@ fn projects_and_coding_cli_smoke() {
     let cleared_json: serde_json::Value = serde_json::from_slice(&switch_clear.stdout).unwrap();
     assert_eq!(cleared_json["conversation_id"], 1);
     assert!(cleared_json["project_slug"].is_null());
+
+    // `coding wait` reports unknown IDs with non-zero exit and returns immediately for idle sessions.
+    let wait_missing = run(&["coding", "wait", "cs-does-not-exist", "--poll-secs", "0.2"]);
+    assert!(!wait_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&wait_missing.stderr).contains("not found"),
+        "{}",
+        String::from_utf8_lossy(&wait_missing.stderr)
+    );
+
+    hey_computer::store::upsert_coding_session(
+        &state,
+        &hey_computer::store::CodingSessionRecord {
+            id: "cs-done-1".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("conv-1".to_string()),
+            project_slug: Some("beta".to_string()),
+            cwd: "/tmp".to_string(),
+            title: "Finished task".to_string(),
+            model: String::new(),
+            owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+            status: hey_computer::store::CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            handed_off_at_ms: None,
+            last_summary: "All checks passed.".to_string(),
+            last_error: None,
+        },
+    )
+    .unwrap();
+
+    let wait_ok = run(&[
+        "coding",
+        "wait",
+        "cs-done-1",
+        "--poll-secs",
+        "0.2",
+        "--json",
+    ]);
+    assert!(
+        wait_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wait_ok.stderr)
+    );
+    let waited: serde_json::Value = serde_json::from_slice(&wait_ok.stdout).unwrap();
+    assert_eq!(waited.as_array().map(Vec::len), Some(1));
+    assert_eq!(waited[0]["id"], "cs-done-1");
+    assert_eq!(waited[0]["status"], "idle");
+    assert_eq!(waited[0]["last_summary"], "All checks passed.");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

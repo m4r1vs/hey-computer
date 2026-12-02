@@ -1324,7 +1324,7 @@ in {
       maxTurnSecs = mkOption {
         type = types.nullOr types.number;
         default = null;
-        description = "Hard wall-clock timeout in seconds per delegated subagent turn (`settings.subagents.max_turn_secs`).";
+        description = "Hard wall-clock timeout in seconds per delegated subagent turn (`settings.subagents.max_turn_secs`, `0` disables).";
       };
 
       maxToolCalls = mkOption {

@@ -1656,10 +1656,17 @@ enum Step {
 
 #[derive(Clone, Copy)]
 struct Budgets {
-    inactivity: Duration,
+    inactivity: Option<Duration>,
     max_turn: Option<Duration>,
     max_tool_calls: Option<usize>,
     max_repeat_tool_calls: Option<usize>,
+}
+
+fn clamp_inactivity(inactivity: Option<Duration>, max_turn: Option<Duration>) -> Option<Duration> {
+    match (inactivity, max_turn) {
+        (Some(i), Some(m)) => Some(i.min(m)),
+        (i, _) => i,
+    }
 }
 
 struct TurnContext<'a> {
@@ -2760,9 +2767,7 @@ impl Conductor {
         self.subagent_active.insert(task.id);
 
         let max_turn = secs(self.config.subagents.max_turn_secs);
-        let inactivity = max_turn
-            .map(|m| resolved.inactivity.min(m))
-            .unwrap_or(resolved.inactivity);
+        let inactivity = clamp_inactivity(resolved.inactivity, max_turn);
         let budgets = Budgets {
             inactivity,
             max_turn,
@@ -3486,13 +3491,18 @@ impl Conductor {
             } else {
                 resolved.max_turn
             };
-            let inactivity = max_turn
-                .map(|m| resolved.inactivity.min(m))
-                .unwrap_or(resolved.inactivity);
+            let inactivity = clamp_inactivity(resolved.inactivity, max_turn);
             Budgets {
                 inactivity,
                 max_turn,
                 max_tool_calls: Some(self.config.notifications.max_tool_calls),
+                max_repeat_tool_calls: resolved.max_repeat_tool_calls,
+            }
+        } else if ask.is_caller() {
+            Budgets {
+                inactivity: None,
+                max_turn: None,
+                max_tool_calls: resolved.max_tool_calls,
                 max_repeat_tool_calls: resolved.max_repeat_tool_calls,
             }
         } else {
@@ -4186,7 +4196,7 @@ impl Conductor {
         let restricted = LanePolicy::restricted();
         let no_icons = IconResolver::from_config(&Config::default(), None);
         let budgets = Budgets {
-            inactivity: timeout,
+            inactivity: Some(timeout),
             max_turn: Some(timeout),
             max_tool_calls: Some(0),
             max_repeat_tool_calls: None,
@@ -4725,7 +4735,7 @@ impl Conductor {
             let restricted = LanePolicy::restricted();
             let no_icons = IconResolver::from_config(&Config::default(), None);
             let budgets = Budgets {
-                inactivity: timeout,
+                inactivity: Some(timeout),
                 max_turn: Some(timeout),
                 max_tool_calls: Some(0),
                 max_repeat_tool_calls: None,
@@ -5841,7 +5851,7 @@ async fn turn(
     let mut last_progress: Option<String> = None;
     let mut last_emitted_icons_len: usize = 0;
     let mut first_text: Option<Duration> = None;
-    let mut deadline = Instant::now() + budgets.inactivity;
+    let mut deadline: Option<Instant> = budgets.inactivity.map(|d| Instant::now() + d);
     let turn_deadline = budgets.max_turn.and_then(|d| started.checked_add(d));
     let turn_sleep = sleep_until(turn_deadline);
     tokio::pin!(turn_sleep);
@@ -5949,7 +5959,7 @@ async fn turn(
         if held_inactivity && !hold_inactivity {
             // All delegated children have finished; give the parent a fresh
             // inactivity window to process their results.
-            deadline = Instant::now() + budgets.inactivity;
+            deadline = budgets.inactivity.map(|d| Instant::now() + d);
         }
         held_inactivity = hold_inactivity;
 
@@ -5965,13 +5975,13 @@ async fn turn(
                     None => std::future::pending::<()>().await,
                 }
             } => Step::DelegateActivity,
-            () = sleep_until((!hold_inactivity).then_some(deadline)) => Step::Quiet,
+            () = sleep_until(if hold_inactivity { None } else { deadline }) => Step::Quiet,
             () = &mut turn_sleep => Step::TurnTimeout,
             reason = interrupts.wait() => Step::Cancelled(reason),
         };
         match step {
             Step::DelegateActivity => {
-                deadline = Instant::now() + budgets.inactivity;
+                deadline = budgets.inactivity.map(|d| Instant::now() + d);
             }
             Step::Responded(result) => break Ok(result),
             Step::Event(None) => {
@@ -5996,7 +6006,7 @@ async fn turn(
                 {
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                deadline = Instant::now() + budgets.inactivity;
+                deadline = budgets.inactivity.map(|d| Instant::now() + d);
                 if let Some(chunk) = acp::chunk_text(&update) {
                     if !chunk.is_empty() {
                         first_text.get_or_insert_with(|| started.elapsed());
@@ -6193,7 +6203,7 @@ async fn turn(
                     client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                deadline = Instant::now() + budgets.inactivity;
+                deadline = budgets.inactivity.map(|d| Instant::now() + d);
                 let _ = tracker.record_permission(params.get("toolCall"));
                 if let Some(limit) = budgets.max_tool_calls
                     && tracker.budget_count() > limit
@@ -6280,7 +6290,7 @@ async fn turn(
                     FailReason::Timeout,
                     format!(
                         "The assistant sent nothing for {} s and was stopped.",
-                        budgets.inactivity.as_secs_f64().round()
+                        budgets.inactivity.unwrap_or_default().as_secs_f64().round()
                     ),
                     true,
                 ),

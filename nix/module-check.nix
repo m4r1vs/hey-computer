@@ -286,6 +286,24 @@
     subagents.enable = false;
   };
 
+  withNoTimeouts = evaluate {
+    subagents = {
+      enable = true;
+      maxTurnSecs = 0;
+    };
+    settings = {
+      agent = {
+        inactivity_timeout_secs = 0;
+        max_turn_secs = 0;
+      };
+      profiles.deep = {
+        model = "gemini-3.8-flash-low";
+        inactivity_timeout_secs = 0;
+        max_turn_secs = 0;
+      };
+    };
+  };
+
   withProjectsCallerCoding = evaluate {
     projects = {
       enable = true;
@@ -597,6 +615,7 @@
 
   configFile = full.xdg.configFile."hey-computer/config.toml".source;
   subagentsConfig = withSubagents.xdg.configFile."hey-computer/config.toml".source;
+  noTimeoutsConfig = withNoTimeouts.xdg.configFile."hey-computer/config.toml".source;
   projectsCallerCodingConfig = withProjectsCallerCoding.xdg.configFile."hey-computer/config.toml".source;
   projectsCodingDisabledConfig = withProjectsAndCodingDisabled.xdg.configFile."hey-computer/config.toml".source;
   bridgeConfigFile = full.xdg.configFile."hey-computer/bridge.toml".source;
@@ -620,6 +639,7 @@ in
 
       $hc --config ${configFile} debug config > /dev/null
       $hc --config ${subagentsConfig} debug config > /dev/null
+      $hc --config ${noTimeoutsConfig} debug config > /dev/null
       $hc --config ${projectsCallerCodingConfig} debug config > /dev/null
       $hc --config ${projectsCodingDisabledConfig} debug config > /dev/null
       $hc --config ${bareConfig} debug config > /dev/null

@@ -109,7 +109,7 @@ impl Policy {
         if self.deny.is_empty() {
             return None;
         }
-        command_words(line, 0)
+        collect_command_words(line, 0, true)
             .into_iter()
             .find(|word| self.deny.iter().any(|d| d == word))
     }
@@ -283,11 +283,13 @@ impl LanePolicy {
     /// and schedules (inheriting `config.permissions.deny` and configured MCP
     /// servers like [`Self::standard`]), while disabling `mcp-ui` (prevents
     /// empty stdout widget-only turns) and `subagents`, and adding `claude`,
-    /// `agy`, and `hey-computer` to `deny_commands` to prevent recursive
-    /// CLI spawning or re-entering `hey-computer ask`.
+    /// `agy`, `hey-computer ask`, and `hey-computer coding` to `deny_commands`
+    /// to prevent recursive CLI spawning or re-entering `hey-computer ask`
+    /// while still permitting non-recursive subcommands like `projects`,
+    /// `memory`, `recall`, and `schedule`.
     pub fn caller(config: &crate::config::Config) -> Self {
         let mut deny = config.permissions.deny.clone();
-        for cmd in ["claude", "agy", "hey-computer"] {
+        for cmd in ["claude", "agy", "hey-computer ask", "hey-computer coding"] {
             if !deny.iter().any(|existing| existing == cmd) {
                 deny.push(cmd.to_string());
             }
@@ -560,6 +562,10 @@ impl LanePolicy {
 /// simple command, past variable assignments and wrappers, as base names.
 /// Recurses into `sh -c '…'` and `$( … )`, a few levels deep.
 pub fn command_words(line: &str, depth: usize) -> Vec<String> {
+    collect_command_words(line, depth, false)
+}
+
+fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) -> Vec<String> {
     let mut found = Vec::new();
     if depth > 4 {
         return found;
@@ -593,7 +599,11 @@ pub fn command_words(line: &str, depth: usize) -> Vec<String> {
                 if name == "env" {
                     if words[i] == "-S" || words[i] == "--split-string" {
                         if let Some(split_arg) = words.get(i + 1) {
-                            found.extend(command_words(split_arg, depth + 1));
+                            found.extend(collect_command_words(
+                                split_arg,
+                                depth + 1,
+                                include_subcommands,
+                            ));
                         }
                         i += 2;
                         continue;
@@ -602,7 +612,7 @@ pub fn command_words(line: &str, depth: usize) -> Vec<String> {
                         .strip_prefix("--split-string=")
                         .or_else(|| words[i].strip_prefix("-S").filter(|r| !r.is_empty()))
                     {
-                        found.extend(command_words(rest, depth + 1));
+                        found.extend(collect_command_words(rest, depth + 1, include_subcommands));
                         i += 1;
                         continue;
                     }
@@ -619,13 +629,44 @@ pub fn command_words(line: &str, depth: usize) -> Vec<String> {
         let name = base_name(word);
         if SHELLS.contains(&name.as_str()) {
             for script in shell_scripts(&name, &words[i + 1..]) {
-                found.extend(command_words(script, depth + 1));
+                found.extend(collect_command_words(
+                    script,
+                    depth + 1,
+                    include_subcommands,
+                ));
+            }
+        }
+        if include_subcommands {
+            let mut j = i + 1;
+            while let Some(arg) = words.get(j) {
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if matches!(
+                        arg.as_str(),
+                        "--config" | "--socket" | "--state-dir" | "--log-level"
+                    ) {
+                        j += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(sub) = words.get(j) {
+                found.push(format!("{name} {}", base_name(sub)));
             }
         }
         found.push(name);
     }
     for inner in substitutions(line) {
-        found.extend(command_words(&inner, depth + 1));
+        found.extend(collect_command_words(
+            &inner,
+            depth + 1,
+            include_subcommands,
+        ));
     }
     found
 }
@@ -1749,6 +1790,10 @@ mod tests {
             json!({"toolCall": {"kind": "edit", "name": "write_file", "title": "vault/note.md"}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "rg TODO vault/"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "git status"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer projects memory append nixconfig --section Decisions 'note'"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer --config /tmp/c.toml projects show nixconfig"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer memory add 'note'"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer recall --query nix"}}}),
             json!({"toolCall": {"kind": "other", "name": "schedule"}}),
             json!({"toolCall": {
                 "kind": "execute",
@@ -1771,6 +1816,8 @@ mod tests {
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "claude -p hi"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "/usr/bin/agy -p hi"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer ask --print hi"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer --config /tmp/c.toml ask --print hi"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer coding start --cwd /tmp hi"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "env FOO=1 bash -c 'hey-computer ask hi'"}}}),
             json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
             json!({"toolCall": {"kind": "other", "name": "mcp_mcp-ui_show_widget"}}),

@@ -449,6 +449,20 @@ async fn an_agent_that_goes_quiet_is_timed_out() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_inactivity_and_max_turn_allow_silent_sleep() {
+    let script = r#"{"turns":[{"match":"nap","steps":[{"sleep_ms":600},{"chunk":"awake"}]}]}"#;
+    let h = Harness::start(script, |c| {
+        c.agent.inactivity_timeout_secs = 0.0;
+        c.agent.max_turn_secs = 0.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    assert_eq!(answer(&h.ask("nap", false).await), "awake");
+    assert_eq!(h.log_count("cancel mock-1"), 0);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_and_oversized_lines_from_the_agent_are_skipped() {
     let h = Harness::warm().await;
     let reply = h.ask("garbage please", false).await;
@@ -7133,6 +7147,74 @@ async fn warm_start_discards_model_less_session_and_restarts_cleanly() {
 
     let reply = h.ask("recovered", false).await;
     assert_eq!(answer(&reply), "model-ok");
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coding_wait_online_polls_until_session_finishes() {
+    let h = Harness::start(SCRIPT, |_| {}).await;
+    let state_dir = h.dir.join("state");
+    let mut rec = hey_computer::store::CodingSessionRecord {
+        id: "cs-online-1".to_string(),
+        cli: "agy".to_string(),
+        conv_id: Some("conv-online-1".to_string()),
+        project_slug: Some("demo".to_string()),
+        cwd: "/tmp".to_string(),
+        title: "Online wait test".to_string(),
+        model: String::new(),
+        owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+        status: hey_computer::store::CodingSessionStatus::Running,
+        tmux_pane: None,
+        tmux_window: None,
+        handback_requested: false,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        handed_off_at_ms: None,
+        last_summary: String::new(),
+        last_error: None,
+    };
+    hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
+
+    let state_for_flip = state_dir.clone();
+    let flip = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        rec.status = hey_computer::store::CodingSessionStatus::Idle;
+        rec.last_summary = "Finished online.".to_string();
+        rec.updated_at_ms = 3;
+        hey_computer::store::upsert_coding_session(&state_for_flip, &rec).unwrap();
+    });
+
+    let socket = h.socket.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+            .arg("--socket")
+            .arg(&socket)
+            .args([
+                "coding",
+                "wait",
+                "cs-online-1",
+                "--poll-secs",
+                "0.2",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    flip.await.unwrap();
+
+    assert!(
+        out.status.success(),
+        "coding wait failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let waited: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(waited.as_array().map(Vec::len), Some(1));
+    assert_eq!(waited[0]["id"], "cs-online-1");
+    assert_eq!(waited[0]["status"], "idle");
+    assert_eq!(waited[0]["last_summary"], "Finished online.");
 
     h.stop().await;
 }
