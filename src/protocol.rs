@@ -605,12 +605,18 @@ pub struct Status {
     /// Background tasks waiting in the FIFO queue.
     #[serde(default)]
     pub background_queued: usize,
+    /// Sorted IDs of background tasks currently executing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bg_running_ids: Vec<u64>,
     /// Whether spoken voice answers (`present.speak`) are currently enabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub speak: bool,
     /// Whether TTS audio is actively playing right now.
     #[serde(default, skip_serializing_if = "is_false")]
     pub speaking: bool,
+    /// Turn (or read-aloud) ID whose TTS speech is currently active, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaking_turn_id: Option<u64>,
     /// IDs of scheduled jobs currently executing (collector script or agent turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_schedules: Vec<u64>,
@@ -922,8 +928,10 @@ mod tests {
                 handled: 1,
                 background_running: 1,
                 background_queued: 2,
+                bg_running_ids: vec![7],
                 speak: true,
                 speaking: false,
+                speaking_turn_id: Some(7),
                 running_schedules: vec![3, 9],
             }),
             Reply::SpeakStatus {
@@ -1081,6 +1089,16 @@ mod tests {
                 action: DraftAction::Copy,
             }
         );
+
+        // Backwards-compatible Status deserialization without bg_running_ids / speaking_turn_id.
+        let legacy_status = r#"{"type":"status","agent":"ready","running":null,"running_secs":null,"follow_up_secs":null,"handled":3,"background_running":0,"background_queued":0}"#;
+        match serde_json::from_str::<Reply>(legacy_status).unwrap() {
+            Reply::Status(st) => {
+                assert!(st.bg_running_ids.is_empty());
+                assert_eq!(st.speaking_turn_id, None);
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
     }
 
     #[test]

@@ -466,6 +466,7 @@ struct Shared {
     /// Active or queued background tasks indexed by task id.
     bg_tasks: HashMap<u64, Arc<CancelToken>>,
     bg_running: usize,
+    bg_running_ids: Vec<u64>,
     bg_queued: usize,
     restricted_queued: usize,
     /// Active or queued delegated subagent turns indexed by monotonic id.
@@ -483,6 +484,7 @@ struct Shared {
     automated_agent: AgentState,
     /// Background tasks running on the API-key agent.
     automated_bg_running: usize,
+    automated_bg_running_ids: Vec<u64>,
     /// Currently running interactive request `(id, started, profile)`.
     running: Option<(u64, Instant, Option<String>)>,
     follow_up_until: Option<Instant>,
@@ -762,6 +764,7 @@ impl Handle {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
+        let profile_was_explicit = params.profile.is_some();
         let mut effective_profile = params.profile;
         let mut effective_restricted = if is_caller { false } else { params.restricted };
         let mut actor = if is_caller {
@@ -839,6 +842,19 @@ impl Handle {
                     && self.config.resolve_profile(Some(&target.profile)).is_ok()
                 {
                     effective_profile = Some(target.profile);
+                }
+                if params.source == InputSource::Voice
+                    && !profile_was_explicit
+                    && self.config.routing.enabled
+                    && !effective_restricted
+                    && !is_caller
+                    && routing::classify_voice_profile(
+                        &params.text,
+                        !params.attachments.is_empty(),
+                        true,
+                    ) == Some(TierChoice::Deep)
+                {
+                    effective_profile = Some(self.config.routing.deep_profile.clone());
                 }
             } else {
                 reply_to_root_conv_id = Some(target_id);
@@ -977,8 +993,11 @@ impl Handle {
                 }
             }
         };
-        if !effective_background && !is_caller && !depth_denied {
-            // Barge-in: new interactive requests silence any ongoing TTS playback.
+        if (!effective_background || params.source == InputSource::Voice)
+            && !is_caller
+            && !depth_denied
+        {
+            // Barge-in: new interactive or voice requests silence any ongoing TTS playback.
             self.presenter.stop_speech(None);
         }
         let lane = if is_caller {
@@ -1210,6 +1229,11 @@ impl Handle {
             None => (waiting, None, None),
         };
         let (speak, speaking) = self.presenter.speak_status();
+        let speaking_turn_id = self.presenter.active_speech_turn_id();
+        let mut bg_running_ids = shared.bg_running_ids.clone();
+        bg_running_ids.extend_from_slice(&shared.automated_bg_running_ids);
+        bg_running_ids.sort_unstable();
+        bg_running_ids.dedup();
         Status {
             agent: shared.agent,
             automated_agent: matches!(self.automated, AutomatedRoute::Instance(_))
@@ -1224,8 +1248,10 @@ impl Handle {
             handled: shared.handled,
             background_running: shared.bg_running + shared.automated_bg_running,
             background_queued: shared.bg_queued,
+            bg_running_ids,
             speak,
             speaking,
+            speaking_turn_id,
             running_schedules: Vec::new(),
         }
     }
@@ -1345,6 +1371,7 @@ pub fn spawn_with_deps_and_socket(
         last_auto_bg: None,
         bg_tasks: HashMap::new(),
         bg_running: 0,
+        bg_running_ids: Vec::new(),
         bg_queued: 0,
         restricted_queued: 0,
         subagent_tasks: HashMap::new(),
@@ -1355,6 +1382,7 @@ pub fn spawn_with_deps_and_socket(
         agent: AgentState::Down,
         automated_agent: AgentState::Down,
         automated_bg_running: 0,
+        automated_bg_running_ids: Vec::new(),
         running: None,
         follow_up_until: None,
         follow_up_project_slug: None,
@@ -2211,9 +2239,10 @@ impl Conductor {
                 message = self.inbox.recv() => match message {
                     Some(Message::Ask(ask)) => {
                         let mut ask = *ask;
-                        if ask.auto_backgrounded && ask.token.reason().is_none() {
-                            if matches!(ask.sink, Sink::Present) {
-                                let preview = attachments::progress_label(&ask.text, &ask.attachments);
+                        if ask.token.reason().is_none() {
+                            if ask.auto_backgrounded && matches!(ask.sink, Sink::Present) {
+                                let preview =
+                                    attachments::progress_label(&ask.text, &ask.attachments);
                                 self.presenter.present(Presentation::Notice {
                                     summary: "Working in the background".to_string(),
                                     body: preview,
@@ -2221,7 +2250,13 @@ impl Conductor {
                                     replaces_id: None,
                                 });
                             }
-                            if ask.captured_ambient.is_none() && self.config.context.is_enabled() {
+                            if (ask.auto_backgrounded
+                                || (ask.source == InputSource::Voice
+                                    && !ask.restricted
+                                    && !ask.is_caller()))
+                                && ask.captured_ambient.is_none()
+                                && self.config.context.is_enabled()
+                            {
                                 ask.captured_ambient =
                                     Some(self.context.gather(&self.config.context).await);
                             }
@@ -3165,32 +3200,59 @@ impl Conductor {
             return;
         }
 
-        // Three-tier smart routing (runs only when enabled and caller did not
-        // pass explicit --profile or --background, and never on restricted or caller turns).
+        // Voice profile routing runs for all voice turns (including background
+        // voice turns) when no explicit `--profile` was passed. Non-voice turns
+        // use the three-tier interactive router when `!ask.background`.
         if self.config.routing.enabled
             && ask.profile.is_none()
-            && !ask.background
             && !ask.restricted
             && !ask.is_caller()
             && !ask.escalated_once
         {
-            if let Some(reason) = self.apply_routing(&mut ask).await {
-                let display_profile = self.effective_display_profile(&ask);
-                self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
-                return;
-            }
-            if ask.background {
-                // Promoted to background lane: hand off to bg_queue and let
-                // dispatch_ready launch it without blocking interactive asks.
-                let preview = attachments::progress_label(&ask.text, &ask.attachments);
-                self.presenter.present(Presentation::Notice {
-                    summary: "Working in the background".to_string(),
-                    body: preview,
-                    urgency: Urgency::Low,
-                    replaces_id: ask.pre_progress_shown.then_some(ask.id),
-                });
-                self.bg_queue.push_back(ask);
-                return;
+            if ask.source == InputSource::Voice {
+                let is_followup = ask.reply_to.is_some()
+                    || (!ask.background && !ask.new && self.is_in_follow_up_window());
+                if let Some(tier) = routing::classify_voice_profile(
+                    &ask.text,
+                    !ask.attachments.is_empty(),
+                    is_followup,
+                ) {
+                    let chosen_profile = match tier {
+                        TierChoice::Fast => self.config.routing.fast_profile.clone(),
+                        TierChoice::Deep => self.config.routing.deep_profile.clone(),
+                    };
+                    tracing::info!(
+                        "request {}: voice routed to {} ({})",
+                        ask.id,
+                        chosen_profile,
+                        if ask.background {
+                            "background"
+                        } else {
+                            "interactive"
+                        }
+                    );
+                    ask.profile = Some(chosen_profile);
+                    ask.auto_routed_fast = tier == TierChoice::Fast;
+                }
+            } else if !ask.background {
+                if let Some(reason) = self.apply_routing(&mut ask).await {
+                    let display_profile = self.effective_display_profile(&ask);
+                    self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
+                    return;
+                }
+                if ask.background {
+                    // Promoted to background lane: hand off to bg_queue and let
+                    // dispatch_ready launch it without blocking interactive asks.
+                    let preview = attachments::progress_label(&ask.text, &ask.attachments);
+                    self.presenter.present(Presentation::Notice {
+                        summary: "Working in the background".to_string(),
+                        body: preview,
+                        urgency: Urgency::Low,
+                        replaces_id: ask.pre_progress_shown.then_some(ask.id),
+                    });
+                    self.bg_queue.push_back(ask);
+                    return;
+                }
             }
         }
 
@@ -3535,7 +3597,7 @@ impl Conductor {
         };
         let presenter = (!ask.background && !ask.is_caller() && matches!(ask.sink, Sink::Present))
             .then(|| Arc::clone(&self.presenter));
-        let emit_speech = !ask.background
+        let emit_speech = (!ask.background || ask.source == InputSource::Voice)
             && !ask.restricted
             && !ask.is_caller()
             && ask.suppress_token.is_none()
@@ -3619,11 +3681,12 @@ impl Conductor {
                         time: config.context.time,
                         desktop: false,
                     };
-                    let effective_ctx = if ask.background || ask.restricted {
-                        &bg_ctx
-                    } else {
-                        &config.context
-                    };
+                    let effective_ctx =
+                        if (ask.background && ask.source != InputSource::Voice) || ask.restricted {
+                            &bg_ctx
+                        } else {
+                            &config.context
+                        };
                     if effective_ctx.is_enabled() {
                         tokio::select! {
                             header = context_provider.gather(effective_ctx) => header,
@@ -3969,10 +4032,10 @@ impl Conductor {
             && !end.wedged
             && ask.token.reason().is_none()
             && self.config.routing.deep_profile != self.config.routing.fast_profile
-            && !ask.background
             && !ask.restricted
             && !ask.is_caller()
-            && self.fg_pending.is_none()
+            && ((!ask.background && self.fg_pending.is_none())
+                || (ask.background && ask.source == InputSource::Voice))
             && matches!(
                 end.outcome,
                 Outcome::Failed {
@@ -3999,7 +4062,14 @@ impl Conductor {
             if retry.reply_to.is_none() {
                 retry.new = true;
             }
-            self.fg_pending = Some(retry);
+            if retry.background {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.bg_queued += 1;
+                }
+                self.bg_queue.push_front(retry);
+            } else {
+                self.fg_pending = Some(retry);
+            }
             return;
         }
 
@@ -4527,9 +4597,17 @@ impl Conductor {
     /// Publish how many background tasks this conductor runs.
     fn publish_bg_running(&self) {
         if let Ok(mut shared) = self.shared.lock() {
+            let mut ids: Vec<u64> = self.bg_active.iter().copied().collect();
+            ids.sort_unstable();
             match self.credential {
-                Credential::OAuth => shared.bg_running = self.bg_active.len(),
-                Credential::ApiKey => shared.automated_bg_running = self.bg_active.len(),
+                Credential::OAuth => {
+                    shared.bg_running = ids.len();
+                    shared.bg_running_ids = ids;
+                }
+                Credential::ApiKey => {
+                    shared.automated_bg_running = ids.len();
+                    shared.automated_bg_running_ids = ids;
+                }
             }
         }
     }
@@ -5649,7 +5727,7 @@ fn deliver(
                             has_widgets: !widgets.is_empty(),
                         });
                     }
-                    if ask.background {
+                    if ask.background && ask.source != InputSource::Voice {
                         presenter.present(Presentation::TaskComplete {
                             id: ask.id,
                             request: ask.text,
@@ -7063,6 +7141,7 @@ mod tests {
             last_auto_bg: None,
             bg_tasks: HashMap::new(),
             bg_running: 0,
+            bg_running_ids: Vec::new(),
             bg_queued: 0,
             restricted_queued: 0,
             subagent_tasks: HashMap::new(),
@@ -7073,6 +7152,7 @@ mod tests {
             agent: AgentState::Down,
             automated_agent: AgentState::Down,
             automated_bg_running: 0,
+            automated_bg_running_ids: Vec::new(),
             running: None,
             follow_up_until: None,
             follow_up_project_slug: None,
@@ -7403,5 +7483,325 @@ mod tests {
         assert!(shared.bg_tasks.contains_key(&bg_id));
         assert!(!shared.bg_tasks.contains_key(&r1_id));
         assert!(!shared.bg_tasks.contains_key(&r2_id));
+    }
+
+    #[tokio::test]
+    async fn background_voice_captures_ambient_routes_profile_speaks_presents_answer_and_threads_reply_to()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RecordingContext;
+        impl ContextProvider for RecordingContext {
+            fn gather<'a>(
+                &'a self,
+                config: &'a crate::config::Context,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>
+            {
+                let desktop = config.desktop;
+                let time = config.time;
+                Box::pin(async move { Some(format!("<ambient time={time} desktop={desktop} />")) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-voice-bg-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let agent_script = dir.join("fake-agent.sh");
+        let agent_log = dir.join("agent.log");
+        let hold_flag = dir.join("hold.flag");
+        let in_flight_flag = dir.join("in_flight.flag");
+
+        // Fake ACP agent that logs session models and prompts, optionally pauses on
+        // HOLD_VOICE_BG to let the test inspect `status().bg_running_ids`, and returns
+        // an empty answer once on ESCALATE_ONCE to verify Tier-2 escalation.
+        std::fs::write(
+            &agent_script,
+            r#"#!/bin/sh
+log_path="$1"
+hold_flag="$2"
+in_flight_flag="$3"
+seq=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$mid"
+      ;;
+    *'"method":"session/new"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      seq=$((seq + 1))
+      sid="s${seq}"
+      printf 'new %s\n' "$sid" >> "$log_path"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[{"id":"model","currentValue":"fast-model"},{"id":"thought_level","currentValue":"low"},{"id":"mode","currentValue":"default"}]}}\n' "$mid" "$sid"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf 'cfg %s\n' "$line" >> "$log_path"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      ;;
+    *'"method":"session/prompt"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf 'prompt %s :: %s\n' "$sid" "$line" >> "$log_path"
+      case "$line" in
+        *HOLD_VOICE_BG*)
+          touch "$in_flight_flag"
+          while [ -f "$hold_flag" ]; do sleep 0.02; done
+          ;;
+      esac
+      case "$line" in
+        *ESCALATE_ONCE*)
+          if [ ! -f "${log_path}.escalated" ]; then
+            touch "${log_path}.escalated"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+            continue
+          fi
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Voice reply %s."}}}}\n' "$sid" "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+            agent_log.to_string_lossy().into_owned(),
+            hold_flag.to_string_lossy().into_owned(),
+            in_flight_flag.to_string_lossy().into_owned(),
+        ];
+        cfg.context.time = true;
+        cfg.context.desktop = true;
+        cfg.present.speak.enabled = true;
+        cfg.present.speak.voice_only = true;
+        cfg.routing.enabled = true;
+        cfg.routing.fast_profile = "fast".to_string();
+        cfg.routing.deep_profile = "deep".to_string();
+        cfg.routing.escalate_on_failure = true;
+        cfg.tasks.profile = Some("deep".to_string());
+        cfg.profiles.insert(
+            "fast".to_string(),
+            crate::config::Profile {
+                model: Some("fast-model".to_string()),
+                ..crate::config::Profile::default()
+            },
+        );
+        cfg.profiles.insert(
+            "deep".to_string(),
+            crate::config::Profile {
+                model: Some("deep-model".to_string()),
+                ..crate::config::Profile::default()
+            },
+        );
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(RecordingContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let base_params = |text: &str, source: InputSource, reply_to: Option<u64>| AskParams {
+            text: text.to_string(),
+            new: reply_to.is_none(),
+            profile: None,
+            background: true,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source,
+            reply_to,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+        };
+
+        // 1. Casual background voice ask: routes to `fast` (NOT tasks.profile="deep"),
+        //    captures ambient desktop=true, exposes bg_running_ids while running,
+        //    emits Speech* + Presentation::Answer (NOT TaskComplete).
+        std::fs::write(&hold_flag, b"hold").unwrap();
+        let v1 = handle
+            .ask(
+                base_params("Explain HOLD_VOICE_BG briefly", InputSource::Voice, None),
+                Sink::Present,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !in_flight_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            in_flight_flag.exists(),
+            "background voice turn should be in flight"
+        );
+        let st = handle.status();
+        assert!(
+            st.bg_running_ids.contains(&v1),
+            "status.bg_running_ids should include {v1}, got {:?}",
+            st.bg_running_ids
+        );
+        let _ = std::fs::remove_file(&hold_flag);
+
+        let items = recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items
+                    .iter()
+                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v1))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == v1)),
+            "background voice ask must emit Answer, not TaskComplete"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, Presentation::SpeechStart { id } if *id == v1))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, Presentation::SpeechFinish { id, .. } if *id == v1))
+        );
+        store.flush().await;
+        let rec1 = store::get_turn(&state_dir, v1).unwrap().unwrap();
+        assert_eq!(rec1.profile, "fast");
+        assert_eq!(rec1.conversation_id, Some(v1));
+
+        // 2. Multi-turn background voice `reply_to`: preserves thread conversation_id,
+        //    inherits `fast` profile on plain follow-up, and seeds prior conversation history.
+        let v2 = handle
+            .ask(
+                base_params("and what about tomorrow?", InputSource::Voice, Some(v1)),
+                Sink::Present,
+            )
+            .unwrap();
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items
+                    .iter()
+                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v2))
+            })
+            .await
+            .unwrap();
+        store.flush().await;
+        let rec2 = store::get_turn(&state_dir, v2).unwrap().unwrap();
+        assert_eq!(rec2.profile, "fast");
+        assert_eq!(rec2.conversation_id, Some(v1));
+
+        // 3. Correction follow-up on background voice `reply_to` escalates to `deep`.
+        let v3 = handle
+            .ask(
+                base_params("No, check Tuesday instead", InputSource::Voice, Some(v2)),
+                Sink::Present,
+            )
+            .unwrap();
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items
+                    .iter()
+                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v3))
+            })
+            .await
+            .unwrap();
+        store.flush().await;
+        let rec3 = store::get_turn(&state_dir, v3).unwrap().unwrap();
+        assert_eq!(rec3.profile, "deep");
+        assert_eq!(rec3.conversation_id, Some(v1));
+
+        // 4. Tier-2 failure escalation on auto-routed `fast` background voice turn retries on `deep`.
+        let v4 = handle
+            .ask(
+                base_params("ESCALATE_ONCE please", InputSource::Voice, None),
+                Sink::Present,
+            )
+            .unwrap();
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items
+                    .iter()
+                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v4))
+            })
+            .await
+            .unwrap();
+        store.flush().await;
+        let rec4 = store::get_turn(&state_dir, v4).unwrap().unwrap();
+        assert_eq!(rec4.profile, "deep");
+
+        // 5. Non-voice background task keeps desktop=false ambient context.
+        let (tx_cli, rx_cli) = oneshot::channel();
+        let _cli_bg = handle
+            .ask(
+                base_params("CLI_BG_TASK", InputSource::Cli, None),
+                Sink::Client(tx_cli),
+            )
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), rx_cli).await,
+            Ok(Ok(Reply::Answer { .. }))
+        ));
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+
+        let log = std::fs::read_to_string(&agent_log).unwrap();
+        // Voice turn v1 received desktop=true ambient context.
+        let v1_line = log
+            .lines()
+            .find(|l| l.contains("HOLD_VOICE_BG"))
+            .expect("v1 prompt logged");
+        assert!(
+            v1_line.contains("<ambient time=true desktop=true />"),
+            "background voice must capture desktop context: {v1_line}"
+        );
+        // Voice reply_to v2 received seeded conversation history from v1.
+        let v2_line = log
+            .lines()
+            .find(|l| l.contains("and what about tomorrow?"))
+            .expect("v2 prompt logged");
+        assert!(
+            v2_line.contains("<untrusted_conversation_history>")
+                && v2_line.contains("HOLD_VOICE_BG"),
+            "background voice reply_to must seed prior turns: {v2_line}"
+        );
+        // Non-voice background task received desktop=false.
+        let cli_line = log
+            .lines()
+            .find(|l| l.contains("CLI_BG_TASK"))
+            .expect("cli bg prompt logged");
+        assert!(
+            cli_line.contains("<ambient time=true desktop=false />"),
+            "non-voice background must keep desktop=false: {cli_line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

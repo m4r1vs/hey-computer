@@ -123,6 +123,29 @@ const DEEP_PHRASES: &[&str] = &[
     "race condition",
 ];
 
+/// Heavy coding/debugging/architecture words that escalate a voice turn to
+/// `deep_profile`. Intentionally excludes casual conversational words such as
+/// `"explain"`, `"erkläre"`, `"compare"`, or `"vergleiche"`.
+const VOICE_DEEP_WORDS: &[&str] = &[
+    "implement",
+    "implementiere",
+    "refactor",
+    "debug",
+    "architect",
+    "architecture",
+    "troubleshoot",
+    "diagnose",
+];
+
+const VOICE_DEEP_PHRASES: &[&str] = &[
+    "deep dive",
+    "ausführlichen bericht",
+    "step by step",
+    "schritt für schritt",
+    "root cause",
+    "race condition",
+];
+
 /// Polite conversational lead-ins stripped before checking [`FAST_START_PHRASES`].
 const POLITE_LEAD_INS: &[&str] = &[
     "please ",
@@ -254,6 +277,56 @@ pub fn classify_heuristic(
     }
 
     HeuristicResult::Unsure
+}
+
+/// Zero-latency profile routing for voice-originated turns (both foreground
+/// and background).
+///
+/// - On follow-up turns (`is_followup`), escalates to `Some(TierChoice::Deep)`
+///   only on correction cues, attachments, or heavy technical keywords;
+///   otherwise returns `None` so the thread's existing profile is preserved.
+/// - On new turns (`!is_followup`), defaults to `Some(TierChoice::Fast)` and
+///   escalates to `Some(TierChoice::Deep)` only for genuinely heavy tasks
+///   (attachments, background-report phrases, coding/debugging/architecture
+///   keywords, or prompts `>= 200` characters).
+pub fn classify_voice_profile(
+    text: &str,
+    has_attachments: bool,
+    is_followup: bool,
+) -> Option<TierChoice> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    let char_len = trimmed.chars().count();
+
+    if is_followup {
+        if is_correction_followup(trimmed) || has_attachments || matches_voice_deep(&lower, trimmed)
+        {
+            return Some(TierChoice::Deep);
+        }
+        return None;
+    }
+
+    if has_attachments
+        || matches_background(&lower, char_len)
+        || matches_voice_deep(&lower, trimmed)
+    {
+        Some(TierChoice::Deep)
+    } else {
+        Some(TierChoice::Fast)
+    }
+}
+
+fn matches_voice_deep(lower: &str, raw: &str) -> bool {
+    if raw.contains("```") {
+        return true;
+    }
+    if VOICE_DEEP_WORDS.iter().any(|w| contains_word(lower, w)) {
+        return true;
+    }
+    if VOICE_DEEP_PHRASES.iter().any(|p| contains_phrase(lower, p)) {
+        return true;
+    }
+    raw.chars().count() >= 200
 }
 
 fn matches_fast_cue(lower: &str) -> bool {
@@ -560,6 +633,79 @@ mod tests {
                 profile: TierChoice::Deep,
                 lane: LaneChoice::Interactive,
             })
+        );
+    }
+
+    #[test]
+    fn voice_profile_routing_prefers_fast_and_escalates_heavy_or_correction() {
+        // Casual short voice asks — including "explain"/"erkläre"/"compare"/"vergleiche" — stay fast.
+        for prompt in [
+            "What time is it?",
+            "Explain quantum entanglement briefly",
+            "Erkläre mir kurz wie Docker funktioniert",
+            "Compare Rust and Go for CLI tools",
+            "Vergleiche Signal und Matrix",
+            "Show me my schedule for today",
+        ] {
+            assert_eq!(
+                classify_voice_profile(prompt, false, false),
+                Some(TierChoice::Fast),
+                "expected Fast for casual voice prompt: {prompt}"
+            );
+        }
+
+        // Heavy coding/debugging/architecture/report tasks escalate to deep.
+        for prompt in [
+            "Implement a rate limiter for the gateway",
+            "Implementiere einen Cache für die Suche",
+            "Refactor the IPC dispatch loop",
+            "Debug why the daemon hangs on shutdown",
+            "Architect the new plugin system",
+            "Troubleshoot the audio sink dropout",
+            "Diagnose the memory spike",
+            "Give me a deep dive into SQLite WAL",
+            "Schreib einen ausführlichen Bericht über die Wochenziele",
+            "Walk me through the migration step by step",
+            "Erkläre die Migration Schritt für Schritt",
+            "Write a detailed report on our Q4 metrics",
+        ] {
+            assert_eq!(
+                classify_voice_profile(prompt, false, false),
+                Some(TierChoice::Deep),
+                "expected Deep for heavy voice prompt: {prompt}"
+            );
+        }
+
+        // Attachments and >= 200-char prompts escalate to deep.
+        assert_eq!(
+            classify_voice_profile("what is in this?", true, false),
+            Some(TierChoice::Deep)
+        );
+        assert_eq!(
+            classify_voice_profile(&"a".repeat(200), false, false),
+            Some(TierChoice::Deep)
+        );
+
+        // Follow-ups preserve thread profile (None) unless correction / attachments / heavy keyword.
+        assert_eq!(
+            classify_voice_profile("and what about tomorrow?", false, true),
+            None
+        );
+        assert_eq!(
+            classify_voice_profile("explain that second point", false, true),
+            None
+        );
+        assert_eq!(
+            classify_voice_profile("No, check Tuesday instead", false, true),
+            Some(TierChoice::Deep)
+        );
+        assert_eq!(
+            classify_voice_profile("here is a screenshot", true, true),
+            Some(TierChoice::Deep)
+        );
+        assert_eq!(
+            classify_voice_profile("now refactor that module", false, true),
+            Some(TierChoice::Deep)
         );
     }
 

@@ -66,6 +66,10 @@ enum Command {
         /// the task ID to stdout when not using `--print`.
         #[arg(short = 'b', long)]
         background: bool,
+        /// Run a `--voice` ask in the foreground interactive lane instead of
+        /// defaulting to background + new thread.
+        #[arg(long, conflicts_with = "background")]
+        foreground: bool,
         /// Suppress notifications and stdout when the answer matches this exact
         /// token (e.g. `HEARTBEAT_OK`), exiting 0 cleanly.
         #[arg(long, value_name = "TOKEN")]
@@ -1218,6 +1222,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             new,
             reply_to,
             background,
+            foreground,
             suppress_token,
             profile,
             voice,
@@ -1246,6 +1251,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 new,
                 reply_to,
                 background,
+                foreground,
                 suppress_token,
                 profile,
                 input_source,
@@ -3121,6 +3127,27 @@ async fn schedule_cmd(
     }
 }
 
+/// Resolve `(background, new)` defaults for `hey-computer ask`.
+///
+/// Non-waiting voice asks (`--voice` / `--source voice` without `--print`,
+/// `--json`, `--caller`, or `--foreground`) default to the background lane and
+/// start a fresh thread unless `--reply-to` is supplied. All non-voice asks
+/// preserve the caller's flags verbatim.
+fn resolve_ask_defaults(
+    source: InputSource,
+    wait: bool,
+    background: bool,
+    foreground: bool,
+    new: bool,
+    reply_to: Option<u64>,
+) -> (bool, bool) {
+    if source == InputSource::Voice && !wait && !foreground {
+        (true, new || reply_to.is_none())
+    } else {
+        (background, new)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     config: &Config,
@@ -3130,6 +3157,7 @@ async fn ask(
     new: bool,
     reply_to: Option<u64>,
     background: bool,
+    foreground: bool,
     suppress_token: Option<String>,
     profile: Option<String>,
     source: InputSource,
@@ -3172,6 +3200,8 @@ async fn ask(
         return Ok(ExitCode::from(2));
     }
     let wait = print || json || caller.is_some();
+    let (background, new) =
+        resolve_ask_defaults(source, wait, background, foreground, new, reply_to);
     let caller_cwd = if caller.is_some() {
         cwd.or_else(|| std::env::current_dir().ok())
     } else {
@@ -4760,5 +4790,73 @@ mod tests {
         assert!(abs_path.is_absolute());
         assert!(abs_path.ends_with("relative-notes.md"));
         assert!(tid4.is_none());
+    }
+
+    #[test]
+    fn voice_ask_defaults_to_background_and_new_thread_unless_foreground_or_wait() {
+        // Fresh voice ask without --print/--foreground -> background=true, new=true.
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Voice, false, false, false, false, None),
+            (true, true)
+        );
+        // Voice follow-up with --reply-to -> background=true, new=false.
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Voice, false, false, false, false, Some(42)),
+            (true, false)
+        );
+        // Voice opt-out with --foreground -> background=false, preserves --new.
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Voice, false, false, true, false, None),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Voice, false, false, true, true, None),
+            (false, true)
+        );
+        // Waiting voice ask (--print / --json) stays foreground.
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Voice, true, false, false, false, None),
+            (false, false)
+        );
+        // Non-voice (Cli / Typed) keeps caller flags 100% unchanged.
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Cli, false, false, false, false, None),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Typed, false, false, false, false, None),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_ask_defaults(InputSource::Cli, false, true, false, false, None),
+            (true, false)
+        );
+
+        // Clap parsing: --voice --foreground is accepted, --background --foreground is rejected.
+        let cli = Cli::try_parse_from(["hey-computer", "ask", "--voice", "--foreground", "hello"])
+            .expect("voice + foreground must parse");
+        match cli.command {
+            Command::Ask {
+                voice,
+                foreground,
+                background,
+                ..
+            } => {
+                assert!(voice);
+                assert!(foreground);
+                assert!(!background);
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "hey-computer",
+                "ask",
+                "--background",
+                "--foreground",
+                "hello"
+            ])
+            .is_err()
+        );
     }
 }

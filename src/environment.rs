@@ -1259,9 +1259,11 @@ what was most likely meant.
   (reusable skill template drafts). Always write clear prose before cards, prioritize \
   calm narrative text over widget density in Morning Briefs, and never emit raw widget \
   JSON inside Markdown code fences.
-- When a request carries `<modality source=\"voice\">`, answer in concise spoken-friendly \
-  plain text and avoid `show_widget` unless a visual or interactive surface is strictly \
-  required.
+- When a request carries `<modality source=\"voice\">`, always lead with 1–2 concise \
+  spoken-friendly plain-text sentences suitable for TTS. When visual representation \
+  helps (charts, tables, schedules, day plans, comparisons, code), proactively call \
+  `show_widget` or emit rich Markdown after the spoken lead — the viewer opens \
+  automatically alongside the spoken summary.
 - When a command produces large output (more than ~16 KB, such as transcripts, full \
   pane scrollback, or large diffs/logs), write it to a file inside \
   `$HEY_COMPUTER_STATE_DIR/artifacts/` (also `$HEY_COMPUTER_ARTIFACTS_DIR`) and inspect \

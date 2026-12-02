@@ -161,6 +161,11 @@ pub trait Presenter: Send + Sync + 'static {
         (false, false)
     }
 
+    /// Turn (or read-aloud) ID whose TTS speech is currently active, if any.
+    fn active_speech_turn_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Speak arbitrary Markdown or plain text on demand, bypassing
     /// `speak_enabled` and short-answer cutoffs. Returns `(speech_id, done_rx)`
     /// where `done_rx` resolves when playback finishes or is stopped.
@@ -1138,6 +1143,11 @@ impl Presenter for Recorder {
         )
     }
 
+    fn active_speech_turn_id(&self) -> Option<u64> {
+        let id = self.active_speech_id.load(Ordering::SeqCst);
+        (id != 0).then_some(id)
+    }
+
     fn read_aloud(
         &self,
         text: String,
@@ -1377,11 +1387,7 @@ impl Presenter for Desktop {
                 }
                 return;
             }
-            Presentation::Failure {
-                id,
-                background: false,
-                ..
-            } => {
+            Presentation::Failure { id, .. } => {
                 let _ = self.stop_speech(Some(id));
             }
             _ => {}
@@ -1434,6 +1440,11 @@ impl Presenter for Desktop {
             self.speech.speak_enabled.load(Ordering::SeqCst),
             self.speech.speaking.load(Ordering::SeqCst),
         )
+    }
+
+    fn active_speech_turn_id(&self) -> Option<u64> {
+        let id = self.speech.active_turn_id.load(Ordering::SeqCst);
+        (id != 0).then_some(id)
     }
 
     fn read_aloud(
@@ -3874,6 +3885,114 @@ fn find_closing_paren(s: &str) -> Option<usize> {
     None
 }
 
+/// Extract up to 2 concise plain-text lead sentences before any Markdown
+/// heading, table, code fence, or display-math block, capped at `max_chars`
+/// total characters. Used so voice responses that open the viewer or include
+/// widgets still speak a crisp summary aloud instead of going silent.
+pub fn extract_spoken_lead(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 {
+        return Vec::new();
+    }
+    let mut lead_lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !lead_lines.is_empty() {
+                lead_lines.push("");
+            }
+            continue;
+        }
+        if is_lead_block_boundary(trimmed) {
+            break;
+        }
+        lead_lines.push(line);
+    }
+    let lead_raw = lead_lines.join("\n");
+    let lead_raw = lead_raw.trim();
+    if lead_raw.is_empty() {
+        return Vec::new();
+    }
+
+    let mut acc = SentenceAccumulator::default();
+    let mut raw_sentences = acc.push_delta(lead_raw);
+    raw_sentences.extend(acc.flush_remaining());
+
+    let mut out = Vec::new();
+    let mut used_chars = 0usize;
+    for raw in raw_sentences {
+        if out.len() >= 2 {
+            break;
+        }
+        let clean = strip_speech_markdown(&raw);
+        let clean = clean.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let sep = usize::from(!out.is_empty());
+        let len = clean.chars().count();
+        if used_chars + sep + len <= max_chars {
+            used_chars += sep + len;
+            out.push(clean.to_string());
+        } else if out.is_empty() {
+            let truncated = truncate_spoken_sentence(clean, max_chars);
+            if !truncated.is_empty() {
+                out.push(truncated);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_lead_block_boundary(trimmed: &str) -> bool {
+    if trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("$$")
+    {
+        return true;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            return true;
+        }
+    }
+    // Horizontal rule / thematic break (`---`, `***`, `___`).
+    let first = trimmed.as_bytes().first().copied();
+    if matches!(first, Some(b'-' | b'*' | b'_')) {
+        let marker = first.unwrap();
+        let count = trimmed.bytes().filter(|&b| b == marker).count();
+        if count >= 3 && trimmed.bytes().all(|b| b == marker || b == b' ') {
+            return true;
+        }
+    }
+    false
+}
+
+fn truncate_spoken_sentence(s: &str, max_chars: usize) -> String {
+    let mut end_byte = s.len();
+    for (count, (idx, _)) in s.char_indices().enumerate() {
+        if count == max_chars {
+            end_byte = idx;
+            break;
+        }
+    }
+    let slice = &s[..end_byte];
+    let cut = if let Some(ws) = slice.rfind(char::is_whitespace)
+        && slice[..ws].chars().count() * 2 >= max_chars
+    {
+        &slice[..ws]
+    } else {
+        slice
+    };
+    cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'))
+        .to_string()
+}
+
 #[derive(Default)]
 struct SentenceAccumulator {
     accumulated: String,
@@ -4112,8 +4231,10 @@ struct TurnSpeech {
     accumulator: SentenceAccumulator,
     lang: Option<&'static str>,
     sentences: VecDeque<String>,
+    emitted_sentences: usize,
+    spoke_any: bool,
     finishing: bool,
-    cut_off_to_viewer: bool,
+    lead_capped: bool,
     is_read_aloud: bool,
     done: Option<oneshot::Sender<()>>,
 }
@@ -4163,9 +4284,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
         if running_tts.is_none() {
             let mut completed_turn: Option<(u64, u64, bool)> = None;
             if let Some(t) = &mut turn {
-                if t.cut_off_to_viewer {
-                    completed_turn = Some((t.id, t.epoch, false));
-                } else if let Some(raw_sentence) = t.sentences.pop_front() {
+                if let Some(raw_sentence) = t.sentences.pop_front() {
                     let lang = *t
                         .lang
                         .get_or_insert_with(|| detect_speech_lang(&raw_sentence));
@@ -4180,6 +4299,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                         shared.speaking.store(true, Ordering::SeqCst);
                         if let Some(tts) = spawn_tts_sentence(&shared, argv, lang, &clean, t.epoch)
                         {
+                            t.spoke_any = true;
                             running_tts = Some(tts);
                         } else {
                             shared.speaking.store(false, Ordering::SeqCst);
@@ -4189,7 +4309,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                         continue;
                     }
                 } else if t.finishing {
-                    completed_turn = Some((t.id, t.epoch, !t.is_read_aloud));
+                    completed_turn = Some((t.id, t.epoch, t.spoke_any && !t.is_read_aloud));
                 } else if rx_closed {
                     completed_turn = Some((t.id, t.epoch, false));
                 }
@@ -4257,9 +4377,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                         tracing::debug!("tts command exited with {st}");
                     }
                 }
-                let more_queued = turn
-                    .as_ref()
-                    .is_some_and(|t| !t.cut_off_to_viewer && !t.sentences.is_empty());
+                let more_queued = turn.as_ref().is_some_and(|t| !t.sentences.is_empty());
                 if !more_queued {
                     shared.speaking.store(false, Ordering::SeqCst);
                 }
@@ -4292,8 +4410,10 @@ async fn handle_speech_cmd(
                 accumulator: SentenceAccumulator::default(),
                 lang: None,
                 sentences: VecDeque::new(),
+                emitted_sentences: 0,
+                spoke_any: false,
                 finishing: false,
-                cut_off_to_viewer: false,
+                lead_capped: false,
                 is_read_aloud: false,
                 done: None,
             });
@@ -4310,14 +4430,17 @@ async fn handle_speech_cmd(
                 return;
             }
             kill_running_tts(shared, running_tts).await;
+            let count = sentences.len();
             *turn = Some(TurnSpeech {
                 id,
                 epoch,
                 accumulator: SentenceAccumulator::default(),
                 lang: Some(lang),
                 sentences: sentences.into(),
+                emitted_sentences: count,
+                spoke_any: false,
                 finishing: true,
-                cut_off_to_viewer: false,
+                lead_capped: false,
                 is_read_aloud: true,
                 done: Some(done),
             });
@@ -4329,24 +4452,26 @@ async fn handle_speech_cmd(
             let Some(t) = turn.as_mut() else {
                 return;
             };
-            if t.id != id || t.epoch != epoch || t.cut_off_to_viewer {
+            if t.id != id || t.epoch != epoch || t.lead_capped {
                 return;
             }
             let newly_ready = t.accumulator.push_delta(&delta);
             if t.accumulator.should_cutoff(shared.limits) {
-                t.cut_off_to_viewer = true;
-                t.sentences.clear();
-                kill_running_tts(shared, running_tts).await;
-                shared.speaking.store(false, Ordering::SeqCst);
-                let _ = shared.active_turn_id.compare_exchange(
-                    id,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
-                restore_media(duck_state).await;
+                t.lead_capped = true;
+                if t.emitted_sentences == 0 && t.sentences.is_empty() && running_tts.is_none() {
+                    let lead =
+                        extract_spoken_lead(&t.accumulator.accumulated, shared.limits.max_chars);
+                    t.emitted_sentences += lead.len();
+                    t.sentences.extend(lead);
+                } else {
+                    let max_remaining = if running_tts.is_some() { 1 } else { 2 };
+                    while t.sentences.len() > max_remaining {
+                        t.sentences.pop_back();
+                    }
+                }
                 return;
             }
+            t.emitted_sentences += newly_ready.len();
             t.sentences.extend(newly_ready);
         }
         SpeechCmd::Finish {
@@ -4370,31 +4495,36 @@ async fn handle_speech_cmd(
             if t.id != id || t.epoch != epoch {
                 return;
             }
-            if t.cut_off_to_viewer || has_widgets || !is_short(&full_text, shared.limits) {
-                t.cut_off_to_viewer = true;
-                t.sentences.clear();
-                kill_running_tts(shared, running_tts).await;
-                shared.speaking.store(false, Ordering::SeqCst);
-                let _ = shared.active_turn_id.compare_exchange(
-                    id,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
-                *turn = None;
-                restore_media(duck_state).await;
+            if t.lead_capped || has_widgets || !is_short(&full_text, shared.limits) {
+                t.lead_capped = true;
+                if t.emitted_sentences == 0 && t.sentences.is_empty() && running_tts.is_none() {
+                    let lead = extract_spoken_lead(&full_text, shared.limits.max_chars);
+                    t.emitted_sentences += lead.len();
+                    t.sentences.extend(lead);
+                } else {
+                    let max_remaining = if running_tts.is_some() { 1 } else { 2 };
+                    while t.sentences.len() > max_remaining {
+                        t.sentences.pop_back();
+                    }
+                }
+                t.finishing = true;
                 return;
             }
             if t.accumulator.accumulated.is_empty() && !full_text.trim().is_empty() {
-                let _ = t.accumulator.push_delta(&full_text);
+                let extra = t.accumulator.push_delta(&full_text);
+                t.emitted_sentences += extra.len();
+                t.sentences.extend(extra);
             } else if full_text.starts_with(&t.accumulator.accumulated)
                 && full_text.len() > t.accumulator.accumulated.len()
             {
                 let suffix = &full_text[t.accumulator.accumulated.len()..];
                 let extra = t.accumulator.push_delta(suffix);
+                t.emitted_sentences += extra.len();
                 t.sentences.extend(extra);
             }
-            t.sentences.extend(t.accumulator.flush_remaining());
+            let remaining = t.accumulator.flush_remaining();
+            t.emitted_sentences += remaining.len();
+            t.sentences.extend(remaining);
             t.finishing = true;
         }
         SpeechCmd::Stop { epoch } => {
@@ -6484,16 +6614,15 @@ mod tests {
         assert!(log.contains("de:OK, done via link."), "{log}");
         assert!(log.ends_with("earcon:done\n"), "{log}");
 
-        // 2. Mid-stream rich cutoff kills in-flight TTS immediately when code fence arrives.
+        // 2. Mid-stream rich content caps TTS to the spoken lead instead of killing
+        //    in-flight TTS: sentence 1 finishes naturally while code fences are skipped.
         let cutoff_log = dir.join("cutoff.log");
-        let cutoff_pid = dir.join("cutoff.pid");
         let mut cutoff_cfg = config.clone();
         cutoff_cfg.speak.command_en = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
-                "echo $$ > '{}'; printf 'say:%s\\n' \"$(cat)\" >> '{}'; exec sleep 10",
-                cutoff_pid.display(),
+                "printf 'say:%s\\n' \"$(cat)\" >> '{}'",
                 cutoff_log.display()
             ),
             "sh".to_string(),
@@ -6511,34 +6640,70 @@ mod tests {
             id: 20,
             delta: "Here is the snippet you asked for. ".to_string(),
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && !cutoff_pid.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(cutoff_pid.exists(), "sentence 1 TTS should have started");
-
-        let t_cut = Instant::now();
         desktop2.present(Presentation::SpeechChunk {
             id: 20,
-            delta: "\n```rust\nfn main() {}\n```\n".to_string(),
+            delta: "\n```rust\nfn main() {}\n```\nAnd more trailing text.".to_string(),
         });
         desktop2.present(Presentation::SpeechFinish {
             id: 20,
-            full_text: "Here is the snippet you asked for. \n```rust\nfn main() {}\n```\n"
+            full_text: "Here is the snippet you asked for. \n```rust\nfn main() {}\n```\nAnd more trailing text."
                 .to_string(),
             has_widgets: false,
         });
         desktop2.finish().await;
-        assert!(
-            t_cut.elapsed() < Duration::from_secs(2),
-            "rich cutoff must kill active TTS without waiting for sleep 10"
-        );
         let c_log = std::fs::read_to_string(&cutoff_log).unwrap_or_default();
         assert!(
             c_log.contains("say:Here is the snippet you asked for."),
             "{c_log}"
         );
-        assert!(!c_log.contains("earcon:done"), "{c_log}");
+        assert!(!c_log.contains("fn main"), "{c_log}");
+        assert!(!c_log.contains("trailing text"), "{c_log}");
+        assert!(c_log.contains("earcon:done"), "{c_log}");
+
+        // 2b. Widget-bearing answer delivered via Finish extracts and speaks the concise
+        //     spoken lead, and keeps active_speech_turn_id set until playback completes.
+        let widget_log = dir.join("widget.log");
+        let widget_started = dir.join("widget.started");
+        let widget_release = dir.join("widget.release");
+        let mut widget_cfg = config.clone();
+        widget_cfg.speak.command_en = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf 'say:%s\\n' \"$(cat)\" >> '{}'; touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
+                widget_log.display(),
+                widget_started.display(),
+                widget_release.display(),
+            ),
+            "sh".to_string(),
+        ];
+        let desktop_w = Desktop::spawn(&widget_cfg, dir.join("answers_w"));
+        desktop_w.present(Presentation::SpeechStart { id: 25 });
+        desktop_w.present(Presentation::SpeechFinish {
+            id: 25,
+            full_text: "Here is your **day plan** for today. You have three meetings.\n\n| Time | Event |\n|---|---|\n| 10:00 | Standup |".to_string(),
+            has_widgets: true,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !widget_started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            widget_started.exists(),
+            "widget lead TTS should have started"
+        );
+        assert_eq!(desktop_w.active_speech_turn_id(), Some(25));
+        assert_eq!(desktop_w.speak_status(), (true, true));
+        std::fs::write(&widget_release, b"go").unwrap();
+        desktop_w.finish().await;
+        assert_eq!(desktop_w.active_speech_turn_id(), None);
+        let w_log = std::fs::read_to_string(&widget_log).unwrap_or_default();
+        assert!(
+            w_log.contains("say:Here is your day plan for today."),
+            "{w_log}"
+        );
+        assert!(w_log.contains("say:You have three meetings."), "{w_log}");
+        assert!(!w_log.contains("Standup"), "{w_log}");
 
         // 3. Immediate post-turn `stop_speech(None)` kills active TTS in <50ms, skips queued
         //    sentence 2, and fires `earcon_cancel`.
@@ -7166,5 +7331,44 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_spoken_lead_handles_rich_blocks_limits_and_empty_leads() {
+        // Stops before heading/table/code-fence and extracts up to 2 clean sentences.
+        let text = "Here is your **day plan**. You have two meetings today. Third sentence is omitted.\n\n## Schedule\n| Time | Event |\n|---|---|\n| 10:00 | Standup |";
+        assert_eq!(
+            extract_spoken_lead(text, 200),
+            vec![
+                "Here is your day plan.".to_string(),
+                "You have two meetings today.".to_string(),
+            ]
+        );
+
+        // Stops before code fence.
+        let code_text = "Here is the Rust snippet.\n```rust\nfn main() {}\n```";
+        assert_eq!(
+            extract_spoken_lead(code_text, 200),
+            vec!["Here is the Rust snippet.".to_string()]
+        );
+
+        // Starts immediately with heading or code fence -> empty lead.
+        assert!(extract_spoken_lead("# Heading\nSome text.", 200).is_empty());
+        assert!(extract_spoken_lead("```sh\necho hi\n```", 200).is_empty());
+        assert!(extract_spoken_lead("| A | B |\n|---|---|\n| 1 | 2 |", 200).is_empty());
+
+        // Caps total chars at max_chars: omits 2nd sentence if it would overflow.
+        let two = "Short first sentence. Much longer second sentence that does not fit.";
+        assert_eq!(
+            extract_spoken_lead(two, 30),
+            vec!["Short first sentence.".to_string()]
+        );
+
+        // Truncates single overly long sentence cleanly on a word boundary.
+        let long_one = "This is a single very long introductory sentence without an early period";
+        let capped = extract_spoken_lead(long_one, 25);
+        assert_eq!(capped.len(), 1);
+        assert!(capped[0].chars().count() <= 25, "{:?}", capped[0]);
+        assert!(capped[0].starts_with("This is a single"));
     }
 }

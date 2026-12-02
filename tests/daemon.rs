@@ -2617,7 +2617,8 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
         before_triage + 1
     );
 
-    // 5. Non-waiting multi-step report prompt auto-routes to background + deep with Notice + TaskComplete.
+    // 5. Non-waiting multi-step report prompt auto-routes to background + deep with Notice + Answer
+    //    (voice background turns present as Answer rather than a generic TaskComplete toast).
     let (bg_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2649,13 +2650,13 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::TaskComplete { id, profile: Some(p), .. }
+                    Presentation::Answer { id, profile: Some(p), .. }
                         if *id == bg_id && p == "deep"
                 )
             })
         })
         .await
-        .expect("auto-background TaskComplete");
+        .expect("auto-background voice Answer");
     assert!(
         items.iter().any(|i| matches!(
             i,
@@ -3073,7 +3074,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             });
             let has_bg = items
                 .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == bg_id));
+                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == bg_id));
             has_fg && has_bg
         })
         .await
