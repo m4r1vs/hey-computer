@@ -29,7 +29,7 @@ use crate::context::{self, ContextProvider, SystemContext};
 use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
-use crate::policy::{LanePolicy, PermissionDecision};
+use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
 use crate::present::{Presentation, Presenter, Urgency};
 use crate::protocol::{
     ACTOR_ENV, Actor, AgentState, CallerKind, FailReason, InputSource, Reply, SpeakAction, Status,
@@ -5887,6 +5887,35 @@ fn parse_mcp_ui_widget(
     }
 }
 
+const MAX_DENIED_DETAIL_CHARS: usize = 200;
+
+/// Collapse newlines/runs of whitespace and cap length so multi-line shell
+/// scripts produce readable denial messages while ordinary commands stay verbatim.
+fn summarize_denied_detail(detail: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in detail.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.chars().count() <= MAX_DENIED_DETAIL_CHARS {
+        return out;
+    }
+    let mut truncated: String = out.chars().take(MAX_DENIED_DETAIL_CHARS - 1).collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
 /// One prompt, from `session/prompt` to its stop reason, isolated to one
 /// session via its [`SessionSubscription`].
 async fn turn(
@@ -5926,6 +5955,7 @@ async fn turn(
         IconTracker::new()
     };
     let mut denied_call_ids: HashSet<String> = HashSet::new();
+    let mut pending_denied_calls: HashMap<String, (String, String)> = HashMap::new();
     let mut allowed_call_ids: HashSet<String> = HashSet::new();
     let mut last_progress: Option<String> = None;
     let mut last_emitted_icons_len: usize = 0;
@@ -6128,19 +6158,35 @@ async fn turn(
                                     tool: tracker.last_tool_name(),
                                 });
                             }
-                            if let Some((tag, detail)) = policy.denied_update_detail(&update) {
-                                // Auto-executed denied-tool abort guard: if the agent runs a
-                                // policy-denied tool without sending `session/request_permission`
-                                // (status `in_progress` / `completed`), cancel the turn at once.
-                                if matches!(
-                                    update.get("status").and_then(Value::as_str),
-                                    Some("in_progress" | "completed")
-                                ) {
+                            if let Some(denied_info) = policy.denied_update_info(&update) {
+                                // Auto-executed denied-tool abort guard:
+                                // - On restricted lanes or built-in `deny_tool_names` calls
+                                //   (`abort_on_in_progress`), cancel immediately on `in_progress`
+                                //   or `completed`.
+                                // - On non-restricted shell/MCP denials, `agy acp` emits
+                                //   `tool_call` with `status: "in_progress"` before sending
+                                //   `session/request_permission`, so defer until permission
+                                //   (`reject_once`) or a bypassed `completed` update.
+                                let status = update.get("status").and_then(Value::as_str);
+                                if status == Some("completed")
+                                    || (denied_info.abort_on_in_progress
+                                        && status == Some("in_progress"))
+                                {
                                     tracing::warn!(
-                                        "request {id}: +{:.2} s aborted auto-executed denied {tag} call",
-                                        at()
+                                        "request {id}: +{:.2} s aborted auto-executed denied {} call",
+                                        at(),
+                                        denied_info.tag
                                     );
-                                    break Err(TurnAbort::DeniedTool(detail));
+                                    break Err(TurnAbort::DeniedTool(denied_info.detail));
+                                }
+                                if let Some(tc_id) = acp::tool_call_id(&update) {
+                                    allowed_call_ids.remove(tc_id);
+                                    pending_widgets.remove(tc_id);
+                                    ui_calls.remove(tc_id);
+                                    pending_denied_calls.insert(
+                                        tc_id.to_string(),
+                                        (denied_info.tag, denied_info.detail),
+                                    );
                                 }
                             } else {
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
@@ -6193,49 +6239,86 @@ async fn turn(
                                     tool: tracker.last_tool_name(),
                                 });
                             }
-                            let is_denied_call = acp::tool_call_id(&update)
-                                .is_some_and(|tc_id| denied_call_ids.contains(tc_id));
-                            let is_allowed_status_delta = acp::tool_call_id(&update)
-                                .is_some_and(|tc_id| allowed_call_ids.contains(tc_id))
+                            let tc_id = acp::tool_call_id(&update);
+                            let status = update.get("status").and_then(Value::as_str);
+                            let is_denied_call =
+                                tc_id.is_some_and(|id| denied_call_ids.contains(id));
+                            let is_allowed_status_delta = tc_id
+                                .is_some_and(|id| allowed_call_ids.contains(id))
                                 && update.get("name").is_none()
                                 && update.get("kind").is_none()
                                 && acp::tool_command(&update).is_none();
-                            if !is_denied_call
-                                && !is_allowed_status_delta
-                                && let Some((tag, detail)) = policy.denied_update_detail(&update)
-                                && matches!(
-                                    update.get("status").and_then(Value::as_str),
-                                    Some("in_progress" | "completed")
-                                )
-                            {
-                                tracing::warn!(
-                                    "request {id}: +{:.2} s aborted auto-executed denied {tag} call",
-                                    at()
-                                );
-                                break Err(TurnAbort::DeniedTool(detail));
+                            if !is_denied_call {
+                                if status == Some("completed")
+                                    && let Some(id_str) = tc_id
+                                    && let Some((tag, detail)) = pending_denied_calls.remove(id_str)
+                                {
+                                    tracing::warn!(
+                                        "request {id}: +{:.2} s aborted auto-executed denied {tag} call",
+                                        at()
+                                    );
+                                    break Err(TurnAbort::DeniedTool(detail));
+                                }
+                                if matches!(status, Some("failed" | "cancelled"))
+                                    && let Some(id_str) = tc_id
+                                {
+                                    pending_denied_calls.remove(id_str);
+                                }
+                                if !is_allowed_status_delta
+                                    && let Some(denied_info) = policy.denied_update_info(&update)
+                                {
+                                    if status == Some("completed")
+                                        || (denied_info.abort_on_in_progress
+                                            && status == Some("in_progress"))
+                                    {
+                                        tracing::warn!(
+                                            "request {id}: +{:.2} s aborted auto-executed denied {} call",
+                                            at(),
+                                            denied_info.tag
+                                        );
+                                        break Err(TurnAbort::DeniedTool(denied_info.detail));
+                                    }
+                                    if let Some(id_str) = tc_id {
+                                        allowed_call_ids.remove(id_str);
+                                        pending_widgets.remove(id_str);
+                                        ui_calls.remove(id_str);
+                                        if !matches!(status, Some("failed" | "cancelled")) {
+                                            pending_denied_calls.insert(
+                                                id_str.to_string(),
+                                                (denied_info.tag, denied_info.detail),
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            stage_widget(
-                                &update,
-                                &mut ui_calls,
-                                &mut pending_widgets,
-                                &mut widget_seq,
-                            );
-                            match update.get("status").and_then(Value::as_str) {
+                            let is_pending_denied =
+                                tc_id.is_some_and(|id| pending_denied_calls.contains_key(id));
+                            if !is_denied_call && !is_pending_denied {
+                                stage_widget(
+                                    &update,
+                                    &mut ui_calls,
+                                    &mut pending_widgets,
+                                    &mut widget_seq,
+                                );
+                            }
+                            match status {
                                 Some("completed") => {
-                                    if let Some(tc_id) = acp::tool_call_id(&update) {
+                                    if let Some(tc_id) = tc_id {
                                         if let Some(ds) = ctx.delegate_state {
                                             ds.finish_mcp_call(tc_id);
                                         }
-                                        commit_widget(
-                                            tc_id,
-                                            &mut pending_widgets,
-                                            &mut committed_widgets,
-                                            &mut widgets,
-                                        );
+                                        if !is_denied_call && !is_pending_denied {
+                                            commit_widget(
+                                                tc_id,
+                                                &mut pending_widgets,
+                                                &mut committed_widgets,
+                                                &mut widgets,
+                                            );
+                                        }
                                     }
                                 }
                                 Some("failed" | "cancelled") => {
-                                    if let Some(tc_id) = acp::tool_call_id(&update) {
+                                    if let Some(tc_id) = tc_id {
                                         if let Some(ds) = ctx.delegate_state {
                                             ds.finish_mcp_call(tc_id);
                                         }
@@ -6243,8 +6326,10 @@ async fn turn(
                                     }
                                 }
                                 _ => {
-                                    if let Some(ds) = ctx.delegate_state
-                                        && let Some(tc_id) = acp::tool_call_id(&update)
+                                    if !is_denied_call
+                                        && !is_pending_denied
+                                        && let Some(ds) = ctx.delegate_state
+                                        && let Some(tc_id) = tc_id
                                         && let Some(sub) = acp::extract_mcp_subagent_call(&update)
                                     {
                                         ds.record_mcp_call(tc_id.to_string(), sub.role);
@@ -6252,6 +6337,7 @@ async fn turn(
                                 }
                             }
                             if !is_denied_call
+                                && !is_pending_denied
                                 && (is_allowed_status_delta || !policy.will_deny_update(&update))
                             {
                                 icon_tracker.observe_followup(ctx.icons, &update);
@@ -6304,11 +6390,13 @@ async fn turn(
                     PermissionDecision::Deny { tag, detail } => {
                         tracing::info!("request {id}: +{:.2} s refused a {tag} call", at());
                         if let Some(tc_id) = params.get("toolCall").and_then(acp::tool_call_id) {
+                            pending_denied_calls.remove(tc_id);
+                            allowed_call_ids.remove(tc_id);
                             denied_call_ids.insert(tc_id.to_string());
                             pending_widgets.remove(tc_id);
                             ui_calls.remove(tc_id);
                         }
-                        denied.push(detail);
+                        denied.push(summarize_denied_detail(&detail));
                         acp::permission_outcome(&params, &["reject_once", "reject_always"])
                     }
                     PermissionDecision::Allow => {
@@ -6318,6 +6406,7 @@ async fn turn(
                         }
                         if let Some(tc) = params.get("toolCall") {
                             if let Some(tc_id) = acp::tool_call_id(tc) {
+                                pending_denied_calls.remove(tc_id);
                                 allowed_call_ids.insert(tc_id.to_string());
                                 if let Some(ds) = ctx.delegate_state
                                     && let Some(sub) = acp::extract_mcp_subagent_call(tc)
@@ -6416,13 +6505,22 @@ async fn turn(
                         true,
                     )
                 }
-                TurnAbort::DeniedTool(detail) => (
-                    FailReason::Denied,
-                    format!(
-                        "The assistant attempted a denied tool (`{detail}`) in a restricted lane and was stopped."
-                    ),
-                    true,
-                ),
+                TurnAbort::DeniedTool(detail) => {
+                    let summary = summarize_denied_detail(&detail);
+                    let context = match policy.lane() {
+                        PolicyLane::Restricted => "in a restricted lane",
+                        PolicyLane::Caller => "in a caller lane",
+                        PolicyLane::Subagent => "in a subagent lane",
+                        PolicyLane::Standard => "without permission",
+                    };
+                    (
+                        FailReason::Denied,
+                        format!(
+                            "The assistant attempted a denied tool (`{summary}`) {context} and was stopped."
+                        ),
+                        true,
+                    )
+                }
                 TurnAbort::Cancelled(reason) => (reason, cancel_message(reason).to_string(), false),
             };
             return TurnEnd {

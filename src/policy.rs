@@ -8,6 +8,7 @@
 //! list exists so the usual attempt gets a clean refusal the daemon can
 //! explain, instead of a password prompt that hangs or a confusing failure.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 /// Programs that only run another command, so the word after them (past their
@@ -127,6 +128,55 @@ pub enum PermissionDecision {
     },
 }
 
+/// Which conductor lane constructed a [`LanePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyLane {
+    Standard,
+    Restricted,
+    Caller,
+    Subagent,
+}
+
+/// Reason category behind a [`LanePolicy`] denial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenySource {
+    Mcp,
+    ToolKind,
+    ToolName,
+    ShellCommand,
+}
+
+/// Internal classification result shared by permission and update checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolDecision {
+    Allow,
+    Deny {
+        tag: String,
+        detail: String,
+        source: DenySource,
+    },
+}
+
+/// Metadata for a denied `tool_call` / `tool_call_update` notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedUpdate {
+    /// Short category/word safe to log at `info`.
+    pub tag: String,
+    /// Command or tool name included in the refusal report.
+    pub detail: String,
+    /// Whether `status == "in_progress"` must abort the turn immediately
+    /// instead of waiting for `session/request_permission`.
+    ///
+    /// True on restricted lanes (strict prompt-injection containment) and for
+    /// `deny_tool_names` matches (built-in orchestration tools such as
+    /// `invoke_subagent` / `swarm` that `agy acp` auto-executes without
+    /// sending `session/request_permission`). False on non-restricted lanes
+    /// for shell deny-list and MCP denials so `agy acp`'s subsequent
+    /// `session/request_permission` receives `reject_once` and the assistant
+    /// can recover; a bypassed `status == "completed"` still aborts immediately.
+    pub abort_on_in_progress: bool,
+}
+
 /// Tool kinds unconditionally denied in [`LanePolicy::restricted`].
 ///
 /// Only `"read"` and `"think"` remain permitted by kind (further gated by
@@ -177,6 +227,7 @@ pub const SUBAGENT_DENY_NAMES: &[&str] = &[
 /// built-in orchestration tools.
 #[derive(Debug, Clone)]
 pub struct LanePolicy {
+    lane: PolicyLane,
     pub deny_commands: Policy,
     pub deny_tool_kinds: Vec<String>,
     pub deny_tool_names: Vec<String>,
@@ -203,6 +254,7 @@ pub struct LanePolicy {
 impl LanePolicy {
     pub fn standard(deny: &[String]) -> Self {
         Self {
+            lane: PolicyLane::Standard,
             deny_commands: Policy::new(deny),
             deny_tool_kinds: Vec::new(),
             deny_tool_names: Vec::new(),
@@ -222,6 +274,7 @@ impl LanePolicy {
     /// read-only `"server/tool"` entries are added via [`Self::with_allowed_mcp_tools`].
     pub fn restricted() -> Self {
         Self {
+            lane: PolicyLane::Restricted,
             deny_commands: Policy::new(&[]),
             deny_tool_kinds: RESTRICTED_DENY_KINDS
                 .iter()
@@ -264,6 +317,7 @@ impl LanePolicy {
             None => profile_mcp_servers.to_vec(),
         };
         Self {
+            lane: PolicyLane::Subagent,
             deny_commands: Policy::new(base_deny),
             deny_tool_kinds: Vec::new(),
             deny_tool_names: SUBAGENT_DENY_NAMES
@@ -304,6 +358,7 @@ impl LanePolicy {
             }
         }
         Self {
+            lane: PolicyLane::Caller,
             deny_commands: Policy::new(&deny),
             deny_tool_kinds: Vec::new(),
             deny_tool_names: SUBAGENT_DENY_NAMES
@@ -317,6 +372,16 @@ impl LanePolicy {
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
         }
+    }
+
+    /// Which lane this policy governs.
+    pub fn lane(&self) -> PolicyLane {
+        self.lane
+    }
+
+    /// Whether this policy governs a restricted lane.
+    pub fn is_restricted(&self) -> bool {
+        self.lane == PolicyLane::Restricted
     }
 
     /// Control whether this lane may call the internal `subagents` MCP server.
@@ -353,25 +418,36 @@ impl LanePolicy {
         let Some(tool_call) = params.get("toolCall") else {
             return PermissionDecision::Allow;
         };
-        self.evaluate_tool_call(tool_call)
-    }
-
-    pub fn will_deny_update(&self, update: &serde_json::Value) -> bool {
-        matches!(
-            self.evaluate_tool_call(update),
-            PermissionDecision::Deny { .. }
-        )
-    }
-
-    /// Return `(tag, detail)` if `update` represents a tool call denied by this policy.
-    pub fn denied_update_detail(&self, update: &serde_json::Value) -> Option<(String, String)> {
-        match self.evaluate_tool_call(update) {
-            PermissionDecision::Deny { tag, detail } => Some((tag, detail)),
-            PermissionDecision::Allow => None,
+        match self.evaluate_tool_call(tool_call) {
+            ToolDecision::Allow => PermissionDecision::Allow,
+            ToolDecision::Deny { tag, detail, .. } => PermissionDecision::Deny { tag, detail },
         }
     }
 
-    fn evaluate_tool_call(&self, tool_call: &serde_json::Value) -> PermissionDecision {
+    pub fn will_deny_update(&self, update: &serde_json::Value) -> bool {
+        matches!(self.evaluate_tool_call(update), ToolDecision::Deny { .. })
+    }
+
+    /// Return structured denial metadata if `update` represents a tool call
+    /// denied by this policy, including whether `status == "in_progress"`
+    /// should abort the turn immediately.
+    pub fn denied_update_info(&self, update: &serde_json::Value) -> Option<DeniedUpdate> {
+        match self.evaluate_tool_call(update) {
+            ToolDecision::Deny {
+                tag,
+                detail,
+                source,
+            } => Some(DeniedUpdate {
+                tag,
+                detail,
+                abort_on_in_progress: self.is_restricted()
+                    || matches!(source, DenySource::ToolName),
+            }),
+            ToolDecision::Allow => None,
+        }
+    }
+
+    fn evaluate_tool_call(&self, tool_call: &serde_json::Value) -> ToolDecision {
         let name = tool_call.get("name").and_then(serde_json::Value::as_str);
         // Handle lazy MCP dispatch tools (`call_mcp_tool`, `list_resources`,
         // `read_resource`) before `deny_tool_kinds` / shell deny-list checks.
@@ -386,9 +462,10 @@ impl LanePolicy {
                 _ => fallback.to_string(),
             };
             if !self.allow_mcp {
-                return PermissionDecision::Deny {
+                return ToolDecision::Deny {
                     tag: "mcp".to_string(),
                     detail,
+                    source: DenySource::Mcp,
                 };
             }
             if !self.allowed_mcp_tools.is_empty() {
@@ -403,29 +480,32 @@ impl LanePolicy {
                         _ => false,
                     };
                 if !allowed_exact {
-                    return PermissionDecision::Deny {
+                    return ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail,
+                        source: DenySource::Mcp,
                     };
                 }
             }
             if server.as_deref() == Some(crate::mcp::INTERNAL_UI_MCP_SERVER) {
                 return if self.allow_mcp_ui {
-                    PermissionDecision::Allow
+                    ToolDecision::Allow
                 } else {
-                    PermissionDecision::Deny {
+                    ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail,
+                        source: DenySource::Mcp,
                     }
                 };
             }
             if server.as_deref() == Some(crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER) {
                 return if self.allow_subagents {
-                    PermissionDecision::Allow
+                    ToolDecision::Allow
                 } else {
-                    PermissionDecision::Deny {
+                    ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail,
+                        source: DenySource::Mcp,
                     }
                 };
             }
@@ -434,18 +514,20 @@ impl LanePolicy {
                     .as_deref()
                     .is_some_and(|s| allowed.iter().any(|a| a == s))
             {
-                return PermissionDecision::Deny {
+                return ToolDecision::Deny {
                     tag: "mcp".to_string(),
                     detail,
+                    source: DenySource::Mcp,
                 };
             }
-            return PermissionDecision::Allow;
+            return ToolDecision::Allow;
         }
         if let Some(mcp_name) = name.filter(|n| n.starts_with("mcp_")) {
             if !self.allow_mcp {
-                return PermissionDecision::Deny {
+                return ToolDecision::Deny {
                     tag: "mcp".to_string(),
                     detail: mcp_name.to_string(),
+                    source: DenySource::Mcp,
                 };
             }
             if !self.allowed_mcp_tools.is_empty() {
@@ -455,19 +537,21 @@ impl LanePolicy {
                         .is_some_and(|(s, t)| mcp_name == format!("mcp_{s}_{t}"))
                 });
                 if !matched {
-                    return PermissionDecision::Deny {
+                    return ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
                     };
                 }
             }
             if mcp_name.starts_with(&format!("mcp_{}_", crate::mcp::INTERNAL_UI_MCP_SERVER)) {
                 return if self.allow_mcp_ui {
-                    PermissionDecision::Allow
+                    ToolDecision::Allow
                 } else {
-                    PermissionDecision::Deny {
+                    ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
                     }
                 };
             }
@@ -476,11 +560,12 @@ impl LanePolicy {
                 crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
             )) {
                 return if self.allow_subagents {
-                    PermissionDecision::Allow
+                    ToolDecision::Allow
                 } else {
-                    PermissionDecision::Deny {
+                    ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
                     }
                 };
             }
@@ -498,13 +583,14 @@ impl LanePolicy {
                         .any(|s| mcp_name.starts_with(&format!("mcp_{s}_")))
                 };
                 if !is_allowed {
-                    return PermissionDecision::Deny {
+                    return ToolDecision::Deny {
                         tag: "mcp".to_string(),
                         detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
                     };
                 }
             }
-            return PermissionDecision::Allow;
+            return ToolDecision::Allow;
         }
 
         let kind = tool_call
@@ -522,9 +608,10 @@ impl LanePolicy {
                 })
                 .or_else(|| name.map(String::from))
                 .unwrap_or_else(|| kind.to_string());
-            return PermissionDecision::Deny {
+            return ToolDecision::Deny {
                 tag: kind.to_string(),
                 detail,
+                source: DenySource::ToolKind,
             };
         }
         if let Some(tool_name) = name
@@ -541,26 +628,28 @@ impl LanePolicy {
                         .map(String::from)
                 })
                 .unwrap_or_else(|| tool_name.to_string());
-            return PermissionDecision::Deny {
+            return ToolDecision::Deny {
                 tag: tool_name.to_string(),
                 detail,
+                source: DenySource::ToolName,
             };
         }
         if let Some(cmd) = command
             && let Some(word) = self.deny_commands.denied_word(&cmd)
         {
-            return PermissionDecision::Deny {
+            return ToolDecision::Deny {
                 tag: word,
                 detail: cmd,
+                source: DenySource::ShellCommand,
             };
         }
-        PermissionDecision::Allow
+        ToolDecision::Allow
     }
 }
 
 /// The words in command position in a shell line: the first word of every
 /// simple command, past variable assignments and wrappers, as base names.
-/// Recurses into `sh -c '…'` and `$( … )`, a few levels deep.
+/// Recurses into `sh -c '…'`, shell heredocs, and `$( … )`, a few levels deep.
 pub fn command_words(line: &str, depth: usize) -> Vec<String> {
     collect_command_words(line, depth, false)
 }
@@ -570,8 +659,9 @@ fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) ->
     if depth > 4 {
         return found;
     }
-    for segment in split_commands(line) {
-        let words = split_words(&segment);
+    let (segments, subs) = split_commands_and_substitutions(line);
+    for segment in segments {
+        let words = split_words(&segment.text);
         let mut i = 0;
         // Assignments before the command: `FOO=1 sudo …`.
         while i < words.len() && is_assignment(&words[i]) {
@@ -635,6 +725,9 @@ fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) ->
                     include_subcommands,
                 ));
             }
+            for body in &segment.heredoc_bodies {
+                found.extend(collect_command_words(body, depth + 1, include_subcommands));
+            }
         }
         if include_subcommands {
             let mut j = i + 1;
@@ -661,7 +754,7 @@ fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) ->
         }
         found.push(name);
     }
-    for inner in substitutions(line) {
+    for inner in subs {
         found.extend(collect_command_words(
             &inner,
             depth + 1,
@@ -809,9 +902,25 @@ fn base_name(word: &str) -> String {
         .unwrap_or_else(|| word.to_string())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+    segment_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CommandSegment {
+    text: String,
+    heredoc_bodies: Vec<String>,
+}
+
 enum SubContext {
-    CommandSub { parens: usize },
+    CommandSub {
+        parens: usize,
+        pending_heredocs: VecDeque<PendingHeredoc>,
+    },
     Double,
 }
 
@@ -836,6 +945,203 @@ fn skip_escaped(line: &str, backslash_pos: usize) -> usize {
     } else {
         line.len()
     }
+}
+
+/// Whether `line[pos]` (`#`) starts a shell comment (must be at token start,
+/// outside quotes — never inside words like `.#worknix` or `${#arr[@]}`).
+fn is_comment_start(line: &str, pos: usize) -> bool {
+    let bytes = line.as_bytes();
+    bytes.get(pos) == Some(&b'#')
+        && (pos == 0
+            || matches!(
+                bytes[pos - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
+            ))
+}
+
+/// Advance from `#` up to (but not consuming) the terminating `\n` or EOF so
+/// the caller still processes the newline (and any queued heredocs on the line).
+fn skip_comment(line: &str, start: usize) -> usize {
+    match line.as_bytes()[start..].iter().position(|&b| b == b'\n') {
+        Some(rel) => start + rel,
+        None => line.len(),
+    }
+}
+
+/// Parse a POSIX heredoc redirect starting at `<<` (caller ensures it is NOT
+/// `<<<`). Returns `(delimiter, strip_tabs, quoted, next_pos)`.
+fn parse_heredoc_op(line: &str, pos: usize) -> Option<(String, bool, bool, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.get(pos) != Some(&b'<')
+        || bytes.get(pos + 1) != Some(&b'<')
+        || bytes.get(pos + 2) == Some(&b'<')
+    {
+        return None;
+    }
+    let mut p = pos + 2;
+    let strip_tabs = bytes.get(p) == Some(&b'-');
+    if strip_tabs {
+        p += 1;
+    }
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    let mut delimiter = String::new();
+    let mut quoted = false;
+    let mut saw_token = false;
+    while p < bytes.len() {
+        match bytes[p] {
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}'
+            | b'<' | b'>' => break,
+            b'\'' => {
+                quoted = true;
+                saw_token = true;
+                p += 1;
+                let start = p;
+                match bytes[p..].iter().position(|&b| b == b'\'') {
+                    Some(rel) => {
+                        delimiter.push_str(&line[start..start + rel]);
+                        p = start + rel + 1;
+                    }
+                    None => {
+                        delimiter.push_str(&line[start..]);
+                        p = bytes.len();
+                    }
+                }
+            }
+            b'"' => {
+                quoted = true;
+                saw_token = true;
+                p += 1;
+                while p < bytes.len() {
+                    match bytes[p] {
+                        b'"' => {
+                            p += 1;
+                            break;
+                        }
+                        b'\\' if p + 1 < bytes.len() => {
+                            let next = bytes[p + 1];
+                            if matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                                delimiter.push(next as char);
+                                p += 2;
+                            } else if next == b'\n' {
+                                p += 2;
+                            } else {
+                                delimiter.push('\\');
+                                p += 1;
+                            }
+                        }
+                        _ => {
+                            let next = next_char(line, p);
+                            delimiter.push_str(&line[p..next]);
+                            p = next;
+                        }
+                    }
+                }
+            }
+            b'\\' => {
+                quoted = true;
+                saw_token = true;
+                if p + 1 < bytes.len() {
+                    if bytes[p + 1] == b'\n' {
+                        p += 2;
+                    } else {
+                        let next = next_char(line, p + 1);
+                        delimiter.push_str(&line[p + 1..next]);
+                        p = next;
+                    }
+                } else {
+                    p += 1;
+                }
+            }
+            _ => {
+                saw_token = true;
+                let next = next_char(line, p);
+                delimiter.push_str(&line[p..next]);
+                p = next;
+            }
+        }
+    }
+    if !saw_token {
+        return None;
+    }
+    Some((delimiter, strip_tabs, quoted, p))
+}
+
+/// Consume all queued heredoc bodies starting immediately after a `\n`.
+/// Returns `(segment_idx, body_slice, quoted)` tuples in FIFO order and the
+/// byte offset after the last closing delimiter line (or EOF).
+fn consume_pending_heredocs<'a>(
+    line: &'a str,
+    after_newline: usize,
+    pending: &mut VecDeque<PendingHeredoc>,
+) -> (Vec<(usize, &'a str, bool)>, usize) {
+    let bytes = line.as_bytes();
+    let mut pos = after_newline;
+    let mut bodies = Vec::new();
+    while let Some(hd) = pending.pop_front() {
+        let body_start = pos;
+        let mut matched = false;
+        while pos < bytes.len() {
+            let line_start = pos;
+            let (line_end, next_line) = match bytes[pos..].iter().position(|&b| b == b'\n') {
+                Some(rel) => (pos + rel, pos + rel + 1),
+                None => (bytes.len(), bytes.len()),
+            };
+            let raw = &line[line_start..line_end];
+            let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+            let candidate = if hd.strip_tabs {
+                trimmed.trim_start_matches('\t')
+            } else {
+                trimmed
+            };
+            if candidate == hd.delimiter {
+                bodies.push((hd.segment_idx, &line[body_start..line_start], hd.quoted));
+                pos = next_line;
+                matched = true;
+                break;
+            }
+            pos = next_line;
+        }
+        if !matched {
+            bodies.push((hd.segment_idx, &line[body_start..bytes.len()], hd.quoted));
+        }
+    }
+    (bodies, pos)
+}
+
+/// Extract `$( … )` and backtick command substitutions from an **unquoted**
+/// heredoc body. Unlike normal shell syntax, `'` and `"` are NOT quoting
+/// characters inside an unquoted heredoc; only `\$`, `` \` ``, `\\`, and
+/// `\<newline>` escape.
+fn heredoc_substitutions(body: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' if pos + 1 < bytes.len() => {
+                if matches!(bytes[pos + 1], b'$' | b'`' | b'\\' | b'\n') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            b'$' if bytes.get(pos + 1) == Some(&b'(') => {
+                let start = pos + 2;
+                let (end, next) = scan_command_sub(body, start);
+                found.push(body[start..end].to_string());
+                pos = next;
+            }
+            b'`' => {
+                let (inner, next) = scan_backtick(body, pos + 1, false);
+                found.push(inner);
+                pos = next;
+            }
+            _ => pos = next_char(body, pos),
+        }
+    }
+    found
 }
 
 /// Skip past the closing `'` of a single-quoted string (`start` is after the
@@ -894,11 +1200,14 @@ fn scan_backtick(line: &str, start: usize, in_double: bool) -> (String, usize) {
 }
 
 /// Scan from right after `$(` to its matching `)` (respecting nested quotes,
-/// `$'…'`, backticks, escapes, subshells, and nested `$(…)`). Returns
-/// `(content_end, next_pos)`.
+/// `$'…'`, backticks, escapes, comments, heredocs, subshells, and nested
+/// `$(…)`). Returns `(content_end, next_pos)`.
 fn scan_command_sub(line: &str, start: usize) -> (usize, usize) {
     let bytes = line.as_bytes();
-    let mut stack = vec![SubContext::CommandSub { parens: 1 }];
+    let mut stack = vec![SubContext::CommandSub {
+        parens: 1,
+        pending_heredocs: VecDeque::new(),
+    }];
     let mut pos = start;
     while pos < bytes.len() {
         let Some(top) = stack.last_mut() else {
@@ -912,7 +1221,10 @@ fn scan_command_sub(line: &str, start: usize) -> (usize, usize) {
                 }
                 b'\\' => pos = skip_escaped(line, pos),
                 b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    stack.push(SubContext::CommandSub { parens: 1 });
+                    stack.push(SubContext::CommandSub {
+                        parens: 1,
+                        pending_heredocs: VecDeque::new(),
+                    });
                     pos += 2;
                 }
                 b'`' => {
@@ -921,14 +1233,20 @@ fn scan_command_sub(line: &str, start: usize) -> (usize, usize) {
                 }
                 _ => pos = next_char(line, pos),
             },
-            SubContext::CommandSub { parens } => match bytes[pos] {
+            SubContext::CommandSub {
+                parens,
+                pending_heredocs,
+            } => match bytes[pos] {
                 b'\\' => pos = skip_escaped(line, pos),
                 b'\'' => pos = skip_single_quote(line, pos + 1),
                 b'$' if bytes.get(pos + 1) == Some(&b'\'') => {
                     pos = skip_ansi_c_quote(line, pos + 2);
                 }
                 b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    *parens += 1;
+                    stack.push(SubContext::CommandSub {
+                        parens: 1,
+                        pending_heredocs: VecDeque::new(),
+                    });
                     pos += 2;
                 }
                 b'"' => {
@@ -938,6 +1256,33 @@ fn scan_command_sub(line: &str, start: usize) -> (usize, usize) {
                 b'`' => {
                     let (_, next) = scan_backtick(line, pos + 1, false);
                     pos = next;
+                }
+                b'#' if is_comment_start(line, pos) => {
+                    pos = skip_comment(line, pos);
+                }
+                b'<' if bytes.get(pos + 1) == Some(&b'<') => {
+                    if bytes.get(pos + 2) == Some(&b'<') {
+                        pos += 3;
+                    } else if let Some((delimiter, strip_tabs, quoted, next)) =
+                        parse_heredoc_op(line, pos)
+                    {
+                        pending_heredocs.push_back(PendingHeredoc {
+                            delimiter,
+                            strip_tabs,
+                            quoted,
+                            segment_idx: 0,
+                        });
+                        pos = next;
+                    } else {
+                        pos += 2;
+                    }
+                }
+                b'\n' => {
+                    pos += 1;
+                    if !pending_heredocs.is_empty() {
+                        let (_, next) = consume_pending_heredocs(line, pos, pending_heredocs);
+                        pos = next;
+                    }
                 }
                 b'(' => {
                     *parens += 1;
@@ -960,9 +1305,14 @@ fn scan_command_sub(line: &str, start: usize) -> (usize, usize) {
     (line.len(), line.len())
 }
 
-/// Split at `;`, `&`, `|`, newlines and parentheses outside quotes.
-fn split_commands(line: &str) -> Vec<String> {
-    let mut segments = Vec::new();
+/// Split at `;`, `&`, `|`, newlines and parentheses outside quotes/comments/heredocs,
+/// while simultaneously extracting `$( … )` and backtick command substitutions
+/// (skipping quoted heredoc bodies and comments, and scanning unquoted heredoc
+/// bodies with heredoc-specific expansion rules).
+fn split_commands_and_substitutions(line: &str) -> (Vec<CommandSegment>, Vec<String>) {
+    let mut segments: Vec<CommandSegment> = Vec::new();
+    let mut subs: Vec<String> = Vec::new();
+    let mut pending_heredocs: VecDeque<PendingHeredoc> = VecDeque::new();
     let mut current = String::new();
     let mut in_double = false;
     let bytes = line.as_bytes();
@@ -981,12 +1331,15 @@ fn split_commands(line: &str) -> Vec<String> {
                     pos = next;
                 }
                 b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    let (_, next) = scan_command_sub(line, pos + 2);
+                    let start = pos + 2;
+                    let (end, next) = scan_command_sub(line, start);
+                    subs.push(line[start..end].to_string());
                     current.push_str(&line[pos..next]);
                     pos = next;
                 }
                 b'`' => {
-                    let (_, next) = scan_backtick(line, pos + 1, true);
+                    let (inner, next) = scan_backtick(line, pos + 1, true);
+                    subs.push(inner);
                     current.push_str(&line[pos..next]);
                     pos = next;
                 }
@@ -1019,17 +1372,66 @@ fn split_commands(line: &str) -> Vec<String> {
                     pos = next;
                 }
                 b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    let (_, next) = scan_command_sub(line, pos + 2);
+                    let start = pos + 2;
+                    let (end, next) = scan_command_sub(line, start);
+                    subs.push(line[start..end].to_string());
                     current.push_str(&line[pos..next]);
                     pos = next;
                 }
                 b'`' => {
-                    let (_, next) = scan_backtick(line, pos + 1, false);
+                    let (inner, next) = scan_backtick(line, pos + 1, false);
+                    subs.push(inner);
                     current.push_str(&line[pos..next]);
                     pos = next;
                 }
-                b';' | b'&' | b'|' | b'\n' | b'(' | b')' | b'{' | b'}' => {
-                    segments.push(std::mem::take(&mut current));
+                b'#' if is_comment_start(line, pos) => {
+                    pos = skip_comment(line, pos);
+                }
+                b'<' if bytes.get(pos + 1) == Some(&b'<') => {
+                    if bytes.get(pos + 2) == Some(&b'<') {
+                        current.push_str("<<<");
+                        pos += 3;
+                    } else if let Some((delimiter, strip_tabs, quoted, next)) =
+                        parse_heredoc_op(line, pos)
+                    {
+                        current.push_str(&line[pos..next]);
+                        pending_heredocs.push_back(PendingHeredoc {
+                            delimiter,
+                            strip_tabs,
+                            quoted,
+                            segment_idx: segments.len(),
+                        });
+                        pos = next;
+                    } else {
+                        current.push_str("<<");
+                        pos += 2;
+                    }
+                }
+                b'\n' => {
+                    segments.push(CommandSegment {
+                        text: std::mem::take(&mut current),
+                        heredoc_bodies: Vec::new(),
+                    });
+                    pos += 1;
+                    if !pending_heredocs.is_empty() {
+                        let (bodies, next) =
+                            consume_pending_heredocs(line, pos, &mut pending_heredocs);
+                        for (seg_idx, body, quoted) in bodies {
+                            if !quoted {
+                                subs.extend(heredoc_substitutions(body));
+                            }
+                            if let Some(seg) = segments.get_mut(seg_idx) {
+                                seg.heredoc_bodies.push(body.to_string());
+                            }
+                        }
+                        pos = next;
+                    }
+                }
+                b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' => {
+                    segments.push(CommandSegment {
+                        text: std::mem::take(&mut current),
+                        heredoc_bodies: Vec::new(),
+                    });
                     pos += 1;
                 }
                 _ => {
@@ -1040,9 +1442,12 @@ fn split_commands(line: &str) -> Vec<String> {
             }
         }
     }
-    segments.push(current);
-    segments.retain(|s| !s.trim().is_empty());
-    segments
+    segments.push(CommandSegment {
+        text: current,
+        heredoc_bodies: Vec::new(),
+    });
+    segments.retain(|s| !s.text.trim().is_empty());
+    (segments, subs)
 }
 
 /// Words of one simple command, with quotes removed.
@@ -1132,62 +1537,6 @@ fn split_words(segment: &str) -> Vec<String> {
         words.push(current);
     }
     words
-}
-
-/// The insides of `$( … )` and backtick substitutions outside single quotes.
-fn substitutions(line: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if in_double {
-            match bytes[pos] {
-                b'"' => {
-                    in_double = false;
-                    pos += 1;
-                }
-                b'\\' => pos = skip_escaped(line, pos),
-                b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    let start = pos + 2;
-                    let (end, next) = scan_command_sub(line, start);
-                    found.push(line[start..end].to_string());
-                    pos = next;
-                }
-                b'`' => {
-                    let (inner, next) = scan_backtick(line, pos + 1, true);
-                    found.push(inner);
-                    pos = next;
-                }
-                _ => pos = next_char(line, pos),
-            }
-        } else {
-            match bytes[pos] {
-                b'\\' => pos = skip_escaped(line, pos),
-                b'\'' => pos = skip_single_quote(line, pos + 1),
-                b'$' if bytes.get(pos + 1) == Some(&b'\'') => {
-                    pos = skip_ansi_c_quote(line, pos + 2);
-                }
-                b'"' => {
-                    in_double = true;
-                    pos += 1;
-                }
-                b'$' if bytes.get(pos + 1) == Some(&b'(') => {
-                    let start = pos + 2;
-                    let (end, next) = scan_command_sub(line, start);
-                    found.push(line[start..end].to_string());
-                    pos = next;
-                }
-                b'`' => {
-                    let (inner, next) = scan_backtick(line, pos + 1, false);
-                    found.push(inner);
-                    pos = next;
-                }
-                _ => pos = next_char(line, pos),
-            }
-        }
-    }
-    found
 }
 
 #[cfg(test)]
@@ -1833,5 +2182,163 @@ mod tests {
                 "expected caller policy to deny {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_heredocs_and_comments_do_not_trigger_false_denials() {
+        let p = Policy::new(
+            &[
+                "sudo",
+                "su",
+                "doas",
+                "pkexec",
+                "run0",
+                "nixos-rebuild",
+                "rebuild",
+            ]
+            .map(String::from),
+        );
+
+        // Exact turn #324 pattern: `$(cat <<'EOF' ...)` with markdown backticks
+        // mentioning `nixos-rebuild` and `rebuild`.
+        let turn_324_cmd = r#"hey-computer coding start \
+  --cli agy \
+  --cwd /home/mn/NixConfig \
+  --project nixconfig \
+  --title "Verify & fix Tier 1 NixConfig changes" \
+  "$(cat <<'EOF'
+Run a complete verification pass.
+1) Don't commit changes (unbalanced parens or apostrophes in prose).
+2) Run `nixos-rebuild build --flake .#worknix` and `nix flake check`.
+3) Check `nix eval .#darwinConfigurations.nixbook.config.homebrew.casks`.
+STRICT RULES:
+- NEVER run `rebuild`, `nixos-rebuild switch`, `nh`, or `home-manager switch`.
+EOF
+)""#;
+        assert_eq!(p.denied_word(turn_324_cmd), None);
+
+        // Direct stdin quoted heredoc variants (single, double, backslash, mixed, tab-stripped, space after <<).
+        for allowed in [
+            "hey-computer coding start --cli agy <<'EOF'\nnixos-rebuild switch\n`sudo id`\n$(sudo id)\nEOF",
+            "cat <<\"EOF\"\nsudo id\n`rebuild`\n$(pkexec sh)\nEOF",
+            "cat <<\\EOF\nsudo id\n`nixos-rebuild`\nEOF",
+            "cat <<E'O'F\nsudo id\n`sudo id`\nEOF",
+            "cat <<-'EOF'\n\t\tsudo id\n\t\t`nixos-rebuild`\n\tEOF",
+            "cat << 'EOF'\nsudo id\nEOF",
+            // Multiple quoted heredocs on the same command line.
+            "cat <<'A' <<'B'\nsudo id\nA\n`nixos-rebuild`\nB\necho ok",
+            // Unquoted heredoc with escaped substitutions.
+            "cat <<EOF\n\\$(sudo id)\n\\`nixos-rebuild\\`\nEOF",
+            // Here-strings (<<<) must NOT be misparsed as heredocs.
+            "cat <<< 'sudo id'",
+            "cat <<< \"nixos-rebuild switch\"",
+            // Comments mentioning denied words / backticks / apostrophes.
+            "# don't run `nixos-rebuild` or $(sudo id)\ngit status",
+            "echo ok # never run `sudo id` here",
+            "echo $( # don't break on ) inside comment\n echo ok )",
+            // `#` inside a word (flake ref) is NOT a comment, and not denied here.
+            "nix eval .#worknix",
+        ] {
+            assert_eq!(p.denied_word(allowed), None, "should allow:\n{allowed}");
+        }
+    }
+
+    #[test]
+    fn heredocs_here_strings_and_comments_still_catch_real_denied_commands() {
+        let p = Policy::new(
+            &[
+                "sudo",
+                "su",
+                "doas",
+                "pkexec",
+                "run0",
+                "nixos-rebuild",
+                "rebuild",
+            ]
+            .map(String::from),
+        );
+
+        for denied in [
+            // Unquoted heredoc expands $(...) and backticks (even after apostrophe).
+            "cat <<EOF\n$(sudo id)\nEOF",
+            "cat <<EOF\ndon't break `nixos-rebuild switch`\nEOF",
+            "cat <<-EOF\n\t$(rebuild)\n\tEOF",
+            // Unquoted heredoc inside `$(cat <<EOF ...)`.
+            "echo \"$(cat <<EOF\n$(sudo id)\nEOF\n)\"",
+            // Shell executing a quoted heredoc body as a script.
+            "bash <<'EOF'\nsudo id\nEOF",
+            "sh -e <<'EOF'\nnixos-rebuild switch\nEOF",
+            "env FOO=1 bash <<'EOF'\nrebuild\nEOF",
+            // Real denied command AFTER a quoted heredoc or command sub closes.
+            "cat <<'EOF'\nhello\nEOF\nsudo id",
+            "cat <<'A' <<'B'\nok\nA\nok\nB\nsudo id",
+            "cat <<'EOF' # comment on redirect line\nok\nEOF\nsudo id",
+            "echo \"$(cat <<'EOF'\n1) don't break\nEOF\n)\" && sudo id",
+            "cat <<'EOF' && sudo id\nhello\nEOF",
+            // Here-string with live substitution or trailing denied command.
+            "cat <<< \"$(sudo id)\"",
+            "cat <<< 'ok'; sudo id",
+            // `#` mid-word (flake ref) does NOT comment out `&& sudo id`.
+            "nix eval .#worknix && sudo id",
+        ] {
+            assert!(p.denied_word(denied).is_some(), "should deny:\n{denied}");
+        }
+    }
+
+    #[test]
+    fn caller_lane_allows_heredoc_mentioning_clis_and_sets_abort_on_in_progress() {
+        use serde_json::json;
+
+        let cfg = crate::config::Config::default();
+        let caller = LanePolicy::caller(&cfg);
+        assert_eq!(caller.lane(), PolicyLane::Caller);
+        assert!(!caller.is_restricted());
+
+        // Quoted heredoc writing project memory that mentions `agy`, `claude`, `hey-computer ask` is allowed.
+        let append_mem = json!({"toolCall": {
+            "kind": "execute",
+            "name": "run_command",
+            "rawInput": {
+                "CommandLine": "hey-computer projects memory append hey-computer --section Decisions <<'EOF'\nUpdated `agy` and `claude` handling; never call `hey-computer ask` recursively.\nEOF"
+            }
+        }});
+        assert_eq!(
+            caller.evaluate_permission(&append_mem),
+            PermissionDecision::Allow
+        );
+
+        // Shell command denial on standard & caller lanes defers `in_progress` abort
+        // so `session/request_permission` receives `reject_once`.
+        let std_lane = LanePolicy::standard(&["sudo".to_string()]);
+        assert_eq!(std_lane.lane(), PolicyLane::Standard);
+        let sudo_update = json!({
+            "kind": "execute",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "sudo id"}
+        });
+        let info = std_lane.denied_update_info(&sudo_update).unwrap();
+        assert_eq!(info.tag, "sudo");
+        assert!(!info.abort_on_in_progress);
+
+        let caller_shell = json!({
+            "kind": "execute",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "hey-computer coding start hi"}
+        });
+        let info = caller.denied_update_info(&caller_shell).unwrap();
+        assert!(!info.abort_on_in_progress);
+
+        // Built-in orchestration tool (`deny_tool_names`) on caller/subagent lanes
+        // aborts immediately on `in_progress` because `agy` auto-executes it.
+        let sub_builtin = json!({"kind": "other", "name": "invoke_subagent"});
+        let info = caller.denied_update_info(&sub_builtin).unwrap();
+        assert!(info.abort_on_in_progress);
+
+        // Restricted lane ALWAYS aborts immediately on `in_progress`.
+        let restricted = LanePolicy::restricted();
+        assert_eq!(restricted.lane(), PolicyLane::Restricted);
+        assert!(restricted.is_restricted());
+        let info = restricted.denied_update_info(&sudo_update).unwrap();
+        assert!(info.abort_on_in_progress);
     }
 }

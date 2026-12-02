@@ -30,6 +30,15 @@ hey-computer coding start \
   --title "Fix parser edge case" \
   "Investigate and fix the edge case in src/render.rs and run cargo test."
 
+# For multi-line prompts, prefer a single-quoted stdin heredoc (prompt args omitted -> reads stdin)
+hey-computer coding start \
+  --cli agy \
+  --cwd ~/Projects/hey-computer \
+  --project hey-computer \
+  --title "Verify & fix changes" <<'EOF'
+Multi-line instructions with `backticks` and quotes stay literal and readable.
+EOF
+
 # Start a work session on Claude Code (optional --model override)
 hey-computer coding start \
   --cli claude \
@@ -69,7 +78,7 @@ hey-computer coding jump <cli> <conv-id>
 ## Orchestration Best Practices
 
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
-- **Parallelize independent work:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks, then wait for them cleanly with `hey-computer coding wait <id1> <id2> ... --json` (or inspect with `hey-computer coding status`).
+- **Parallelize independent work:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks, then wait for them cleanly with `hey-computer coding wait <id1> <id2> ... --json` (or inspect with `hey-computer coding status`). Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
   - When the user says *"take it back and finish tests"* (or presses the tmux handback keybind), `hey-computer coding handback` closes the TUI cleanly, captures a summary of what the user did interactively, and resumes the exact conversation ID under the orchestrator.

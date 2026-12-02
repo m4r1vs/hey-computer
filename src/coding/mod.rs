@@ -617,6 +617,27 @@ impl CodingManager {
         Ok(handle)
     }
 
+    async fn detach_dead_handle(&self, id: &str, handle: &Arc<ManagedSession>) {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            if map
+                .get(id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, handle))
+            {
+                map.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(dead) = removed {
+            dead.closed.store(true, Ordering::SeqCst);
+            let mut guard = dead.driver.lock().await;
+            if let Some(driver) = guard.take() {
+                driver.close().await;
+            }
+        }
+    }
+
     async fn close_live_driver(&self, id: &str) -> Option<String> {
         let handle = self.sessions.lock().await.remove(id)?;
         handle.closed.store(true, Ordering::SeqCst);
@@ -717,7 +738,7 @@ impl CodingManager {
                     let _ = mgr
                         .store
                         .update_coding_session_state(
-                            id,
+                            id.clone(),
                             CodingSessionStateUpdate {
                                 status: Some(CodingSessionStatus::Failed),
                                 last_error: Some(Some(msg)),
@@ -726,6 +747,9 @@ impl CodingManager {
                             },
                         )
                         .await;
+                    // Detach and close the dead driver so it neither leaks a
+                    // `max_concurrent` slot nor poisons follow-up `coding send` retries.
+                    mgr.detach_dead_handle(&id, &handle).await;
                 }
             }
         });
@@ -771,4 +795,61 @@ fn is_safe_project_slug(slug: &str) -> bool {
         && slug
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::History;
+    use crate::store::Store;
+
+    #[tokio::test]
+    async fn detach_dead_handle_frees_slot_without_removing_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-detach-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+        let mgr = Arc::new(CodingManager::new(
+            store,
+            CodingConfig::default(),
+            dir.clone(),
+            dir.clone(),
+            6000,
+        ));
+
+        let dead = Arc::new(ManagedSession {
+            driver: AsyncMutex::new(None),
+            cancel_tx: std::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+        mgr.sessions
+            .lock()
+            .await
+            .insert("cs-dead".to_string(), Arc::clone(&dead));
+        assert_eq!(mgr.sessions.lock().await.len(), 1);
+
+        // Detaching a matching handle removes it and marks it closed.
+        mgr.detach_dead_handle("cs-dead", &dead).await;
+        assert!(mgr.sessions.lock().await.is_empty());
+        assert!(dead.closed.load(Ordering::SeqCst));
+
+        // Detaching an old handle does NOT disturb a freshly resumed replacement handle.
+        let replacement = Arc::new(ManagedSession {
+            driver: AsyncMutex::new(None),
+            cancel_tx: std::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
+        });
+        mgr.sessions
+            .lock()
+            .await
+            .insert("cs-dead".to_string(), Arc::clone(&replacement));
+        mgr.detach_dead_handle("cs-dead", &dead).await;
+        assert_eq!(mgr.sessions.lock().await.len(), 1);
+        assert!(!replacement.closed.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

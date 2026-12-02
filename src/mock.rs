@@ -99,6 +99,14 @@ pub enum Step {
         /// Optional JSON arguments passed inside `Arguments` for MCP permissions.
         #[serde(default)]
         arguments: Option<Value>,
+        /// Optional initial `status` on the pre-permission `tool_call` update
+        /// (defaults to `"pending"`; set `"in_progress"` to replicate `agy acp`).
+        #[serde(default)]
+        initial_status: Option<String>,
+        /// When true, continue to subsequent steps after `reject_once` so tests
+        /// can verify assistant recovery after a denied tool call.
+        #[serde(default)]
+        continue_on_deny: bool,
     },
     /// A non-permission tool call (`tool_call` followed by completed `tool_call_update`).
     ToolCall {
@@ -653,6 +661,8 @@ impl Mock {
                     kind,
                     server,
                     arguments,
+                    initial_status,
+                    continue_on_deny,
                 } => {
                     let call = format!("call_{}", self.next_request.load(Ordering::Relaxed));
                     let (tool_name, title, mut input) = if let Some(server) = server {
@@ -679,7 +689,7 @@ impl Mock {
                         "toolCallId": call,
                         "name": tool_name,
                         "args": input,
-                        "status": "pending",
+                        "status": initial_status.as_deref().unwrap_or("pending"),
                         "kind": kind,
                         "title": title,
                         "rawInput": input,
@@ -727,7 +737,7 @@ impl Mock {
                         &session,
                         json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": status}),
                     );
-                    if choice != "allow_once" {
+                    if choice != "allow_once" && !continue_on_deny {
                         self.respond(&id, json!({"stopReason": "end_turn"}));
                         return;
                     }

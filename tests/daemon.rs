@@ -7219,3 +7219,171 @@ async fn coding_wait_online_polls_until_session_finishes() {
 
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_behave_accurately()
+{
+    let heredoc_cmd = "hey-computer coding start --cli agy --cwd /tmp \"$(cat <<'EOF'\n1) Run `nixos-rebuild build --flake .#worknix`\n2) NEVER run `rebuild` or `nixos-rebuild switch`\nEOF\n)\"";
+    let huge_denied_cmd = format!("sudo echo {}\nline2 {}", "a".repeat(140), "b".repeat(140));
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "heredoc_coding_start",
+                "steps": [
+                    {
+                        "permission": {
+                            "command": heredoc_cmd,
+                            "initial_status": "in_progress"
+                        }
+                    },
+                    {"chunk": "coding session launched"}
+                ]
+            },
+            {
+                "match": "in_progress_denied_recovers",
+                "steps": [
+                    {
+                        "permission": {
+                            "command": "sudo -n true",
+                            "initial_status": "in_progress",
+                            "continue_on_deny": true
+                        }
+                    },
+                    {"chunk": "Recovered without sudo."}
+                ]
+            },
+            {
+                "match": "bypass_completed_aborts",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-bypass-1",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"CommandLine": huge_denied_cmd}
+                        }
+                    },
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-bypass-1",
+                            "status": "completed"
+                        }
+                    },
+                    {"chunk": "should never reach"}
+                ]
+            },
+            {
+                "match": "caller_builtin_aborts",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-sub-1",
+                            "name": "invoke_subagent",
+                            "kind": "other",
+                            "status": "in_progress",
+                            "title": "invoke_subagent"
+                        }
+                    },
+                    {"chunk": "should never reach"}
+                ]
+            }
+        ],
+        "default": [{"chunk": "ok"}]
+    })
+    .to_string();
+
+    let h = Harness::start(&script, |cfg| {
+        cfg.permissions.deny.push("nixos-rebuild".to_string());
+        cfg.permissions.deny.push("rebuild".to_string());
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Turn #324 reproducer: quoted heredoc inside `$(cat <<'EOF' ...)` mentioning
+    //    `nixos-rebuild` and `rebuild` in backticks is allowed cleanly.
+    let reply = h.ask("heredoc_coding_start", true).await;
+    assert_eq!(answer(&reply), "coding session launched");
+    assert_eq!(
+        h.log_count(
+            "permission allow_once hey-computer coding start --cli agy --cwd /tmp \"$(cat <<'EOF'"
+        ),
+        1
+    );
+
+    // 2. Real `agy acp` sequence: `tool_call` (`status: "in_progress"`) followed by
+    //    `session/request_permission` for a denied command gets `reject_once` and lets
+    //    the assistant recover instead of killing the turn.
+    let reply = h.ask("in_progress_denied_recovers", true).await;
+    match reply {
+        Reply::Answer { text, denied, .. } => {
+            assert_eq!(text, "Recovered without sudo.");
+            assert_eq!(denied, vec!["sudo -n true".to_string()]);
+        }
+        other => panic!("expected recovery answer after reject_once, got {other:?}"),
+    }
+    assert_eq!(h.log_count("permission reject_once sudo -n true"), 1);
+
+    // 3. Genuine permission bypass (`tool_call` `in_progress` -> delta `tool_call_update`
+    //    `completed` with NO `session/request_permission` and NO `rawInput` on the update)
+    //    aborts with FailReason::Denied, does NOT claim "in a restricted lane", and
+    //    truncates huge multi-line commands cleanly.
+    let reply = h.ask("bypass_completed_aborts", true).await;
+    let (reason, message) = failure(&reply);
+    assert_eq!(reason, FailReason::Denied);
+    assert!(
+        message.contains("without permission"),
+        "standard lane bypass should say 'without permission', got: {message}"
+    );
+    assert!(
+        !message.contains("restricted lane"),
+        "standard lane must never claim 'restricted lane': {message}"
+    );
+    assert!(
+        !message.contains('\n'),
+        "message should collapse newlines: {message}"
+    );
+    assert!(
+        message.contains('…'),
+        "long denied command should be truncated with ellipsis: {message}"
+    );
+
+    // 4. Caller lane built-in `SUBAGENT_DENY_NAMES` (`invoke_subagent` with
+    //    `status: "in_progress"`) aborts immediately and names "caller lane".
+    let caller_req = Request::Ask {
+        text: "caller_builtin_aborts".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Agy),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 1,
+        orchestrated_session_id: None,
+    };
+    let (_, caller_reply) = h.ask_with(&caller_req).await;
+    let (reason, message) = failure(&caller_reply);
+    assert_eq!(reason, FailReason::Denied);
+    assert!(
+        message.contains("in a caller lane"),
+        "caller lane abort should say 'in a caller lane', got: {message}"
+    );
+    assert!(
+        !message.contains("restricted lane"),
+        "caller lane must not claim 'restricted lane': {message}"
+    );
+
+    h.stop().await;
+}
