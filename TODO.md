@@ -118,11 +118,11 @@
 
 ### Track 2 — Voice Frontend *(independent repo — parallelizable with any track)*
 
-- [x] `[npu-dictate]` `[Config]` **Hotword detection & TTS barge-in.** *(v1 shipped: `npu-dictate` `0f642f8`, `hey-computer` `1858325`; pending user voice enrollment via `npu-dictate wake enroll` + real-speech FAR calibration.)*
+- [x] `[npu-dictate]` `[Config]` **Hotword detection & TTS barge-in.** *(v1 shipped: `npu-dictate` `6833b3a`, `hey-computer` `1858325`; personal voice/dialect fine-tuning enrolled and benchmarked at 24/24 recall, 0/8 negative false triggers.)*
   - Always-on, local Option A `openWakeWord` 8-phrase DE/EN detection (`Hey/Moin/Hallo/Hi Computer`, `Hey/Hallo/Moin/Ey Puter`) with `Silero VAD` endpointing, `WeSpeaker` (`wespeaker_en_voxceleb_CAM++`) speaker verification, 3 s pre-roll ring buffer for zero-pause fluent utterances, and bottom-center `zwlr_layer_shell_v1` Siri/Hey-Google glowing visualizer overlay inside `npu-dictate`.
   - PipeWire `libpipewire-module-echo-cancel` (`aec/libspa-aec-webrtc`, `monitor.mode = true`, `priority.session = 500`) pinned to the integrated laptop microphone (`hey_computer_aec.source`) so music/YouTube on any speaker stays playing while listening; auto-pauses when another app holds the mic (calls); manual toggle (`npu-dictate wake toggle` / Hyprland bind) closing capture cleanly for Waybar's `privacy` indicator.
   - **Voice conversation & TTS barge-in:** `hey-computer` `--voice` defaults to background + new thread + `fast`-by-default routing with automatic escalation, speaks lead summaries alongside auto-opened `hey-computer-viewer` visualizations (`mediaDuck = "lower"`), supports live AEC + speaker-verified barge-in during TTS (`Request::Cancel`), and keeps a 5 s wakeword-free follow-up window with DE/EN stop phrases.
-  - [ ] *Follow-up:* Run `npu-dictate wake enroll` to record personal voice/dialect samples, fine-tune personal `.onnx` heads + `voiceprint.json`, and measure real German/English false-accept rate.
+  - [x] *Follow-up:* Ran `npu-dictate wake enroll` (32 clips: 24 wake takes + 4 voiceprint + 4 hard negatives), fixed speech-island transient trimming, 2.0 s streaming warm-up, real-voice negative calibration, and Stage-2 Whisper dialect prefix stripping (`npu-dictate` `6833b3a`), achieving **24/24 (100%)** positive recall and **0/8 (0%)** false triggers (max negative peak `0.1001`).
 
 ### Track 3 — Scoped Context & Coding-CLI Orchestration
 
