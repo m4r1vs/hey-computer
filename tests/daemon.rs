@@ -17,7 +17,7 @@ use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
 use hey_computer::present::{Presentation, Presenter, Recorder};
-use hey_computer::protocol::{AgentState, FailReason, InputSource, Reply, Request};
+use hey_computer::protocol::{AgentState, CallerKind, FailReason, InputSource, Reply, Request};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
@@ -836,7 +836,7 @@ async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
 
     let h = Harness::start(SCRIPT, |c| {
         c.instructions.memory_file = memory.clone();
-        c.conversation.follow_up_secs = 60.0;
+        c.conversation.follow_up_secs = 0.8;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -848,37 +848,46 @@ async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
             .contains("fact one")
     );
 
-    // Run a turn so the daemon enters the 60 s follow-up window.
+    // Run a turn so the daemon enters the follow-up window.
     assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
     let status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
         Reply::Status(status) => status,
         other => panic!("unexpected status reply: {other:?}"),
     };
-    assert!(status.follow_up_secs.is_some_and(|s| s > 1.0), "{status:?}");
+    assert!(status.follow_up_secs.is_some(), "{status:?}");
 
     // Update memory.md and send explicit Request::MemoryReload inside follow_up_secs.
+    // The reload must defer rather than wiping the active follow-up window.
     std::fs::write(&memory, "fact two").unwrap();
     let reload_reply = ipc::request(&h.socket, &Request::MemoryReload)
         .await
         .unwrap();
-    assert_eq!(
-        reload_reply,
-        Reply::Ok {
-            message: "memory reloaded".to_string()
-        }
+    assert!(
+        matches!(reload_reply, Reply::Ok { .. }),
+        "unexpected reload reply: {reload_reply:?}"
     );
 
-    // workspace/AGENTS.md must refresh immediately and the follow-up window must be cleared.
-    let refreshed = std::fs::read_to_string(&agents_path).unwrap();
-    assert!(refreshed.contains("fact two"), "{refreshed}");
-    assert!(!refreshed.contains("fact one"), "{refreshed}");
     let after_status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
         Reply::Status(status) => status,
         other => panic!("unexpected status reply: {other:?}"),
     };
-    assert_eq!(after_status.follow_up_secs, None);
+    assert!(
+        after_status.follow_up_secs.is_some(),
+        "active follow-up window should be preserved during deferred memory reload: {after_status:?}"
+    );
 
-    // Subsequent ask starts a fresh session rather than reusing the old one.
+    // An immediate follow-up continues on the existing warm session (mock-1).
+    assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
+    assert_eq!(h.log_count("new mock-1"), 1);
+
+    // Once the follow-up window expires, the deferred memory reload applies
+    // automatically and refreshes workspace/AGENTS.md + opens a fresh warm session.
+    h.eventually("deferred memory reload refreshes AGENTS.md", || {
+        std::fs::read_to_string(&agents_path)
+            .map(|s| s.contains("fact two") && !s.contains("fact one"))
+            .unwrap_or(false)
+    })
+    .await;
     h.eventually("warm reload session", || h.log_count("new mock-1") >= 2)
         .await;
     assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
@@ -1359,6 +1368,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1387,6 +1401,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1421,6 +1440,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1446,6 +1470,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1523,6 +1552,11 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1558,6 +1592,11 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1622,6 +1661,11 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1669,6 +1713,11 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1701,6 +1750,11 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1752,6 +1806,11 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1855,6 +1914,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1877,6 +1941,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1901,6 +1970,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1956,6 +2030,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -1987,6 +2066,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2013,6 +2097,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2116,6 +2205,11 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2396,6 +2490,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2420,6 +2519,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2449,6 +2553,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2478,6 +2587,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2506,6 +2620,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2549,6 +2668,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2620,6 +2744,11 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2649,6 +2778,11 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2788,6 +2922,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2828,6 +2967,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2868,6 +3012,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2889,6 +3038,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -2933,6 +3087,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3011,6 +3170,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3113,6 +3277,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3182,6 +3351,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3214,6 +3388,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3237,6 +3416,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3301,6 +3485,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3342,6 +3531,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -3598,6 +3792,11 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -4005,6 +4204,11 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -4674,6 +4878,11 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -4883,6 +5092,8 @@ async fn notify_hold_two_stage_triage_skips_banter_and_enriches_date_questions_w
             lane: None,
             status: None,
             include_suppressed: true,
+            include_hidden: false,
+            project: None,
             limit: 10,
         },
     )
@@ -5303,6 +5514,11 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
             distill: false,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -5691,6 +5907,11 @@ fn ask_request(text: &str) -> Request {
         distill: false,
         schedule_id: None,
         automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
     }
 }
 
@@ -6122,4 +6343,291 @@ async fn an_automated_interactive_request_replaces_a_persons_running_one() {
     }
     h.wait_log("cancel mock-1").await;
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
+    let script = r##"{
+      "turns": [
+        {"match": "interactive_start", "steps": [{"chunk": "Hello from the mock."}]},
+        {"match": "check_session_info", "steps": ["turn_info"]}
+      ],
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        c.conversation.follow_up_secs = 30.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Start a normal interactive conversation so follow_up_secs is active.
+    assert_eq!(
+        answer(&h.ask("interactive_start", false).await),
+        "Hello from the mock."
+    );
+
+    // 2. Non-waiting / non-streaming caller requests are rejected structurally.
+    let bad_req = Request::Ask {
+        text: "ping".to_string(),
+        wait: false,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Claude),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let bad_reply = ipc::request(&h.socket, &bad_req).await.unwrap();
+    assert!(
+        matches!(bad_reply, Reply::Error { .. }),
+        "caller without wait/stream must be rejected: {bad_reply:?}"
+    );
+
+    // 3. depth >= 2 is denied immediately.
+    let deep_req = Request::Ask {
+        text: "deep".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Claude),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 2,
+        orchestrated_session_id: None,
+    };
+    let (_, deep_reply) = h.ask_with(&deep_req).await;
+    assert!(
+        matches!(
+            deep_reply,
+            Reply::Failed {
+                reason: FailReason::Denied,
+                ..
+            }
+        ),
+        "depth >= 2 must fail with Denied: {deep_reply:?}"
+    );
+
+    // 4. Valid caller turn runs in its isolated ephemeral session with `<caller ...>` header.
+    let caller_req = Request::Ask {
+        text: "caller_probe".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Claude),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 1,
+        orchestrated_session_id: Some("orch-1".to_string()),
+    };
+    let (caller_id, caller_reply) = h.ask_with(&caller_req).await;
+    let caller_text = answer(&caller_reply);
+    assert!(
+        caller_text.contains("<caller name=\"claude\""),
+        "expected <caller> framing in echoed prompt: {caller_text}"
+    );
+    assert!(caller_text.contains("caller_probe"), "{caller_text}");
+
+    // 5. Caller turn is persisted as hidden and invisible in history/recall/last.
+    let state_dir = h.dir.join("state");
+    let turn = hey_computer::store::get_turn(&state_dir, caller_id)
+        .unwrap()
+        .expect("caller turn recorded in SQLite");
+    assert!(turn.hidden);
+    assert_eq!(turn.caller.as_deref(), Some("claude"));
+
+    let feed = hey_computer::store::history_feed(
+        &state_dir,
+        &hey_computer::store::HistoryFeedOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        feed.items.iter().all(|i| i.id != caller_id),
+        "caller turn must not appear in default history_feed: {:?}",
+        feed.items
+    );
+    let last = hey_computer::store::load_last_for_lane(&state_dir, None)
+        .unwrap()
+        .expect("visible last answer exists");
+    assert_ne!(last.id, caller_id);
+
+    // 6. Interactive conversation was NOT disrupted: follow-up continues on mock-1.
+    let follow_reply = h.ask("check_session_info", false).await;
+    let follow_text = answer(&follow_reply);
+    assert!(
+        follow_text.contains("mock-1"),
+        "caller turn must not disturb interactive conversation: {follow_text}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_context_injection_and_tag_conversation_project() {
+    let vault_dir = std::env::temp_dir().join(format!("hc-proj-vault-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault_dir);
+    std::fs::create_dir_all(vault_dir.join("Projects/Alpha")).unwrap();
+    std::fs::create_dir_all(vault_dir.join("Projects/Beta")).unwrap();
+    std::fs::write(
+        vault_dir.join("Projects/Alpha/Alpha.md"),
+        "---\ntype: project\nslug: alpha\ntitle: Alpha\nstatus: active\npinned: false\n---\n\n# Alpha\nAlpha vault details.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault_dir.join("Projects/Beta/Beta.md"),
+        "---\ntype: project\nslug: beta\ntitle: Beta\nstatus: active\npinned: false\n---\n\n# Beta\nBeta vault details.\n",
+    )
+    .unwrap();
+
+    let h = Harness::start(SCRIPT, |c| {
+        c.instructions.vault = vault_dir.clone();
+        c.projects.enabled = true;
+        c.conversation.follow_up_secs = 30.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Unscoped ask includes `<active_projects>` index.
+    let unscoped_reply = h.ask("hello_unscoped", false).await;
+    let unscoped = answer(&unscoped_reply);
+    assert!(
+        unscoped.contains("<active_projects>") && unscoped.contains("alpha"),
+        "expected <active_projects> index: {unscoped}"
+    );
+
+    // 2. Project-scoped ask injects `<project_context>` + `<untrusted_project_vault>` and returns `project_slug`.
+    let alpha_req = Request::Ask {
+        text: "alpha_question".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: Some("alpha".to_string()),
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, alpha_reply) = h.ask_with(&alpha_req).await;
+    let (alpha_conv_id, alpha_text) = match alpha_reply {
+        Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
+            text,
+            ..
+        } => {
+            assert_eq!(project_slug.as_deref(), Some("alpha"));
+            (conversation_id.unwrap_or(id), text)
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    assert!(
+        alpha_text.contains("<project_context slug=\"alpha\"")
+            && alpha_text.contains("Alpha vault details."),
+        "expected project context blocks: {alpha_text}"
+    );
+
+    // 3. Switching to a different project on follow-up starts a fresh session (no context bleed).
+    let beta_req = Request::Ask {
+        text: "beta_question".to_string(),
+        wait: true,
+        new: false,
+        profile: None,
+        background: false,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: Some("beta".to_string()),
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, beta_reply) = h.ask_with(&beta_req).await;
+    let beta_conv_id = match beta_reply {
+        Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
+            text,
+            ..
+        } => {
+            assert_eq!(project_slug.as_deref(), Some("beta"));
+            assert!(text.contains("<project_context slug=\"beta\""), "{text}");
+            conversation_id.unwrap_or(id)
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    assert_ne!(beta_conv_id, alpha_conv_id);
+
+    // 4. TagConversationProject updates both SQLite and live conversation project_slug.
+    let tag_reply = ipc::request(
+        &h.socket,
+        &Request::TagConversationProject {
+            conversation_id: beta_conv_id,
+            project_slug: Some("alpha".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(tag_reply, Reply::Ok { .. }),
+        "unexpected tag reply: {tag_reply:?}"
+    );
+    let follow_reply = h.ask("after_retag", false).await;
+    match follow_reply {
+        Reply::Answer {
+            conversation_id,
+            project_slug,
+            ..
+        } => {
+            assert_eq!(conversation_id, Some(beta_conv_id));
+            assert_eq!(project_slug.as_deref(), Some("alpha"));
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    }
+
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&vault_dir);
 }

@@ -258,6 +258,8 @@ pub fn build_command(
         .env("HEY_COMPUTER_STATE_DIR", state_dir)
         .env("HEY_COMPUTER_ARTIFACTS_DIR", state_dir.join("artifacts"))
         .env("HEY_COMPUTER_AGENT_TURN", "1")
+        .env_remove("HEY_COMPUTER_CALLER")
+        .env_remove("HEY_COMPUTER_ORCHESTRATED_SESSION_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

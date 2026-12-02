@@ -3,20 +3,27 @@
 //! Scheduled Actions overview/inspector loading.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use hey_computer::config::Config;
+use hey_computer::memory::MemorySnapshot;
+use hey_computer::projects::{
+    self, AgentProjectConfig, ProjectSubpage, ProjectSummary, strip_frontmatter, validate_slug,
+};
 use hey_computer::protocol::WidgetSpec;
 use hey_computer::render::render_markdown;
 use hey_computer::scheduler::{humanize_schedule_name, humanize_schedule_spec};
 use hey_computer::store::{
-    self, ListFilter, RecallHit, RecallOptions, RecallSort, ScheduleRecord, TurnOrigin, TurnRecord,
-    TurnStatus,
+    self, CodingSessionRecord, HistoryFeedOptions, HistoryItem, ListFilter, RecallHit,
+    RecallOptions, RecallSort, ScheduleRecord, TurnOrigin, TurnRecord, TurnStatus,
 };
 use serde::{Deserialize, Serialize};
 
 const MAX_THREAD_TURNS: usize = 50;
 const MAX_SCHEDULE_RECENT_RUNS: usize = 15;
+const MAX_SUBPAGE_PREVIEW_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +52,8 @@ pub struct ViewerTurn {
     pub schedule_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -73,6 +82,8 @@ pub struct ViewerThread {
     pub title: String,
     pub badge: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
     #[serde(default)]
     pub drop_cap_hint: bool,
     #[serde(default)]
@@ -93,6 +104,37 @@ pub struct HistoryEntry {
     pub profile: String,
     pub lane: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerProjectSummary {
+    pub summary: ProjectSummary,
+    pub thread_count: usize,
+    pub active_coding_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerProjectDetail {
+    pub summary: ProjectSummary,
+    pub hub_html: String,
+    pub subpages: Vec<ProjectSubpage>,
+    pub agent: AgentProjectConfig,
+    pub memory: MemorySnapshot,
+    pub docs: Vec<String>,
+    pub threads: Vec<HistoryEntry>,
+    pub coding_sessions: Vec<CodingSessionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPagePreview {
+    pub title: String,
+    pub rel_path: String,
+    pub html: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,6 +546,7 @@ pub fn turn_record_to_viewer_turn(
         suppressed_token: turn.suppressed_token,
         schedule_id: turn.schedule_id,
         schedule_name,
+        project_slug: turn.project_slug,
         created_at,
         duration_ms,
         reading_time,
@@ -563,6 +606,12 @@ fn build_thread_from_turns(
     };
     let created_at = store::format_local_timestamp(first.created_at_ms);
 
+    let project_slug = turns
+        .iter()
+        .rev()
+        .find_map(|t| t.project_slug.clone())
+        .filter(|s| !s.trim().is_empty());
+
     let viewer_turns: Vec<ViewerTurn> = turns
         .into_iter()
         .enumerate()
@@ -578,6 +627,7 @@ fn build_thread_from_turns(
             title,
             badge,
             created_at,
+            project_slug,
             drop_cap_hint: drop_cap_flag,
             turns: viewer_turns,
         },
@@ -644,6 +694,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         suppressed_token: None,
         schedule_id: None,
         schedule_name: None,
+        project_slug: None,
         created_at: file_name.to_string(),
         duration_ms: None,
         reading_time,
@@ -661,6 +712,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         title,
         badge: "file".to_string(),
         created_at: file_name.to_string(),
+        project_slug: None,
         drop_cap_hint: drop_cap_flag,
         turns: vec![turn],
     })
@@ -672,6 +724,7 @@ pub fn empty_thread(drop_cap_flag: bool) -> ViewerThread {
         title: "Ask Computer".to_string(),
         badge: "default".to_string(),
         created_at: store::local_today_ymd(),
+        project_slug: None,
         drop_cap_hint: drop_cap_flag,
         turns: Vec::new(),
     }
@@ -730,6 +783,8 @@ pub fn resolve_initial_thread(
             lane: None,
             status: Some(TurnStatus::Completed),
             include_suppressed: false,
+            include_hidden: false,
+            project: None,
             limit: 20,
         };
         match store::list_turns(dir, &filter) {
@@ -775,6 +830,9 @@ pub fn resolve_initial_thread(
                 widgets: legacy.widgets,
                 origin: TurnOrigin::Cli,
                 schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: None,
             };
             let latest_id = (rec.id > 0).then_some(rec.id);
             let (thread, _) = build_thread_from_turns(vec![rec], drop_cap_flag, &HashMap::new());
@@ -811,6 +869,7 @@ pub fn query_history_entries(
         match_any: false,
         raw_fts: false,
         user_only: false,
+        project: None,
     };
     let sched_names = schedule_name_map(Some(dir));
     match store::recall(dir, &opts) {
@@ -888,7 +947,261 @@ fn recall_hit_to_entry(hit: RecallHit, sched_names: &HashMap<u64, String>) -> Hi
         profile: hit.profile,
         lane: hit.lane.as_str().to_string(),
         created_at: hit.created_local,
+        project_slug: hit.project_slug,
     }
+}
+
+fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
+    let badge = if item.profile.trim().is_empty() {
+        item.lane.as_str().to_string()
+    } else {
+        item.profile.clone()
+    };
+    let snippet = if !item.answer_preview.trim().is_empty() {
+        item.answer_preview
+    } else {
+        item.error_preview.unwrap_or_default()
+    };
+    HistoryEntry {
+        id: format!("turn-{}", item.id),
+        turn_id: item.id,
+        title: item.title,
+        prompt: item.request_preview.clone(),
+        request: item.request_preview,
+        answer_snippet: snippet.clone(),
+        snippet,
+        badge,
+        profile: item.profile,
+        lane: item.lane.as_str().to_string(),
+        created_at: item.created_local,
+        project_slug: item.project_slug,
+    }
+}
+
+/* --------------------------------------------------------------------------
+Projects Loading (Overview, Detail & Safe Sub-Page Preview)
+-------------------------------------------------------------------------- */
+
+pub fn load_project_summaries(
+    config: &Config,
+    state_dir: Option<&Path>,
+) -> Vec<ViewerProjectSummary> {
+    let Some(dir) = state_dir else {
+        return Vec::new();
+    };
+    let projects_list = match projects::list_projects(config, dir) {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("cannot list projects from vault: {err:#}");
+            return Vec::new();
+        }
+    };
+
+    let mut thread_counts: HashMap<String, usize> = HashMap::new();
+    let feed_opts = HistoryFeedOptions {
+        limit: 200,
+        ..Default::default()
+    };
+    if let Ok(feed) = store::history_feed(dir, &feed_opts) {
+        for item in feed.items {
+            if let Some(slug) = item.project_slug {
+                *thread_counts.entry(slug).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut active_coding_counts: HashMap<String, usize> = HashMap::new();
+    if let Ok(sessions) = store::list_coding_sessions(dir, None, false) {
+        for sess in sessions {
+            if let Some(slug) = sess.project_slug {
+                *active_coding_counts.entry(slug).or_insert(0) += 1;
+            }
+        }
+    }
+
+    projects_list
+        .into_iter()
+        .map(|summary| {
+            let thread_count = thread_counts.get(&summary.slug).copied().unwrap_or(0);
+            let active_coding_count = active_coding_counts
+                .get(&summary.slug)
+                .copied()
+                .unwrap_or(0);
+            ViewerProjectSummary {
+                summary,
+                thread_count,
+                active_coding_count,
+            }
+        })
+        .collect()
+}
+
+pub fn load_project_detail(
+    config: &Config,
+    state_dir: Option<&Path>,
+    slug: &str,
+) -> Result<Option<ViewerProjectDetail>> {
+    let Some(dir) = state_dir else {
+        return Ok(None);
+    };
+    let clean_slug = slug.trim();
+    validate_slug(clean_slug)?;
+    if projects::get_project(config, dir, clean_slug)?.is_none() {
+        return Ok(None);
+    }
+
+    let detail = projects::load_project_detail(config, dir, clean_slug)?;
+    let hub_html = render_markdown(&detail.hub_body);
+
+    let feed_opts = HistoryFeedOptions {
+        limit: 50,
+        project: Some(clean_slug.to_string()),
+        ..Default::default()
+    };
+    let threads = match store::history_feed(dir, &feed_opts) {
+        Ok(feed) => feed.items.into_iter().map(history_item_to_entry).collect(),
+        Err(err) => {
+            tracing::warn!("cannot load project threads for `{clean_slug}`: {err:#}");
+            Vec::new()
+        }
+    };
+
+    let mut coding_sessions = match store::list_coding_sessions(dir, Some(clean_slug), true) {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("cannot load coding sessions for `{clean_slug}`: {err:#}");
+            Vec::new()
+        }
+    };
+    coding_sessions.sort_by(|a, b| {
+        a.status
+            .is_terminal()
+            .cmp(&b.status.is_terminal())
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(Some(ViewerProjectDetail {
+        summary: detail.summary,
+        hub_html,
+        subpages: detail.subpages,
+        agent: detail.agent,
+        memory: detail.memory,
+        docs: detail.docs,
+        threads,
+        coding_sessions,
+    }))
+}
+
+/// Strictly validate `rel_path` canonicalizes inside the project's `project_dir`
+/// (preventing path traversal and symlink escapes), read bounded UTF-8 Markdown,
+/// and render to HTML via `render_markdown`.
+pub fn preview_project_subpage(
+    config: &Config,
+    state_dir: &Path,
+    slug: &str,
+    rel_path: &str,
+) -> Result<ProjectPagePreview> {
+    let clean_slug = slug.trim();
+    validate_slug(clean_slug)?;
+
+    let summary = projects::get_project(config, state_dir, clean_slug)?
+        .ok_or_else(|| anyhow::anyhow!("project `{clean_slug}` not found"))?;
+
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        bail!("invalid sub-page path");
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        bail!("sub-page path must be relative");
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("sub-page path `{trimmed}` escapes project directory");
+            }
+        }
+    }
+
+    if !summary.project_dir.exists() {
+        bail!(
+            "project directory {} does not exist",
+            summary.project_dir.display()
+        );
+    }
+    let proj_canon = std::fs::canonicalize(&summary.project_dir)
+        .with_context(|| format!("canonicalizing {}", summary.project_dir.display()))?;
+
+    let vault_root = std::fs::canonicalize(&config.instructions.vault)
+        .unwrap_or_else(|_| config.instructions.vault.clone());
+    let candidate = if vault_root.join(rel).exists() {
+        vault_root.join(rel)
+    } else {
+        proj_canon.join(rel)
+    };
+
+    let meta = std::fs::symlink_metadata(&candidate)
+        .with_context(|| format!("inspecting {}", candidate.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("sub-page `{trimmed}` must be a regular Markdown file");
+    }
+    let is_md = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    if !is_md {
+        bail!("sub-page `{trimmed}` must be a .md file");
+    }
+
+    let cand_canon = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("canonicalizing {}", candidate.display()))?;
+    if !cand_canon.starts_with(&proj_canon) {
+        bail!("sub-page `{trimmed}` escapes project directory");
+    }
+
+    let mut file = std::fs::File::open(&cand_canon)
+        .with_context(|| format!("opening {}", cand_canon.display()))?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take((MAX_SUBPAGE_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", cand_canon.display()))?;
+    let truncated = buf.len() > MAX_SUBPAGE_PREVIEW_BYTES;
+    if truncated {
+        buf.truncate(MAX_SUBPAGE_PREVIEW_BYTES);
+    }
+    let raw = String::from_utf8(buf).context("sub-page is not valid UTF-8")?;
+    let mut body = strip_frontmatter(&raw).trim().to_string();
+    if truncated {
+        body.push_str("\n\n*(Preview truncated at 256 KiB)*");
+    }
+
+    let title = extract_markdown_title(&body).unwrap_or_else(|| {
+        cand_canon
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_string()
+    });
+    let canonical_rel = cand_canon
+        .strip_prefix(&vault_root)
+        .ok()
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+    let html = render_markdown(&body);
+
+    Ok(ProjectPagePreview {
+        title,
+        rel_path: canonical_rel,
+        html,
+    })
 }
 
 /* --------------------------------------------------------------------------
@@ -1174,6 +1487,9 @@ mod tests {
             widgets: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: Some(2),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         };
         let mut sched_names = HashMap::new();
         sched_names.insert(2, "pre-daily".to_string());
@@ -1205,6 +1521,9 @@ mod tests {
             widgets: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         };
         let followup = TurnRecord {
             id: 21,
@@ -1226,6 +1545,9 @@ mod tests {
             widgets: vec![],
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         };
         let (notif_thread, _) =
             build_thread_from_turns(vec![root_notif, followup], false, &sched_names);
@@ -1279,6 +1601,9 @@ mod tests {
             widgets: vec![],
             origin,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         }
     }
 
@@ -1495,6 +1820,7 @@ mod tests {
             widget_count: 1,
             origin: TurnOrigin::Distill,
             schedule_id: None,
+            project_slug: None,
         };
         let entry = recall_hit_to_entry(hit, &HashMap::new());
         assert_eq!(entry.title, "Memory & Skill Distillation");
@@ -1516,6 +1842,7 @@ mod tests {
             widget_count: 1,
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            project_slug: None,
         };
         let confirm_entry = recall_hit_to_entry(confirm_hit, &HashMap::new());
         assert_eq!(confirm_entry.title, "Day Plan Activated");

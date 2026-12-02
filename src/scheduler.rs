@@ -1088,6 +1088,11 @@ async fn run_agent_job(
             schedule_has_script: !job.script.trim().is_empty(),
             initial_icons: Vec::new(),
             actor: Actor::Automated,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
         Sink::Client(tx),
     ) {

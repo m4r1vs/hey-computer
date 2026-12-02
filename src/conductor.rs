@@ -32,8 +32,8 @@ use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
 use crate::policy::{LanePolicy, PermissionDecision};
 use crate::present::{Presentation, Presenter, Urgency};
 use crate::protocol::{
-    ACTOR_ENV, Actor, AgentState, FailReason, InputSource, Reply, SpeakAction, Status, WidgetSpec,
-    actor_env_value,
+    ACTOR_ENV, Actor, AgentState, CallerKind, FailReason, InputSource, Reply, SpeakAction, Status,
+    WidgetSpec, actor_env_value,
 };
 use crate::routing::{self, HeuristicResult, LaneChoice, RouteDecision, TierChoice};
 use crate::store::{self, Lane, NewTurn, Store, TurnOrigin, TurnRecord, TurnStatus};
@@ -90,6 +90,17 @@ pub struct AskParams {
     pub initial_icons: Vec<String>,
     /// Who the turn is for, which picks the agent (and so the credential).
     pub actor: Actor,
+    /// Optional project slug scoping this turn.
+    pub project: Option<String>,
+    /// External coding-CLI caller (`claude` or `agy`) routing into the isolated
+    /// hidden caller lane.
+    pub caller: Option<CallerKind>,
+    /// Working directory reported by an external coding-CLI caller.
+    pub caller_cwd: Option<PathBuf>,
+    /// Orchestration recursion depth (`>= 2` is immediately denied).
+    pub depth: u8,
+    /// Optional orchestrated coding-session ID for callback correlation.
+    pub orchestrated_session_id: Option<String>,
 }
 
 /// Parameters submitted to [`Handle::delegate`].
@@ -147,6 +158,7 @@ pub enum Outcome {
         conversation_id: Option<u64>,
         profile: Option<String>,
         tool_icons: Vec<String>,
+        project_slug: Option<String>,
     },
     Failed {
         reason: FailReason,
@@ -172,6 +184,7 @@ impl Outcome {
                 conversation_id,
                 profile,
                 tool_icons,
+                project_slug,
             } => Reply::Answer {
                 id,
                 text,
@@ -181,6 +194,7 @@ impl Outcome {
                 conversation_id,
                 profile,
                 tool_icons,
+                project_slug,
             },
             Self::Failed { reason, message } => Reply::Failed {
                 id,
@@ -254,6 +268,12 @@ pub struct Ask {
     pub source: InputSource,
     pub reply_to: Option<u64>,
     pub reply_to_root_conv_id: Option<u64>,
+    pub project: Option<String>,
+    pub caller: Option<CallerKind>,
+    pub caller_cwd: Option<PathBuf>,
+    pub depth: u8,
+    pub orchestrated_session_id: Option<String>,
+    pub hidden: bool,
     pub auto_routed_fast: bool,
     pub auto_backgrounded: bool,
     pub pre_progress_shown: bool,
@@ -268,6 +288,10 @@ pub struct Ask {
 impl Ask {
     fn is_restricted_bg(&self) -> bool {
         self.restricted && self.background
+    }
+
+    fn is_caller(&self) -> bool {
+        self.caller.is_some()
     }
 }
 
@@ -421,6 +445,11 @@ enum Message {
         auth_required: bool,
     },
     ReloadMemory(oneshot::Sender<()>),
+    TagConversationProject {
+        conversation_id: u64,
+        project_slug: Option<String>,
+        reply: oneshot::Sender<Result<usize>>,
+    },
     Wake,
     Shutdown,
 }
@@ -442,6 +471,12 @@ struct Shared {
     /// Active or queued delegated subagent turns indexed by monotonic id.
     subagent_tasks: HashMap<u64, Arc<CancelToken>>,
     subagent_queued: usize,
+    /// Active or queued `--caller` turns indexed by monotonic id.
+    caller_tasks: HashMap<u64, Arc<CancelToken>>,
+    caller_queued: usize,
+    /// In-flight orchestrated session IDs mapped by caller turn ID (enforces
+    /// max 1 concurrent callback per orchestrated coding session).
+    caller_orchestrated_sessions: HashMap<u64, String>,
     agent: AgentState,
     /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
     /// agent's, which keyring handling and the status bar read.
@@ -451,6 +486,8 @@ struct Shared {
     /// Currently running interactive request `(id, started, profile)`.
     running: Option<(u64, Instant, Option<String>)>,
     follow_up_until: Option<Instant>,
+    /// Project slug associated with the active interactive follow-up conversation.
+    follow_up_project_slug: Option<String>,
     handled: u64,
 }
 
@@ -560,6 +597,37 @@ impl Handle {
         }
     }
 
+    /// Atomically tag (or clear) `project_slug` across every turn of
+    /// `conversation_id` in `history.db`, and propagate the tag onto the live
+    /// interactive `Conversation` when it matches `conversation_id`.
+    pub async fn tag_conversation_project(
+        &self,
+        conversation_id: u64,
+        project_slug: Option<String>,
+    ) -> Result<usize> {
+        let normalized = match project_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(slug) => {
+                crate::projects::validate_slug(slug)?;
+                Some(slug.to_string())
+            }
+            None => None,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::TagConversationProject {
+                conversation_id,
+                project_slug: normalized,
+                reply: tx,
+            })
+            .map_err(|_| anyhow!("the assistant conductor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow!("the assistant conductor dropped the reply"))?
+    }
+
     /// Queue a synchronous delegated subagent turn on the isolated subagent lane.
     /// Never writes to `history.db` or invokes the desktop presenter.
     pub fn delegate(
@@ -666,13 +734,44 @@ impl Handle {
         rx
     }
 
-    /// Queue an interactive or background request. Returns its monotonic id,
-    /// or an error if the background queue is full or `reply_to` does not exist.
+    /// Queue an interactive, background, restricted, or isolated caller request.
+    /// Returns its monotonic id, or an error if the lane queue is full or
+    /// `reply_to` is invalid.
     pub fn ask(&self, params: AskParams, sink: Sink) -> std::result::Result<u64, String> {
+        let is_caller = params.caller.is_some();
+        if is_caller && matches!(sink, Sink::Present) {
+            return Err("caller requests require wait=true or stream=true".to_string());
+        }
+        let mut effective_project = match params
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(slug) => {
+                crate::projects::validate_slug(slug).map_err(|e| format!("{e:#}"))?;
+                Some(slug.to_string())
+            }
+            None => None,
+        };
+        let orchestrated_session_id = params
+            .orchestrated_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         let mut effective_profile = params.profile;
-        let mut effective_restricted = params.restricted;
-        let mut actor = params.actor;
+        let mut effective_restricted = if is_caller { false } else { params.restricted };
+        let mut actor = if is_caller {
+            Actor::Human
+        } else {
+            params.actor
+        };
+        let effective_schedule_id = if is_caller { None } else { params.schedule_id };
         let mut reply_to_root_conv_id = None;
+        let mut effective_hidden = is_caller;
+
         if let Some(target_id) = params.reply_to {
             if self.store.is_some()
                 && let Some(sd) = &self.state_dir
@@ -681,27 +780,58 @@ impl Handle {
                     .map_err(|e| format!("reading turn #{target_id}: {e:#}"))?
                     .ok_or_else(|| format!("turn #{target_id} not found in history"))?;
                 let root_id = target.conversation_id.unwrap_or(target.id);
+                let root_turn = if root_id != target.id {
+                    store::get_turn(sd, root_id).ok().flatten()
+                } else {
+                    None
+                };
                 reply_to_root_conv_id = Some(root_id);
-                // Taint guard: any follow-up replying to a restricted turn or
-                // thread remains pinned to `Lane::Restricted` so untrusted
-                // notification/messenger content can never escalate to standard tools.
-                if target.lane == Lane::Restricted {
-                    effective_restricted = true;
-                } else if root_id != target.id
-                    && let Ok(Some(root_turn)) = store::get_turn(sd, root_id)
-                    && root_turn.lane == Lane::Restricted
-                {
-                    effective_restricted = true;
+
+                // Hidden taint guard: never mix visible (`hidden = 0`) and
+                // hidden (`hidden = 1`) turns inside the same thread.
+                let target_hidden =
+                    target.hidden || root_turn.as_ref().is_some_and(|root| root.hidden);
+                if is_caller && !target_hidden {
+                    return Err(format!(
+                        "caller request cannot reply to visible turn #{target_id}"
+                    ));
                 }
-                // A reply continues automated work on the API-key agent, even
-                // when a person sends it.
-                if turn_is_automated(&target) {
-                    actor = Actor::Automated;
-                } else if root_id != target.id
-                    && let Ok(Some(root_turn)) = store::get_turn(sd, root_id)
-                    && turn_is_automated(&root_turn)
-                {
-                    actor = Actor::Automated;
+                if !is_caller && target_hidden {
+                    return Err(format!(
+                        "visible request cannot reply to hidden turn #{target_id}"
+                    ));
+                }
+                if target_hidden {
+                    effective_hidden = true;
+                }
+
+                // Inherit project_slug from the target turn (or thread root) when
+                // `--project` was not explicitly supplied.
+                if effective_project.is_none() {
+                    effective_project = target
+                        .project_slug
+                        .clone()
+                        .or_else(|| root_turn.as_ref().and_then(|r| r.project_slug.clone()));
+                }
+
+                if !is_caller {
+                    // Taint guard: any follow-up replying to a restricted turn or
+                    // thread remains pinned to `Lane::Restricted` so untrusted
+                    // notification/messenger content can never escalate to standard tools.
+                    if target.lane == Lane::Restricted
+                        || root_turn
+                            .as_ref()
+                            .is_some_and(|root| root.lane == Lane::Restricted)
+                    {
+                        effective_restricted = true;
+                    }
+                    // A reply continues automated work on the API-key agent, even
+                    // when a person sends it.
+                    if turn_is_automated(&target)
+                        || root_turn.as_ref().is_some_and(turn_is_automated)
+                    {
+                        actor = Actor::Automated;
+                    }
                 }
                 if effective_profile.is_none()
                     && !target.profile.is_empty()
@@ -721,94 +851,138 @@ impl Handle {
         let target = self.route(actor).cloned();
 
         let token = Arc::new(CancelToken::default());
-        let mut effective_background = params.background;
+        let mut effective_background = if is_caller { false } else { params.background };
+        let effective_new = if is_caller {
+            params.reply_to.is_none()
+        } else {
+            params.new
+        };
         let mut auto_backgrounded = false;
+
+        // Recursion depth guard: fail immediately with `FailReason::Denied`
+        // without touching any lane state or active conversation.
+        let depth_denied = params.depth >= 2;
         let id = {
             let mut shared = self
                 .shared
                 .lock()
                 .expect("the shared state is never poisoned");
-            // Tier 1 auto-backgrounding fast-path: if heuristics unambiguously
-            // classify a new non-waiting request onto the background lane and
-            // there is room in the background queue, place it directly onto
-            // `bg_tasks` without superseding an active interactive request.
-            if target.is_ok()
-                && actor == Actor::Human
-                && !effective_background
-                && !effective_restricted
-                && self.config.routing.enabled
-                && effective_profile.is_none()
-                && matches!(sink, Sink::Present)
-                && shared.bg_queued < self.config.tasks.max_queued
-            {
-                let now = Instant::now();
-                let is_followup = params.reply_to.is_some()
-                    || (!params.new && shared.follow_up_until.is_some_and(|u| u > now));
-                if !is_followup
-                    && let HeuristicResult::Decided(RouteDecision {
-                        lane: LaneChoice::Background,
-                        profile: tier,
-                    }) = routing::classify_heuristic(
-                        &params.text,
-                        !params.attachments.is_empty(),
-                        false,
-                        true,
-                        self.config.routing.auto_background,
-                    )
-                {
-                    effective_background = true;
-                    auto_backgrounded = true;
-                    effective_profile = Some(match tier {
-                        TierChoice::Fast => self.config.routing.fast_profile.clone(),
-                        TierChoice::Deep => self.config.routing.deep_profile.clone(),
-                    });
-                }
-            }
-            if target.is_err() {
-                // Refused below: it takes an id and a history row, and no lane.
+            if depth_denied || target.is_err() {
                 shared.next_id += 1;
                 shared.next_id
-            } else if effective_restricted && effective_background {
-                if shared.restricted_queued >= self.config.notifications.max_queued {
+            } else if is_caller {
+                if shared.caller_queued >= self.config.caller.max_queued {
                     return Err(format!(
-                        "too many restricted tasks queued (limit {})",
-                        self.config.notifications.max_queued
+                        "too many caller tasks queued (limit {})",
+                        self.config.caller.max_queued
+                    ));
+                }
+                if let Some(sid) = orchestrated_session_id.as_deref()
+                    && shared
+                        .caller_orchestrated_sessions
+                        .values()
+                        .any(|active| active == sid)
+                {
+                    return Err(format!(
+                        "orchestrated coding session `{sid}` already has an active callback in flight"
                     ));
                 }
                 shared.next_id += 1;
                 let id = shared.next_id;
-                shared.bg_tasks.insert(id, Arc::clone(&token));
-                shared.restricted_queued += 1;
-                id
-            } else if effective_background {
-                if shared.bg_queued >= self.config.tasks.max_queued {
-                    return Err(format!(
-                        "too many background tasks queued (limit {})",
-                        self.config.tasks.max_queued
-                    ));
-                }
-                shared.next_id += 1;
-                let id = shared.next_id;
-                shared.bg_tasks.insert(id, Arc::clone(&token));
-                shared.bg_queued += 1;
-                if auto_backgrounded {
-                    shared.last_auto_bg = Some(id);
+                shared.caller_tasks.insert(id, Arc::clone(&token));
+                shared.caller_queued += 1;
+                if let Some(sid) = &orchestrated_session_id {
+                    shared.caller_orchestrated_sessions.insert(id, sid.clone());
                 }
                 id
             } else {
-                shared.next_id += 1;
-                let id = shared.next_id;
-                if let Some((_, previous)) = shared.fg_latest.replace((id, Arc::clone(&token))) {
-                    previous.cancel(FailReason::Superseded);
+                // Tier 1 auto-backgrounding fast-path: if heuristics unambiguously
+                // classify a new non-waiting request onto the background lane and
+                // there is room in the background queue, place it directly onto
+                // `bg_tasks` without superseding an active interactive request.
+                if actor == Actor::Human
+                    && !effective_background
+                    && !effective_restricted
+                    && self.config.routing.enabled
+                    && effective_profile.is_none()
+                    && matches!(sink, Sink::Present)
+                    && shared.bg_queued < self.config.tasks.max_queued
+                {
+                    let now = Instant::now();
+                    let is_followup = params.reply_to.is_some()
+                        || (!effective_new && shared.follow_up_until.is_some_and(|u| u > now));
+                    if !is_followup
+                        && let HeuristicResult::Decided(RouteDecision {
+                            lane: LaneChoice::Background,
+                            profile: tier,
+                        }) = routing::classify_heuristic(
+                            &params.text,
+                            !params.attachments.is_empty(),
+                            false,
+                            true,
+                            self.config.routing.auto_background,
+                        )
+                    {
+                        effective_background = true;
+                        auto_backgrounded = true;
+                        effective_profile = Some(match tier {
+                            TierChoice::Fast => self.config.routing.fast_profile.clone(),
+                            TierChoice::Deep => self.config.routing.deep_profile.clone(),
+                        });
+                    }
                 }
-                id
+                if effective_restricted && effective_background {
+                    if shared.restricted_queued >= self.config.notifications.max_queued {
+                        return Err(format!(
+                            "too many restricted tasks queued (limit {})",
+                            self.config.notifications.max_queued
+                        ));
+                    }
+                    shared.next_id += 1;
+                    let id = shared.next_id;
+                    shared.bg_tasks.insert(id, Arc::clone(&token));
+                    shared.restricted_queued += 1;
+                    id
+                } else if effective_background {
+                    if shared.bg_queued >= self.config.tasks.max_queued {
+                        return Err(format!(
+                            "too many background tasks queued (limit {})",
+                            self.config.tasks.max_queued
+                        ));
+                    }
+                    shared.next_id += 1;
+                    let id = shared.next_id;
+                    shared.bg_tasks.insert(id, Arc::clone(&token));
+                    shared.bg_queued += 1;
+                    if auto_backgrounded {
+                        shared.last_auto_bg = Some(id);
+                    }
+                    id
+                } else {
+                    if !effective_new
+                        && params.reply_to.is_none()
+                        && effective_project.is_none()
+                        && shared.follow_up_until.is_some_and(|u| u > Instant::now())
+                    {
+                        effective_project = shared.follow_up_project_slug.clone();
+                    }
+                    shared.next_id += 1;
+                    let id = shared.next_id;
+                    if let Some((_, previous)) = shared.fg_latest.replace((id, Arc::clone(&token)))
+                    {
+                        previous.cancel(FailReason::Superseded);
+                    }
+                    id
+                }
             }
         };
-        if !effective_background {
+        if !effective_background && !is_caller && !depth_denied {
             // Barge-in: new interactive requests silence any ongoing TTS playback.
             self.presenter.stop_speech(None);
         }
-        let lane = if effective_restricted {
+        let lane = if is_caller {
+            Lane::Background
+        } else if effective_restricted {
             Lane::Restricted
         } else if effective_background {
             Lane::Background
@@ -817,7 +991,9 @@ impl Handle {
         };
         let stored_profile = effective_profile
             .as_deref()
-            .or(if effective_restricted {
+            .or(if is_caller {
+                self.config.default_caller_profile()
+            } else if effective_restricted {
                 self.config.notifications.profile.as_deref()
             } else if effective_background {
                 self.config.tasks.profile.as_deref()
@@ -827,11 +1003,13 @@ impl Handle {
             .filter(|p| *p != "default")
             .unwrap_or("")
             .to_string();
-        let origin = if params.distill {
+        let origin = if is_caller {
+            store::TurnOrigin::Cli
+        } else if params.distill {
             store::TurnOrigin::Distill
-        } else if params.schedule_id.is_some() && params.schedule_has_script {
+        } else if effective_schedule_id.is_some() && params.schedule_has_script {
             store::TurnOrigin::ScheduleScript
-        } else if params.schedule_id.is_some() {
+        } else if effective_schedule_id.is_some() {
             store::TurnOrigin::Schedule
         } else {
             store::TurnOrigin::from_input_source(params.source)
@@ -850,13 +1028,16 @@ impl Handle {
                     .map(LoadedAttachment::meta)
                     .collect(),
                 origin,
-                schedule_id: params.schedule_id,
+                schedule_id: effective_schedule_id,
+                hidden: effective_hidden,
+                caller: params.caller.map(|c| c.as_str().to_string()),
+                project_slug: effective_project.clone(),
             });
         }
         let ask = Ask {
             id,
             text: params.text,
-            new: params.new,
+            new: effective_new,
             profile: effective_profile,
             background: effective_background,
             restricted: effective_restricted,
@@ -865,6 +1046,12 @@ impl Handle {
             source: params.source,
             reply_to: params.reply_to,
             reply_to_root_conv_id,
+            project: effective_project,
+            caller: params.caller,
+            caller_cwd: params.caller_cwd,
+            depth: params.depth,
+            orchestrated_session_id,
+            hidden: effective_hidden,
             auto_routed_fast: false,
             auto_backgrounded,
             pre_progress_shown: false,
@@ -875,6 +1062,29 @@ impl Handle {
             sink,
             token,
         };
+        if depth_denied {
+            let message = format!(
+                "recursion depth limit exceeded (depth {} >= 2); refusing nested ask",
+                ask.depth
+            );
+            tracing::warn!("request {id}: {message}");
+            if let Some(store) = &self.store {
+                store.finish_failed(
+                    id,
+                    FailReason::Denied,
+                    message.clone(),
+                    store::unix_timestamp_ms(),
+                );
+            }
+            deliver(
+                None,
+                ask,
+                Outcome::failed(FailReason::Denied, message),
+                None,
+                Vec::new(),
+            );
+            return Ok(id);
+        }
         let target = match target {
             Ok(target) => target,
             Err((reason, message)) => {
@@ -892,22 +1102,26 @@ impl Handle {
                 return Ok(id);
             }
         };
-        let foreground = !ask.background;
+        let foreground = !ask.background && !ask.is_caller();
         if let Err(mpsc::error::SendError(Message::Ask(ask))) =
             target.send(Message::Ask(Box::new(ask)))
         {
             let ask = *ask;
-            if let Ok(mut shared) = self.shared.lock()
-                && ask.background
-            {
-                shared.bg_tasks.remove(&ask.id);
-                if ask.is_restricted_bg() {
-                    shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
-                } else {
-                    shared.bg_queued = shared.bg_queued.saturating_sub(1);
-                }
-                if shared.last_auto_bg == Some(ask.id) {
-                    shared.last_auto_bg = None;
+            if let Ok(mut shared) = self.shared.lock() {
+                if ask.is_caller() {
+                    shared.caller_tasks.remove(&ask.id);
+                    shared.caller_orchestrated_sessions.remove(&ask.id);
+                    shared.caller_queued = shared.caller_queued.saturating_sub(1);
+                } else if ask.background {
+                    shared.bg_tasks.remove(&ask.id);
+                    if ask.is_restricted_bg() {
+                        shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
+                    } else {
+                        shared.bg_queued = shared.bg_queued.saturating_sub(1);
+                    }
+                    if shared.last_auto_bg == Some(ask.id) {
+                        shared.last_auto_bg = None;
+                    }
                 }
             }
             if let Some(store) = &self.store {
@@ -959,6 +1173,8 @@ impl Handle {
                 } else if let Some(token) = shared.bg_tasks.get(&target) {
                     token.cancel(reason).then_some(target)
                 } else if let Some(token) = shared.subagent_tasks.get(&target) {
+                    token.cancel(reason).then_some(target)
+                } else if let Some(token) = shared.caller_tasks.get(&target) {
                     token.cancel(reason).then_some(target)
                 } else {
                     None
@@ -1132,11 +1348,15 @@ pub fn spawn_with_deps_and_socket(
         restricted_queued: 0,
         subagent_tasks: HashMap::new(),
         subagent_queued: 0,
+        caller_tasks: HashMap::new(),
+        caller_queued: 0,
+        caller_orchestrated_sessions: HashMap::new(),
         agent: AgentState::Down,
         automated_agent: AgentState::Down,
         automated_bg_running: 0,
         running: None,
         follow_up_until: None,
+        follow_up_project_slug: None,
         handled: 0,
     }));
     let stop = Arc::new(CancelToken::default());
@@ -1283,6 +1503,8 @@ impl Conductor {
             restricted_queue: VecDeque::new(),
             subagent_active: HashSet::new(),
             subagent_queue: VecDeque::new(),
+            caller_active: HashSet::new(),
+            caller_queue: VecDeque::new(),
             active_parents: HashMap::new(),
             recently_cancelled_sessions: VecDeque::new(),
             triage_active: 0,
@@ -1332,6 +1554,8 @@ struct Conversation {
     profile_name: Option<String>,
     model: String,
     thought_level: String,
+    /// Project slug associated with this live conversation, if any.
+    project_slug: Option<String>,
     /// When the last turn ended; follow-ups are measured from here.
     last: Instant,
     turns: u32,
@@ -1381,6 +1605,8 @@ struct Conductor {
     restricted_queue: VecDeque<Ask>,
     subagent_active: HashSet<u64>,
     subagent_queue: VecDeque<SubagentTask>,
+    caller_active: HashSet<u64>,
+    caller_queue: VecDeque<Ask>,
     active_parents: HashMap<u64, ActiveParent>,
     recently_cancelled_sessions: VecDeque<String>,
     triage_active: usize,
@@ -1940,6 +2166,7 @@ impl Conductor {
                         && self.bg_queue.is_empty()
                         && self.restricted_queue.is_empty()
                         && self.subagent_queue.is_empty()
+                        && self.caller_queue.is_empty()
                     {
                         tokio::select! {
                             () = self.start_warm() => {}
@@ -2011,15 +2238,44 @@ impl Conductor {
                         }
                     }
                     Some(Message::ReloadMemory(reply)) => {
-                        self.conversation = None;
-                        self.set_follow_up(None);
-                        if self.is_completely_idle() {
+                        if self.is_completely_idle() && !self.is_in_follow_up_window() {
                             self.pending_memory_reload = false;
                             self.reload_memory_now().await;
                         } else {
                             self.pending_memory_reload = true;
                         }
                         let _ = reply.send(());
+                    }
+                    Some(Message::TagConversationProject {
+                        conversation_id,
+                        project_slug,
+                        reply,
+                    }) => {
+                        let result = if let Some(store) = &self.store {
+                            store
+                                .tag_conversation_project(conversation_id, project_slug.clone())
+                                .await
+                        } else if let Some(sd) = &self.state_dir {
+                            store::tag_conversation_project(
+                                sd,
+                                conversation_id,
+                                project_slug.as_deref(),
+                            )
+                        } else {
+                            Ok(0)
+                        };
+                        if result.is_ok()
+                            && let Some(conv) = &mut self.conversation
+                            && conv.conversation_id == conversation_id
+                        {
+                            conv.project_slug = project_slug.clone();
+                            if self.credential != Credential::ApiKey
+                                && let Ok(mut shared) = self.shared.lock()
+                            {
+                                shared.follow_up_project_slug = project_slug;
+                            }
+                        }
+                        let _ = reply.send(result);
                     }
                     Some(Message::Wake) => {
                         self.evict_cancelled_queued();
@@ -2101,6 +2357,16 @@ impl Conductor {
         while let Some(task) = self.subagent_queue.pop_front() {
             self.finish_subagent_early(task, cancelled(FailReason::AgentDown), true);
         }
+        while let Some(ask) = self.caller_queue.pop_front() {
+            let profile = self.effective_display_profile(&ask);
+            self.finish_request(
+                ask,
+                cancelled(FailReason::AgentDown),
+                profile,
+                true,
+                Vec::new(),
+            );
+        }
         while let Some(ask) = self.bg_queue.pop_front() {
             let profile = self.effective_display_profile(&ask);
             self.finish_request(
@@ -2116,12 +2382,12 @@ impl Conductor {
                 Message::Ask(ask) => {
                     let ask = *ask;
                     let profile = self.effective_display_profile(&ask);
-                    let was_queued_bg = ask.background;
+                    let was_queued = ask.background || ask.is_caller();
                     self.finish_request(
                         ask,
                         cancelled(FailReason::AgentDown),
                         profile,
-                        was_queued_bg,
+                        was_queued,
                         Vec::new(),
                     );
                 }
@@ -2142,6 +2408,9 @@ impl Conductor {
                         "The daemon is shutting down.".to_string(),
                     )));
                 }
+                Message::TagConversationProject { reply, .. } => {
+                    let _ = reply.send(Err(anyhow!("the daemon is shutting down")));
+                }
                 Message::FinishTriage { .. }
                 | Message::ReloadMemory(_)
                 | Message::Wake
@@ -2156,6 +2425,7 @@ impl Conductor {
             || !self.bg_active.is_empty()
             || !self.restricted_active.is_empty()
             || !self.subagent_active.is_empty()
+            || !self.caller_active.is_empty()
             || self.triage_active > 0
     }
 
@@ -2165,10 +2435,13 @@ impl Conductor {
             && self.bg_queue.is_empty()
             && self.restricted_queue.is_empty()
             && self.subagent_queue.is_empty()
+            && self.caller_queue.is_empty()
     }
 
     fn enqueue(&mut self, ask: Ask) {
-        if ask.is_restricted_bg() {
+        if ask.is_caller() {
+            self.caller_queue.push_back(ask);
+        } else if ask.is_restricted_bg() {
             self.restricted_queue.push_back(ask);
         } else if ask.background {
             self.bg_queue.push_back(ask);
@@ -2619,6 +2892,19 @@ impl Conductor {
         }
     }
 
+    fn fail_caller_queue(&mut self, reason: FailReason, message: &str) {
+        while let Some(ask) = self.caller_queue.pop_front() {
+            let profile = self.effective_display_profile(&ask);
+            self.finish_request(
+                ask,
+                Outcome::failed(reason, message),
+                profile,
+                true,
+                Vec::new(),
+            );
+        }
+    }
+
     fn evict_cancelled_queued(&mut self) {
         if let Some(pending) = &self.fg_pending
             && let Some(reason) = pending.token.reason()
@@ -2647,6 +2933,16 @@ impl Conductor {
             }
         }
         self.subagent_queue = remaining_subagents;
+        let mut remaining_callers = VecDeque::with_capacity(self.caller_queue.len());
+        while let Some(ask) = self.caller_queue.pop_front() {
+            if let Some(reason) = ask.token.reason() {
+                let profile = self.effective_display_profile(&ask);
+                self.finish_request(ask, cancelled(reason), profile, true, Vec::new());
+            } else {
+                remaining_callers.push_back(ask);
+            }
+        }
+        self.caller_queue = remaining_callers;
         let mut remaining = VecDeque::with_capacity(self.bg_queue.len());
         while let Some(ask) = self.bg_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -2665,9 +2961,8 @@ impl Conductor {
             return;
         }
         // Finish draining a wedged or unauthenticated agent once all sibling
-        // turns have completed. Fail queued restricted tasks (e.g. NotifyHold)
-        // and subagents immediately so held notifications and parent turns do
-        // not stall behind a draining turn.
+        // turns have completed. Fail queued restricted tasks (e.g. NotifyHold),
+        // subagents, and callers immediately so they do not stall behind a draining turn.
         if let Some(live) = &self.live
             && (live.draining || live.auth_failed)
         {
@@ -2685,6 +2980,7 @@ impl Conductor {
             };
             self.fail_restricted_queue(reason, message);
             self.fail_subagent_queue(reason, message);
+            self.fail_caller_queue(reason, message);
             if self.has_active_turns() {
                 return;
             }
@@ -2694,7 +2990,8 @@ impl Conductor {
             }
         }
 
-        if self.pending_memory_reload && !self.has_active_turns() {
+        if self.pending_memory_reload && !self.has_active_turns() && !self.is_in_follow_up_window()
+        {
             self.maybe_reload_changed_memory().await;
         }
 
@@ -2709,20 +3006,26 @@ impl Conductor {
                 && !self.restricted_queue.is_empty();
             let can_subagent = self.subagent_active.len() < self.config.subagents.max_concurrent
                 && !self.subagent_queue.is_empty();
+            let can_caller = self.caller_active.len() < self.config.caller.max_concurrent
+                && !self.caller_queue.is_empty();
             let can_bg = self.bg_active.len() < self.config.tasks.max_concurrent
                 && !self.bg_queue.is_empty();
-            if !can_fg && !can_restricted && !can_subagent && !can_bg {
+            if !can_fg && !can_restricted && !can_subagent && !can_caller && !can_bg {
                 return;
             }
 
             if self.live.is_none() && !self.ensure_keyring_ready().await {
-                // Fail restricted tasks and subagents immediately while locked;
+                // Fail restricted tasks, subagents, and callers immediately while locked;
                 // keep regular background/scheduled asks queued until unlock.
                 self.fail_restricted_queue(
                     FailReason::KeyringLocked,
                     "The login keyring is still locked.",
                 );
                 self.fail_subagent_queue(
+                    FailReason::KeyringLocked,
+                    "The login keyring is still locked.",
+                );
+                self.fail_caller_queue(
                     FailReason::KeyringLocked,
                     "The login keyring is still locked.",
                 );
@@ -2748,6 +3051,12 @@ impl Conductor {
                     shared.subagent_queued = shared.subagent_queued.saturating_sub(1);
                 }
                 self.launch_subagent(task).await;
+            } else if can_caller {
+                let ask = self.caller_queue.pop_front().expect("checked");
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.caller_queued = shared.caller_queued.saturating_sub(1);
+                }
+                self.launch_ask(ask).await;
             } else if can_bg {
                 let ask = self.bg_queue.pop_front().expect("checked");
                 if let Ok(mut shared) = self.shared.lock() {
@@ -2757,7 +3066,7 @@ impl Conductor {
             }
 
             // If a turn aborted early or drained the agent, fail any remaining
-            // restricted holds/subagents immediately and wait for active turns to drain.
+            // restricted holds/subagents/callers immediately and wait for active turns to drain.
             if let Some(live) = &self.live
                 && (live.draining || live.auth_failed)
             {
@@ -2774,6 +3083,7 @@ impl Conductor {
                 };
                 self.fail_restricted_queue(reason, message);
                 self.fail_subagent_queue(reason, message);
+                self.fail_caller_queue(reason, message);
                 return;
             }
         }
@@ -2787,11 +3097,12 @@ impl Conductor {
         }
 
         // Three-tier smart routing (runs only when enabled and caller did not
-        // pass explicit --profile or --background, and never on restricted turns).
+        // pass explicit --profile or --background, and never on restricted or caller turns).
         if self.config.routing.enabled
             && ask.profile.is_none()
             && !ask.background
             && !ask.restricted
+            && !ask.is_caller()
             && !ask.escalated_once
         {
             if let Some(reason) = self.apply_routing(&mut ask).await {
@@ -2820,7 +3131,7 @@ impl Conductor {
             return;
         }
 
-        if !ask.background {
+        if !ask.background && !ask.is_caller() {
             if let Ok(mut shared) = self.shared.lock() {
                 shared.running = Some((ask.id, Instant::now(), display_profile.clone()));
             }
@@ -2849,7 +3160,9 @@ impl Conductor {
         };
         tracing::info!(
             "{} {}: {} characters{}{}",
-            if ask.restricted {
+            if ask.is_caller() {
+                "caller"
+            } else if ask.restricted {
                 "restricted"
             } else if ask.background {
                 "task"
@@ -2908,7 +3221,31 @@ impl Conductor {
                 }
             }
 
-            let session_result = if ask.restricted {
+            let session_result = if ask.is_caller() {
+                // Caller turns always run in a fresh ephemeral ACP session
+                // (closed immediately on finish) and never mutate `self.conversation`.
+                let effective_req = ask
+                    .profile
+                    .clone()
+                    .or_else(|| self.config.default_caller_profile().map(ToOwned::to_owned));
+                let caller_cid = match ask.reply_to {
+                    Some(target_id) => ask.reply_to_root_conv_id.unwrap_or(target_id),
+                    None => ask.id,
+                };
+                let seeded = match ask.reply_to {
+                    Some(target_id) => self.load_seeded_history(target_id).await,
+                    None => None,
+                };
+                tokio::select! {
+                    res = self.new_background_session(effective_req.as_deref()) => {
+                        res.map(|(s, r)| (s, r, Some(caller_cid), seeded))
+                    }
+                    reason = interrupts.wait() => {
+                        self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
+                        return;
+                    }
+                }
+            } else if ask.restricted {
                 // Restricted turns always open an isolated fresh ACP session
                 // (closed on finish) and never touch the interactive conversation.
                 let effective_req = ask
@@ -2962,6 +3299,7 @@ impl Conductor {
                         ask.reply_to_root_conv_id,
                         ask.new,
                         ask.profile.as_deref(),
+                        ask.project.as_deref(),
                     ) => res,
                     reason = interrupts.wait() => {
                         self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
@@ -2970,12 +3308,25 @@ impl Conductor {
                 }
             } else {
                 tokio::select! {
-                    res = self.session_for(ask.id, ask.new, ask.profile.as_deref()) => res.map(|(s, r)| {
+                    res = self.session_for(
+                        ask.id,
+                        ask.new,
+                        ask.profile.as_deref(),
+                        ask.project.as_deref(),
+                    ) => res.map(|(s, r)| {
                         let cid = self
                             .conversation
                             .as_ref()
                             .map(|c| c.conversation_id)
                             .or(Some(ask.id));
+                        if ask.project.is_none()
+                            && let Some(slug) = self
+                                .conversation
+                                .as_ref()
+                                .and_then(|c| c.project_slug.clone())
+                        {
+                            ask.project = Some(slug);
+                        }
                         (s, r, cid, None)
                     }),
                     reason = interrupts.wait() => {
@@ -3023,7 +3374,9 @@ impl Conductor {
         let used_profile = resolved.name.clone();
         let shown_profile = self.display_profile_name(used_profile.as_deref());
         if let Some(store) = &self.store {
-            let lane = if ask.restricted {
+            let lane = if ask.is_caller() {
+                Lane::Background
+            } else if ask.restricted {
                 Lane::Restricted
             } else if ask.background {
                 Lane::Background
@@ -3043,7 +3396,9 @@ impl Conductor {
         let client = live.conn.client();
         let subscription = client.subscribe(&session);
 
-        if ask.is_restricted_bg() {
+        if ask.is_caller() {
+            self.caller_active.insert(ask.id);
+        } else if ask.is_restricted_bg() {
             self.restricted_active.insert(ask.id);
         } else if ask.background {
             self.bg_active.insert(ask.id);
@@ -3084,7 +3439,13 @@ impl Conductor {
         };
         let config = Arc::clone(&self.config);
         let context_provider = Arc::clone(&self.context);
-        let policy = if ask.restricted {
+        let state_dir_for_projects = self
+            .state_dir
+            .clone()
+            .or_else(|| self.config.state_dir().ok());
+        let policy = if ask.is_caller() {
+            Arc::new(LanePolicy::caller(&self.config))
+        } else if ask.restricted {
             Arc::new(
                 LanePolicy::restricted()
                     .with_known_mcp_servers(self.policy.known_mcp_servers.clone())
@@ -3096,27 +3457,32 @@ impl Conductor {
                     .with_mcp_servers(Some(resolved.mcp_servers.clone())),
             )
         };
-        let presenter = (!ask.background && matches!(ask.sink, Sink::Present))
+        let presenter = (!ask.background && !ask.is_caller() && matches!(ask.sink, Sink::Present))
             .then(|| Arc::clone(&self.presenter));
         let emit_speech = !ask.background
             && !ask.restricted
+            && !ask.is_caller()
             && ask.suppress_token.is_none()
             && matches!(ask.sink, Sink::Present)
             && (ask.source == InputSource::Voice || !self.config.present.speak.voice_only);
         ask.speech_started = emit_speech;
         let speech_presenter = emit_speech.then(|| Arc::clone(&self.presenter));
         let voice_stop_presenter = (emit_speech
-            || (!ask.restricted && ask.source == InputSource::Voice))
+            || (!ask.restricted && !ask.is_caller() && ask.source == InputSource::Voice))
             .then(|| Arc::clone(&self.presenter));
         let stream_tx = match &ask.sink {
             Sink::Stream(tx) => Some(tx.clone()),
             Sink::Present | Sink::Client(_) => None,
         };
         let real_agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
-        let icon_resolver = Arc::new(IconResolver::from_config(
-            &config,
-            real_agent_dir.as_deref(),
-        ));
+        let icon_resolver = if ask.is_caller() {
+            Arc::new(IconResolver::from_config(&Config::default(), None))
+        } else {
+            Arc::new(IconResolver::from_config(
+                &config,
+                real_agent_dir.as_deref(),
+            ))
+        };
         // Exempt internal MCP schema reads in `Lane::Restricted` only when an
         // explicit read-only `allowed_mcp_tools` subset is configured.
         let agent_dir = (!ask.restricted
@@ -3125,7 +3491,7 @@ impl Conductor {
         .flatten();
         let done_tx = self.done_tx.clone();
         let stop = Arc::clone(&self.stop);
-        let delegate_state = (!ask.restricted).then(|| {
+        let delegate_state = (!ask.restricted && !ask.is_caller()).then(|| {
             let state = Arc::new(ParentDelegateState::new(self.inbox_tx.clone()));
             self.active_parents.insert(
                 ask.id,
@@ -3145,6 +3511,33 @@ impl Conductor {
             };
             let ambient = match ask.captured_ambient.take() {
                 Some(snapshot) => snapshot,
+                None if ask.is_caller() => {
+                    let time_only = crate::config::Context {
+                        time: true,
+                        desktop: false,
+                    };
+                    tokio::select! {
+                        header = context_provider.gather(&time_only) => header,
+                        reason = interrupts.wait() => {
+                            let _ = done_tx.send(TurnFinished {
+                                ask,
+                                session,
+                                conv_id,
+                                used_profile,
+                                started,
+                                end: TurnEnd {
+                                    outcome: cancelled(reason),
+                                    tool_icons: Vec::new(),
+                                    alive: true,
+                                    wedged: false,
+                                    broken: false,
+                                    auth_required: false,
+                                },
+                            });
+                            return;
+                        }
+                    }
+                }
                 None if config.context.is_enabled() => {
                     let bg_ctx = crate::config::Context {
                         time: config.context.time,
@@ -3183,6 +3576,26 @@ impl Conductor {
                 }
                 None => None,
             };
+            let project_blocks: Vec<String> = if !ask.restricted
+                && config.projects.enabled
+                && let Some(sd) = state_dir_for_projects
+            {
+                let cfg_clone = Arc::clone(&config);
+                let project_slug = ask.project.clone();
+                let caller_cwd = ask.is_caller().then(|| ask.caller_cwd.clone()).flatten();
+                tokio::task::spawn_blocking(move || {
+                    build_project_header_blocks(
+                        &cfg_clone,
+                        &sd,
+                        project_slug.as_deref(),
+                        caller_cwd.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let budget_header = if config.context.is_enabled() || used_profile.is_some() {
                 context::format_turn_budget(
                     used_profile.as_deref(),
@@ -3192,10 +3605,24 @@ impl Conductor {
             } else {
                 None
             };
-            let modality_header = (!ask.restricted)
+            let caller_header = ask.caller.map(|c| {
+                context::format_caller_header(
+                    c,
+                    ask.caller_cwd.as_deref(),
+                    ask.depth,
+                    ask.orchestrated_session_id.as_deref(),
+                )
+            });
+            let modality_header = (!ask.restricted && !ask.is_caller())
                 .then(|| context::format_modality(ask.source))
                 .flatten();
             let mut header_parts: Vec<&str> = Vec::new();
+            for block in &project_blocks {
+                header_parts.push(block.as_str());
+            }
+            if let Some(ch) = caller_header.as_deref() {
+                header_parts.push(ch);
+            }
             if let Some(b) = budget_header.as_deref() {
                 header_parts.push(b);
             }
@@ -3276,7 +3703,9 @@ impl Conductor {
             }
         }
 
-        if ask.is_restricted_bg() {
+        if ask.is_caller() {
+            self.caller_active.remove(&ask.id);
+        } else if ask.is_restricted_bg() {
             self.restricted_active.remove(&ask.id);
         } else if ask.background {
             self.bg_active.remove(&ask.id);
@@ -3285,14 +3714,27 @@ impl Conductor {
             self.fg_active = None;
         }
 
+        let effective_project = if !ask.background
+            && !ask.restricted
+            && !ask.is_caller()
+            && let Some(conv) = &self.conversation
+            && conv.session == session
+        {
+            conv.project_slug.clone().or_else(|| ask.project.clone())
+        } else {
+            ask.project.clone()
+        };
+
         if let Outcome::Answer {
             conversation_id,
             profile,
+            project_slug,
             ..
         } = &mut end.outcome
         {
             *conversation_id = conv_id.or(Some(ask.id));
             *profile = used_profile.clone();
+            *project_slug = effective_project;
         }
 
         // Apply --suppress-token check before updating follow-up window or persistence.
@@ -3310,7 +3752,13 @@ impl Conductor {
             *suppressed = true;
             tracing::info!(
                 "{} {}: suppressed (matched token)",
-                if ask.background { "task" } else { "request" },
+                if ask.is_caller() {
+                    "caller"
+                } else if ask.background {
+                    "task"
+                } else {
+                    "request"
+                },
                 ask.id
             );
         }
@@ -3330,6 +3778,7 @@ impl Conductor {
                     );
                 }
                 if !ask.background
+                    && !ask.is_caller()
                     && self
                         .conversation
                         .as_ref()
@@ -3344,7 +3793,7 @@ impl Conductor {
                 } else if let Some(live) = &mut self.live {
                     live.draining = true;
                 }
-            } else if ask.background || ask.restricted {
+            } else if ask.background || ask.restricted || ask.is_caller() {
                 if let Some(live) = &self.live {
                     drop(
                         live.conn
@@ -3427,6 +3876,7 @@ impl Conductor {
             && self.config.routing.deep_profile != self.config.routing.fast_profile
             && !ask.background
             && !ask.restricted
+            && !ask.is_caller()
             && self.fg_pending.is_none()
             && matches!(
                 end.outcome,
@@ -3731,29 +4181,37 @@ impl Conductor {
         ask: Ask,
         outcome: Outcome,
         profile: Option<String>,
-        was_queued_bg: bool,
+        was_queued: bool,
         tool_icons: Vec<String>,
     ) {
         ask.token.finish();
         if let Ok(mut shared) = self.shared.lock() {
-            if shared.last_auto_bg == Some(ask.id) {
-                shared.last_auto_bg = None;
-            }
-            if ask.background {
-                shared.bg_tasks.remove(&ask.id);
-                if was_queued_bg {
-                    if ask.is_restricted_bg() {
-                        shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
-                    } else {
-                        shared.bg_queued = shared.bg_queued.saturating_sub(1);
-                    }
+            if ask.is_caller() {
+                shared.caller_tasks.remove(&ask.id);
+                shared.caller_orchestrated_sessions.remove(&ask.id);
+                if was_queued {
+                    shared.caller_queued = shared.caller_queued.saturating_sub(1);
                 }
-            } else if shared
-                .running
-                .as_ref()
-                .is_some_and(|(id, _, _)| *id == ask.id)
-            {
-                shared.running = None;
+            } else {
+                if shared.last_auto_bg == Some(ask.id) {
+                    shared.last_auto_bg = None;
+                }
+                if ask.background {
+                    shared.bg_tasks.remove(&ask.id);
+                    if was_queued {
+                        if ask.is_restricted_bg() {
+                            shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
+                        } else {
+                            shared.bg_queued = shared.bg_queued.saturating_sub(1);
+                        }
+                    }
+                } else if shared
+                    .running
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == ask.id)
+                {
+                    shared.running = None;
+                }
             }
             shared.handled += 1;
         }
@@ -3819,7 +4277,9 @@ impl Conductor {
     }
 
     fn effective_display_profile(&self, ask: &Ask) -> Option<String> {
-        let raw = ask.profile.as_deref().or(if ask.restricted {
+        let raw = ask.profile.as_deref().or(if ask.is_caller() {
+            self.config.default_caller_profile()
+        } else if ask.restricted {
             self.config.notifications.profile.as_deref()
         } else if ask.background {
             self.config.tasks.profile.as_deref()
@@ -3828,7 +4288,7 @@ impl Conductor {
         });
         match raw {
             Some(name) => self.display_profile_name(Some(name)),
-            None if !ask.background && !ask.restricted => {
+            None if !ask.background && !ask.restricted && !ask.is_caller() => {
                 if !ask.new && self.is_in_follow_up_window() {
                     let conv_prof = self
                         .conversation
@@ -3852,6 +4312,16 @@ impl Conductor {
 
     fn memory_check_deadline(&mut self) -> Option<Instant> {
         if self.pending_memory_reload && !self.has_active_turns() {
+            if let Some(conv) = &self.conversation
+                && conv.turns > 0
+                && let Some(window) = secs(self.config.conversation.follow_up_secs)
+                && let Some(until) = conv.last.checked_add(window)
+                && until > Instant::now()
+            {
+                let after_followup = until + Duration::from_millis(50);
+                self.next_memory_check = Some(after_followup);
+                return Some(after_followup);
+            }
             return Some(Instant::now());
         }
         self.live.as_ref()?;
@@ -3908,7 +4378,7 @@ impl Conductor {
 
     async fn maybe_reload_changed_memory(&mut self) {
         if self.pending_memory_reload {
-            if self.has_active_turns() {
+            if self.has_active_turns() || self.is_in_follow_up_window() {
                 return;
             }
             tracing::info!("reloading memory on explicit request");
@@ -3943,6 +4413,7 @@ impl Conductor {
             || !self.bg_queue.is_empty()
             || !self.restricted_queue.is_empty()
             || !self.subagent_queue.is_empty()
+            || !self.caller_queue.is_empty()
         {
             return None;
         }
@@ -4395,6 +4866,13 @@ impl Conductor {
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.follow_up_until = until;
+            shared.follow_up_project_slug = if until.is_some() {
+                self.conversation
+                    .as_ref()
+                    .and_then(|c| c.project_slug.clone())
+            } else {
+                None
+            };
         }
     }
 
@@ -4447,9 +4925,16 @@ impl Conductor {
         turn_id: u64,
         new: bool,
         requested: Option<&str>,
+        project: Option<&str>,
     ) -> Result<(String, ResolvedProfile), Outcome> {
         let window = secs(self.config.conversation.follow_up_secs);
+        let project_changed = project.is_some()
+            && self
+                .conversation
+                .as_ref()
+                .is_some_and(|c| c.project_slug.as_deref() != project);
         if !new
+            && !project_changed
             && let Some(conversation) = &self.conversation
             && window.is_some_and(|w| conversation.last.elapsed() < w)
         {
@@ -4549,6 +5034,7 @@ impl Conductor {
             profile_name: resolved.name.clone(),
             model: resolved.model.clone(),
             thought_level: resolved.thought_level.clone(),
+            project_slug: project.map(ToOwned::to_owned),
             last: Instant::now(),
             turns: 0,
         });
@@ -4583,6 +5069,7 @@ impl Conductor {
         root_hint: Option<u64>,
         new: bool,
         requested: Option<&str>,
+        project: Option<&str>,
     ) -> Result<(String, ResolvedProfile, Option<u64>, Option<String>), Outcome> {
         let root_conv_id = root_hint
             .or_else(|| {
@@ -4593,7 +5080,13 @@ impl Conductor {
             })
             .unwrap_or(target_id);
 
+        let project_changed = project.is_some()
+            && self
+                .conversation
+                .as_ref()
+                .is_some_and(|c| c.project_slug.as_deref() != project);
         if !new
+            && !project_changed
             && let Some(conversation) = &self.conversation
             && conversation.conversation_id == root_conv_id
             && conversation.last_turn_id == Some(target_id)
@@ -4701,6 +5194,7 @@ impl Conductor {
             profile_name: resolved.name.clone(),
             model: resolved.model.clone(),
             thought_level: resolved.thought_level.clone(),
+            project_slug: project.map(ToOwned::to_owned),
             last: Instant::now(),
             turns: 0,
         });
@@ -4915,6 +5409,69 @@ impl Conductor {
             }
         }
     }
+}
+
+/// Assemble per-turn project context blocks (either two-tier `<project_context>` +
+/// `<untrusted_project_vault>` for a scoped turn, or `<active_projects>` with an
+/// optional caller-CWD match hint for unscoped turns).
+fn build_project_header_blocks(
+    config: &Config,
+    state_dir: &Path,
+    project_slug: Option<&str>,
+    caller_cwd: Option<&Path>,
+) -> Vec<String> {
+    if !config.projects.enabled {
+        return Vec::new();
+    }
+    if let Some(slug) = project_slug {
+        match crate::projects::render_project_turn_context(config, state_dir, slug) {
+            Ok((trusted, untrusted)) => return vec![trusted, untrusted],
+            Err(e) => {
+                tracing::warn!("failed to render project context for `{slug}`: {e:#}");
+                return Vec::new();
+            }
+        }
+    }
+
+    let index = match crate::projects::render_active_projects_index(config, state_dir) {
+        Ok(idx) => idx,
+        Err(e) => {
+            tracing::warn!("failed to render active projects index: {e:#}");
+            String::new()
+        }
+    };
+    let cwd_hint = caller_cwd.and_then(|cwd| {
+        let matches = crate::projects::find_projects_for_cwd(config, state_dir, cwd).ok()?;
+        let slugs: Vec<String> = matches
+            .into_iter()
+            .filter(|p| p.status != crate::projects::ProjectStatus::Archived)
+            .map(|p| p.slug)
+            .collect();
+        if slugs.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Matching project(s) for caller cwd: {}",
+                slugs.join(", ")
+            ))
+        }
+    });
+
+    if index.is_empty() && cwd_hint.is_none() {
+        return Vec::new();
+    }
+
+    let mut body = String::new();
+    if let Some(hint) = cwd_hint {
+        body.push_str(&hint);
+        if !index.is_empty() {
+            body.push('\n');
+        }
+    }
+    if !index.is_empty() {
+        body.push_str(&index);
+    }
+    vec![format!("<active_projects>\n{body}\n</active_projects>")]
 }
 
 /// Send the outcome where it belongs.
@@ -5735,6 +6292,7 @@ async fn turn(
             conversation_id: None,
             profile: None,
             tool_icons: tool_icons.clone(),
+            project_slug: None,
         },
         _ if !denied.is_empty() => {
             let verb = if denied.len() == 1 { "is" } else { "are" };
@@ -5836,6 +6394,11 @@ pub async fn ask_once(
                 schedule_has_script: false,
                 initial_icons: Vec::new(),
                 actor: Actor::Human,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
             Sink::Client(tx),
         )
@@ -5852,6 +6415,7 @@ pub async fn ask_once(
             conversation_id,
             profile,
             tool_icons,
+            project_slug,
             ..
         } => Outcome::Answer {
             text,
@@ -5861,6 +6425,7 @@ pub async fn ask_once(
             conversation_id,
             profile,
             tool_icons,
+            project_slug,
         },
         Reply::Failed {
             reason, message, ..
@@ -6215,6 +6780,9 @@ mod tests {
             attachments: vec![],
             origin: store::TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             1,
@@ -6253,6 +6821,11 @@ mod tests {
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
                     actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
                 },
                 Sink::Present,
             )
@@ -6277,6 +6850,11 @@ mod tests {
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
                     actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
                 },
                 Sink::Present,
             )
@@ -6298,6 +6876,11 @@ mod tests {
                     schedule_has_script: false,
                     initial_icons: Vec::new(),
                     actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
                 },
                 Sink::Present,
             )
@@ -6319,6 +6902,11 @@ mod tests {
                     schedule_has_script: true,
                     initial_icons: Vec::new(),
                     actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
                 },
                 Sink::Present,
             )
@@ -6353,11 +6941,15 @@ mod tests {
             restricted_queued: 0,
             subagent_tasks: HashMap::new(),
             subagent_queued: 0,
+            caller_tasks: HashMap::new(),
+            caller_queued: 0,
+            caller_orchestrated_sessions: HashMap::new(),
             agent: AgentState::Down,
             automated_agent: AgentState::Down,
             automated_bg_running: 0,
             running: None,
             follow_up_until: None,
+            follow_up_project_slug: None,
             handled: 0,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
@@ -6398,6 +6990,8 @@ mod tests {
             restricted_queue: VecDeque::new(),
             subagent_active: HashSet::new(),
             subagent_queue: VecDeque::new(),
+            caller_active: HashSet::new(),
+            caller_queue: VecDeque::new(),
             active_parents: HashMap::new(),
             recently_cancelled_sessions: VecDeque::new(),
             triage_active: 0,
@@ -6430,6 +7024,12 @@ mod tests {
             source: InputSource::Typed,
             reply_to: None,
             reply_to_root_conv_id: None,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            hidden: false,
             auto_routed_fast: false,
             auto_backgrounded: false,
             pre_progress_shown: false,
@@ -6457,6 +7057,7 @@ mod tests {
             profile_name: Some("fg-conv".to_string()),
             model: String::new(),
             thought_level: String::new(),
+            project_slug: None,
             last: Instant::now(),
             turns: 1,
         });
@@ -6523,6 +7124,7 @@ mod tests {
             profile_name: Some("fg-conv".to_string()),
             model: String::new(),
             thought_level: String::new(),
+            project_slug: None,
             last: Instant::now(),
             turns: 1,
         });
@@ -6557,6 +7159,7 @@ mod tests {
             profile_name: Some("fg-conv".to_string()),
             model: String::new(),
             thought_level: String::new(),
+            project_slug: None,
             last: Instant::now(),
             turns: 1,
         });
@@ -6603,6 +7206,11 @@ mod tests {
             schedule_has_script: false,
             initial_icons: Vec::new(),
             actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         };
 
         // Saturate regular background queue (limit 1).

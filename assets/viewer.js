@@ -345,12 +345,107 @@
     });
   }
 
+  function hostLoadProjects(includeAll) {
+    if (rawHost && typeof rawHost.loadProjects === "function") {
+      rawHost.loadProjects({ includeAll: Boolean(includeAll) });
+      return true;
+    }
+    return hostPost({ type: "load_projects", includeAll: Boolean(includeAll) });
+  }
+
+  function hostOpenProject(slug) {
+    if (rawHost && typeof rawHost.openProject === "function") {
+      rawHost.openProject({ slug: String(slug || "") });
+      return true;
+    }
+    return hostPost({ type: "open_project", slug: String(slug || "") });
+  }
+
+  function hostSaveProjectMemory(slug, content) {
+    if (rawHost && typeof rawHost.saveProjectMemory === "function") {
+      rawHost.saveProjectMemory({ slug: String(slug || ""), content: String(content || "") });
+      return true;
+    }
+    return hostPost({
+      type: "save_project_memory",
+      slug: String(slug || ""),
+      content: String(content || "")
+    });
+  }
+
+  function hostUpdateProjectMeta(opts) {
+    if (rawHost && typeof rawHost.updateProjectMeta === "function") {
+      rawHost.updateProjectMeta(opts);
+      return true;
+    }
+    return hostPost({ type: "update_project_meta", ...opts });
+  }
+
+  function hostOpenObsidianNote(relPath) {
+    if (rawHost && typeof rawHost.openObsidianNote === "function") {
+      rawHost.openObsidianNote({ relPath: String(relPath || "") });
+      return true;
+    }
+    return hostPost({ type: "open_obsidian_note", relPath: String(relPath || "") });
+  }
+
+  function hostPreviewProjectPage(slug, relPath) {
+    if (rawHost && typeof rawHost.previewProjectPage === "function") {
+      rawHost.previewProjectPage({ slug: String(slug || ""), relPath: String(relPath || "") });
+      return true;
+    }
+    return hostPost({
+      type: "preview_project_page",
+      slug: String(slug || ""),
+      relPath: String(relPath || "")
+    });
+  }
+
+  function hostSetThreadProject(conversationId, slug) {
+    if (rawHost && typeof rawHost.setThreadProject === "function") {
+      rawHost.setThreadProject({
+        conversationId: conversationId,
+        slug: slug === null || slug === undefined ? null : String(slug)
+      });
+      return true;
+    }
+    return hostPost({
+      type: "set_thread_project",
+      conversationId: conversationId,
+      slug: slug === null || slug === undefined ? null : String(slug)
+    });
+  }
+
+  function hostCodingTakeover(id) {
+    if (rawHost && typeof rawHost.codingTakeover === "function") {
+      rawHost.codingTakeover({ id: String(id || "") });
+      return true;
+    }
+    return hostPost({ type: "coding_takeover", id: String(id || "") });
+  }
+
+  function hostCodingHandback(id, prompt) {
+    if (rawHost && typeof rawHost.codingHandback === "function") {
+      rawHost.codingHandback({
+        id: String(id || ""),
+        prompt: prompt === undefined ? undefined : String(prompt)
+      });
+      return true;
+    }
+    return hostPost({
+      type: "coding_handback",
+      id: String(id || ""),
+      prompt: prompt === undefined ? undefined : String(prompt)
+    });
+  }
+
   function hostSaveViewState() {
     return hostPost({
       type: "save_view_state",
       viewMode: state.viewMode || "thread",
       turnId: state.latestTurnId !== undefined ? state.latestTurnId : null,
       scheduleTarget: state.activeScheduleTarget || null,
+      projectSlug: state.activeProjectSlug || null,
       scrollY: Math.max(0, Math.round(window.scrollY || 0))
     });
   }
@@ -610,6 +705,7 @@
       suppressedToken: t.suppressedToken || t.suppressed_token || null,
       scheduleId: t.scheduleId !== undefined ? t.scheduleId : (t.schedule_id || null),
       scheduleName: t.scheduleName || t.schedule_name || null,
+      projectSlug: t.projectSlug || t.project_slug || threadDefaults.projectSlug || null,
       durationMs:
         typeof t.durationMs === "number"
           ? t.durationMs
@@ -635,6 +731,17 @@
     const th = rawThread && typeof rawThread === "object" ? rawThread : {};
     const id = th.id || "empty";
     const title = th.title || "Ask Computer";
+    const rawTurns = Array.isArray(th.turns) ? th.turns : [];
+    let threadProjectSlug = th.projectSlug || th.project_slug || null;
+    if (!threadProjectSlug) {
+      for (let i = rawTurns.length - 1; i >= 0; i -= 1) {
+        const candidate = rawTurns[i] && (rawTurns[i].projectSlug || rawTurns[i].project_slug);
+        if (candidate) {
+          threadProjectSlug = candidate;
+          break;
+        }
+      }
+    }
     const defaults = {
       id: id,
       title: title,
@@ -642,18 +749,38 @@
       badge: th.badge || th.profile || "default",
       lane: th.lane || "interactive",
       createdAt: th.createdAt || th.created_at || "",
+      projectSlug: threadProjectSlug,
       dropCapHint: Boolean(th.dropCapHint || th.drop_cap_hint || fallbackDropCap)
     };
-    const rawTurns = Array.isArray(th.turns) ? th.turns : [];
     return {
       id: id,
       title: title,
       badge: defaults.badge,
       createdAt: defaults.createdAt,
+      projectSlug: threadProjectSlug,
       dropCapHint: defaults.dropCapHint,
       turns: rawTurns.map(function (t, idx) {
         return normalizeTurn(t, idx, defaults);
       })
+    };
+  }
+
+  function normalizeProjectDetail(rawDetail) {
+    if (!rawDetail || typeof rawDetail !== "object") return null;
+    const summary = rawDetail.summary || {};
+    const agent = rawDetail.agent || {};
+    const memory = rawDetail.memory || {};
+    return {
+      summary: summary,
+      hubHtml: String(rawDetail.hubHtml || rawDetail.hub_html || ""),
+      subpages: Array.isArray(rawDetail.subpages) ? rawDetail.subpages : [],
+      agent: agent,
+      memory: memory,
+      docs: Array.isArray(rawDetail.docs) ? rawDetail.docs : [],
+      threads: Array.isArray(rawDetail.threads) ? rawDetail.threads : [],
+      codingSessions: Array.isArray(rawDetail.codingSessions || rawDetail.coding_sessions)
+        ? (rawDetail.codingSessions || rawDetail.coding_sessions)
+        : []
     };
   }
 
@@ -705,6 +832,7 @@
 
     const initialView = boot.initialView || boot.viewMode || "thread";
     const scheduleDetail = normalizeScheduleDetail(boot.scheduleDetail, dropCap);
+    const projectDetail = normalizeProjectDetail(boot.projectDetail || boot.project_detail);
 
     const rawProfiles = Array.isArray(boot.availableProfiles || boot.available_profiles)
       ? (boot.availableProfiles || boot.available_profiles)
@@ -776,10 +904,21 @@
         : [],
       schedules: Array.isArray(boot.schedules) ? boot.schedules : [],
       scheduleDetail: scheduleDetail,
+      projects: Array.isArray(boot.projects) ? boot.projects : [],
+      projectDetail: projectDetail,
+      projectsIncludeAll: false,
+      projectMemorySaving: false,
+      projectMemoryError: "",
+      projectPagePreview: null,
       viewMode: initialView,
       activeScheduleTarget:
         boot.scheduleTarget ||
         (scheduleDetail && scheduleDetail.summary && scheduleDetail.summary.name) ||
+        null,
+      activeProjectSlug:
+        boot.projectSlug ||
+        boot.project_slug ||
+        (projectDetail && projectDetail.summary && projectDetail.summary.slug) ||
         null,
       speaking: false,
       findQuery: "",
@@ -814,6 +953,30 @@
 
   const DEFAULT_COMPOSER_PLACEHOLDER =
     "Ask Computer a follow-up… (i to focus, Ctrl+Enter to send, Esc for Normal)";
+
+  function getComposerPlaceholder() {
+    if (state.viewMode === "project_detail" && state.projectDetail && state.projectDetail.summary) {
+      const slug = state.projectDetail.summary.slug || state.activeProjectSlug;
+      if (slug) {
+        return "Ask Computer in " + slug + "… (i to focus, Ctrl+Enter to send, Esc for Normal)";
+      }
+    }
+    if (state.viewMode === "thread" && state.thread && state.thread.projectSlug) {
+      return (
+        "Ask Computer in " +
+        state.thread.projectSlug +
+        "… (i to focus, Ctrl+Enter to send, Esc for Normal)"
+      );
+    }
+    return DEFAULT_COMPOSER_PLACEHOLDER;
+  }
+
+  function syncComposerPlaceholder() {
+    if (!dom.composerInput) return;
+    if (!dom.composerInput.value.trim()) {
+      dom.composerInput.placeholder = getComposerPlaceholder();
+    }
+  }
 
   function thinkingLabelForProfile(profile) {
     const raw = String(profile || "").trim();
@@ -1012,6 +1175,26 @@
         .join(". ");
     }
 
+    if (state.viewMode === "project_detail" && state.projectDetail) {
+      const hubBody = dom.readingColumn && dom.readingColumn.querySelector(".project-hub-body");
+      if (hubBody && hubBody.innerText && hubBody.innerText.trim()) {
+        return hubBody.innerText.trim();
+      }
+      const s = state.projectDetail.summary || {};
+      return (s.title || s.slug || "Project") + " (" + (s.status || "active") + ").";
+    }
+
+    if (state.viewMode === "projects_overview") {
+      const list = filterProjectsList(state.projects, state.projectsIncludeAll, "");
+      if (list.length === 0) return "No projects found.";
+      return list
+        .map(function (item) {
+          const s = unwrapProjectSummary(item);
+          return (s.title || s.slug) + ": " + (s.status || "active");
+        })
+        .join(". ");
+    }
+
     const turns = (state.thread && Array.isArray(state.thread.turns)) ? state.thread.turns : [];
     if (turns.length === 0) return "";
 
@@ -1156,6 +1339,7 @@
     return {
       viewMode: state.viewMode || "thread",
       scheduleTarget: state.activeScheduleTarget || null,
+      projectSlug: state.activeProjectSlug || null,
       thread: state.thread,
       latestTurnId: state.latestTurnId,
       scrollY:
@@ -1172,6 +1356,7 @@
     return (
       a.viewMode === b.viewMode &&
       a.scheduleTarget === b.scheduleTarget &&
+      a.projectSlug === b.projectSlug &&
       aThreadId === bThreadId &&
       Math.abs(a.scrollY - b.scrollY) < 24
     );
@@ -1200,11 +1385,38 @@
 
     state.viewMode = entry.viewMode || "thread";
     state.activeScheduleTarget = entry.scheduleTarget || null;
+    state.activeProjectSlug = entry.projectSlug || null;
     if (entry.thread) {
       state.thread = entry.thread;
     }
     state.latestTurnId = entry.latestTurnId !== undefined ? entry.latestTurnId : null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+
+    if (state.viewMode === "projects_overview") {
+      renderProjectsOverview(true);
+      window.scrollTo({ top: entry.scrollY, behavior: "instant" });
+      hostSyncActiveThread(state.thread, state.latestTurnId, "Projects");
+      return;
+    }
+
+    if (state.viewMode === "project_detail" && state.activeProjectSlug) {
+      const currentSlug =
+        state.projectDetail && state.projectDetail.summary && state.projectDetail.summary.slug;
+      if (state.projectDetail && currentSlug === state.activeProjectSlug) {
+        renderProjectDetail(state.projectDetail, true);
+        window.scrollTo({ top: entry.scrollY, behavior: "instant" });
+        hostSyncActiveThread(
+          state.thread,
+          state.latestTurnId,
+          state.projectDetail.summary.title || state.activeProjectSlug
+        );
+      } else {
+        pendingRestoreScrollY = entry.scrollY;
+        hostOpenProject(state.activeProjectSlug);
+      }
+      return;
+    }
 
     if (state.viewMode === "schedules_overview") {
       renderSchedulesOverview(true);
@@ -1396,6 +1608,15 @@
       dom.schedulesBtn.classList.toggle(
         "is-active",
         state.viewMode === "schedules_overview" || state.viewMode === "schedule_inspector"
+      );
+    }
+  }
+
+  function syncProjectsBtnActive() {
+    if (dom.projectsBtn) {
+      dom.projectsBtn.classList.toggle(
+        "is-active",
+        state.viewMode === "projects_overview" || state.viewMode === "project_detail"
       );
     }
   }
@@ -1612,6 +1833,7 @@
     if (turn.origin) addKv("origin", turn.origin);
     if (turn.status && turn.status !== "completed") addKv("status", turn.status);
     if (turn.scheduleName) addKv("schedule", turn.scheduleName);
+    if (turn.projectSlug) addKv("project", turn.projectSlug);
     if (turn.turnId !== null && turn.turnId !== undefined) {
       addKv("turn", "#" + turn.turnId);
     }
@@ -1758,6 +1980,21 @@
       metaLeft.appendChild(chip);
     }
 
+    const projectBadgeSlot = el("span", "turn-project-slot");
+    function renderTurnProjectBadge(slug) {
+      projectBadgeSlot.innerHTML = "";
+      if (!slug) return;
+      const pChip = el("button", "project-badge-chip", "[" + slug + "]");
+      pChip.type = "button";
+      pChip.title = "Open project \"" + slug + "\" (Ctrl-o to jump back)";
+      pChip.addEventListener("click", function () {
+        openProjectDetailView(slug);
+      });
+      projectBadgeSlot.appendChild(pChip);
+    }
+    renderTurnProjectBadge(turn.projectSlug || null);
+    metaLeft.appendChild(projectBadgeSlot);
+
     const metaRight = el("div", "turn-meta-right");
     let streamIndicator = null;
     let streamStatusSpan = null;
@@ -1825,6 +2062,7 @@
       widgetsWrap: widgetsWrap,
       infoStrip: infoStrip,
       tsSpan: tsSpan,
+      renderProjectBadge: renderTurnProjectBadge,
       streamIndicator: streamIndicator,
       streamStatusSpan: streamStatusSpan
     };
@@ -1853,12 +2091,53 @@
     dom.readingColumn.appendChild(empty);
   }
 
+  function renderThreadProjectBreadcrumb() {
+    if (!dom.readingColumn) return;
+    const existing = dom.readingColumn.querySelector(".thread-project-banner");
+    if (existing) existing.remove();
+
+    const slug = state.thread && state.thread.projectSlug;
+    if (!slug || state.viewMode !== "thread") return;
+
+    const banner = el("div", "thread-project-banner");
+    const left = el("div", "thread-project-banner-left");
+    const backBtn = el("button", "project-badge-chip is-breadcrumb", "← Project: [" + slug + "]");
+    backBtn.type = "button";
+    backBtn.title = "Open project detail view for \"" + slug + "\"";
+    backBtn.addEventListener("click", function () {
+      openProjectDetailView(slug);
+    });
+    left.appendChild(backBtn);
+    banner.appendChild(left);
+
+    const firstTurn =
+      state.thread && Array.isArray(state.thread.turns) && state.thread.turns.length > 0
+        ? state.thread.turns[0]
+        : null;
+    const convId =
+      (firstTurn && (firstTurn.conversationId || firstTurn.turnId)) || state.latestTurnId;
+    if (convId) {
+      const clearBtn = el("button", "w-btn w-btn-ghost project-untag-btn", "Untag");
+      clearBtn.type = "button";
+      clearBtn.title = "Remove project tag from this thread";
+      clearBtn.addEventListener("click", function () {
+        hostSetThreadProject(convId, null);
+      });
+      banner.appendChild(clearBtn);
+    }
+
+    dom.readingColumn.insertBefore(banner, dom.readingColumn.firstChild);
+  }
+
   function renderActiveThread(scrollTargetTurnId, opts) {
     if (!dom.readingColumn) return;
     const options = opts || {};
     state.viewMode = "thread";
     state.activeScheduleTarget = null;
+    state.activeProjectSlug = null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
 
     const thread = state.thread;
     codeBlocksById.clear();
@@ -1871,8 +2150,12 @@
           : "";
     }
 
+    renderThreadProjectBreadcrumb();
+
     if (!thread || !Array.isArray(thread.turns) || thread.turns.length === 0) {
-      renderEmptyState();
+      if (!thread || !thread.projectSlug) {
+        renderEmptyState();
+      }
       return;
     }
 
@@ -1916,7 +2199,10 @@
     stopTtsIfSpeaking();
     state.viewMode = "schedules_overview";
     state.activeScheduleTarget = null;
+    state.activeProjectSlug = null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
     renderSchedulesOverview(false);
     hostLoadSchedules();
     hostSyncActiveThread(state.thread, state.latestTurnId, "Scheduled Actions");
@@ -1928,7 +2214,10 @@
     stopTtsIfSpeaking();
     state.viewMode = "schedule_inspector";
     state.activeScheduleTarget = String(target);
+    state.activeProjectSlug = null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
     hostOpenSchedule(target);
   }
 
@@ -1999,7 +2288,10 @@
   function renderSchedulesOverview(preserveScroll) {
     if (!dom.readingColumn) return;
     state.viewMode = "schedules_overview";
+    state.activeProjectSlug = null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
 
@@ -2139,7 +2431,10 @@
     state.scheduleDetail = detail;
     const s = detail.summary || {};
     state.activeScheduleTarget = s.name || String(s.id || "");
+    state.activeProjectSlug = null;
     syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
 
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
@@ -2351,6 +2646,791 @@
   }
 
   /* ------------------------------------------------------------------------
+     Projects Overview & Project Detail Views (`P`, `--projects`, `--project`)
+     ------------------------------------------------------------------------ */
+  function unwrapProjectSummary(item) {
+    if (!item || typeof item !== "object") return {};
+    return item.summary && typeof item.summary === "object" ? item.summary : item;
+  }
+
+  function isActiveOrPlanningProject(summary) {
+    const st = String((summary && summary.status) || "active").toLowerCase();
+    return st === "active" || st === "planning";
+  }
+
+  function filterProjectsList(list, includeAll, filterQuery) {
+    const q = String(filterQuery || "").trim().toLowerCase();
+    return (Array.isArray(list) ? list : []).filter(function (item) {
+      const s = unwrapProjectSummary(item);
+      if (!includeAll && !isActiveOrPlanningProject(s)) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        s.title,
+        s.slug,
+        s.status,
+        (s.repos || []).join(" "),
+        (s.tags || []).join(" "),
+        (s.paths || []).join(" "),
+        (s.linear_project || []).join(" ")
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
+
+  function openProjectsOverviewView() {
+    pushJumpPoint();
+    stopTtsIfSpeaking();
+    state.viewMode = "projects_overview";
+    state.activeScheduleTarget = null;
+    state.activeProjectSlug = null;
+    syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
+    renderProjectsOverview(false);
+    hostLoadProjects(state.projectsIncludeAll);
+    hostSyncActiveThread(state.thread, state.latestTurnId, "Projects");
+  }
+
+  function openProjectDetailView(slug) {
+    const clean = String(slug || "").trim();
+    if (!clean) return;
+    pushJumpPoint();
+    stopTtsIfSpeaking();
+    state.viewMode = "project_detail";
+    state.activeScheduleTarget = null;
+    state.activeProjectSlug = clean;
+    state.projectPagePreview = null;
+    state.projectMemoryError = "";
+    syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
+    hostOpenProject(clean);
+  }
+
+  function toggleProjectsView() {
+    if (state.viewMode === "projects_overview" || state.viewMode === "project_detail") {
+      pushJumpPoint();
+      stopTtsIfSpeaking();
+      renderActiveThread();
+      hostSyncActiveThread(
+        state.thread,
+        state.latestTurnId,
+        (state.thread && state.thread.title) || "Ask Computer"
+      );
+    } else {
+      openProjectsOverviewView();
+    }
+  }
+
+  function formatCodingSessionStatus(status) {
+    return String(status || "idle").replace(/_/g, " ");
+  }
+
+  function isTerminalCodingStatus(status) {
+    const st = String(status || "").toLowerCase();
+    return st === "exited" || st === "failed";
+  }
+
+  function renderProjectsOverview(preserveScroll) {
+    if (!dom.readingColumn) return;
+    state.viewMode = "projects_overview";
+    state.activeScheduleTarget = null;
+    state.activeProjectSlug = null;
+    syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
+
+    codeBlocksById.clear();
+    dom.readingColumn.innerHTML = "";
+    if (dom.topbarTitle) {
+      dom.topbarTitle.textContent = "Projects";
+    }
+
+    const wrap = el("section", "projects-view");
+    const allList = Array.isArray(state.projects) ? state.projects : [];
+    const activePlanningCount = allList.filter(function (item) {
+      return isActiveOrPlanningProject(unwrapProjectSummary(item));
+    }).length;
+    const visibleList = filterProjectsList(allList, state.projectsIncludeAll, "");
+
+    const header = el("header", "schedules-header");
+    const titleGroup = el("div", "schedules-title-group");
+    titleGroup.appendChild(el("h1", "schedules-heading", "Projects"));
+    titleGroup.appendChild(
+      el(
+        "p",
+        "schedules-subtitle",
+        activePlanningCount + " active & planning · " + allList.length + " total"
+      )
+    );
+
+    const headerActions = el("div", "schedules-header-actions");
+    const filterToggleBtn = el(
+      "button",
+      "w-btn" + (state.projectsIncludeAll ? " w-btn-primary" : ""),
+      state.projectsIncludeAll ? "Showing: All statuses" : "Showing: Active & Planning"
+    );
+    filterToggleBtn.type = "button";
+    filterToggleBtn.addEventListener("click", function () {
+      state.projectsIncludeAll = !state.projectsIncludeAll;
+      renderProjectsOverview(true);
+    });
+    headerActions.appendChild(filterToggleBtn);
+
+    const refreshBtn = el("button", "w-btn", "↻ Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", function () {
+      hostLoadProjects(state.projectsIncludeAll);
+    });
+    headerActions.appendChild(refreshBtn);
+
+    if (state.thread && state.thread.turns && state.thread.turns.length > 0) {
+      const backBtn = el("button", "w-btn w-btn-ghost", "← Back to Chat");
+      backBtn.type = "button";
+      backBtn.addEventListener("click", function () {
+        toggleProjectsView();
+      });
+      headerActions.appendChild(backBtn);
+    }
+
+    header.appendChild(titleGroup);
+    header.appendChild(headerActions);
+    wrap.appendChild(header);
+
+    if (visibleList.length === 0) {
+      const empty = el("div", "schedule-card");
+      empty.appendChild(
+        el(
+          "div",
+          "w-muted",
+          allList.length === 0
+            ? "No Obsidian project notes found. Add `type: project` frontmatter to a vault hub note or run `hey-computer projects init`."
+            : "No active or planning projects. Toggle \"Showing: Active & Planning\" to view done or archived projects."
+        )
+      );
+      wrap.appendChild(empty);
+      dom.readingColumn.appendChild(wrap);
+      return;
+    }
+
+    const cardsList = el("div", "schedules-list");
+    visibleList.forEach(function (item) {
+      const s = unwrapProjectSummary(item);
+      const statusStr = String(s.status || "active").toLowerCase();
+      const card = el(
+        "article",
+        "schedule-card project-card" +
+          (statusStr === "archived" || statusStr === "done" ? " is-paused" : "")
+      );
+
+      const top = el("div", "schedule-card-top");
+      const titleRow = el("div", "schedule-title-row");
+      if (s.pinned) {
+        titleRow.appendChild(el("span", "project-pin-icon", "★"));
+      }
+      const h2 = el("h2", "schedule-card-title", s.title || s.slug);
+      h2.addEventListener("click", function () {
+        openProjectDetailView(s.slug);
+      });
+      titleRow.appendChild(h2);
+      titleRow.appendChild(el("span", "schedule-slug", s.slug));
+
+      const statusPill = el("span", "project-status-pill", statusStr);
+      statusPill.dataset.projectStatus = statusStr;
+      titleRow.appendChild(statusPill);
+
+      const actions = el("div", "schedule-actions");
+      const openBtn = el("button", "w-btn w-btn-primary", "Open");
+      openBtn.type = "button";
+      openBtn.addEventListener("click", function () {
+        openProjectDetailView(s.slug);
+      });
+      actions.appendChild(openBtn);
+
+      const pinBtn = el("button", "w-btn", s.pinned ? "★ Unpin" : "☆ Pin");
+      pinBtn.type = "button";
+      pinBtn.addEventListener("click", function () {
+        hostUpdateProjectMeta({ slug: s.slug, pinned: !s.pinned });
+      });
+      actions.appendChild(pinBtn);
+
+      if (s.hub_rel_path) {
+        const obsBtn = el("button", "w-btn w-btn-ghost", "Obsidian ↗");
+        obsBtn.type = "button";
+        obsBtn.addEventListener("click", function () {
+          hostOpenObsidianNote(s.hub_rel_path);
+        });
+        actions.appendChild(obsBtn);
+      }
+
+      top.appendChild(titleRow);
+      top.appendChild(actions);
+      card.appendChild(top);
+
+      const chips = el("div", "project-chips-row");
+      (s.linear_project || []).forEach(function (lp) {
+        chips.appendChild(el("span", "project-meta-chip is-linear", "Linear: " + lp));
+      });
+      (s.repos || []).slice(0, 2).forEach(function (r) {
+        chips.appendChild(el("span", "project-meta-chip is-repo", r));
+      });
+      (s.paths || []).slice(0, 2).forEach(function (p) {
+        chips.appendChild(el("span", "project-meta-chip is-path", p));
+      });
+      (s.tags || []).slice(0, 4).forEach(function (tag) {
+        chips.appendChild(el("span", "project-meta-chip is-tag", "#" + tag));
+      });
+      if (chips.childNodes.length > 0) {
+        card.appendChild(chips);
+      }
+
+      const foot = el("div", "project-card-footer");
+      const threadCount = Number(item.threadCount || item.thread_count || 0);
+      const codingCount = Number(item.activeCodingCount || item.active_coding_count || 0);
+      const counts = [];
+      counts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
+      if (codingCount > 0) {
+        counts.push(codingCount + " active coding");
+      }
+      foot.appendChild(el("span", "w-muted", counts.join(" · ")));
+      if (s.hub_rel_path) {
+        foot.appendChild(el("span", "w-muted project-path-hint", s.hub_rel_path));
+      }
+      card.appendChild(foot);
+
+      cardsList.appendChild(card);
+    });
+
+    wrap.appendChild(cardsList);
+    dom.readingColumn.appendChild(wrap);
+
+    if (pendingRestoreScrollY !== null) {
+      const y = pendingRestoreScrollY;
+      pendingRestoreScrollY = null;
+      window.scrollTo({ top: y, behavior: "instant" });
+    } else if (!preserveScroll) {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+    scheduleSaveViewState(false);
+  }
+
+  function updateProjectMemoryMeterUi() {
+    if (!dom.projectMemoryTextarea || !state.projectDetail) return;
+    const mem = state.projectDetail.memory || {};
+    const maxChars = Number(mem.target_max_chars || mem.max_chars || 6000);
+    const normalized = String(dom.projectMemoryTextarea.value || "").replace(/\r\n/g, "\n").trim();
+    const usedChars = Array.from(normalized).length;
+    const over = maxChars > 0 && usedChars > maxChars;
+    if (dom.projectMemoryMeterText) {
+      dom.projectMemoryMeterText.textContent = usedChars + " / " + maxChars + " chars";
+      dom.projectMemoryMeterText.classList.toggle("is-over", over);
+    }
+    if (dom.projectMemoryMeterFill) {
+      const pct = maxChars > 0 ? Math.min(100, Math.round((usedChars / maxChars) * 100)) : 0;
+      dom.projectMemoryMeterFill.style.width = pct + "%";
+      dom.projectMemoryMeterFill.classList.toggle("is-over", over);
+    }
+    if (dom.projectMemorySaveBtn) {
+      dom.projectMemorySaveBtn.disabled = Boolean(state.projectMemorySaving);
+      dom.projectMemorySaveBtn.textContent = state.projectMemorySaving
+        ? "Saving…"
+        : "Save Memory (Ctrl+S)";
+    }
+    if (dom.projectMemoryErrorBanner) {
+      if (state.projectMemoryError) {
+        dom.projectMemoryErrorBanner.hidden = false;
+        dom.projectMemoryErrorBanner.textContent = state.projectMemoryError;
+      } else {
+        dom.projectMemoryErrorBanner.hidden = true;
+        dom.projectMemoryErrorBanner.textContent = "";
+      }
+    }
+  }
+
+  function saveProjectMemoryFromEditor() {
+    if (!dom.projectMemoryTextarea || !state.projectDetail || state.projectMemorySaving) return;
+    const slug = state.projectDetail.summary && state.projectDetail.summary.slug;
+    if (!slug) return;
+    state.projectMemorySaving = true;
+    state.projectMemoryError = "";
+    updateProjectMemoryMeterUi();
+    if (!hostSaveProjectMemory(slug, dom.projectMemoryTextarea.value)) {
+      state.projectMemorySaving = false;
+      state.projectMemoryError = "Viewer host bridge is not available.";
+      updateProjectMemoryMeterUi();
+      showToast("Host bridge unavailable", "error");
+    }
+  }
+
+  function renderProjectDetail(detail, preserveScroll) {
+    if (!dom.readingColumn || !detail) return;
+    state.viewMode = "project_detail";
+    state.projectDetail = detail;
+    const s = detail.summary || {};
+    state.activeProjectSlug = s.slug || null;
+    state.activeScheduleTarget = null;
+    syncSchedulesBtnActive();
+    syncProjectsBtnActive();
+    syncComposerPlaceholder();
+
+    codeBlocksById.clear();
+    dom.readingColumn.innerHTML = "";
+    dom.projectMemoryTextarea = null;
+    dom.projectMemoryMeterText = null;
+    dom.projectMemoryMeterFill = null;
+    dom.projectMemorySaveBtn = null;
+    dom.projectMemoryErrorBanner = null;
+
+    if (dom.topbarTitle) {
+      dom.topbarTitle.textContent = s.title || s.slug || "Project";
+    }
+
+    const wrap = el("section", "project-detail");
+
+    /* 1. Top Nav Bar */
+    const nav = el("div", "inspector-nav");
+    const allBtn = el("button", "w-btn", "← All Projects");
+    allBtn.type = "button";
+    allBtn.addEventListener("click", function () {
+      openProjectsOverviewView();
+    });
+    nav.appendChild(allBtn);
+
+    if (state.thread && state.thread.turns && state.thread.turns.length > 0) {
+      const chatBtn = el("button", "w-btn w-btn-ghost", "Back to Chat");
+      chatBtn.type = "button";
+      chatBtn.addEventListener("click", function () {
+        pushJumpPoint();
+        stopTtsIfSpeaking();
+        renderActiveThread();
+        hostSyncActiveThread(
+          state.thread,
+          state.latestTurnId,
+          (state.thread && state.thread.title) || "Ask Computer"
+        );
+      });
+      nav.appendChild(chatBtn);
+    }
+
+    const refreshBtn = el("button", "w-btn w-btn-ghost", "↻ Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", function () {
+      if (s.slug) hostOpenProject(s.slug);
+    });
+    nav.appendChild(refreshBtn);
+    wrap.appendChild(nav);
+
+    /* 2. Editorial Header Card */
+    const headerCard = el("div", "inspector-card project-header-card");
+    const headerTop = el("div", "inspector-card-top");
+    const titleRow = el("div", "schedule-title-row");
+    titleRow.appendChild(el("h1", "schedules-heading", s.title || s.slug || "Project"));
+    if (s.slug) {
+      titleRow.appendChild(el("span", "schedule-slug", s.slug));
+    }
+    if (s.completed_at) {
+      titleRow.appendChild(el("span", "w-pill", "Done " + s.completed_at));
+    }
+
+    const controls = el("div", "schedule-actions");
+    const statusSelect = el("select", "project-status-select");
+    statusSelect.setAttribute("aria-label", "Project status");
+    ["planning", "active", "done", "archived"].forEach(function (st) {
+      const opt = el("option", "", st);
+      opt.value = st;
+      if (String(s.status || "active").toLowerCase() === st) {
+        opt.selected = true;
+      }
+      statusSelect.appendChild(opt);
+    });
+    statusSelect.addEventListener("change", function () {
+      hostUpdateProjectMeta({ slug: s.slug, status: statusSelect.value });
+    });
+    controls.appendChild(statusSelect);
+
+    const pinBtn = el(
+      "button",
+      "w-btn" + (s.pinned ? " w-btn-primary" : ""),
+      s.pinned ? "★ Pinned" : "☆ Pin"
+    );
+    pinBtn.type = "button";
+    pinBtn.addEventListener("click", function () {
+      hostUpdateProjectMeta({ slug: s.slug, pinned: !s.pinned });
+    });
+    controls.appendChild(pinBtn);
+
+    if (s.hub_rel_path) {
+      const obsBtn = el("button", "w-btn", "Open in Obsidian ↗");
+      obsBtn.type = "button";
+      obsBtn.addEventListener("click", function () {
+        hostOpenObsidianNote(s.hub_rel_path);
+      });
+      controls.appendChild(obsBtn);
+    }
+
+    headerTop.appendChild(titleRow);
+    headerTop.appendChild(controls);
+    headerCard.appendChild(headerTop);
+
+    const chips = el("div", "project-chips-row");
+    (s.linear_project || []).forEach(function (lp) {
+      chips.appendChild(el("span", "project-meta-chip is-linear", "Linear: " + lp));
+    });
+    (s.linear_issues || []).forEach(function (li) {
+      chips.appendChild(el("span", "project-meta-chip is-linear", li));
+    });
+    (s.repos || []).forEach(function (r) {
+      chips.appendChild(el("span", "project-meta-chip is-repo", r));
+    });
+    (s.paths || []).forEach(function (p) {
+      chips.appendChild(el("span", "project-meta-chip is-path", p));
+    });
+    (s.tags || []).forEach(function (tag) {
+      chips.appendChild(el("span", "project-meta-chip is-tag", "#" + tag));
+    });
+    if (chips.childNodes.length > 0) {
+      headerCard.appendChild(chips);
+    }
+    wrap.appendChild(headerCard);
+
+    /* 3. Concise Hub Note Section */
+    const hubCard = el("div", "inspector-card project-section-card");
+    const hubHead = el("div", "project-section-head");
+    hubHead.appendChild(el("h2", "project-section-title", "Hub Note"));
+    if (s.hub_rel_path) {
+      hubHead.appendChild(el("span", "w-muted", s.hub_rel_path));
+    }
+    hubCard.appendChild(hubHead);
+
+    if (detail.hubHtml && detail.hubHtml.trim()) {
+      const hubBody = el("div", "project-hub-body");
+      hubBody.innerHTML = ensureMarkdownWrapper(detail.hubHtml, "");
+      hydrateTurnContent(hubBody, "proj-hub-" + (s.slug || "note"));
+      hubCard.appendChild(hubBody);
+    } else {
+      hubCard.appendChild(
+        el("div", "w-muted", "This Obsidian hub note has no body content yet.")
+      );
+    }
+    wrap.appendChild(hubCard);
+
+    /* 4. Linked Pages Section + Expandable Preview */
+    const subpages = Array.isArray(detail.subpages) ? detail.subpages : [];
+    if (subpages.length > 0 || (state.projectPagePreview && state.projectPagePreview.slug === s.slug)) {
+      const pagesCard = el("div", "inspector-card project-section-card");
+      const pagesHead = el("div", "project-section-head");
+      pagesHead.appendChild(
+        el("h2", "project-section-title", "Linked Pages (" + subpages.length + ")")
+      );
+      if (s.project_dir_rel) {
+        pagesHead.appendChild(el("span", "w-muted", s.project_dir_rel + "/"));
+      }
+      pagesCard.appendChild(pagesHead);
+
+      const pagesList = el("div", "project-subpages-list");
+      subpages.forEach(function (sp) {
+        const isActive =
+          state.projectPagePreview &&
+          state.projectPagePreview.slug === s.slug &&
+          state.projectPagePreview.relPath === sp.rel_path;
+        const row = el("button", "inspector-run-row project-subpage-row" + (isActive ? " is-active" : ""));
+        row.type = "button";
+        const rTop = el("div", "inspector-run-top");
+        rTop.appendChild(el("strong", "", sp.title || sp.name));
+        rTop.appendChild(el("span", "w-muted", sp.rel_path || sp.name));
+        row.appendChild(rTop);
+        row.addEventListener("click", function () {
+          if (isActive) {
+            state.projectPagePreview = null;
+            renderProjectDetail(state.projectDetail, true);
+          } else {
+            hostPreviewProjectPage(s.slug, sp.rel_path);
+          }
+        });
+        pagesList.appendChild(row);
+      });
+      pagesCard.appendChild(pagesList);
+
+      if (state.projectPagePreview && state.projectPagePreview.slug === s.slug) {
+        const previewPanel = el("div", "project-subpage-preview");
+        const prevHead = el("div", "project-subpage-preview-head");
+        const prevTitleGroup = el("div", "schedule-title-row");
+        prevTitleGroup.appendChild(
+          el("strong", "", state.projectPagePreview.title || "Page Preview")
+        );
+        prevTitleGroup.appendChild(
+          el("span", "w-muted", state.projectPagePreview.relPath || "")
+        );
+        const prevActions = el("div", "schedule-actions");
+        if (state.projectPagePreview.relPath) {
+          const openSubBtn = el("button", "w-btn", "Open in Obsidian ↗");
+          openSubBtn.type = "button";
+          openSubBtn.addEventListener("click", function () {
+            hostOpenObsidianNote(state.projectPagePreview.relPath);
+          });
+          prevActions.appendChild(openSubBtn);
+        }
+        const closePrevBtn = el("button", "w-btn w-btn-ghost", "× Close");
+        closePrevBtn.type = "button";
+        closePrevBtn.addEventListener("click", function () {
+          state.projectPagePreview = null;
+          renderProjectDetail(state.projectDetail, true);
+        });
+        prevActions.appendChild(closePrevBtn);
+        prevHead.appendChild(prevTitleGroup);
+        prevHead.appendChild(prevActions);
+        previewPanel.appendChild(prevHead);
+
+        const prevBody = el("div", "project-subpage-preview-body");
+        prevBody.innerHTML = ensureMarkdownWrapper(state.projectPagePreview.html, "");
+        hydrateTurnContent(prevBody, "proj-sub-" + (s.slug || "page"));
+        previewPanel.appendChild(prevBody);
+        pagesCard.appendChild(previewPanel);
+      }
+
+      wrap.appendChild(pagesCard);
+    }
+
+    /* 5. Scoped Memory Editor + Agent Config Strip */
+    const memCard = el("div", "inspector-card project-section-card project-memory-card");
+    const mem = detail.memory || {};
+    const memHead = el("div", "memory-meta-row");
+    const memTitleWrap = el("div", "schedule-title-row");
+    memTitleWrap.appendChild(el("h2", "project-section-title", "Scoped Memory"));
+    if (mem.target_file) {
+      memTitleWrap.appendChild(el("span", "memory-path", String(mem.target_file)));
+    }
+    const memMeterText = el("div", "memory-meter-text", "");
+    memHead.appendChild(memTitleWrap);
+    memHead.appendChild(memMeterText);
+    memCard.appendChild(memHead);
+
+    const memMeter = el("div", "memory-meter");
+    const memMeterFill = el("div", "memory-meter-fill");
+    memMeter.appendChild(memMeterFill);
+    memCard.appendChild(memMeter);
+
+    const memErr = el("div", "memory-error-banner");
+    memErr.hidden = true;
+    memCard.appendChild(memErr);
+
+    const memTa = el("textarea", "memory-editor-textarea project-memory-textarea");
+    memTa.spellcheck = false;
+    memTa.rows = 7;
+    memTa.placeholder = "## Architecture & Decisions\n- Key facts scoped only to this project";
+    memTa.value = String(mem.target_content || "");
+    memTa.addEventListener("input", function () {
+      updateProjectMemoryMeterUi();
+    });
+    memTa.addEventListener("keydown", function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        saveProjectMemoryFromEditor();
+      }
+    });
+    memCard.appendChild(memTa);
+
+    const memActions = el("div", "memory-actions-row");
+    memActions.appendChild(
+      el("span", "w-muted", "Independent budget — never shared with global memory")
+    );
+    const memSaveBtn = el("button", "w-btn w-btn-primary", "Save Memory (Ctrl+S)");
+    memSaveBtn.type = "button";
+    memSaveBtn.addEventListener("click", function () {
+      saveProjectMemoryFromEditor();
+    });
+    memActions.appendChild(memSaveBtn);
+    memCard.appendChild(memActions);
+
+    dom.projectMemoryTextarea = memTa;
+    dom.projectMemoryMeterText = memMeterText;
+    dom.projectMemoryMeterFill = memMeterFill;
+    dom.projectMemorySaveBtn = memSaveBtn;
+    dom.projectMemoryErrorBanner = memErr;
+    updateProjectMemoryMeterUi();
+
+    /* Agent Config Strip */
+    const agent = detail.agent || {};
+    const docs = Array.isArray(detail.docs) ? detail.docs : [];
+    const agentStrip = el("div", "project-agent-strip");
+    const cliVal = agent.preferred_cli || "agy";
+    const cliBadge = el("span", "coding-cli-badge", "CLI: " + cliVal);
+    cliBadge.dataset.cli = String(cliVal).toLowerCase();
+    agentStrip.appendChild(cliBadge);
+    if (agent.default_cwd) {
+      agentStrip.appendChild(el("span", "project-meta-chip is-path", "CWD: " + agent.default_cwd));
+    }
+    (agent.routing_tags || []).forEach(function (rt) {
+      agentStrip.appendChild(el("span", "project-meta-chip is-tag", "route:" + rt));
+    });
+    docs.forEach(function (docName) {
+      agentStrip.appendChild(el("span", "project-meta-chip is-doc", "doc: " + docName));
+    });
+    memCard.appendChild(agentStrip);
+
+    if (agent.workflow_instructions && String(agent.workflow_instructions).trim()) {
+      const wfDet = el("details", "inspector-details");
+      wfDet.appendChild(el("summary", "", "▾ Workflow Instructions"));
+      wfDet.appendChild(el("pre", "inspector-pre", String(agent.workflow_instructions)));
+      memCard.appendChild(wfDet);
+    }
+    wrap.appendChild(memCard);
+
+    /* 6. Linked Coding Sessions Section */
+    const sessions = Array.isArray(detail.codingSessions) ? detail.codingSessions : [];
+    const codingCard = el("div", "inspector-card project-section-card");
+    const codingHead = el("div", "project-section-head");
+    codingHead.appendChild(
+      el("h2", "project-section-title", "Coding Sessions (" + sessions.length + ")")
+    );
+    codingCard.appendChild(codingHead);
+
+    if (sessions.length === 0) {
+      codingCard.appendChild(
+        el("div", "w-muted", "No orchestrated coding sessions linked to this project yet.")
+      );
+    } else {
+      const sessList = el("div", "inspector-runs-list");
+      sessions.forEach(function (sess) {
+        const row = el("div", "coding-session-row");
+        const topRow = el("div", "inspector-run-top");
+        const left = el("div", "inspector-run-left");
+
+        const cBadge = el("span", "coding-cli-badge", sess.cli || "agy");
+        cBadge.dataset.cli = String(sess.cli || "agy").toLowerCase();
+        left.appendChild(cBadge);
+
+        const stStr = String(sess.status || "idle").toLowerCase();
+        const stPill = el("span", "coding-status-pill", formatCodingSessionStatus(stStr));
+        stPill.dataset.codingStatus = stStr;
+        left.appendChild(stPill);
+
+        const ownerStr = String(sess.owner || "orchestrator").toLowerCase();
+        const ownerPill = el("span", "coding-owner-pill", "owner: " + ownerStr);
+        ownerPill.dataset.owner = ownerStr;
+        left.appendChild(ownerPill);
+
+        left.appendChild(el("strong", "", sess.title || sess.id));
+        topRow.appendChild(left);
+
+        const sessActions = el("div", "schedule-actions");
+        if (!isTerminalCodingStatus(stStr)) {
+          if (ownerStr === "orchestrator") {
+            const toBtn = el("button", "w-btn w-btn-primary", "Takeover");
+            toBtn.type = "button";
+            toBtn.addEventListener("click", function () {
+              toBtn.disabled = true;
+              toBtn.textContent = "Handing off…";
+              hostCodingTakeover(sess.id);
+            });
+            sessActions.appendChild(toBtn);
+          } else if (ownerStr === "user") {
+            const hbBtn = el("button", "w-btn w-btn-primary", "Handback");
+            hbBtn.type = "button";
+            hbBtn.addEventListener("click", function () {
+              hbBtn.disabled = true;
+              hbBtn.textContent = "Handing back…";
+              hostCodingHandback(sess.id);
+            });
+            sessActions.appendChild(hbBtn);
+          }
+        }
+        topRow.appendChild(sessActions);
+        row.appendChild(topRow);
+
+        if (sess.cwd) {
+          row.appendChild(el("div", "w-muted", sess.cwd));
+        }
+        const summaryText = sess.last_error || sess.last_summary || "";
+        if (summaryText) {
+          row.appendChild(
+            el(
+              "div",
+              sess.last_error ? "schedule-error-line" : "inspector-run-headline",
+              summaryText
+            )
+          );
+        }
+        sessList.appendChild(row);
+      });
+      codingCard.appendChild(sessList);
+    }
+    wrap.appendChild(codingCard);
+
+    /* 7. Project Threads Section */
+    const threads = Array.isArray(detail.threads) ? detail.threads : [];
+    const threadsCard = el("div", "inspector-card project-section-card");
+    const threadsHead = el("div", "project-section-head");
+    threadsHead.appendChild(
+      el("h2", "project-section-title", "Project Threads (" + threads.length + ")")
+    );
+    threadsCard.appendChild(threadsHead);
+
+    if (threads.length === 0) {
+      threadsCard.appendChild(
+        el(
+          "div",
+          "w-muted",
+          "No threads scoped to this project yet. Use the composer below to Ask Computer in " +
+            (s.slug || "this project") +
+            "."
+        )
+      );
+    } else {
+      const threadsList = el("div", "inspector-runs-list");
+      threads.forEach(function (entry) {
+        const entryTurnId = parsePositiveTurnId(entry.turnId || entry.turn_id || entry.id);
+        const row = el("button", "inspector-run-row");
+        row.type = "button";
+        const rTop = el("div", "inspector-run-top");
+        const rLeft = el("div", "inspector-run-left");
+        rLeft.appendChild(
+          el("strong", "", entry.title || entry.prompt || ("Turn #" + (entryTurnId || "")))
+        );
+        const bText = entry.profile || entry.badge || entry.lane || "default";
+        const badge = el("span", "profile-badge", bText);
+        badge.dataset.badge = String(bText).toLowerCase();
+        rLeft.appendChild(badge);
+        rTop.appendChild(rLeft);
+        if (entry.createdAt) {
+          rTop.appendChild(el("span", "w-muted", entry.createdAt));
+        }
+        row.appendChild(rTop);
+        const snip = entry.snippet || entry.answerSnippet || "";
+        if (snip) {
+          row.appendChild(el("div", "inspector-run-headline", snip));
+        }
+        row.addEventListener("click", function () {
+          if (entryTurnId !== null) {
+            pushJumpPoint();
+            stopTtsIfSpeaking();
+            hostOpenHistoryTurn(entryTurnId);
+          }
+        });
+        threadsList.appendChild(row);
+      });
+      threadsCard.appendChild(threadsList);
+    }
+    wrap.appendChild(threadsCard);
+
+    dom.readingColumn.appendChild(wrap);
+
+    if (pendingRestoreScrollY !== null) {
+      const y = pendingRestoreScrollY;
+      pendingRestoreScrollY = null;
+      window.scrollTo({ top: y, behavior: "instant" });
+    } else if (!preserveScroll) {
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+    scheduleSaveViewState(false);
+  }
+
+  /* ------------------------------------------------------------------------
      Follow-Up Prompt & Live Socket Streaming Engine
      ------------------------------------------------------------------------ */
   function clearEmptyPlaceholder() {
@@ -2367,16 +3447,34 @@
       return;
     }
 
-    if (state.viewMode !== "thread") {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const profile = options.profile || "";
+    const isNew = Boolean(options.new);
+    const projectSlug =
+      options.project || options.projectSlug || options.project_slug || null;
+
+    if (isNew) {
+      pushJumpPoint();
+      state.thread = {
+        id: "stream-" + Date.now(),
+        title: cleanText.slice(0, 68),
+        badge: profile || "default",
+        createdAt: "Just now",
+        projectSlug: projectSlug || null,
+        dropCapHint: dropCapEnabled,
+        turns: []
+      };
+      state.latestTurnId = null;
+      renderActiveThread(null, { preserveScroll: false });
+    } else if (state.viewMode !== "thread") {
       pushJumpPoint();
       renderActiveThread(null, { preserveScroll: true });
     }
 
-    const options = opts && typeof opts === "object" ? opts : {};
-    const profile = options.profile || "";
-    const explicitReplyTo = parsePositiveTurnId(options.replyTo);
-    const replyTo =
-      explicitReplyTo !== null ? explicitReplyTo : state.latestTurnId;
+    const explicitReplyTo = isNew ? null : parsePositiveTurnId(options.replyTo);
+    const replyTo = isNew
+      ? null
+      : (explicitReplyTo !== null ? explicitReplyTo : state.latestTurnId);
     const hidePrompt = Boolean(
       options.hidePrompt || options.hide_prompt || isSyntheticSystemPrompt(cleanText)
     );
@@ -2384,6 +3482,7 @@
     let promptToSend = cleanText;
     if (
       !options.skipDayPlanDelta &&
+      !isNew &&
       window.HCWidgets &&
       typeof window.HCWidgets.getActiveDayPlanDelta === "function"
     ) {
@@ -2396,6 +3495,8 @@
     clearEmptyPlaceholder();
 
     const initialThinking = thinkingLabelForProfile(profile);
+    const effectiveProject =
+      projectSlug || (state.thread && state.thread.projectSlug) || null;
     const tempTurn = {
       id: "stream-" + Date.now(),
       turnId: null,
@@ -2406,6 +3507,7 @@
       lane: "interactive",
       origin: "typed",
       status: "running",
+      projectSlug: effectiveProject,
       durationMs: null,
       denied: [],
       readingTime: "",
@@ -2433,6 +3535,8 @@
     const payload = {
       prompt: promptToSend,
       text: promptToSend,
+      new: isNew || undefined,
+      project: projectSlug || undefined,
       hidePrompt: hidePrompt || undefined,
       profile: profile || undefined,
       replyTo: replyTo !== null ? replyTo : undefined
@@ -2680,6 +3784,23 @@
       activeStreamRef.turn.profile = ev.profile;
       activeStreamRef.turn.badge = ev.profile;
     }
+    const doneProjectSlug = ev.projectSlug || ev.project_slug || null;
+    if (doneProjectSlug) {
+      activeStreamRef.turn.projectSlug = doneProjectSlug;
+      if (activeStreamRef.refs.renderProjectBadge) {
+        activeStreamRef.refs.renderProjectBadge(doneProjectSlug);
+      }
+      if (state.thread) {
+        state.thread.projectSlug = doneProjectSlug;
+        if (Array.isArray(state.thread.turns)) {
+          state.thread.turns.forEach(function (t) {
+            t.projectSlug = doneProjectSlug;
+          });
+        }
+      }
+      renderThreadProjectBreadcrumb();
+      syncComposerPlaceholder();
+    }
     if (typeof ev.durationMs === "number") {
       activeStreamRef.turn.durationMs = ev.durationMs;
     }
@@ -2898,7 +4019,9 @@
   }
 
   function setDrawerTab(tab) {
-    if (tab === "schedules") {
+    if (tab === "projects") {
+      state.drawerTab = "projects";
+    } else if (tab === "schedules") {
       state.drawerTab = "schedules";
     } else if (tab === "memory") {
       state.drawerTab = "memory";
@@ -2912,6 +4035,9 @@
     if (dom.drawerTabHistory) {
       dom.drawerTabHistory.classList.toggle("is-active", state.drawerTab === "history");
     }
+    if (dom.drawerTabProjects) {
+      dom.drawerTabProjects.classList.toggle("is-active", state.drawerTab === "projects");
+    }
     if (dom.drawerTabSchedules) {
       dom.drawerTabSchedules.classList.toggle("is-active", state.drawerTab === "schedules");
     }
@@ -2921,6 +4047,9 @@
     if (dom.drawerSearchWrap) {
       dom.drawerSearchWrap.hidden = state.drawerTab === "memory";
     }
+    if (dom.drawerProjectsToggleRow) {
+      dom.drawerProjectsToggleRow.hidden = state.drawerTab !== "projects";
+    }
     if (dom.drawerListWrap) {
       dom.drawerListWrap.hidden = state.drawerTab === "memory";
     }
@@ -2929,13 +4058,17 @@
     }
     if (dom.drawerSectionTitle) {
       dom.drawerSectionTitle.textContent =
-        state.drawerTab === "schedules" ? "Scheduled Actions" : "Recent Chats";
+        state.drawerTab === "projects"
+          ? (state.projectsIncludeAll ? "All Projects" : "Active & Planning Projects")
+          : (state.drawerTab === "schedules" ? "Scheduled Actions" : "Recent Chats");
     }
     if (dom.drawerSearch) {
       dom.drawerSearch.placeholder =
-        state.drawerTab === "schedules"
-          ? "Filter schedules… (/ to filter)"
-          : "Search recall… (/ to filter)";
+        state.drawerTab === "projects"
+          ? "Filter projects… (/ to filter)"
+          : (state.drawerTab === "schedules"
+              ? "Filter schedules… (/ to filter)"
+              : "Search recall… (/ to filter)");
     }
     if (state.drawerTab === "memory") {
       state.memory.loading = true;
@@ -2946,6 +4079,10 @@
         state.memory.error = "Viewer host bridge is not available.";
         renderMemoryPanel(false);
       }
+    } else if (state.drawerTab === "projects") {
+      syncDrawerProjectsToggleUi();
+      renderDrawerProjects(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
+      hostLoadProjects(state.projectsIncludeAll);
     } else if (state.drawerTab === "schedules") {
       renderDrawerSchedules(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
       hostLoadSchedules();
@@ -2954,6 +4091,20 @@
       if (!hostSearchHistory(q)) {
         renderHistoryResults(state.history);
       }
+    }
+  }
+
+  function syncDrawerProjectsToggleUi() {
+    if (dom.drawerProjectsToggleBtn) {
+      dom.drawerProjectsToggleBtn.textContent = state.projectsIncludeAll
+        ? "All statuses"
+        : "Active & Planning";
+      dom.drawerProjectsToggleBtn.classList.toggle("w-btn-primary", state.projectsIncludeAll);
+    }
+    if (dom.drawerSectionTitle && state.drawerTab === "projects") {
+      dom.drawerSectionTitle.textContent = state.projectsIncludeAll
+        ? "All Projects"
+        : "Active & Planning Projects";
     }
   }
 
@@ -2981,6 +4132,10 @@
         setDrawerTab(options.tab);
       } else if (state.drawerTab === "memory") {
         setDrawerTab("memory");
+      } else if (state.drawerTab === "projects") {
+        syncDrawerProjectsToggleUi();
+        renderDrawerProjects(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
+        hostLoadProjects(state.projectsIncludeAll);
       } else if (state.drawerTab === "schedules") {
         renderDrawerSchedules(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
         hostLoadSchedules();
@@ -3078,10 +4233,24 @@
       top.appendChild(
         el("span", "", entry.title || entry.prompt || ("Turn #" + (entryTurnId || entry.id)))
       );
+      const badgeGroup = el("span", "drawer-item-badges");
+      const entryProject = entry.projectSlug || entry.project_slug || null;
+      if (entryProject) {
+        const pBadge = el("span", "project-badge-chip is-compact", "[" + entryProject + "]");
+        pBadge.title = "Open project \"" + entryProject + "\"";
+        pBadge.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openProjectDetailView(entryProject);
+          toggleHistoryDrawer(false);
+        });
+        badgeGroup.appendChild(pBadge);
+      }
       const badgeText = entry.profile || entry.badge || entry.lane || "default";
       const badge = el("span", "profile-badge", badgeText);
       badge.dataset.badge = String(badgeText).toLowerCase();
-      top.appendChild(badge);
+      badgeGroup.appendChild(badge);
+      top.appendChild(badgeGroup);
       btn.appendChild(top);
 
       const snippet =
@@ -3184,6 +4353,100 @@
     allRow.appendChild(allTop);
     allRow.addEventListener("click", function () {
       openSchedulesOverviewView();
+      toggleHistoryDrawer(false);
+    });
+    dom.drawerHistoryList.appendChild(allRow);
+
+    syncDrawerSelection();
+  }
+
+  function renderDrawerProjects(filterQuery) {
+    if (!dom.drawerHistoryList || state.drawerTab !== "projects") return;
+    dom.drawerHistoryList.innerHTML = "";
+    drawerSelectedIdx = 0;
+
+    const q = String(filterQuery || "").trim();
+    const list = filterProjectsList(state.projects, state.projectsIncludeAll, q);
+
+    if (list.length === 0) {
+      dom.drawerHistoryList.appendChild(
+        el(
+          "div",
+          "w-muted",
+          q
+            ? "No matching projects."
+            : (state.projectsIncludeAll
+                ? "No projects found in Obsidian vault."
+                : "No active or planning projects. Switch toggle to All statuses.")
+        )
+      );
+    } else {
+      list.forEach(function (item, idx) {
+        const s = unwrapProjectSummary(item);
+        const statusStr = String(s.status || "active").toLowerCase();
+        const isCurrent =
+          state.viewMode === "project_detail" && state.activeProjectSlug === s.slug;
+
+        const btn = el("button", "drawer-item" + (isCurrent ? " is-active" : ""));
+        btn.type = "button";
+        const top = el("div", "drawer-item-top");
+        const titleSpan = el("span", "drawer-project-title");
+        if (s.pinned) {
+          titleSpan.appendChild(el("span", "project-pin-icon", "★ "));
+        }
+        titleSpan.appendChild(document.createTextNode(s.title || s.slug));
+        top.appendChild(titleSpan);
+
+        const pill = el("span", "project-status-pill", statusStr);
+        pill.dataset.projectStatus = statusStr;
+        top.appendChild(pill);
+        btn.appendChild(top);
+
+        const hintParts = [];
+        if (Array.isArray(s.repos) && s.repos.length > 0) {
+          hintParts.push(s.repos[0]);
+        }
+        if (Array.isArray(s.tags) && s.tags.length > 0) {
+          hintParts.push(s.tags.slice(0, 3).map(function (t) { return "#" + t; }).join(" "));
+        }
+        if (hintParts.length === 0 && s.slug) {
+          hintParts.push(s.slug);
+        }
+        btn.appendChild(el("div", "drawer-item-snippet", hintParts.join(" · ")));
+
+        const threadCount = Number(item.threadCount || item.thread_count || 0);
+        const codingCount = Number(item.activeCodingCount || item.active_coding_count || 0);
+        if (threadCount > 0 || codingCount > 0) {
+          const metaParts = [];
+          if (threadCount > 0) {
+            metaParts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
+          }
+          if (codingCount > 0) {
+            metaParts.push(codingCount + " coding");
+          }
+          btn.appendChild(el("div", "w-muted", metaParts.join(" · ")));
+        }
+
+        btn.addEventListener("mouseenter", function () {
+          drawerSelectedIdx = idx;
+          syncDrawerSelection();
+        });
+        btn.addEventListener("click", function () {
+          openProjectDetailView(s.slug);
+          toggleHistoryDrawer(false);
+        });
+        dom.drawerHistoryList.appendChild(btn);
+      });
+    }
+
+    const allRow = el("button", "drawer-item");
+    allRow.type = "button";
+    const allTop = el("div", "drawer-item-top");
+    allTop.appendChild(el("span", "", "◈ Open All Projects Overview"));
+    allTop.appendChild(el("span", "kbd-hint", "P"));
+    allRow.appendChild(allTop);
+    allRow.addEventListener("click", function () {
+      openProjectsOverviewView();
       toggleHistoryDrawer(false);
     });
     dom.drawerHistoryList.appendChild(allRow);
@@ -3369,6 +4632,110 @@
         break;
       }
 
+      case "projects_loaded":
+        state.projects = Array.isArray(ev.projects) ? ev.projects : [];
+        if (state.viewMode === "projects_overview") {
+          renderProjectsOverview(true);
+        }
+        if (isHistoryDrawerOpen() && state.drawerTab === "projects") {
+          renderDrawerProjects(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
+        }
+        break;
+
+      case "project_loaded": {
+        const detail = normalizeProjectDetail(ev.detail);
+        if (detail) {
+          state.projectMemorySaving = false;
+          state.projectMemoryError = "";
+          if (
+            state.projectPagePreview &&
+            state.projectPagePreview.slug !== (detail.summary && detail.summary.slug)
+          ) {
+            state.projectPagePreview = null;
+          }
+          renderProjectDetail(detail, false);
+        }
+        break;
+      }
+
+      case "project_memory_saved":
+        state.projectMemorySaving = false;
+        state.projectMemoryError = "";
+        if (
+          state.projectDetail &&
+          state.projectDetail.summary &&
+          state.projectDetail.summary.slug === ev.slug &&
+          ev.memory
+        ) {
+          state.projectDetail.memory = ev.memory;
+          if (dom.projectMemoryTextarea) {
+            dom.projectMemoryTextarea.value = String(ev.memory.target_content || "");
+          }
+          updateProjectMemoryMeterUi();
+        }
+        break;
+
+      case "project_memory_error":
+        state.projectMemorySaving = false;
+        state.projectMemoryError = String(ev.message || "Project memory save failed");
+        updateProjectMemoryMeterUi();
+        break;
+
+      case "project_meta_updated":
+        if (
+          state.projectDetail &&
+          state.projectDetail.summary &&
+          state.projectDetail.summary.slug === ev.slug &&
+          ev.summary
+        ) {
+          state.projectDetail.summary = ev.summary;
+          if (state.viewMode === "project_detail") {
+            renderProjectDetail(state.projectDetail, true);
+          }
+        }
+        break;
+
+      case "project_page_preview":
+        if (ev.slug && ev.html !== undefined) {
+          state.projectPagePreview = {
+            slug: String(ev.slug),
+            title: String(ev.title || ev.relPath || "Page"),
+            relPath: String(ev.relPath || ev.rel_path || ""),
+            html: String(ev.html || "")
+          };
+          if (
+            state.viewMode === "project_detail" &&
+            state.projectDetail &&
+            state.projectDetail.summary &&
+            state.projectDetail.summary.slug === state.projectPagePreview.slug
+          ) {
+            renderProjectDetail(state.projectDetail, true);
+          }
+        }
+        break;
+
+      case "thread_project_updated": {
+        const nextSlug = ev.projectSlug || ev.project_slug || null;
+        if (state.thread) {
+          state.thread.projectSlug = nextSlug;
+          if (Array.isArray(state.thread.turns)) {
+            state.thread.turns.forEach(function (t) {
+              t.projectSlug = nextSlug;
+            });
+          }
+        }
+        if (state.viewMode === "thread") {
+          renderActiveThread(null, { preserveScroll: true });
+        }
+        break;
+      }
+
+      case "coding_action_done":
+        if (!ev.ok && state.viewMode === "project_detail" && state.projectDetail) {
+          renderProjectDetail(state.projectDetail, true);
+        }
+        break;
+
       case "open_history":
         toggleHistoryDrawer(true, {
           tab: "history",
@@ -3531,6 +4898,17 @@
     });
     dom.historyBtn = historyBtn;
     topbarLeft.appendChild(historyBtn);
+
+    const projectsBtn = el("button", "nav-btn");
+    projectsBtn.type = "button";
+    projectsBtn.title = "Projects overview (Shift+P)";
+    projectsBtn.appendChild(el("span", "", "◈ Projects"));
+    projectsBtn.appendChild(el("span", "kbd-hint", "P"));
+    projectsBtn.addEventListener("click", function () {
+      toggleProjectsView();
+    });
+    dom.projectsBtn = projectsBtn;
+    topbarLeft.appendChild(projectsBtn);
 
     const schedulesBtn = el("button", "nav-btn");
     schedulesBtn.type = "button";
@@ -3707,10 +5085,10 @@
 
     const textarea = el("textarea", "composer-textarea");
     textarea.rows = 1;
-    textarea.placeholder = DEFAULT_COMPOSER_PLACEHOLDER;
+    textarea.placeholder = getComposerPlaceholder();
     textarea.addEventListener("blur", function () {
       if (!textarea.value.trim()) {
-        textarea.placeholder = DEFAULT_COMPOSER_PLACEHOLDER;
+        textarea.placeholder = getComposerPlaceholder();
       }
     });
 
@@ -3792,9 +5170,17 @@
       }
       textarea.value = "";
       autoResizeComposer();
+      const sendOpts = {};
+      if (resolvedProfile) {
+        sendOpts.profile = resolvedProfile;
+      }
+      if (state.viewMode === "project_detail" && state.activeProjectSlug) {
+        sendOpts.new = true;
+        sendOpts.project = state.activeProjectSlug;
+      }
       window.sendPrompt(
         promptText,
-        resolvedProfile ? { profile: resolvedProfile } : undefined
+        Object.keys(sendOpts).length > 0 ? sendOpts : undefined
       );
     });
 
@@ -3816,10 +5202,12 @@
     const historyDrawer = el("aside", "history-drawer");
     historyDrawer.inert = true;
     historyDrawer.setAttribute("aria-hidden", "true");
-    historyDrawer.setAttribute("aria-label", "History, Schedules, and Memory");
+    historyDrawer.setAttribute("aria-label", "History, Projects, Schedules, and Memory");
 
     const drawerHeader = el("div", "drawer-header");
-    drawerHeader.appendChild(el("h2", "drawer-title", "History · Schedules · Memory"));
+    drawerHeader.appendChild(
+      el("h2", "drawer-title", "History · Projects · Schedules · Memory")
+    );
     const drawerClose = el("button", "w-btn", "Esc ×");
     drawerClose.type = "button";
     drawerClose.addEventListener("click", function () {
@@ -3828,10 +5216,15 @@
     drawerHeader.appendChild(drawerClose);
 
     const drawerTabs = el("div", "drawer-tabs");
-    const tabHistory = el("button", "drawer-tab is-active", "Recent Chats");
+    const tabHistory = el("button", "drawer-tab is-active", "History");
     tabHistory.type = "button";
     tabHistory.addEventListener("click", function () {
       setDrawerTab("history");
+    });
+    const tabProjects = el("button", "drawer-tab", "◈ Projects");
+    tabProjects.type = "button";
+    tabProjects.addEventListener("click", function () {
+      setDrawerTab("projects");
     });
     const tabSchedules = el("button", "drawer-tab", "⟳ Schedules");
     tabSchedules.type = "button";
@@ -3844,9 +5237,11 @@
       setDrawerTab("memory");
     });
     drawerTabs.appendChild(tabHistory);
+    drawerTabs.appendChild(tabProjects);
     drawerTabs.appendChild(tabSchedules);
     drawerTabs.appendChild(tabMemory);
     dom.drawerTabHistory = tabHistory;
+    dom.drawerTabProjects = tabProjects;
     dom.drawerTabSchedules = tabSchedules;
     dom.drawerTabMemory = tabMemory;
 
@@ -3859,6 +5254,10 @@
     searchInput.addEventListener("input", function () {
       clearTimeout(searchTimer);
       const q = searchInput.value.trim();
+      if (state.drawerTab === "projects") {
+        renderDrawerProjects(q);
+        return;
+      }
       if (state.drawerTab === "schedules") {
         renderDrawerSchedules(q);
         return;
@@ -3889,6 +5288,25 @@
     });
     searchWrap.appendChild(searchInput);
     dom.drawerSearch = searchInput;
+
+    const drawerProjectsToggleRow = el("div", "drawer-projects-toggle-row");
+    drawerProjectsToggleRow.hidden = true;
+    drawerProjectsToggleRow.appendChild(el("span", "w-muted", "Filter:"));
+    const drawerProjectsToggleBtn = el("button", "w-btn", "Active & Planning");
+    drawerProjectsToggleBtn.type = "button";
+    drawerProjectsToggleBtn.title = "Toggle between Active & Planning and All statuses";
+    drawerProjectsToggleBtn.addEventListener("click", function () {
+      state.projectsIncludeAll = !state.projectsIncludeAll;
+      syncDrawerProjectsToggleUi();
+      renderDrawerProjects(dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
+      if (state.viewMode === "projects_overview") {
+        renderProjectsOverview(true);
+      }
+    });
+    drawerProjectsToggleRow.appendChild(drawerProjectsToggleBtn);
+    searchWrap.appendChild(drawerProjectsToggleRow);
+    dom.drawerProjectsToggleRow = drawerProjectsToggleRow;
+    dom.drawerProjectsToggleBtn = drawerProjectsToggleBtn;
 
     const drawerContent = el("div", "drawer-content");
     const recSec = el("div", "");
@@ -4044,8 +5462,9 @@
       ["i / c", "Focus follow-up composer"],
       ["Ctrl+Enter", "Send follow-up prompt"],
       ["s", "Speak / stop TTS"],
+      ["P", "Projects view"],
       ["S", "Scheduled Actions view"],
-      ["h", "History & Schedules drawer"],
+      ["h", "History, Projects & Schedules drawer"],
       ["M", "Memory Editor drawer"],
       ["y / Y", "Copy selection / full MD"],
       ["v", "Save to Vault daily note"],
@@ -4086,7 +5505,11 @@
       pendingRestoreScrollY = state.initialScrollY;
     }
 
-    if (state.viewMode === "schedule_inspector" && state.scheduleDetail) {
+    if (state.viewMode === "project_detail" && state.projectDetail) {
+      renderProjectDetail(state.projectDetail, false);
+    } else if (state.viewMode === "projects_overview") {
+      renderProjectsOverview(false);
+    } else if (state.viewMode === "schedule_inspector" && state.scheduleDetail) {
       renderScheduleInspector(state.scheduleDetail, false);
     } else if (state.viewMode === "schedules_overview") {
       renderSchedulesOverview(false);
@@ -4261,6 +5684,11 @@
       if (lowerKey === "s" && isHistoryDrawerOpen() && state.drawerTab === "memory") {
         ev.preventDefault();
         saveMemoryFromEditor();
+        return;
+      }
+      if (lowerKey === "s" && !isHistoryDrawerOpen() && state.viewMode === "project_detail" && dom.projectMemoryTextarea) {
+        ev.preventDefault();
+        saveProjectMemoryFromEditor();
         return;
       }
       if (lowerKey === "f" && !isModalOpen()) {
@@ -4447,6 +5875,10 @@
       case "S":
         ev.preventDefault();
         toggleSchedulesView();
+        break;
+      case "P":
+        ev.preventDefault();
+        toggleProjectsView();
         break;
       case "h":
         ev.preventDefault();

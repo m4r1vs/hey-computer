@@ -309,10 +309,7 @@ fn matches_deep(lower: &str, raw: &str) -> bool {
     }
     // Multi-line technical input (logs, stack traces, diffs, multi-part prompts).
     let non_empty_lines = raw.lines().filter(|l| !l.trim().is_empty()).count();
-    if non_empty_lines >= 3 {
-        return true;
-    }
-    false
+    non_empty_lines >= 3
 }
 
 fn starts_with_phrase(lower: &str, phrase: &str) -> bool {

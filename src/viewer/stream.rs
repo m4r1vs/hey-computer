@@ -43,6 +43,7 @@ pub enum StreamUiEvent {
         widgets: Vec<WidgetSpec>,
         denied: Vec<String>,
         profile: Option<String>,
+        project_slug: Option<String>,
         duration_ms: u64,
     },
     Error {
@@ -74,6 +75,8 @@ pub fn spawn_ask_stream(
     prompt: String,
     profile: Option<String>,
     reply_to: Option<u64>,
+    new_conversation: bool,
+    project: Option<String>,
     tx: UnboundedSender<StreamUiEvent>,
 ) {
     let _ = std::thread::Builder::new()
@@ -97,19 +100,24 @@ pub fn spawn_ask_stream(
                 let request = Request::Ask {
                     text: prompt,
                     wait: true,
-                    new: false,
+                    new: new_conversation,
                     profile,
                     background: false,
                     suppress_token: None,
                     attachments: Vec::new(),
                     source: InputSource::Typed,
-                    reply_to,
+                    reply_to: if new_conversation { None } else { reply_to },
                     stream: true,
                     distill: false,
                     schedule_id: None,
                     // Typed into the viewer by a person; a reply to automated
                     // work is moved to the API-key agent by the daemon.
                     automated: false,
+                    project,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
                 };
 
                 let started = Instant::now();
@@ -180,6 +188,7 @@ pub fn spawn_ask_stream(
                             widgets,
                             conversation_id,
                             profile,
+                            project_slug,
                             ..
                         }) => {
                             let final_md = if text.is_empty() && !text_buf.is_empty() {
@@ -201,6 +210,7 @@ pub fn spawn_ask_stream(
                                 widgets: final_widgets,
                                 denied,
                                 profile,
+                                project_slug,
                                 duration_ms: started.elapsed().as_millis() as u64,
                             });
                             break;
@@ -412,4 +422,55 @@ pub fn send_schedule_reload_best_effort(socket: Option<&Path>) {
 /// active follow-up conversation after editing durable memory.
 pub fn send_memory_reload_best_effort(socket: Option<&Path>) {
     send_fire_and_forget_request(socket, Request::MemoryReload);
+}
+
+/// Best-effort `Request::ProjectsReload` to rescan vault project hubs and
+/// refresh the daemon's in-memory project index after edits.
+pub fn send_projects_reload_best_effort(socket: Option<&Path>) {
+    send_fire_and_forget_request(socket, Request::ProjectsReload);
+}
+
+/// Send `Request::TagConversationProject` to atomically tag (or clear)
+/// `project_slug` across all turns of a conversation.
+pub fn tag_conversation_project(
+    socket: Option<&Path>,
+    conversation_id: u64,
+    project_slug: Option<String>,
+) -> Result<String> {
+    let Some(path) = socket else {
+        bail!("No daemon socket path configured");
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let req = Request::TagConversationProject {
+            conversation_id,
+            project_slug,
+        };
+        match ipc::request(path, &req).await? {
+            Reply::Ok { message } => Ok(message),
+            Reply::Error { message } => bail!("{message}"),
+            other => bail!("unexpected daemon reply: {other:?}"),
+        }
+    })
+}
+
+/// Send an orchestrated coding-CLI control request (`CodingTakeover` /
+/// `CodingHandback` / etc.) to the daemon.
+pub fn coding_action(socket: Option<&Path>, req: Request) -> Result<serde_json::Value> {
+    let Some(path) = socket else {
+        bail!("No daemon socket path configured");
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        match ipc::request(path, &req).await? {
+            Reply::CodingResult { payload } => Ok(payload),
+            Reply::Ok { message } => Ok(serde_json::json!({ "ok": true, "message": message })),
+            Reply::Error { message } => bail!("{message}"),
+            other => bail!("unexpected daemon reply: {other:?}"),
+        }
+    })
 }

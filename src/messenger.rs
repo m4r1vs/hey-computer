@@ -509,6 +509,11 @@ async fn handle_event(
                 schedule_has_script: false,
                 initial_icons,
                 actor: Actor::Automated,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             };
             match conductor.ask(params, Sink::Present) {
                 Ok(id) => {
@@ -685,6 +690,11 @@ async fn handle_event(
                         schedule_has_script: false,
                         initial_icons: Vec::new(),
                         actor: Actor::Automated,
+                        project: None,
+                        caller: None,
+                        caller_cwd: None,
+                        depth: 0,
+                        orchestrated_session_id: None,
                     },
                     Sink::Client(tx),
                 ) {

@@ -21,7 +21,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::config::Context as ContextConfig;
-use crate::protocol::InputSource;
+use crate::protocol::{CallerKind, InputSource};
 use crate::store::{self, TurnRecord};
 
 /// Trusted modality directive prepended to voice-originated requests so spoken
@@ -37,6 +37,49 @@ pub fn format_modality(source: InputSource) -> Option<&'static str> {
         InputSource::Voice => Some(VOICE_MODALITY_BLOCK),
         InputSource::Cli | InputSource::Typed => None,
     }
+}
+
+fn sanitize_xml_attr(raw: &str) -> String {
+    store::sanitize_recall_text(raw)
+        .replace(['"', '\'', '\n', '\r', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Trusted caller framing prepended to `--caller claude|agy` turns so
+/// `hey-computer` replies concisely for a coding CLI consumer without
+/// conversational fluff or desktop UI widget assumptions.
+pub fn format_caller_header(
+    caller: CallerKind,
+    cwd: Option<&Path>,
+    depth: u8,
+    orchestrated_session_id: Option<&str>,
+) -> String {
+    let mut attrs = format!("name=\"{}\"", caller.as_str());
+    if let Some(dir) = cwd {
+        let dir_str = dir.to_string_lossy();
+        let clean = sanitize_xml_attr(&dir_str);
+        if !clean.is_empty() {
+            attrs.push_str(&format!(" cwd=\"{clean}\""));
+        }
+    }
+    attrs.push_str(&format!(" depth=\"{depth}\""));
+    if let Some(sid) = orchestrated_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = sanitize_xml_attr(sid);
+        if !clean.is_empty() {
+            attrs.push_str(&format!(" orchestrated_session_id=\"{clean}\""));
+        }
+    }
+    format!(
+        "<caller {attrs}>\n\
+         This request was sent by the `{}` coding CLI. Reply concisely in plain Markdown/text for a coding CLI consumer: no conversational fluff, no desktop UI or `show_widget` assumptions (`mcp-ui` and subagents are disabled), and return concrete facts, links, IDs, or brief confirmation of actions taken.\n\
+         </caller>",
+        caller.as_str(),
+    )
 }
 
 /// Maximum serialized character length for a compact `day_plan` widget JSON
@@ -2659,6 +2702,9 @@ fi
             widgets,
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         };
 
         let turns = vec![
@@ -2719,6 +2765,9 @@ fi
             widgets,
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         };
 
         let huge_tasks: Vec<Value> = (0..25)

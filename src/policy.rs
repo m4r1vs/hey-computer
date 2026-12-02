@@ -279,6 +279,44 @@ impl LanePolicy {
         }
     }
 
+    /// Coding-CLI `--caller` lane: full trust for tools, MCP servers, Obsidian,
+    /// and schedules (inheriting `config.permissions.deny` and configured MCP
+    /// servers like [`Self::standard`]), while disabling `mcp-ui` (prevents
+    /// empty stdout widget-only turns) and `subagents`, and adding `claude`,
+    /// `agy`, and `hey-computer` to `deny_commands` to prevent recursive
+    /// CLI spawning or re-entering `hey-computer ask`.
+    pub fn caller(config: &crate::config::Config) -> Self {
+        let mut deny = config.permissions.deny.clone();
+        for cmd in ["claude", "agy", "hey-computer"] {
+            if !deny.iter().any(|existing| existing == cmd) {
+                deny.push(cmd.to_string());
+            }
+        }
+        let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
+        for internal in [
+            crate::mcp::INTERNAL_UI_MCP_SERVER,
+            crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
+        ] {
+            if !known_mcp_servers.iter().any(|s| s == internal) {
+                known_mcp_servers.push(internal.to_string());
+            }
+        }
+        Self {
+            deny_commands: Policy::new(&deny),
+            deny_tool_kinds: Vec::new(),
+            deny_tool_names: SUBAGENT_DENY_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allow_mcp: true,
+            allow_mcp_ui: false,
+            allow_subagents: false,
+            allowed_mcp_servers: None,
+            allowed_mcp_tools: Vec::new(),
+            known_mcp_servers,
+        }
+    }
+
     /// Control whether this lane may call the internal `subagents` MCP server.
     pub fn with_subagents(mut self, allow: bool) -> Self {
         self.allow_subagents = allow;
@@ -1672,6 +1710,80 @@ mod tests {
                     PermissionDecision::Deny { .. }
                 ),
                 "expected subagent policy to deny {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_lane_policy_allows_tools_and_mcp_while_blocking_ui_subagents_and_recursion() {
+        use serde_json::json;
+
+        let mut cfg = crate::config::Config::default();
+        cfg.mcp.insert(
+            "slack".to_string(),
+            crate::config::McpServer {
+                command: "/bin/true".to_string(),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "linear".to_string(),
+            crate::config::McpServer {
+                url: "https://mcp.linear.app/sse".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let policy = LanePolicy::caller(&cfg);
+        assert!(policy.allow_mcp);
+        assert!(!policy.allow_mcp_ui);
+        assert!(!policy.allow_subagents);
+        assert!(policy.known_mcp_servers.iter().any(|s| s == "slack"));
+        assert!(policy.known_mcp_servers.iter().any(|s| s == "linear"));
+        assert!(policy.known_mcp_servers.iter().any(|s| s == "mcp-ui"));
+        assert!(policy.known_mcp_servers.iter().any(|s| s == "subagents"));
+
+        // Normal commands, file edits, web, schedules, and configured MCP servers are allowed.
+        for allowed in [
+            json!({"toolCall": {"kind": "read", "name": "read_file", "title": "vault/note.md"}}),
+            json!({"toolCall": {"kind": "edit", "name": "write_file", "title": "vault/note.md"}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "rg TODO vault/"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "git status"}}}),
+            json!({"toolCall": {"kind": "other", "name": "schedule"}}),
+            json!({"toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "slack", "ToolName": "conversations_history"}
+            }}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_linear_list_issues"}}),
+        ] {
+            assert_eq!(
+                policy.evaluate_permission(&allowed),
+                PermissionDecision::Allow,
+                "expected caller policy to allow {allowed}"
+            );
+        }
+
+        // Denied: inherited permissions.deny, mcp-ui, subagents, built-in orchestration,
+        // and coding-CLI / self-recursion commands (`claude`, `agy`, `hey-computer`).
+        for blocked in [
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "sudo id"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "claude -p hi"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "/usr/bin/agy -p hi"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer ask --print hi"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "env FOO=1 bash -c 'hey-computer ask hi'"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_mcp-ui_show_widget"}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_subagents_delegate"}}),
+            json!({"toolCall": {"kind": "other", "name": "invoke_subagent"}}),
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate_permission(&blocked),
+                    PermissionDecision::Deny { .. }
+                ),
+                "expected caller policy to deny {blocked}"
             );
         }
     }

@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::distill::{
-    MemoryEntry, MemoryResolution, ensure_outside_vault, is_memory_path_writable, resolve_memory,
+    MemoryResolution, ensure_outside_vault, is_memory_path_writable, read_regular_utf8_trimmed,
+    resolve_memory,
 };
 
 /// Maximum normalized byte size accepted when writing mutable memory.
@@ -83,30 +84,75 @@ impl From<MemoryResolution> for MemorySnapshot {
     }
 }
 
-/// Inspect configured memory files (`instructions.memory_file` + `memory_files`)
-/// and the mutable target fallback (`<state_dir>/memory.md`).
-pub fn inspect_memory(config: &Config) -> Result<MemorySnapshot> {
-    let state_dir = config.state_dir()?;
-    let resolution = resolve_memory(config, &state_dir)?;
-    Ok(MemorySnapshot::from(resolution))
+/// Inspect an explicit mutable memory `target` alongside optional `read_only`
+/// sources within `max_chars`, enforcing absolute paths and the `vault`
+/// boundary. Pass an empty `read_only` slice for targets with an independent
+/// budget (such as per-project `<state_dir>/projects/<slug>/memory.md`).
+pub fn inspect_memory_target(
+    target: &Path,
+    read_only: &[PathBuf],
+    max_chars: usize,
+    vault: &Path,
+) -> Result<MemorySnapshot> {
+    if !target.is_absolute() {
+        bail!("memory file {} must be an absolute path", target.display());
+    }
+    ensure_outside_vault(target, vault)?;
+
+    let mut ro_files = Vec::with_capacity(read_only.len());
+    for path in read_only {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if !path.is_absolute() {
+            bail!("memory file {} must be an absolute path", path.display());
+        }
+        ensure_outside_vault(path, vault)?;
+        let content = read_regular_utf8_trimmed(path, MAX_MEMORY_WRITE_BYTES)?;
+        let chars = content.chars().count();
+        ro_files.push(ReadOnlyMemoryFile {
+            path: path.clone(),
+            content,
+            chars,
+        });
+    }
+
+    let target_content = read_regular_utf8_trimmed(target, MAX_MEMORY_WRITE_BYTES)?;
+    let target_used_chars = target_content.chars().count();
+    let (ro_joined_chars, sep_for_target) = read_only_overhead(&ro_files);
+    let target_max_chars = max_chars.saturating_sub(ro_joined_chars + sep_for_target);
+    let combined_used_chars = if target_used_chars > 0 {
+        ro_joined_chars + sep_for_target + target_used_chars
+    } else {
+        ro_joined_chars
+    };
+
+    Ok(MemorySnapshot {
+        read_only: ro_files,
+        target_file: target.to_path_buf(),
+        target_content,
+        target_used_chars,
+        target_max_chars,
+        combined_used_chars,
+        max_chars,
+    })
 }
 
-/// Replace the mutable memory target file atomically (`0600`), normalizing line
-/// endings and outer blank lines, enforcing vault boundaries, size caps, and
-/// optionally `instructions.memory_max_chars`.
-pub fn write_mutable_memory(
-    config: &Config,
+/// Replace an explicit mutable memory `target` atomically (`0600`), normalizing
+/// line endings and outer blank lines, enforcing vault boundaries, symlink
+/// refusal, byte caps, and optionally `max_chars` (shared with `read_only`).
+pub fn write_memory_target(
+    target: &Path,
+    read_only: &[PathBuf],
+    max_chars: usize,
+    vault: &Path,
     content: &str,
     enforce_budget: bool,
 ) -> Result<MemoryWriteOutcome> {
-    let state_dir = config.state_dir()?;
-    let res = resolve_memory(config, &state_dir)?;
-    let target = &res.target_file;
-
-    if !is_memory_path_writable(target) {
-        bail!("memory target {} is not writable", target.display());
+    if !target.is_absolute() {
+        bail!("memory file {} must be an absolute path", target.display());
     }
-    ensure_outside_vault(target, &config.instructions.vault)?;
+    ensure_outside_vault(target, vault)?;
     if let Ok(meta) = std::fs::symlink_metadata(target)
         && meta.file_type().is_symlink()
     {
@@ -115,6 +161,11 @@ pub fn write_mutable_memory(
             target.display()
         );
     }
+    if !is_memory_path_writable(target) {
+        bail!("memory target {} is not writable", target.display());
+    }
+
+    let snap = inspect_memory_target(target, read_only, max_chars, vault)?;
 
     let (disk_content, trimmed_content) = normalize_memory_content(content);
     if disk_content.len() > MAX_MEMORY_WRITE_BYTES {
@@ -125,7 +176,7 @@ pub fn write_mutable_memory(
     }
 
     let new_target_used_chars = trimmed_content.chars().count();
-    let (ro_joined_chars, sep_for_target) = read_only_overhead(&res.read_only);
+    let (ro_joined_chars, sep_for_target) = read_only_overhead(&snap.read_only);
     let combined_used_chars = if new_target_used_chars > 0 {
         ro_joined_chars + sep_for_target + new_target_used_chars
     } else {
@@ -133,12 +184,12 @@ pub fn write_mutable_memory(
     };
 
     if enforce_budget
-        && combined_used_chars > res.max_chars
-        && (new_target_used_chars > 0 || res.combined_used_chars <= res.max_chars)
+        && combined_used_chars > snap.max_chars
+        && (new_target_used_chars > 0 || snap.combined_used_chars <= snap.max_chars)
     {
         bail!(
-            "memory uses {combined_used_chars} characters, exceeding instructions.memory_max_chars ({})",
-            res.max_chars
+            "memory uses {combined_used_chars} characters, exceeding memory_max_chars ({})",
+            snap.max_chars
         );
     }
 
@@ -147,24 +198,48 @@ pub fn write_mutable_memory(
     atomic_write_0600(target, disk_content.as_bytes())?;
 
     Ok(MemoryWriteOutcome {
-        target_file: res.target_file,
+        target_file: snap.target_file,
         target_content: trimmed_content,
         target_used_chars: new_target_used_chars,
-        target_max_chars: res.target_max_chars,
+        target_max_chars: snap.target_max_chars,
         combined_used_chars,
-        max_chars: res.max_chars,
+        max_chars: snap.max_chars,
         changed,
         deduplicated: false,
     })
 }
 
-/// Append a single-line bullet entry to the mutable memory target file,
-/// deduplicating against both read-only and writable sources, and inserting
-/// under `section` when provided.
-pub fn append_memory_entry(
-    config: &Config,
+/// Append a single-line bullet entry to an explicit mutable memory `target`,
+/// deduplicating against both `read_only` and `target`.
+pub fn append_memory_target(
+    target: &Path,
+    read_only: &[PathBuf],
+    max_chars: usize,
+    vault: &Path,
+    entry: &str,
+    enforce_budget: bool,
+) -> Result<MemoryWriteOutcome> {
+    append_memory_target_section(
+        target,
+        read_only,
+        max_chars,
+        vault,
+        None,
+        entry,
+        enforce_budget,
+    )
+}
+
+/// Append a single-line bullet entry under an optional Markdown `section`
+/// heading in an explicit mutable memory `target`.
+pub fn append_memory_target_section(
+    target: &Path,
+    read_only: &[PathBuf],
+    max_chars: usize,
+    vault: &Path,
     section: Option<&str>,
     entry: &str,
+    enforce_budget: bool,
 ) -> Result<MemoryWriteOutcome> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
@@ -180,7 +255,7 @@ pub fn append_memory_entry(
         format!("- {trimmed}")
     };
 
-    let snapshot = inspect_memory(config)?;
+    let snapshot = inspect_memory_target(target, read_only, max_chars, vault)?;
     let is_duplicate = snapshot
         .read_only
         .iter()
@@ -207,11 +282,69 @@ pub fn append_memory_entry(
         None => format!("{}\n{bullet}", snapshot.target_content.trim_end()),
     };
 
-    write_mutable_memory(config, &updated, true)
+    write_memory_target(
+        target,
+        read_only,
+        max_chars,
+        vault,
+        &updated,
+        enforce_budget,
+    )
 }
 
-fn read_only_overhead(read_only: &[MemoryEntry]) -> (usize, usize) {
-    let non_empty: Vec<&MemoryEntry> = read_only.iter().filter(|e| e.chars > 0).collect();
+/// Inspect configured memory files (`instructions.memory_file` + `memory_files`)
+/// and the mutable target fallback (`<state_dir>/memory.md`).
+pub fn inspect_memory(config: &Config) -> Result<MemorySnapshot> {
+    let state_dir = config.state_dir()?;
+    let resolution = resolve_memory(config, &state_dir)?;
+    Ok(MemorySnapshot::from(resolution))
+}
+
+/// Replace the mutable memory target file atomically (`0600`), normalizing line
+/// endings and outer blank lines, enforcing vault boundaries, size caps, and
+/// optionally `instructions.memory_max_chars`.
+pub fn write_mutable_memory(
+    config: &Config,
+    content: &str,
+    enforce_budget: bool,
+) -> Result<MemoryWriteOutcome> {
+    let state_dir = config.state_dir()?;
+    let res = resolve_memory(config, &state_dir)?;
+    let ro_paths: Vec<PathBuf> = res.read_only.iter().map(|e| e.path.clone()).collect();
+    write_memory_target(
+        &res.target_file,
+        &ro_paths,
+        res.max_chars,
+        &config.instructions.vault,
+        content,
+        enforce_budget,
+    )
+}
+
+/// Append a single-line bullet entry to the mutable memory target file,
+/// deduplicating against both read-only and writable sources, and inserting
+/// under `section` when provided.
+pub fn append_memory_entry(
+    config: &Config,
+    section: Option<&str>,
+    entry: &str,
+) -> Result<MemoryWriteOutcome> {
+    let state_dir = config.state_dir()?;
+    let res = resolve_memory(config, &state_dir)?;
+    let ro_paths: Vec<PathBuf> = res.read_only.iter().map(|e| e.path.clone()).collect();
+    append_memory_target_section(
+        &res.target_file,
+        &ro_paths,
+        res.max_chars,
+        &config.instructions.vault,
+        section,
+        entry,
+        true,
+    )
+}
+
+fn read_only_overhead(read_only: &[ReadOnlyMemoryFile]) -> (usize, usize) {
+    let non_empty: Vec<&ReadOnlyMemoryFile> = read_only.iter().filter(|e| e.chars > 0).collect();
     if non_empty.is_empty() {
         (0, 0)
     } else {
@@ -351,7 +484,7 @@ pub fn ensure_parent_dir_0700(target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write_0600(target: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_0600(target: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent_dir_0700(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
@@ -549,6 +682,125 @@ mod tests {
         let huge = "a".repeat(MAX_MEMORY_WRITE_BYTES + 10);
         let size_err = write_mutable_memory(&cfg, &huge, false).unwrap_err();
         assert!(size_err.to_string().contains("limit"), "{size_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_target_budget_vault_guard_and_symlink_refusal() {
+        let dir = scratch_dir("target-independent");
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let project_mem = dir.join("projects/demo/memory.md");
+
+        // Independent target with empty `read_only` receives its full `max_chars` budget.
+        let initial = inspect_memory_target(&project_mem, &[], 6_000, &vault).unwrap();
+        assert!(initial.read_only.is_empty());
+        assert_eq!(initial.target_file, project_mem);
+        assert_eq!(initial.target_used_chars, 0);
+        assert_eq!(initial.target_max_chars, 6_000);
+        assert_eq!(initial.max_chars, 6_000);
+
+        // Write and append to independent target with 0700 parent / 0600 file perms.
+        let wrote = write_memory_target(
+            &project_mem,
+            &[],
+            6_000,
+            &vault,
+            "## Architecture\n- Uses Rust",
+            true,
+        )
+        .unwrap();
+        assert!(wrote.changed);
+        assert_eq!(wrote.target_max_chars, 6_000);
+        assert_eq!(
+            std::fs::metadata(project_mem.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&project_mem)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let appended = append_memory_target(
+            &project_mem,
+            &[],
+            6_000,
+            &vault,
+            "Zero new crates in Phase 2",
+            true,
+        )
+        .unwrap();
+        assert!(appended.changed);
+        assert!(!appended.deduplicated);
+        assert_eq!(
+            std::fs::read_to_string(&project_mem).unwrap(),
+            "## Architecture\n- Uses Rust\n- Zero new crates in Phase 2\n"
+        );
+
+        // Deduplicates on second append.
+        let dup = append_memory_target(
+            &project_mem,
+            &[],
+            6_000,
+            &vault,
+            "- Zero new crates in Phase 2",
+            true,
+        )
+        .unwrap();
+        assert!(!dup.changed);
+        assert!(dup.deduplicated);
+
+        // Budget enforcement on independent target.
+        let budget_err =
+            write_memory_target(&project_mem, &[], 20, &vault, &"x".repeat(25), true).unwrap_err();
+        assert!(
+            budget_err.to_string().contains("exceeding"),
+            "{budget_err:#}"
+        );
+
+        // Rejects target inside vault (directly and via symlink).
+        let in_vault = vault.join("projects/demo/memory.md");
+        let vault_err =
+            write_memory_target(&in_vault, &[], 6_000, &vault, "nope", true).unwrap_err();
+        assert!(
+            vault_err.to_string().contains("instructions.vault"),
+            "{vault_err:#}"
+        );
+        let vault_link = dir.join("vault-escape.md");
+        std::os::unix::fs::symlink(vault.join("inside.md"), &vault_link).unwrap();
+        let link_vault_err =
+            write_memory_target(&vault_link, &[], 6_000, &vault, "nope", true).unwrap_err();
+        assert!(
+            link_vault_err.to_string().contains("instructions.vault"),
+            "{link_vault_err:#}"
+        );
+
+        // Refuses writing through a symlink outside the vault (both existing and dangling).
+        let real_outside = dir.join("real-proj.md");
+        std::fs::write(&real_outside, "").unwrap();
+        let sym_outside = dir.join("sym-proj.md");
+        std::os::unix::fs::symlink(&real_outside, &sym_outside).unwrap();
+        let sym_err =
+            write_memory_target(&sym_outside, &[], 6_000, &vault, "nope", true).unwrap_err();
+        assert!(sym_err.to_string().contains("symlink"), "{sym_err:#}");
+
+        let dangling_sym = dir.join("dangling-proj.md");
+        std::os::unix::fs::symlink(dir.join("does-not-exist.md"), &dangling_sym).unwrap();
+        let dangling_err =
+            write_memory_target(&dangling_sym, &[], 6_000, &vault, "nope", true).unwrap_err();
+        assert!(
+            dangling_err.to_string().contains("symlink"),
+            "{dangling_err:#}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

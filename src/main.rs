@@ -22,10 +22,10 @@ use hey_computer::distill::{self, DistillOptions};
 use hey_computer::ipc::{self, NotRunning};
 use hey_computer::present::{self, Urgency};
 use hey_computer::protocol::{
-    self, Attachment, AttachmentKind, DraftAction, InputSource, MAX_REQUEST_LINE,
+    self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_REQUEST_LINE,
     NotifyReleaseAction, Reply, Request, SpeakAction,
 };
-use hey_computer::{daemon, debug, mcp, memory, mock, scheduler, store};
+use hey_computer::{coding, daemon, debug, mcp, memory, mock, projects, scheduler, store};
 
 #[derive(Debug, Parser)]
 #[command(name = "hey-computer", version, about, long_about = None)]
@@ -80,6 +80,19 @@ enum Command {
         /// Input source (`cli`, `voice`, or `typed`) for automatic routing.
         #[arg(long, value_enum)]
         source: Option<InputSourceArg>,
+        /// Scope this request to a project slug (injects trusted project context + vault excerpt).
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Identify an external coding-CLI caller (`claude` or `agy`); implies `--print`,
+        /// isolates the turn from user history/follow-up, and suppresses desktop notifications.
+        #[arg(long, value_enum)]
+        caller: Option<CallerKindArg>,
+        /// Working directory context reported by a coding-CLI caller (defaults to current dir).
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<PathBuf>,
+        /// Wait and print the answer as JSON (`{id, conversation_id, project_slug, text, denied, suppressed, profile}`).
+        #[arg(long)]
+        json: bool,
         /// Attach a UTF-8 text file as embedded context (repeatable).
         #[arg(short = 'f', long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
@@ -128,6 +141,12 @@ enum Command {
         /// Include suppressed heartbeat turns (implies `--include-failed`).
         #[arg(long)]
         all: bool,
+        /// Include hidden caller-lane turns (debug opt-in).
+        #[arg(long)]
+        include_hidden: bool,
+        /// Restrict history items to one project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Only include turns created at or after this time (`24h`, `7d`, `2w`,
         /// `today`, `yesterday`, or `YYYY-MM-DD`).
         #[arg(long, value_name = "SPEC")]
@@ -156,6 +175,9 @@ enum Command {
         /// Exclude automated scheduled, pre-collector, and distill turns.
         #[arg(long)]
         user_only: bool,
+        /// Restrict search to one project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Fetch a single turn by numeric ID (sanitized inside `<untrusted_recall>`).
         #[arg(long, value_name = "ID", conflicts_with_all = ["thread", "on", "since", "until"])]
         id: Option<u64>,
@@ -206,6 +228,9 @@ enum Command {
         /// Named profile from `[profiles.<name>]` (defaults to `deep` when configured).
         #[arg(short = 'p', long, value_name = "NAME")]
         profile: Option<String>,
+        /// Distill turns scoped to one project into its private `memory.md`.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Queue distillation in the background lane and print its task ID.
         #[arg(short = 'b', long, conflicts_with_all = ["print", "json"])]
         background: bool,
@@ -215,6 +240,16 @@ enum Command {
         /// Wait and print the full `Reply::Answer` (`text` + `widgets`) as JSON.
         #[arg(long, conflicts_with = "print")]
         json: bool,
+    },
+    /// Manage dual-store Obsidian + private agent projects.
+    Projects {
+        #[command(subcommand)]
+        action: Option<ProjectsCommand>,
+    },
+    /// Discover, jump to, and orchestrate Claude Code and Antigravity coding sessions.
+    Coding {
+        #[command(subcommand)]
+        action: Option<CodingCommand>,
     },
     /// Inspect, append to, edit, or reload durable user memory.
     Memory {
@@ -240,25 +275,31 @@ enum Command {
         #[arg(value_name = "TARGET")]
         target: Option<String>,
         /// Conversation turn ID to load from `history.db`.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["schedule", "schedules"])]
+        #[arg(long, value_name = "ID", conflicts_with_all = ["schedule", "schedules", "project", "projects"])]
         turn_id: Option<u64>,
         /// Open the Schedule Inspector for one scheduled job (numeric ID or name).
-        #[arg(long, value_name = "TARGET", conflicts_with_all = ["schedules", "turn_id", "history", "recall"])]
+        #[arg(long, value_name = "TARGET", conflicts_with_all = ["schedules", "turn_id", "history", "recall", "project", "projects"])]
         schedule: Option<String>,
         /// Open the Scheduled Actions overview in the viewer.
-        #[arg(long, conflicts_with_all = ["schedule", "turn_id", "history", "recall"])]
+        #[arg(long, conflicts_with_all = ["schedule", "turn_id", "history", "recall", "project", "projects"])]
         schedules: bool,
+        /// Open the Project Workspace for one project slug in the viewer.
+        #[arg(long, value_name = "SLUG", conflicts_with_all = ["projects", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
+        project: Option<String>,
+        /// Open the Projects overview in the viewer.
+        #[arg(long, conflicts_with_all = ["project", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
+        projects: bool,
         /// Open the viewer with the History drawer expanded.
-        #[arg(long, conflicts_with_all = ["schedule", "schedules", "recall"])]
+        #[arg(long, conflicts_with_all = ["schedule", "schedules", "recall", "project", "projects"])]
         history: bool,
         /// Open the viewer with the History drawer pre-filtered by this recall query.
-        #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "schedules", "history"])]
+        #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "schedules", "history", "project", "projects"])]
         recall: Option<String>,
         /// Reopen the last viewed thread/schedule at its saved scroll position.
-        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall"])]
+        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "project", "projects"])]
         resume: bool,
         /// Open the Memory Editor tab inside the viewer drawer.
-        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume"])]
+        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume", "project", "projects"])]
         memory: bool,
         /// Focus the bottom follow-up composer on startup.
         #[arg(long)]
@@ -323,6 +364,324 @@ impl SpeakCliAction {
             Self::Status => SpeakAction::Status,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CallerKindArg {
+    Claude,
+    Agy,
+}
+
+impl CallerKindArg {
+    fn into_caller(self) -> CallerKind {
+        match self {
+            Self::Claude => CallerKind::Claude,
+            Self::Agy => CallerKind::Agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CodingCliArg {
+    Claude,
+    Agy,
+}
+
+impl CodingCliArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn into_coding_cli(self) -> coding::CodingCli {
+        match self {
+            Self::Claude => coding::CodingCli::Claude,
+            Self::Agy => coding::CodingCli::Agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ProjectCreateStatusArg {
+    Planning,
+    Active,
+}
+
+impl ProjectCreateStatusArg {
+    fn into_status(self) -> projects::ProjectStatus {
+        match self {
+            Self::Planning => projects::ProjectStatus::Planning,
+            Self::Active => projects::ProjectStatus::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ProjectStatusArg {
+    Planning,
+    Active,
+    Done,
+    Archived,
+}
+
+impl ProjectStatusArg {
+    fn into_status(self) -> projects::ProjectStatus {
+        match self {
+            Self::Planning => projects::ProjectStatus::Planning,
+            Self::Active => projects::ProjectStatus::Active,
+            Self::Done => projects::ProjectStatus::Done,
+            Self::Archived => projects::ProjectStatus::Archived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PinArg {
+    True,
+    False,
+    Toggle,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectsCommand {
+    /// List discovered projects (visible active/planning/recent-done by default).
+    List {
+        /// Include done and archived projects.
+        #[arg(long)]
+        all: bool,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show full details of one project (vault frontmatter, agent config, memory, sub-pages, docs).
+    Show {
+        slug: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new project in Obsidian and the private agent store.
+    Create {
+        /// Human-readable project title.
+        title: String,
+        /// Explicit kebab-case slug (defaults to slugified title).
+        #[arg(long, value_name = "SLUG")]
+        slug: Option<String>,
+        /// Initial project status (`planning` or `active`).
+        #[arg(long, value_enum, default_value_t = ProjectCreateStatusArg::Active)]
+        status: ProjectCreateStatusArg,
+        /// Mark as a work project (defaults preferred CLI to `coding.work_cli`).
+        #[arg(long)]
+        work: bool,
+        /// Associated Linear project name/ID (repeatable).
+        #[arg(long = "linear", value_name = "ID")]
+        linear: Vec<String>,
+        /// Associated GitHub repo (`owner/name`, repeatable).
+        #[arg(long = "repo", value_name = "REPO")]
+        repos: Vec<String>,
+        /// Associated local filesystem path (repeatable).
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Vault tag (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Preferred coding CLI (`agy` or `claude`).
+        #[arg(long, value_enum)]
+        cli: Option<CodingCliArg>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update project status, pin state, preferred coding CLI, workflow instructions, or routing tags.
+    Set {
+        slug: String,
+        /// Set project status (`planning`, `active`, `done`, `archived`).
+        #[arg(long, value_enum)]
+        status: Option<ProjectStatusArg>,
+        /// Pin or unpin the project (`true`, `false`, or `toggle`).
+        #[arg(long, alias = "pinned", value_enum)]
+        pin: Option<PinArg>,
+        /// Set preferred coding CLI (`agy` or `claude`).
+        #[arg(long, value_enum)]
+        cli: Option<CodingCliArg>,
+        /// Set agent workflow instructions stored in `agent.toml`.
+        #[arg(long, value_name = "TEXT")]
+        workflow: Option<String>,
+        /// Add a routing tag to `agent.toml` (repeatable).
+        #[arg(long = "add-routing-tag", value_name = "TAG")]
+        add_routing_tag: Vec<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tag the active (or specified) conversation with a project slug and print its loaded context.
+    Switch {
+        slug: String,
+        /// Conversation ID to tag (defaults to `$HEY_COMPUTER_CONVERSATION_ID` or latest visible turn).
+        #[arg(long, value_name = "ID")]
+        conversation_id: Option<u64>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically rename a project slug across Obsidian frontmatter, private state dir, and SQLite.
+    Rename { old: String, new: String },
+    /// Inspect or update a project's private `memory.md`.
+    Memory {
+        #[command(subcommand)]
+        action: ProjectMemoryCommand,
+    },
+    /// Validate vault project notes, frontmatter, folders, and private state directories.
+    Doctor {
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectMemoryCommand {
+    /// Show a project's private `memory.md` and budget usage.
+    Show {
+        slug: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically replace a project's private `memory.md` from `--file` or stdin.
+    Set {
+        slug: String,
+        /// Read replacement memory content from this file instead of stdin.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+    },
+    /// Append a single-line entry to a project's private `memory.md`.
+    #[command(visible_alias = "append")]
+    Add {
+        slug: String,
+        /// Optional Markdown section heading (e.g. `Architecture` or `## Architecture`).
+        #[arg(short = 's', long, value_name = "HEADING")]
+        section: Option<String>,
+        /// Entry text (joined with spaces; reads stdin when omitted).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        entry: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CodingCommand {
+    /// Fast discovery of live and recent Claude Code and Antigravity sessions (works offline).
+    List {
+        /// Maximum sessions to return.
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+        /// Substring filter over title, cwd, project, tmux window, or session ID.
+        #[arg(short = 'q', long, value_name = "QUERY")]
+        query: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Focus a live coding session pane/window or resume a stopped session in tmux.
+    Jump {
+        /// Coding CLI (`claude` or `agy`).
+        #[arg(long, value_enum)]
+        tool: Option<CodingCliArg>,
+        /// Session UUID or managed session ID.
+        #[arg(long, value_name = "UUID")]
+        id: Option<String>,
+        /// Optional live tmux pane ID (e.g. `%12`).
+        #[arg(long, value_name = "PANE")]
+        pane: Option<String>,
+        /// Optional working directory when resuming a session not in the discovery list.
+        #[arg(long, value_name = "PATH")]
+        cwd: Option<PathBuf>,
+        /// Optional Claude `--bg` short job ID to attach.
+        #[arg(long, value_name = "SHORT")]
+        bg_id: Option<String>,
+        /// Positional CLI shorthand (`claude` or `agy`) when `--tool` is omitted.
+        #[arg(value_name = "TOOL")]
+        pos_tool: Option<CodingCliArg>,
+        /// Positional session ID shorthand when `--id` is omitted.
+        #[arg(value_name = "ID")]
+        pos_id: Option<String>,
+    },
+    /// Start a new daemon-orchestrated coding session.
+    Start {
+        /// Working directory for the coding session.
+        #[arg(long, value_name = "PATH")]
+        cwd: PathBuf,
+        /// Explicit coding CLI (`claude` or `agy`); defaults from project/CWD/config.
+        #[arg(long, value_enum)]
+        cli: Option<CodingCliArg>,
+        /// Optional project slug to associate with the session.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Optional short title for the session.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional model override.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Initial prompt (joined with spaces; reads stdin when omitted).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
+    /// Send a follow-up prompt to an orchestrated coding session.
+    Send {
+        id: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Follow-up prompt (joined with spaces; reads stdin when omitted).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
+    /// Query status of one or all orchestrated coding sessions (falls back offline when daemon is stopped).
+    Status {
+        /// Optional managed session ID (omit to list all).
+        id: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take over an orchestrated session in an interactive tmux window.
+    Takeover {
+        id: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand an interactive takeover tmux pane back to the daemon orchestrator.
+    Handback {
+        /// Managed session ID (auto-detected from tmux window tag / `$HC_SESSION_ID` when omitted).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Tmux pane ID (e.g. `%12`).
+        #[arg(long, value_name = "PANE")]
+        pane: Option<String>,
+        /// Optional continuation prompt for the orchestrator.
+        #[arg(long = "prompt", value_name = "TEXT")]
+        prompt_flag: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional continuation prompt (trailing words joined with spaces).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
+    /// Stop and close an orchestrated coding session.
+    Stop {
+        id: String,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -588,6 +947,12 @@ enum TasksCommand {
         /// Include suppressed heartbeat turns.
         #[arg(long)]
         all: bool,
+        /// Include hidden caller-lane turns (debug opt-in).
+        #[arg(long)]
+        include_hidden: bool,
+        /// Restrict tasks to one project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Maximum rows to display.
         #[arg(long, default_value_t = 20)]
         limit: usize,
@@ -765,6 +1130,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             turn_id,
             schedule,
             schedules,
+            project,
+            projects,
             history,
             recall,
             resume,
@@ -780,6 +1147,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 *turn_id,
                 schedule.as_deref(),
                 *schedules,
+                project.as_deref(),
+                *projects,
                 *history,
                 recall.as_deref(),
                 *resume,
@@ -805,6 +1174,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             }
             | Command::Recall { .. }
             | Command::Memory { .. }
+            | Command::Projects { .. }
+            | Command::Coding { .. }
             | Command::Draft {
                 action: None | Some(DraftCommand::List { .. } | DraftCommand::Show { .. }),
             },
@@ -834,6 +1205,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             profile,
             voice,
             source,
+            project,
+            caller,
+            cwd,
+            json,
             files,
             images,
             text,
@@ -857,6 +1232,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 suppress_token,
                 profile,
                 input_source,
+                project,
+                caller.map(CallerKindArg::into_caller),
+                cwd,
+                json,
                 files,
                 images,
             )
@@ -891,6 +1270,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             no_threads,
             include_failed,
             all,
+            include_hidden,
+            project,
             since,
             json,
             query,
@@ -901,6 +1282,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             no_threads,
             include_failed,
             all,
+            include_hidden,
+            project,
             since,
             json,
             query,
@@ -910,6 +1293,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             until,
             on,
             user_only,
+            project,
             id,
             thread,
             limit,
@@ -928,6 +1312,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             until,
             on,
             user_only,
+            project,
             id,
             thread,
             limit,
@@ -945,12 +1330,13 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             since,
             limit,
             profile,
+            project,
             background,
             print,
             json,
         } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            distill::run(
+            distill::run_for_project(
                 &config,
                 &socket,
                 &DistillOptions {
@@ -962,8 +1348,17 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     json,
                     config_path,
                 },
+                project.as_deref(),
             )
             .await
+        }
+        Command::Projects { action } => {
+            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            projects_cmd(&config, &socket, action).await
+        }
+        Command::Coding { action } => {
+            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            coding_cmd(&config, &socket, action).await
         }
         Command::Memory { action, json } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -1129,6 +1524,8 @@ struct ViewerLaunchArgs<'a> {
     turn_id: Option<u64>,
     schedule: Option<&'a str>,
     schedules: bool,
+    project: Option<&'a str>,
+    projects: bool,
     history: bool,
     recall: Option<&'a str>,
     resume: bool,
@@ -1156,6 +1553,13 @@ fn build_viewer_args(opts: &ViewerLaunchArgs<'_>) -> Vec<OsString> {
     }
     if opts.schedules {
         args.push(OsString::from("--schedules"));
+    }
+    if let Some(slug) = opts.project {
+        args.push(OsString::from("--project"));
+        args.push(OsString::from(slug));
+    }
+    if opts.projects {
+        args.push(OsString::from("--projects"));
     }
     if opts.history {
         args.push(OsString::from("--history"));
@@ -1254,6 +1658,8 @@ async fn view_cmd(
     turn_id: Option<u64>,
     schedule: Option<&str>,
     schedules: bool,
+    project: Option<&str>,
+    projects: bool,
     history: bool,
     recall: Option<&str>,
     resume: bool,
@@ -1262,8 +1668,14 @@ async fn view_cmd(
     detach: bool,
     foreground: bool,
 ) -> Result<ExitCode> {
-    let has_other_mode =
-        schedule.is_some() || schedules || history || recall.is_some() || resume || memory;
+    let has_other_mode = schedule.is_some()
+        || schedules
+        || project.is_some()
+        || projects
+        || history
+        || recall.is_some()
+        || resume
+        || memory;
     let (file, resolved_turn_id) = resolve_view_target(target, turn_id, has_other_mode);
     let launch_args = ViewerLaunchArgs {
         config_path,
@@ -1272,6 +1684,8 @@ async fn view_cmd(
         turn_id: resolved_turn_id,
         schedule,
         schedules,
+        project,
+        projects,
         history,
         recall,
         resume,
@@ -1326,6 +1740,10 @@ async fn view_cmd(
         println!("opened schedule `{sched}` in viewer");
     } else if schedules {
         println!("opened schedules overview in viewer");
+    } else if let Some(slug) = project {
+        println!("opened project `{slug}` in viewer");
+    } else if projects {
+        println!("opened projects overview in viewer");
     } else if resume {
         println!("resumed last view in viewer");
     } else if memory {
@@ -1408,6 +1826,8 @@ fn history_cmd(
     no_threads: bool,
     include_failed: bool,
     all: bool,
+    include_hidden: bool,
+    project: Option<String>,
     since: Option<String>,
     json: bool,
     words: Vec<String>,
@@ -1433,6 +1853,8 @@ fn history_cmd(
             no_threads,
             include_failed: include_failed || all,
             include_suppressed: all,
+            include_hidden,
+            project,
         },
     )?;
     if json {
@@ -1487,6 +1909,7 @@ fn recall_cmd(
     until: Option<String>,
     on: Option<String>,
     user_only: bool,
+    project: Option<String>,
     id: Option<u64>,
     thread: Option<u64>,
     limit: usize,
@@ -1568,6 +1991,7 @@ fn recall_cmd(
             match_any,
             raw_fts,
             user_only,
+            project,
         },
     )?;
     if json {
@@ -1839,6 +2263,8 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
         lane: LaneFilter::Background,
         status: None,
         all: false,
+        include_hidden: false,
+        project: None,
         limit: 20,
         json: false,
     });
@@ -1848,6 +2274,8 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
             lane,
             status,
             all,
+            include_hidden,
+            project,
             limit,
             json,
         } => {
@@ -1867,6 +2295,8 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
                     lane: lane.into_lane(),
                     status: parsed_status,
                     include_suppressed: all,
+                    include_hidden,
+                    project,
                     limit,
                 },
             )?;
@@ -2659,6 +3089,8 @@ async fn schedule_cmd(
                 None,
                 target.as_deref(),
                 target.is_none(),
+                None,
+                false,
                 false,
                 None,
                 false,
@@ -2684,16 +3116,61 @@ async fn ask(
     suppress_token: Option<String>,
     profile: Option<String>,
     source: InputSource,
+    project: Option<String>,
+    caller: Option<CallerKind>,
+    cwd: Option<PathBuf>,
+    json: bool,
     files: Vec<PathBuf>,
     images: Vec<PathBuf>,
 ) -> Result<ExitCode> {
+    if std::env::var_os("HEY_COMPUTER_AGENT_TURN").is_some_and(|v| !v.is_empty())
+        && caller.is_none()
+    {
+        eprintln!(
+            "hey-computer: refusing recursive `ask` inside an active agent turn without --caller"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let depth = match std::env::var("HEY_COMPUTER_DEPTH") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u8>() {
+            Ok(d) => d,
+            Err(_) => {
+                eprintln!("hey-computer: invalid HEY_COMPUTER_DEPTH={raw:?}");
+                return Ok(ExitCode::from(2));
+            }
+        },
+        _ => 0,
+    };
+    if depth >= 2 {
+        eprintln!(
+            "hey-computer: refusing recursive `ask` at depth {depth} (maximum allowed depth is 1)"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let orchestrated_session_id = std::env::var("HEY_COMPUTER_ORCHESTRATED_SESSION_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
     if let Some(tok) = &suppress_token
         && tok.trim().is_empty()
     {
         eprintln!("hey-computer: --suppress-token must not be empty");
         return Ok(ExitCode::from(2));
     }
-    // Every refusal after this point is also a notification (see below).
+    let wait = print || json || caller.is_some();
+    let caller_cwd = if caller.is_some() {
+        cwd.or_else(|| std::env::current_dir().ok())
+    } else {
+        cwd
+    };
+    let automated = if caller.is_some() {
+        false
+    } else {
+        hey_computer::protocol::automated_from_env()
+    };
+
+    // Every refusal after this point is also a notification (except for `--caller`).
     let has_attachments = !files.is_empty() || !images.is_empty();
     let text = if words.is_empty() && has_attachments && std::io::stdin().is_terminal() {
         Ok(String::new())
@@ -2712,7 +3189,7 @@ async fn ask(
         (Ok(text), Ok(attachments)) => {
             let req = Request::Ask {
                 text,
-                wait: print,
+                wait,
                 new,
                 profile,
                 background,
@@ -2723,9 +3200,12 @@ async fn ask(
                 stream: false,
                 distill: false,
                 schedule_id: None,
-                // Inside a scheduled job's script or the API-key agent's own
-                // tools, an ask is automated work too.
-                automated: hey_computer::protocol::automated_from_env(),
+                automated,
+                project,
+                caller,
+                caller_cwd,
+                depth,
+                orchestrated_session_id,
             };
             match request_size(&req) {
                 Ok(()) => ipc::ask_request(socket, &req).await,
@@ -2738,8 +3218,9 @@ async fn ask(
         Ok(accepted) => accepted,
         Err(e) => {
             // Usually started by a voice command, where nobody reads stderr;
-            // with --print the caller reads it.
-            if !print || e.downcast_ref::<NotRunning>().is_some() {
+            // with --print the caller reads it, and --caller never emits desktop
+            // notifications.
+            if caller.is_none() && (!wait || e.downcast_ref::<NotRunning>().is_some()) {
                 let (summary, body) = if e.downcast_ref::<NotRunning>().is_some() {
                     (
                         "The assistant is not running",
@@ -2762,7 +3243,7 @@ async fn ask(
         }
     };
     tracing::debug!("request {id} accepted");
-    if !print {
+    if !wait {
         if background {
             println!("{id}");
         }
@@ -2771,16 +3252,35 @@ async fn ask(
 
     match client.next(None).await? {
         Reply::Answer {
+            id,
+            conversation_id,
+            project_slug,
             text,
             denied,
             suppressed,
+            profile,
             ..
         } => {
-            if !suppressed {
-                println!("{text}");
-            }
-            for command in denied {
-                eprintln!("hey-computer: refused to run {command}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "id": id,
+                        "conversation_id": conversation_id,
+                        "project_slug": project_slug,
+                        "text": text,
+                        "denied": denied,
+                        "suppressed": suppressed,
+                        "profile": profile,
+                    }))?
+                );
+            } else {
+                if !suppressed {
+                    println!("{text}");
+                }
+                for command in denied {
+                    eprintln!("hey-computer: refused to run {command}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2789,6 +3289,743 @@ async fn ask(
             Ok(ExitCode::FAILURE)
         }
         other => unexpected(other),
+    }
+}
+
+async fn notify_projects_reload(socket: &Path) {
+    let _ = ipc::request(socket, &Request::ProjectsReload).await;
+}
+
+#[derive(serde::Serialize)]
+struct ProjectListItem {
+    #[serde(flatten)]
+    summary: projects::ProjectSummary,
+    agent: projects::AgentProjectConfig,
+}
+
+async fn projects_cmd(
+    config: &Config,
+    socket: &Path,
+    action: Option<ProjectsCommand>,
+) -> Result<ExitCode> {
+    let action = action.unwrap_or(ProjectsCommand::List {
+        all: false,
+        json: false,
+    });
+    let state_dir = config.state_dir()?;
+    match action {
+        ProjectsCommand::List { all, json } => {
+            let today = projects::local_today_ymd();
+            let items: Vec<ProjectListItem> = projects::list_projects(config, &state_dir)?
+                .into_iter()
+                .filter(|p| {
+                    all || p
+                        .is_visible_in_default_context(&today, config.projects.done_visible_days)
+                })
+                .map(|summary| {
+                    let agent =
+                        projects::load_agent_config(&state_dir, &summary.slug).unwrap_or_default();
+                    ProjectListItem { summary, agent }
+                })
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string(&items)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            if items.is_empty() {
+                println!("no projects found");
+                return Ok(ExitCode::SUCCESS);
+            }
+            for item in items {
+                let pin = if item.summary.pinned { " *" } else { "" };
+                let cli = item
+                    .agent
+                    .preferred_cli
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default();
+                println!(
+                    "{:<24}  [{:<8}{}]  {}{}",
+                    item.summary.slug,
+                    item.summary.status.as_str(),
+                    pin,
+                    item.summary.title,
+                    cli
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Show { slug, json } => {
+            let detail = projects::load_project_detail(config, &state_dir, &slug)?;
+            if json {
+                println!("{}", serde_json::to_string(&detail)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "{} ({}) [{}{}]",
+                detail.summary.title,
+                detail.summary.slug,
+                detail.summary.status.as_str(),
+                if detail.summary.pinned {
+                    ", pinned"
+                } else {
+                    ""
+                }
+            );
+            println!("Hub:        {}", detail.summary.hub_rel_path);
+            if let Some(work) = detail.summary.work {
+                println!("Work:       {work}");
+            }
+            if let Some(done) = &detail.summary.completed_at {
+                println!("Completed:  {done}");
+            }
+            if !detail.summary.paths.is_empty() {
+                println!("Paths:      {}", detail.summary.paths.join(", "));
+            }
+            if !detail.summary.repos.is_empty() {
+                println!("Repos:      {}", detail.summary.repos.join(", "));
+            }
+            if !detail.summary.linear_project.is_empty() {
+                println!("Linear:     {}", detail.summary.linear_project.join(", "));
+            }
+            if !detail.summary.tags.is_empty() {
+                println!("Tags:       {}", detail.summary.tags.join(", "));
+            }
+            if let Some(cli) = &detail.agent.preferred_cli {
+                println!("CLI:        {cli}");
+            }
+            if let Some(cwd) = &detail.agent.default_cwd {
+                println!("Default cwd:{cwd}");
+            }
+            if !detail.agent.routing_tags.is_empty() {
+                println!("Route tags: {}", detail.agent.routing_tags.join(", "));
+            }
+            if !detail.agent.workflow_instructions.trim().is_empty() {
+                println!("Workflow:   {}", detail.agent.workflow_instructions.trim());
+            }
+            println!(
+                "Memory:     {}/{} chars ({})",
+                detail.memory.target_used_chars,
+                detail.memory.max_chars,
+                detail.memory.target_file.display()
+            );
+            if !detail.subpages.is_empty() {
+                println!("Sub-pages:  {}", detail.subpages.len());
+            }
+            if !detail.docs.is_empty() {
+                println!("Docs:       {}", detail.docs.join(", "));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Create {
+            title,
+            slug,
+            status,
+            work,
+            linear,
+            repos,
+            paths,
+            tags,
+            cli,
+            json,
+        } => {
+            let summary = projects::create_project(
+                config,
+                &state_dir,
+                projects::CreateProjectOpts {
+                    title,
+                    slug,
+                    status: status.into_status(),
+                    work: work.then_some(true),
+                    linear_project: linear,
+                    repos,
+                    paths,
+                    tags,
+                    preferred_cli: cli.map(|c| c.as_str().to_string()),
+                    ..projects::CreateProjectOpts::default()
+                },
+            )?;
+            notify_projects_reload(socket).await;
+            if json {
+                let detail = projects::load_project_detail(config, &state_dir, &summary.slug)?;
+                println!("{}", serde_json::to_string(&detail)?);
+            } else {
+                println!(
+                    "created project `{}` ({}) at {}",
+                    summary.slug, summary.title, summary.hub_rel_path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Set {
+            slug,
+            status,
+            pin,
+            cli,
+            workflow,
+            add_routing_tag,
+            json,
+        } => {
+            let existing = projects::get_project(config, &state_dir, &slug)?
+                .ok_or_else(|| anyhow::anyhow!("project `{slug}` not found"))?;
+            if status.is_some() || pin.is_some() {
+                let pinned = pin.map(|p| match p {
+                    PinArg::True => true,
+                    PinArg::False => false,
+                    PinArg::Toggle => !existing.pinned,
+                });
+                projects::update_project_meta(
+                    config,
+                    &state_dir,
+                    &slug,
+                    status.map(ProjectStatusArg::into_status),
+                    pinned,
+                    None,
+                )?;
+            }
+            if cli.is_some() || workflow.is_some() || !add_routing_tag.is_empty() {
+                let mut agent = projects::load_agent_config(&state_dir, &slug)?;
+                if let Some(c) = cli {
+                    agent.preferred_cli = Some(c.as_str().to_string());
+                }
+                if let Some(w) = workflow {
+                    agent.workflow_instructions = w;
+                }
+                for tag in add_routing_tag {
+                    let trimmed = tag.trim();
+                    if !trimmed.is_empty() && !agent.routing_tags.iter().any(|t| t == trimmed) {
+                        agent.routing_tags.push(trimmed.to_string());
+                    }
+                }
+                projects::save_agent_config(&state_dir, &slug, &agent)?;
+            }
+            notify_projects_reload(socket).await;
+            let detail = projects::load_project_detail(config, &state_dir, &slug)?;
+            if json {
+                println!("{}", serde_json::to_string(&detail)?);
+            } else {
+                println!(
+                    "updated project `{}` [status={}, pinned={}]",
+                    detail.summary.slug,
+                    detail.summary.status.as_str(),
+                    detail.summary.pinned
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Switch {
+            slug,
+            conversation_id,
+            json,
+        } => {
+            let project = projects::get_project(config, &state_dir, &slug)?
+                .ok_or_else(|| anyhow::anyhow!("project `{slug}` not found"))?;
+            let conv_id = if let Some(id) = conversation_id {
+                id
+            } else if let Ok(raw) = std::env::var("HEY_COMPUTER_CONVERSATION_ID")
+                && let Ok(parsed) = raw.trim().parse::<u64>()
+            {
+                parsed
+            } else if let Some(last) = store::load_last_for_lane(&state_dir, None)? {
+                store::get_turn(&state_dir, last.id)?
+                    .and_then(|t| t.conversation_id.or(Some(t.id)))
+                    .unwrap_or(last.id)
+            } else {
+                anyhow::bail!("no active conversation found; pass --conversation-id <ID>");
+            };
+
+            match ipc::request(
+                socket,
+                &Request::TagConversationProject {
+                    conversation_id: conv_id,
+                    project_slug: Some(project.slug.clone()),
+                },
+            )
+            .await
+            {
+                Ok(Reply::Ok { .. }) => {}
+                Ok(other) => return unexpected(other),
+                Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                    store::tag_conversation_project(&state_dir, conv_id, Some(&project.slug))?;
+                }
+                Err(e) => return Err(e),
+            }
+
+            let (trusted, untrusted) =
+                projects::render_project_turn_context(config, &state_dir, &project.slug)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "conversation_id": conv_id,
+                        "project_slug": project.slug,
+                        "trusted_context": trusted,
+                        "untrusted_vault": untrusted,
+                    }))?
+                );
+            } else {
+                println!(
+                    "switched conversation #{conv_id} to project `{}`",
+                    project.slug
+                );
+                if !trusted.is_empty() {
+                    println!("\n{trusted}");
+                }
+                if !untrusted.is_empty() {
+                    println!("\n{untrusted}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Rename { old, new } => {
+            projects::rename_project(config, &state_dir, &old, &new)?;
+            notify_projects_reload(socket).await;
+            println!("renamed project `{old}` -> `{new}`");
+            Ok(ExitCode::SUCCESS)
+        }
+        ProjectsCommand::Memory { action } => match action {
+            ProjectMemoryCommand::Show { slug, json } => {
+                let snapshot = projects::inspect_project_memory(config, &state_dir, &slug)?;
+                if json {
+                    println!("{}", serde_json::to_string(&snapshot)?);
+                } else {
+                    println!(
+                        "Project `{slug}` memory: {}/{} chars ({})",
+                        snapshot.target_used_chars,
+                        snapshot.max_chars,
+                        snapshot.target_file.display()
+                    );
+                    if snapshot.target_content.is_empty() {
+                        println!("(empty)");
+                    } else {
+                        println!("{}", snapshot.target_content);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            ProjectMemoryCommand::Set { slug, file } => {
+                let content = match file {
+                    Some(path) => {
+                        let bytes = std::fs::read(&path)
+                            .with_context(|| format!("reading {}", path.display()))?;
+                        if bytes.len() > memory::MAX_MEMORY_WRITE_BYTES {
+                            anyhow::bail!("project memory file exceeds maximum size");
+                        }
+                        String::from_utf8(bytes)
+                            .with_context(|| format!("{} is not valid UTF-8", path.display()))?
+                    }
+                    None => read_memory_entry_input(true, Vec::new()).await?,
+                };
+                let outcome =
+                    projects::write_project_memory(config, &state_dir, &slug, &content, true)?;
+                println!(
+                    "saved project `{slug}` memory ({}/{} chars)",
+                    outcome.target_used_chars, outcome.max_chars
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            ProjectMemoryCommand::Add {
+                slug,
+                section,
+                entry,
+            } => {
+                let text = read_memory_entry_input(entry.is_empty(), entry).await?;
+                let outcome = projects::append_project_memory(
+                    config,
+                    &state_dir,
+                    &slug,
+                    section.as_deref(),
+                    &text,
+                    true,
+                )?;
+                if outcome.deduplicated {
+                    println!(
+                        "already in project `{slug}` memory ({}/{} chars)",
+                        outcome.target_used_chars, outcome.max_chars
+                    );
+                } else {
+                    println!(
+                        "added to project `{slug}` memory ({}/{} chars)",
+                        outcome.target_used_chars, outcome.max_chars
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        ProjectsCommand::Doctor { json } => {
+            let report = projects::doctor(config, &state_dir)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else if report.is_clean() {
+                println!(
+                    "OK: {} project(s) checked, no issues found",
+                    report.project_count
+                );
+            } else {
+                println!("Checked {} project(s):", report.project_count);
+                for dup in &report.duplicate_slugs {
+                    println!(
+                        "  [error] duplicate slug `{}`: {}",
+                        dup.slug,
+                        dup.hub_rel_paths.join(", ")
+                    );
+                }
+                for err in &report.parse_errors {
+                    println!(
+                        "  [error] frontmatter parse error in {}: {}",
+                        err.rel_path, err.error
+                    );
+                }
+                for f in &report.invalid_folders {
+                    println!(
+                        "  [error] invalid folder `{}` in {} ({}): {}",
+                        f.folder, f.hub_rel_path, f.slug, f.reason
+                    );
+                }
+                for slug in &report.missing_completed_at {
+                    println!("  [warn] done project `{slug}` is missing `completed_at`");
+                }
+                for orphan in &report.orphaned_state_dirs {
+                    println!(
+                        "  [warn] orphaned state dir `{}` at {}",
+                        orphan.slug,
+                        orphan.path.display()
+                    );
+                }
+                for w in &report.warnings {
+                    println!("  [warn] {w}");
+                }
+            }
+            let has_errors = !report.duplicate_slugs.is_empty()
+                || !report.parse_errors.is_empty()
+                || !report.invalid_folders.is_empty();
+            Ok(if has_errors {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+    }
+}
+
+fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string(payload)?);
+        return Ok(());
+    }
+    if let Some(arr) = payload.as_array() {
+        if arr.is_empty() {
+            println!("no orchestrated coding sessions");
+            return Ok(());
+        }
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+            let cli = item.get("cli").and_then(|v| v.as_str()).unwrap_or("-");
+            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+            let owner = item.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = item.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            println!("{id}  [{cli} / {status} / {owner}]  {title}  ({cwd})");
+        }
+        return Ok(());
+    }
+    if let Some(id) = payload.get("id").and_then(|v| v.as_str()) {
+        let cli = payload.get("cli").and_then(|v| v.as_str()).unwrap_or("-");
+        let status = payload
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        let owner = payload.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
+        let title = payload.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        println!("{id}  [{cli} / {status} / {owner}]  {title}");
+        if let Some(summary) = payload
+            .get("last_summary")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            println!("{summary}");
+        }
+        if let Some(err) = payload
+            .get("last_error")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            println!("Error: {err}");
+        }
+        return Ok(());
+    }
+    if let Some(session) = payload.get("session") {
+        print_coding_payload(session, false)?;
+        if let Some(pane) = payload
+            .get("window")
+            .and_then(|w| w.get("tmux_pane_id"))
+            .and_then(|v| v.as_str())
+        {
+            println!("tmux pane: {pane}");
+        }
+        return Ok(());
+    }
+    println!("{}", serde_json::to_string_pretty(payload)?);
+    Ok(())
+}
+
+async fn coding_cmd(
+    config: &Config,
+    socket: &Path,
+    action: Option<CodingCommand>,
+) -> Result<ExitCode> {
+    let action = action.unwrap_or(CodingCommand::List {
+        limit: 30,
+        query: None,
+        json: false,
+    });
+    let state_dir = config.state_dir()?;
+    match action {
+        CodingCommand::List { limit, query, json } => {
+            let sessions = coding::discover_coding_sessions(&state_dir, limit, query.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string(&sessions)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            if sessions.is_empty() {
+                println!("no coding sessions found");
+                return Ok(ExitCode::SUCCESS);
+            }
+            for s in sessions {
+                let live = if s.is_live { "*" } else { " " };
+                let pane = s
+                    .tmux_pane_id
+                    .as_deref()
+                    .map(|p| format!(" {p}"))
+                    .unwrap_or_default();
+                let proj = s
+                    .project_slug
+                    .as_deref()
+                    .map(|p| format!(" [{p}]"))
+                    .unwrap_or_default();
+                let status = match s.status {
+                    coding::DiscoveredSessionStatus::Running => "running",
+                    coding::DiscoveredSessionStatus::Idle => "idle",
+                    coding::DiscoveredSessionStatus::Background => "background",
+                    coding::DiscoveredSessionStatus::HandedOff => "handed_off",
+                    coding::DiscoveredSessionStatus::NeedsAttention => "needs_attention",
+                    coding::DiscoveredSessionStatus::Stopped => "stopped",
+                    coding::DiscoveredSessionStatus::Failed => "failed",
+                };
+                println!(
+                    "{live} {:<6} {:<15} {}{pane}{proj}  {}  ({})",
+                    s.cli.as_str(),
+                    status,
+                    s.session_id,
+                    s.title,
+                    s.cwd
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        CodingCommand::Jump {
+            tool,
+            id,
+            pane,
+            cwd,
+            bg_id,
+            pos_tool,
+            pos_id,
+        } => {
+            let cli_arg = tool.or(pos_tool);
+            let target_id = id.or(pos_id).ok_or_else(|| {
+                anyhow::anyhow!("provide --id <UUID> (or positional <TOOL> <ID>)")
+            })?;
+            let discovered = coding::discover_coding_sessions(&state_dir, 200, Some(&target_id))
+                .unwrap_or_default();
+            let mut session = if let Some(found) = discovered.into_iter().find(|s| {
+                (cli_arg.is_none() || Some(s.cli) == cli_arg.map(CodingCliArg::into_coding_cli))
+                    && (s.session_id == target_id
+                        || s.bg_job_id.as_deref() == Some(target_id.as_str())
+                        || s.managed.as_ref().is_some_and(|m| m.id == target_id))
+            }) {
+                found
+            } else {
+                let cli = cli_arg.map(CodingCliArg::into_coding_cli).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "session `{target_id}` not found in discovery; specify --tool <claude|agy>"
+                    )
+                })?;
+                coding::DiscoveredCodingSession {
+                    cli,
+                    session_id: target_id.clone(),
+                    title: target_id,
+                    cwd: cwd
+                        .as_deref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    status: if pane.is_some() {
+                        coding::DiscoveredSessionStatus::Idle
+                    } else if bg_id.is_some() {
+                        coding::DiscoveredSessionStatus::Background
+                    } else {
+                        coding::DiscoveredSessionStatus::Stopped
+                    },
+                    is_live: pane.is_some() || bg_id.is_some(),
+                    is_background_job: bg_id.is_some(),
+                    bg_job_id: bg_id.clone(),
+                    pid: None,
+                    tmux_session_id: None,
+                    tmux_session_name: None,
+                    tmux_window_id: None,
+                    tmux_window_name: None,
+                    tmux_pane_id: pane.clone(),
+                    updated_at_ms: store::unix_timestamp_ms(),
+                    project_slug: None,
+                    managed: None,
+                }
+            };
+            if let Some(p) = pane {
+                session.tmux_pane_id = Some(p);
+                session.is_live = true;
+            }
+            if let Some(c) = cwd {
+                session.cwd = c.to_string_lossy().into_owned();
+            }
+            if let Some(bg) = bg_id {
+                session.is_background_job = true;
+                session.bg_job_id = Some(bg);
+            }
+            let outcome = coding::jump_to_session(&session, &config.coding)?;
+            println!(
+                "{}{}",
+                outcome.action,
+                outcome
+                    .tmux_pane_id
+                    .as_deref()
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        CodingCommand::Start {
+            cwd,
+            cli,
+            project,
+            title,
+            model,
+            json,
+            prompt,
+        } => {
+            let prompt_text = text_or_stdin(prompt).await?;
+            if prompt_text.trim().is_empty() {
+                anyhow::bail!("coding session prompt must not be empty");
+            }
+            let req = Request::CodingStart {
+                cli: cli.map(|c| c.as_str().to_string()),
+                cwd,
+                prompt: prompt_text,
+                project_slug: project,
+                title,
+                model,
+            };
+            match ipc::request(socket, &req).await? {
+                Reply::CodingResult { payload } => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        CodingCommand::Send { id, json, prompt } => {
+            let prompt_text = text_or_stdin(prompt).await?;
+            if prompt_text.trim().is_empty() {
+                anyhow::bail!("coding turn prompt must not be empty");
+            }
+            match ipc::request(
+                socket,
+                &Request::CodingSend {
+                    id,
+                    prompt: prompt_text,
+                },
+            )
+            .await?
+            {
+                Reply::CodingResult { payload } => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        CodingCommand::Status { id, json } => {
+            match ipc::request(socket, &Request::CodingStatus { id: id.clone() }).await {
+                Ok(Reply::CodingResult { payload }) => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(other) => unexpected(other),
+                Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                    let payload = if let Some(target_id) = id.as_deref() {
+                        let Some(record) = store::get_coding_session(&state_dir, target_id)? else {
+                            eprintln!("hey-computer: coding session `{target_id}` not found");
+                            return Ok(ExitCode::FAILURE);
+                        };
+                        serde_json::to_value(coding::CodingSessionView {
+                            record,
+                            driver_attached: false,
+                        })?
+                    } else {
+                        let rows = store::list_coding_sessions(&state_dir, None, true)?;
+                        let views: Vec<coding::CodingSessionView> = rows
+                            .into_iter()
+                            .map(|record| coding::CodingSessionView {
+                                record,
+                                driver_attached: false,
+                            })
+                            .collect();
+                        serde_json::to_value(views)?
+                    };
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        CodingCommand::Takeover { id, json } => {
+            match ipc::request(socket, &Request::CodingTakeover { id }).await? {
+                Reply::CodingResult { payload } => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        CodingCommand::Handback {
+            id,
+            pane,
+            prompt_flag,
+            json,
+            prompt,
+        } => {
+            let final_prompt = prompt_flag
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!prompt.is_empty()).then(|| prompt.join(" ")));
+            let payload = coding::handback_pane(
+                &state_dir,
+                socket,
+                pane.as_deref(),
+                id.as_deref(),
+                final_prompt,
+            )
+            .await?;
+            print_coding_payload(&payload, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CodingCommand::Stop { id, json } => {
+            match ipc::request(socket, &Request::CodingStop { id }).await? {
+                Reply::CodingResult { payload } => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
     }
 }
 
@@ -2857,6 +4094,202 @@ mod tests {
             ],
             vec!["hey-computer", "ask", "--profile", "default", "hi"],
             vec!["hey-computer", "ask", "--print"],
+            vec![
+                "hey-computer",
+                "ask",
+                "--project",
+                "alpha",
+                "--caller",
+                "claude",
+                "--cwd",
+                "/tmp",
+                "--json",
+                "status",
+            ],
+            vec!["hey-computer", "view", "--project", "alpha"],
+            vec!["hey-computer", "view", "--projects"],
+            vec![
+                "hey-computer",
+                "history",
+                "--project",
+                "alpha",
+                "--include-hidden",
+            ],
+            vec!["hey-computer", "recall", "--project", "alpha", "notes"],
+            vec![
+                "hey-computer",
+                "tasks",
+                "list",
+                "--project",
+                "alpha",
+                "--include-hidden",
+            ],
+            vec!["hey-computer", "distill", "--project", "alpha", "--print"],
+            vec!["hey-computer", "projects"],
+            vec!["hey-computer", "projects", "list", "--all", "--json"],
+            vec!["hey-computer", "projects", "show", "alpha", "--json"],
+            vec![
+                "hey-computer",
+                "projects",
+                "create",
+                "Alpha",
+                "--slug",
+                "alpha",
+                "--status",
+                "planning",
+                "--work",
+                "--linear",
+                "LIN-1",
+                "--repo",
+                "org/alpha",
+                "--path",
+                "/tmp/alpha",
+                "--tag",
+                "rust",
+                "--cli",
+                "claude",
+                "--json",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "set",
+                "alpha",
+                "--status",
+                "done",
+                "--pin",
+                "toggle",
+                "--cli",
+                "agy",
+                "--workflow",
+                "run cargo test",
+                "--add-routing-tag",
+                "backend",
+                "--json",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "set",
+                "alpha",
+                "--pinned",
+                "true",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "switch",
+                "alpha",
+                "--conversation-id",
+                "7",
+                "--json",
+            ],
+            vec!["hey-computer", "projects", "rename", "alpha", "beta"],
+            vec![
+                "hey-computer",
+                "projects",
+                "memory",
+                "show",
+                "alpha",
+                "--json",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "memory",
+                "set",
+                "alpha",
+                "--file",
+                "/tmp/mem.md",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "memory",
+                "add",
+                "alpha",
+                "--section",
+                "Notes",
+                "uses",
+                "rust",
+            ],
+            vec![
+                "hey-computer",
+                "projects",
+                "memory",
+                "append",
+                "alpha",
+                "entry",
+            ],
+            vec!["hey-computer", "projects", "doctor", "--json"],
+            vec!["hey-computer", "coding"],
+            vec![
+                "hey-computer",
+                "coding",
+                "list",
+                "--limit",
+                "10",
+                "--query",
+                "foo",
+                "--json",
+            ],
+            vec![
+                "hey-computer",
+                "coding",
+                "jump",
+                "--tool",
+                "claude",
+                "--id",
+                "1234",
+                "--pane",
+                "%1",
+                "--cwd",
+                "/tmp",
+                "--bg-id",
+                "abcd",
+            ],
+            vec!["hey-computer", "coding", "jump", "agy", "1234"],
+            vec![
+                "hey-computer",
+                "coding",
+                "start",
+                "--cwd",
+                "/tmp",
+                "--cli",
+                "claude",
+                "--project",
+                "alpha",
+                "--title",
+                "fix",
+                "--model",
+                "sonnet",
+                "fix",
+                "tests",
+            ],
+            vec!["hey-computer", "coding", "send", "s1", "keep", "going"],
+            vec!["hey-computer", "coding", "status", "--json"],
+            vec!["hey-computer", "coding", "status", "s1", "--json"],
+            vec!["hey-computer", "coding", "takeover", "s1"],
+            vec![
+                "hey-computer",
+                "coding",
+                "handback",
+                "--id",
+                "s1",
+                "--pane",
+                "%1",
+                "continue",
+            ],
+            vec![
+                "hey-computer",
+                "coding",
+                "handback",
+                "--id",
+                "s1",
+                "--prompt",
+                "continue",
+            ],
+            vec!["hey-computer", "coding", "stop", "s1"],
             vec!["hey-computer", "--socket", "/tmp/s", "cancel"],
             vec!["hey-computer", "cancel", "--id", "7"],
             vec!["hey-computer", "tasks"],

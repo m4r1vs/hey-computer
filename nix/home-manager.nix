@@ -46,6 +46,8 @@
       ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs
       ++ lib.optionals cfg.openhue.enable ["${cfg.package}/share/hey-computer/skills/openhue"]
       ++ lib.optionals cfg.messengerBridge.enable ["${cfg.package}/share/hey-computer/skills/messenger"]
+      ++ lib.optionals (cfg.projects.enable != false) ["${cfg.package}/share/hey-computer/skills/projects"]
+      ++ lib.optionals cfg.coding.enable ["${cfg.package}/share/hey-computer/skills/coding"]
     )
     ++ map toString cfg.skills.extra;
 
@@ -938,6 +940,32 @@
     || cfg.subagents.maxQueued != null
     || cfg.subagents.maxTurnSecs != null
     || cfg.subagents.maxToolCalls != null;
+
+  projectsConfigured =
+    cfg.projects.enable
+    != null
+    || cfg.projects.vaultDir != null
+    || cfg.projects.memoryMaxChars != null
+    || cfg.projects.doneVisibleDays != null
+    || cfg.projects.indexMaxChars != null
+    || cfg.projects.hubExcerptMaxChars != null;
+
+  callerConfigured =
+    cfg.caller.maxConcurrent
+    != null
+    || cfg.caller.maxQueued != null
+    || cfg.caller.profile != null;
+
+  codingConfigured =
+    cfg.coding.defaultCli
+    != null
+    || cfg.coding.workCli != null
+    || cfg.coding.maxConcurrent != null
+    || cfg.coding.claudeBin != null
+    || cfg.coding.agyBin != null
+    || cfg.coding.claudePermissionMode != null
+    || cfg.coding.claudeBgWaitCeilingMs != null
+    || cfg.coding.agyModel != null;
 in {
   options.programs.hey-computer = {
     enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
@@ -1474,8 +1502,10 @@ in {
           skill when {option}`gh.enable` is set, the bundled `desktop-context`
           skill when {option}`desktopContext.enable` is set, the Obsidian
           skills when {option}`obsidian.enable` is set, the bundled `openhue`
-          skill when {option}`openhue.enable` is set, and the bundled `messenger`
-          skill when {option}`messengerBridge.enable` is set.
+          skill when {option}`openhue.enable` is set, the bundled `messenger`
+          skill when {option}`messengerBridge.enable` is set, the bundled
+          `projects` skill unless {option}`projects.enable` is `false`, and the
+          bundled `coding` skill when {option}`coding.enable` is set.
         '';
       };
 
@@ -1871,6 +1901,120 @@ in {
       };
     };
 
+    projects = {
+      enable = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Enable project discovery, turn-time context injection, and the bundled `projects` skill (`[projects].enabled`; defaults to `true` in `hey-computer`).";
+      };
+
+      vaultDir = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Relative subfolder under `instructions.vault` for newly created projects (`[projects].vault_dir`, default `\"Projects\"`).";
+      };
+
+      memoryMaxChars = mkOption {
+        type = types.nullOr (types.ints.between 1 32768);
+        default = null;
+        description = "Default character budget for per-project mutable `memory.md` (`[projects].memory_max_chars`, default `6000`).";
+      };
+
+      doneVisibleDays = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Number of days `done` projects remain visible in the unscoped Active Projects Index (`[projects].done_visible_days`, default `30`).";
+      };
+
+      indexMaxChars = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Character cap for the compact Active Projects Index injected into plain unscoped turns (`[projects].index_max_chars`, default `1800`).";
+      };
+
+      hubExcerptMaxChars = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Character cap for the Obsidian hub note excerpt injected into project-scoped turns (`[projects].hub_excerpt_max_chars`, default `2500`).";
+      };
+    };
+
+    caller = {
+      maxConcurrent = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Maximum concurrent external coding-CLI `--caller` turns (`[caller].max_concurrent`, default `4`).";
+      };
+
+      maxQueued = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Maximum queued external coding-CLI `--caller` turns (`[caller].max_queued`, default `32`).";
+      };
+
+      profile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional named profile for `--caller` turns (`[caller].profile`; defaults to `\"fast\"` when configured, else `[agent]`).";
+      };
+    };
+
+    coding = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Install the bundled `coding` skill for discovering, jumping to, and orchestrating Claude Code and Antigravity sessions.";
+      };
+
+      defaultCli = mkOption {
+        type = types.nullOr (types.enum ["agy" "claude"]);
+        default = null;
+        description = "Default coding CLI for non-work projects (`[coding].default_cli`, default `\"agy\"`).";
+      };
+
+      workCli = mkOption {
+        type = types.nullOr (types.enum ["agy" "claude"]);
+        default = null;
+        description = "Default coding CLI for work projects (`[coding].work_cli`, default `\"claude\"`).";
+      };
+
+      maxConcurrent = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Maximum concurrent daemon-orchestrated coding sessions (`[coding].max_concurrent`, default `4`).";
+      };
+
+      claudeBin = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Executable name or path for Claude Code (`[coding].claude_bin`, default `\"claude\"`).";
+      };
+
+      agyBin = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Executable name or path for Antigravity CLI (`[coding].agy_bin`, default `\"agy\"`).";
+      };
+
+      claudePermissionMode = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Permission mode passed to orchestrated Claude Code sessions (`[coding].claude_permission_mode`, default `\"auto\"`).";
+      };
+
+      claudeBgWaitCeilingMs = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Ceiling in milliseconds for waiting on Claude Code background tasks (`[coding].claude_bg_wait_ceiling_ms`, default `5000`).";
+      };
+
+      agyModel = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional default model override for orchestrated `agy` sessions (`[coding].agy_model`).";
+      };
+    };
+
     service.enable = mkOption {
       type = types.bool;
       default = true;
@@ -1988,6 +2132,29 @@ in {
         max_queued = mkIf (cfg.subagents.maxQueued != null) (mkDefault cfg.subagents.maxQueued);
         max_turn_secs = mkIf (cfg.subagents.maxTurnSecs != null) (mkDefault cfg.subagents.maxTurnSecs);
         max_tool_calls = mkIf (cfg.subagents.maxToolCalls != null) (mkDefault cfg.subagents.maxToolCalls);
+      };
+      projects = mkIf projectsConfigured {
+        enabled = mkIf (cfg.projects.enable != null) (mkDefault cfg.projects.enable);
+        vault_dir = mkIf (cfg.projects.vaultDir != null) (mkDefault cfg.projects.vaultDir);
+        memory_max_chars = mkIf (cfg.projects.memoryMaxChars != null) (mkDefault cfg.projects.memoryMaxChars);
+        done_visible_days = mkIf (cfg.projects.doneVisibleDays != null) (mkDefault cfg.projects.doneVisibleDays);
+        index_max_chars = mkIf (cfg.projects.indexMaxChars != null) (mkDefault cfg.projects.indexMaxChars);
+        hub_excerpt_max_chars = mkIf (cfg.projects.hubExcerptMaxChars != null) (mkDefault cfg.projects.hubExcerptMaxChars);
+      };
+      caller = mkIf callerConfigured {
+        max_concurrent = mkIf (cfg.caller.maxConcurrent != null) (mkDefault cfg.caller.maxConcurrent);
+        max_queued = mkIf (cfg.caller.maxQueued != null) (mkDefault cfg.caller.maxQueued);
+        profile = mkIf (cfg.caller.profile != null) (mkDefault cfg.caller.profile);
+      };
+      coding = mkIf codingConfigured {
+        default_cli = mkIf (cfg.coding.defaultCli != null) (mkDefault cfg.coding.defaultCli);
+        work_cli = mkIf (cfg.coding.workCli != null) (mkDefault cfg.coding.workCli);
+        max_concurrent = mkIf (cfg.coding.maxConcurrent != null) (mkDefault cfg.coding.maxConcurrent);
+        claude_bin = mkIf (cfg.coding.claudeBin != null) (mkDefault cfg.coding.claudeBin);
+        agy_bin = mkIf (cfg.coding.agyBin != null) (mkDefault cfg.coding.agyBin);
+        claude_permission_mode = mkIf (cfg.coding.claudePermissionMode != null) (mkDefault cfg.coding.claudePermissionMode);
+        claude_bg_wait_ceiling_ms = mkIf (cfg.coding.claudeBgWaitCeilingMs != null) (mkDefault cfg.coding.claudeBgWaitCeilingMs);
+        agy_model = mkIf (cfg.coding.agyModel != null) (mkDefault cfg.coding.agyModel);
       };
     };
 

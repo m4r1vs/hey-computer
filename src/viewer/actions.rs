@@ -533,6 +533,7 @@ pub struct DistillApproveOutcome {
     pub combined_chars: usize,
     pub max_chars: usize,
     pub skill_saved_path: Option<PathBuf>,
+    pub project_slug: Option<String>,
     pub message: String,
 }
 
@@ -877,6 +878,53 @@ fn compute_combined_memory_chars(
     chunks.join("\n\n").chars().count()
 }
 
+/// Detect whether `target_file` targets a per-project scoped memory file
+/// `<state_dir>/projects/<slug>/memory.md`, validating `<slug>` with
+/// [`hey_computer::projects::validate_slug`].
+fn detect_project_memory_slug(
+    state_dir: Option<&Path>,
+    target_file: &Path,
+) -> Result<Option<String>> {
+    let Some(sd) = state_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let projects_root_lex = normalize_lexical(&sd.join("projects"));
+    let target_lex = normalize_lexical(target_file);
+
+    let rel = if let Ok(r) = target_lex.strip_prefix(&projects_root_lex) {
+        Some(r.to_path_buf())
+    } else {
+        let projects_root_canon = canonicalize_with_missing_tail(&projects_root_lex);
+        let target_canon = canonicalize_with_missing_tail(target_file);
+        target_canon
+            .strip_prefix(&projects_root_canon)
+            .ok()
+            .map(Path::to_path_buf)
+    };
+
+    let Some(rel) = rel else {
+        return Ok(None);
+    };
+
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+
+    if parts.len() == 2 && parts[1] == "memory.md" {
+        hey_computer::projects::validate_slug(&parts[0])?;
+        return Ok(Some(parts[0].clone()));
+    }
+
+    bail!(
+        "target memory file `{}` inside projects state directory must be `<state_dir>/projects/<slug>/memory.md`",
+        target_file.display()
+    );
+}
+
 pub fn approve_distill_changes(
     config: &Config,
     state_dir: Option<&Path>,
@@ -900,6 +948,7 @@ pub fn approve_distill_changes(
 
     let expanded_target = expand_target_memory_path(raw_target, state_dir);
     let target_file = validate_memory_target_path(&expanded_target, &config.instructions.vault)?;
+    let project_slug = detect_project_memory_slug(state_dir, &target_file)?;
 
     let accepted_hunks = resolve_accepted_hunks(payload, fallback_widget_data)?;
     let include_skill = payload
@@ -908,41 +957,73 @@ pub fn approve_distill_changes(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let existing_memory = match std::fs::read_to_string(&target_file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", target_file.display()));
+    let (target_file, combined_chars, max_chars) = if let (Some(slug), Some(sd)) =
+        (project_slug.as_deref(), state_dir)
+    {
+        let snapshot = hey_computer::projects::inspect_project_memory(config, sd, slug)?;
+        let updated_memory = if accepted_hunks.is_empty() {
+            snapshot.target_content.clone()
+        } else {
+            apply_distill_hunks(&snapshot.target_content, &accepted_hunks)?
+        };
+        if !accepted_hunks.is_empty() {
+            let outcome = hey_computer::projects::write_project_memory(
+                config,
+                sd,
+                slug,
+                &updated_memory,
+                true,
+            )?;
+            (
+                outcome.target_file,
+                outcome.combined_used_chars,
+                outcome.max_chars,
+            )
+        } else {
+            (
+                snapshot.target_file,
+                snapshot.combined_used_chars,
+                snapshot.max_chars,
+            )
         }
-    };
-
-    let updated_memory = if accepted_hunks.is_empty() {
-        existing_memory.clone()
     } else {
-        apply_distill_hunks(&existing_memory, &accepted_hunks)?
-    };
-
-    let max_chars = config.instructions.memory_max_chars;
-    let combined_chars = compute_combined_memory_chars(config, &target_file, &updated_memory);
-    if combined_chars > max_chars {
-        bail!(
-            "approved memory changes ({combined_chars} chars) exceed instructions.memory_max_chars ({max_chars}); skip or prune hunks first"
-        );
-    }
-
-    if !accepted_hunks.is_empty() {
-        if let Some(parent) = target_file.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            if state_dir.is_some_and(|sd| parent.starts_with(sd)) {
-                ensure_private_dir_0700(parent)?;
-            } else {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", parent.display()))?;
+        let existing_memory = match std::fs::read_to_string(&target_file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", target_file.display()));
             }
+        };
+
+        let updated_memory = if accepted_hunks.is_empty() {
+            existing_memory.clone()
+        } else {
+            apply_distill_hunks(&existing_memory, &accepted_hunks)?
+        };
+
+        let max_chars = config.instructions.memory_max_chars;
+        let combined_chars = compute_combined_memory_chars(config, &target_file, &updated_memory);
+        if combined_chars > max_chars {
+            bail!(
+                "approved memory changes ({combined_chars} chars) exceed instructions.memory_max_chars ({max_chars}); skip or prune hunks first"
+            );
         }
-        atomic_write_private_0600(&target_file, updated_memory.as_bytes())?;
-    }
+
+        if !accepted_hunks.is_empty() {
+            if let Some(parent) = target_file.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                if state_dir.is_some_and(|sd| parent.starts_with(sd)) {
+                    ensure_private_dir_0700(parent)?;
+                } else {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+            }
+            atomic_write_private_0600(&target_file, updated_memory.as_bytes())?;
+        }
+        (target_file, combined_chars, max_chars)
+    };
 
     let mut skill_saved_path = None;
     if include_skill
@@ -982,6 +1063,7 @@ pub fn approve_distill_changes(
         combined_chars,
         max_chars,
         skill_saved_path,
+        project_slug,
         message: summary_parts.join("; "),
     })
 }
@@ -1509,6 +1591,104 @@ pub fn copy_to_clipboard_persistent(
 }
 
 /* --------------------------------------------------------------------------
+Obsidian Deep-Link Launcher (`obsidian://open?vault=...&file=...`)
+-------------------------------------------------------------------------- */
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3 / 2);
+    for byte in input.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Validate `rel_path` stays inside `vault` and construct an `obsidian://open`
+/// URI targeting that note.
+pub fn build_obsidian_open_uri(vault: &Path, rel_path: &str) -> Result<String> {
+    if vault.as_os_str().is_empty() {
+        bail!("instructions.vault is not configured");
+    }
+    let vault_name = vault
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot determine Obsidian vault name from {}",
+                vault.display()
+            )
+        })?;
+
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        bail!("Obsidian note relative path is empty");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("Obsidian note path contains invalid control characters");
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        bail!("Obsidian note path must be vault-relative");
+    }
+    let mut clean_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => clean_parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("Obsidian note path `{trimmed}` escapes vault root");
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        bail!("Obsidian note relative path is empty");
+    }
+    let clean_rel = clean_parts.join("/");
+    let norm_vault = std::fs::canonicalize(vault).unwrap_or_else(|_| normalize_lexical(vault));
+    let candidate = normalize_lexical(&norm_vault.join(&clean_rel));
+    if !candidate.starts_with(&norm_vault) {
+        bail!("Obsidian note path `{trimmed}` escapes vault root");
+    }
+    if candidate.exists() {
+        let canon = std::fs::canonicalize(&candidate)
+            .with_context(|| format!("canonicalizing {}", candidate.display()))?;
+        if !canon.starts_with(&norm_vault) {
+            bail!("Obsidian note path `{trimmed}` resolves outside vault root");
+        }
+    }
+
+    Ok(format!(
+        "obsidian://open?vault={}&file={}",
+        percent_encode_query_value(vault_name),
+        percent_encode_query_value(&clean_rel)
+    ))
+}
+
+/// Launch `obsidian://open?vault=<vault_name>&file=<relPath>` via detached `xdg-open`.
+pub fn open_obsidian_note(vault: Option<&Path>, rel_path: &str) -> Result<String> {
+    let Some(vault_dir) = vault.filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("instructions.vault is not configured");
+    };
+    let uri = build_obsidian_open_uri(vault_dir, rel_path)?;
+    Command::new("xdg-open")
+        .arg(&uri)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning xdg-open for {uri}"))?;
+    Ok(uri)
+}
+
+/* --------------------------------------------------------------------------
 Viewer Resume State (`<state_dir>/viewer_last.json`, mode `0600`)
 -------------------------------------------------------------------------- */
 
@@ -1525,6 +1705,8 @@ pub struct ViewerResumeState {
     pub file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
     #[serde(default)]
     pub scroll_y: f64,
 }
@@ -1532,9 +1714,13 @@ pub struct ViewerResumeState {
 impl ViewerResumeState {
     pub fn has_target(&self) -> bool {
         match self.view_mode.as_str() {
-            "schedules_overview" => true,
+            "schedules_overview" | "projects_overview" => true,
             "schedule_inspector" => self
                 .schedule_target
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "project_detail" => self
+                .project_slug
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
             _ => {
@@ -1549,7 +1735,8 @@ impl ViewerResumeState {
 
     pub fn normalized(&self) -> Self {
         let view_mode = match self.view_mode.as_str() {
-            "schedules_overview" | "schedule_inspector" => self.view_mode.clone(),
+            "schedules_overview" | "schedule_inspector" | "projects_overview"
+            | "project_detail" => self.view_mode.clone(),
             _ => "thread".to_string(),
         };
         let scroll_y = if self.scroll_y.is_finite() && self.scroll_y > 0.0 {
@@ -1560,6 +1747,12 @@ impl ViewerResumeState {
         let turn_id = self.turn_id.filter(|&id| id > 0);
         let schedule_target = self
             .schedule_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let project_slug = self
+            .project_slug
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1577,6 +1770,7 @@ impl ViewerResumeState {
             turn_id,
             file,
             schedule_target,
+            project_slug,
             scroll_y,
         }
     }

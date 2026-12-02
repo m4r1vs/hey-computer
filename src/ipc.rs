@@ -159,6 +159,11 @@ pub async fn ask(path: &Path, text: &str, wait: bool, new: bool) -> Result<(u64,
             distill: false,
             schedule_id: None,
             automated: crate::protocol::automated_from_env(),
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
     )
     .await

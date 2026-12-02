@@ -12,6 +12,7 @@
 pub mod acp;
 pub mod attachments;
 pub mod bridge;
+pub mod coding;
 pub mod conductor;
 pub mod config;
 pub mod context;
@@ -31,6 +32,7 @@ pub mod mock;
 pub mod notify_filter;
 pub mod policy;
 pub mod present;
+pub mod projects;
 pub mod protocol;
 pub mod render;
 pub mod routing;

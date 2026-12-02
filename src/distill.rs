@@ -202,6 +202,64 @@ pub fn resolve_memory(config: &Config, state_dir: &Path) -> Result<MemoryResolut
     })
 }
 
+/// Resolve per-project mutable memory (`<state_dir>/projects/<slug>/memory.md`)
+/// with an independent character budget (`target_max_chars = project_max_chars`,
+/// NOT reduced by global memory size).
+///
+/// Global memory files (both read-only and global mutable memory) are placed in
+/// `read_only` solely for deduplication prompt rendering.
+pub fn resolve_project_memory(
+    config: &Config,
+    state_dir: &Path,
+    slug: &str,
+) -> Result<MemoryResolution> {
+    crate::projects::validate_slug(slug)?;
+    let agent = crate::projects::load_agent_config(state_dir, slug)?;
+    let project_max_chars = crate::projects::effective_project_memory_max_chars(config, &agent);
+    let target_file = crate::projects::project_memory_path(state_dir, slug)?;
+    if !target_file.is_absolute() {
+        bail!(
+            "project memory file {} must be an absolute path",
+            target_file.display()
+        );
+    }
+    ensure_outside_vault(&target_file, &config.instructions.vault)?;
+
+    let target_content = read_regular_utf8_trimmed(&target_file, MAX_MEMORY_READ_BYTES)?;
+    let target_used_chars = target_content.chars().count();
+
+    // Include global memory sources as read-only deduplication context only;
+    // their lengths are NEVER subtracted from the project's independent budget.
+    let global = resolve_memory(config, state_dir)?;
+    let mut read_only: Vec<MemoryEntry> = global
+        .read_only
+        .into_iter()
+        .map(|mut e| {
+            e.writable = false;
+            e
+        })
+        .collect();
+    if !global.target_content.is_empty() && !read_only.iter().any(|e| e.path == global.target_file)
+    {
+        read_only.push(MemoryEntry {
+            path: global.target_file,
+            content: global.target_content,
+            chars: global.target_used_chars,
+            writable: false,
+        });
+    }
+
+    Ok(MemoryResolution {
+        read_only,
+        target_file,
+        target_content,
+        target_used_chars,
+        target_max_chars: project_max_chars,
+        combined_used_chars: target_used_chars,
+        max_chars: project_max_chars,
+    })
+}
+
 fn configured_memory_paths(config: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if !config.instructions.memory_file.as_os_str().is_empty() {
@@ -364,7 +422,7 @@ pub fn is_memory_path_writable(path: &Path) -> bool {
     }
 }
 
-fn read_regular_utf8_trimmed(path: &Path, max_bytes: usize) -> Result<String> {
+pub(crate) fn read_regular_utf8_trimmed(path: &Path, max_bytes: usize) -> Result<String> {
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -592,6 +650,33 @@ pub fn build_distill_prompt(
     skills: &[ExistingSkill],
     user_skills_dir: Option<&Path>,
 ) -> String {
+    build_distill_prompt_inner(None, candidates, memory, skills, user_skills_dir)
+}
+
+/// Build the full prompt sent to the assistant for `hey-computer distill --project <slug>`.
+pub fn build_project_distill_prompt(
+    project_slug: &str,
+    candidates: &DistillCandidates,
+    memory: &MemoryResolution,
+    skills: &[ExistingSkill],
+    user_skills_dir: Option<&Path>,
+) -> String {
+    build_distill_prompt_inner(
+        Some(project_slug),
+        candidates,
+        memory,
+        skills,
+        user_skills_dir,
+    )
+}
+
+fn build_distill_prompt_inner(
+    project_slug: Option<&str>,
+    candidates: &DistillCandidates,
+    memory: &MemoryResolution,
+    skills: &[ExistingSkill],
+    user_skills_dir: Option<&Path>,
+) -> String {
     // Keep the most recent turns within `MAX_HISTORY_SECTION_CHARS`, then emit
     // them in chronological (`id ASC`) order so multi-turn sequences read naturally.
     let mut formatted_rev = Vec::with_capacity(candidates.turns.len());
@@ -617,11 +702,21 @@ pub fn build_distill_prompt(
         .unwrap_or_else(|| "$XDG_CONFIG_HOME/hey-computer/skills".to_string());
 
     let mut prompt = String::with_capacity(used_history_chars + 8_192);
-    prompt.push_str(
-        "You are running `hey-computer distill` (periodic memory and skill distillation).\n\
-         Review the recent user-originated turns below against the current memory files and \
-         installed skills, then propose minimal, high-signal improvements for manual human review.\n\n",
-    );
+    if let Some(slug) = project_slug {
+        prompt.push_str(&format!(
+            "You are running `hey-computer distill --project {slug}` (project-scoped memory and skill distillation).\n\
+             Review the recent turns tagged with project `{slug}` below against this project's independent \
+             `memory.md`, global read-only memory (for deduplication only — its characters do NOT count against \
+             this project's budget), and installed skills, then propose minimal, high-signal project memory \
+             improvements for manual human review.\n\n",
+        ));
+    } else {
+        prompt.push_str(
+            "You are running `hey-computer distill` (periodic memory and skill distillation).\n\
+             Review the recent user-originated turns below against the current memory files and \
+             installed skills, then propose minimal, high-signal improvements for manual human review.\n\n",
+        );
+    }
 
     // 1. Read-only memory section
     prompt.push_str(
@@ -989,11 +1084,30 @@ async fn try_open_distill_viewer(
     }
 }
 
-/// Run `hey-computer distill` end-to-end.
+/// Run `hey-computer distill` end-to-end (global scope: `project_slug IS NULL`).
 pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Result<ExitCode> {
+    run_for_project(config, socket, options, None).await
+}
+
+/// Run `hey-computer distill` end-to-end for either global memory (`project = None`,
+/// querying `DistillScope::GlobalOnly`) or a specific project (`project = Some(slug)`,
+/// querying `DistillScope::Project(slug)` and targeting `<state_dir>/projects/<slug>/memory.md`).
+pub async fn run_for_project(
+    config: &Config,
+    socket: &Path,
+    options: &DistillOptions,
+    project: Option<&str>,
+) -> Result<ExitCode> {
     if options.limit == 0 {
         bail!("--limit must be at least 1");
     }
+    let project_slug = match project.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => {
+            crate::projects::validate_slug(slug)?;
+            Some(slug.to_string())
+        }
+        None => None,
+    };
     let profile = select_distill_profile(config, options.profile.as_deref())?;
     let now_ms = store::unix_timestamp_ms();
     let since_trimmed = options.since.trim();
@@ -1004,7 +1118,11 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
     };
 
     let state_dir = config.state_dir()?;
-    let candidates = store::query_distill_candidates(&state_dir, since_ms, options.limit)?;
+    let scope = match &project_slug {
+        Some(slug) => store::DistillScope::Project(slug.clone()),
+        None => store::DistillScope::GlobalOnly,
+    };
+    let candidates = store::query_distill_candidates(&state_dir, since_ms, options.limit, &scope)?;
     if candidates.turns.is_empty() {
         if options.json {
             println!(
@@ -1023,7 +1141,10 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
         return Ok(ExitCode::SUCCESS);
     }
 
-    let memory = resolve_memory(config, &state_dir)?;
+    let memory = match &project_slug {
+        Some(slug) => resolve_project_memory(config, &state_dir, slug)?,
+        None => resolve_memory(config, &state_dir)?,
+    };
     let skills = scan_existing_skills(config);
     let user_skills_dir = config.user_skills_dir();
 
@@ -1039,12 +1160,21 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
     // pushes the wire request line past `MAX_REQUEST_LINE` (256 KiB).
     let mut trimmed_candidates = candidates;
     let request = loop {
-        let prompt = build_distill_prompt(
-            &trimmed_candidates,
-            &memory,
-            &skills,
-            user_skills_dir.as_deref(),
-        );
+        let prompt = match &project_slug {
+            Some(slug) => build_project_distill_prompt(
+                slug,
+                &trimmed_candidates,
+                &memory,
+                &skills,
+                user_skills_dir.as_deref(),
+            ),
+            None => build_distill_prompt(
+                &trimmed_candidates,
+                &memory,
+                &skills,
+                user_skills_dir.as_deref(),
+            ),
+        };
         let req = Request::Ask {
             text: prompt,
             wait: !options.background,
@@ -1059,6 +1189,11 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
             distill: true,
             schedule_id,
             automated: true,
+            project: project_slug.clone(),
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         };
         let encoded_len = crate::protocol::encode(&req).len() + 1;
         if encoded_len <= MAX_REQUEST_LINE || trimmed_candidates.turns.len() <= 1 {
@@ -1090,6 +1225,7 @@ pub async fn run(config: &Config, socket: &Path, options: &DistillOptions) -> Re
             conversation_id,
             profile,
             tool_icons,
+            project_slug: _,
         } => {
             if options.json {
                 println!(
@@ -1185,6 +1321,9 @@ mod tests {
             widgets: Vec::new(),
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         }
     }
 
@@ -1420,6 +1559,11 @@ mod tests {
             distill: true,
             schedule_id: None,
             automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         };
         let wire_len = crate::protocol::encode(&req).len() + 1;
         assert!(
@@ -1496,6 +1640,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Schedule,
             schedule_id: Some(1),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(1, "Good morning".to_string(), Vec::new(), now - 500);
         store.create_turn(NewTurn {
@@ -1508,6 +1655,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Distill,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(2, "No changes".to_string(), Vec::new(), now - 200);
         store.shutdown().await;
@@ -1565,6 +1715,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Voice,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(1, "Noted.".to_string(), Vec::new(), now - 1_000);
         store.shutdown().await;
@@ -1625,6 +1778,7 @@ mod tests {
                         conversation_id: Some(turn_id),
                         profile: Some("deep".to_string()),
                         tool_icons: Vec::new(),
+                        project_slug: None,
                     });
                     answer.push('\n');
                     write.write_all(answer.as_bytes()).await.unwrap();

@@ -73,6 +73,9 @@ pub const DEFAULT_COMMAND_ICONS: &[(&str, &str)] = &[
     ("random-album-of-the-day", "\u{f001}"), // nf-fa-music
     ("newsboat-ctl", "\u{f09e}"),            // nf-fa-rss
     ("golazo", "\u{f1e3}"),                  // nf-fa-futbol_o
+    ("claude", "\u{f06a9}"),                 // nf-md-robot
+    ("agy", "\u{f0bc2}"),                    // nf-md-rocket_launch
+    ("tmux", "\u{ebc8}"),                    // nf-cod-terminal_tmux
 ];
 
 /// Resolve a single command icon key (`"whatsapp"`, `"signal"`, etc.) against
@@ -360,12 +363,8 @@ impl IconResolver {
                 }
             }
         }
-        if norm.file_name().and_then(|f| f.to_str()) == Some("SKILL.md")
+        norm.file_name().and_then(|f| f.to_str()) == Some("SKILL.md")
             && self.skill_roots.iter().any(|root| norm.starts_with(root))
-        {
-            return true;
-        }
-        false
     }
 
     /// Whether `path` lies inside configured `instructions.vault`.

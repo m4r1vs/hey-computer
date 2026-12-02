@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 use crate::attachments;
+use crate::coding::{CodingCli, CodingManager, StartCodingSessionParams};
 use crate::conductor::{self, Handle, Sink};
 use crate::config::Config;
 use crate::context::{ContextProvider, SystemContext};
@@ -86,9 +87,11 @@ pub async fn serve_with_context(
 #[derive(Clone)]
 struct DaemonServices {
     config: Arc<Config>,
+    state_dir: PathBuf,
     handle: Handle,
     scheduler: SchedulerHandle,
     store: Store,
+    coding: Arc<CodingManager>,
     notify_filter: Arc<NotificationFilter>,
     messenger: MessengerHandle,
     presenter: Arc<dyn Presenter>,
@@ -169,11 +172,20 @@ pub async fn serve_with_deps(
         store.clone(),
         Arc::clone(&presenter),
     );
+    let coding = Arc::new(CodingManager::new(
+        store.clone(),
+        config.coding.clone(),
+        paths.state_dir.clone(),
+        config.instructions.vault.clone(),
+        config.projects.memory_max_chars,
+    ));
     let services = DaemonServices {
         config: Arc::clone(&config),
+        state_dir: paths.state_dir.clone(),
         handle: handle.clone(),
         scheduler: sched_handle.clone(),
         store: store.clone(),
+        coding: Arc::clone(&coding),
         notify_filter: Arc::new(NotificationFilter::new(config.notifications.clone())),
         messenger: messenger_handle.clone(),
         presenter,
@@ -203,6 +215,7 @@ pub async fn serve_with_deps(
             // (a panic), the daemon would accept requests and answer none;
             // exiting with an error lets systemd restart it instead.
             ended = &mut conductor => {
+                coding.shutdown_all().await;
                 messenger_handle.shutdown();
                 let _ = messenger_task.await;
                 sched_handle.shutdown();
@@ -223,6 +236,7 @@ pub async fn serve_with_deps(
     if let Err(e) = std::fs::remove_file(socket) {
         tracing::warn!("cannot remove {}: {e}", socket.display());
     }
+    coding.shutdown_all().await;
     messenger_handle.shutdown();
     let _ = messenger_task.await;
     sched_handle.shutdown();
@@ -415,7 +429,42 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             distill,
             schedule_id,
             automated,
+            project,
+            caller,
+            caller_cwd,
+            depth,
+            orchestrated_session_id,
         } => {
+            if caller.is_some() && !wait && !stream {
+                return send(
+                    &mut write,
+                    &Reply::Error {
+                        message: "caller requests require `wait: true` or `stream: true`"
+                            .to_string(),
+                    },
+                )
+                .await;
+            }
+            if depth >= 2 && !wait && !stream {
+                return send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("recursion depth limit exceeded (depth {depth} >= 2)"),
+                    },
+                )
+                .await;
+            }
+            if let Some(slug) = project.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && let Err(e) = crate::projects::validate_slug(slug)
+            {
+                return send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await;
+            }
             if new && reply_to.is_some() {
                 return send(
                     &mut write,
@@ -480,7 +529,17 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 schedule_has_script: false,
                 initial_icons: Vec::new(),
                 // Scheduled and distill turns are automated whoever sends them.
-                actor: Actor::from_automated(automated || distill || schedule_id.is_some()),
+                // Caller turns always run on the OAuth agent's isolated caller lane.
+                actor: if caller.is_some() {
+                    Actor::Human
+                } else {
+                    Actor::from_automated(automated || distill || schedule_id.is_some())
+                },
+                project,
+                caller,
+                caller_cwd,
+                depth,
+                orchestrated_session_id,
             };
             if stream {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -671,7 +730,332 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             }
         }
+        Request::TagConversationProject {
+            conversation_id,
+            project_slug,
+        } => {
+            match handle
+                .tag_conversation_project(conversation_id, project_slug)
+                .await
+            {
+                Ok(n) => {
+                    send(
+                        &mut write,
+                        &Reply::Ok {
+                            message: format!("tagged {n} turn(s)"),
+                        },
+                    )
+                    .await
+                }
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        Request::ProjectsReload => {
+            let cfg = Arc::clone(&svc.config);
+            let sd = svc.state_dir.clone();
+            match tokio::task::spawn_blocking(move || crate::projects::list_projects(&cfg, &sd))
+                .await
+            {
+                Ok(Ok(list)) => {
+                    send(
+                        &mut write,
+                        &Reply::Ok {
+                            message: format!("reloaded {} project(s)", list.len()),
+                        },
+                    )
+                    .await
+                }
+                Ok(Err(e)) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("projects reload failed: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        Request::CodingStart {
+            cli,
+            cwd,
+            prompt,
+            project_slug,
+            title,
+            model,
+        } => {
+            let explicit_cli = match cli.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => match CodingCli::parse(raw) {
+                    Some(parsed) => Some(parsed),
+                    None => {
+                        return send(
+                            &mut write,
+                            &Reply::Error {
+                                message: format!(
+                                    "unsupported coding CLI `{raw}` (expected `agy` or `claude`)"
+                                ),
+                            },
+                        )
+                        .await;
+                    }
+                },
+                None => None,
+            };
+            let explicit_project = project_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(slug) = explicit_project.as_deref()
+                && let Err(e) = crate::projects::validate_slug(slug)
+            {
+                return send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await;
+            }
+            let cfg_clone = Arc::clone(&svc.config);
+            let sd_clone = svc.state_dir.clone();
+            let cwd_clone = cwd.clone();
+            let proj_clone = explicit_project.clone();
+            let (resolved_cli, resolved_project, workflow_instructions) =
+                tokio::task::spawn_blocking(move || {
+                    resolve_coding_start_defaults(
+                        &cfg_clone,
+                        &sd_clone,
+                        explicit_cli,
+                        proj_clone,
+                        &cwd_clone,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let fallback = explicit_cli.unwrap_or_else(|| {
+                        CodingCli::parse(&svc.config.coding.default_cli).unwrap_or(CodingCli::Agy)
+                    });
+                    (fallback, explicit_project, String::new())
+                });
+            let effective_prompt = if workflow_instructions.trim().is_empty() {
+                prompt
+            } else {
+                format!(
+                    "<project_workflow_instructions>\n{}\n</project_workflow_instructions>\n\n{}",
+                    workflow_instructions.trim(),
+                    prompt.trim()
+                )
+            };
+            match svc
+                .coding
+                .start_session(StartCodingSessionParams {
+                    cli: Some(resolved_cli),
+                    cwd,
+                    prompt: effective_prompt,
+                    project_slug: resolved_project,
+                    title,
+                    model,
+                })
+                .await
+            {
+                Ok(rec) => match serde_json::to_value(rec) {
+                    Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send(
+                            &mut write,
+                            &Reply::Error {
+                                message: format!("serializing coding session: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        Request::CodingSend { id, prompt } => match svc.coding.send_turn(&id, prompt).await {
+            Ok(rec) => match serde_json::to_value(rec) {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("serializing coding session: {e}"),
+                        },
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
+        Request::CodingStatus { id } => match svc.coding.status(id.as_deref()).await {
+            Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
+        Request::CodingTakeover { id } => match svc.coding.takeover(&id).await {
+            Ok(outcome) => match serde_json::to_value(outcome) {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("serializing takeover outcome: {e}"),
+                        },
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
+        Request::CodingHandback { id, prompt } => match svc.coding.handback(&id, prompt).await {
+            Ok(outcome) => match serde_json::to_value(outcome) {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("serializing handback outcome: {e}"),
+                        },
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
+        Request::CodingStop { id } => match svc.coding.stop(&id).await {
+            Ok(rec) => match serde_json::to_value(rec) {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("serializing coding session: {e}"),
+                        },
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
     }
+}
+
+fn resolve_coding_start_defaults(
+    config: &Config,
+    state_dir: &Path,
+    explicit_cli: Option<CodingCli>,
+    explicit_project: Option<String>,
+    cwd: &Path,
+) -> (CodingCli, Option<String>, String) {
+    let mut matched_work: Option<bool> = None;
+    let project_slug = if let Some(slug) = explicit_project {
+        if config.projects.enabled
+            && let Ok(Some(summary)) = crate::projects::get_project(config, state_dir, &slug)
+        {
+            matched_work = summary.work;
+        }
+        Some(slug)
+    } else if config.projects.enabled {
+        crate::projects::find_projects_for_cwd(config, state_dir, cwd)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.status != crate::projects::ProjectStatus::Archived)
+            })
+            .map(|summary| {
+                matched_work = summary.work;
+                summary.slug
+            })
+    } else {
+        None
+    };
+
+    let agent_cfg = project_slug
+        .as_deref()
+        .and_then(|slug| crate::projects::load_agent_config(state_dir, slug).ok())
+        .unwrap_or_default();
+
+    let resolved_cli = explicit_cli
+        .or_else(|| {
+            agent_cfg
+                .preferred_cli
+                .as_deref()
+                .and_then(CodingCli::parse)
+        })
+        .or_else(|| {
+            (matched_work == Some(true))
+                .then(|| CodingCli::parse(&config.coding.work_cli))
+                .flatten()
+        })
+        .unwrap_or_else(|| CodingCli::parse(&config.coding.default_cli).unwrap_or(CodingCli::Agy));
+
+    (resolved_cli, project_slug, agent_cfg.workflow_instructions)
 }
 
 fn show_raw_reply(reason: impl Into<String>) -> Reply {
@@ -807,6 +1191,11 @@ async fn handle_notify_hold(
             schedule_has_script: false,
             initial_icons: Vec::new(),
             actor: Actor::Automated,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
         },
         Sink::Client(tx),
     ) {
@@ -1217,6 +1606,11 @@ done
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
         )
         .await
@@ -1277,6 +1671,11 @@ done
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
         )
         .await
@@ -1311,6 +1710,11 @@ done
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
         )
         .await
@@ -1350,6 +1754,11 @@ done
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
         )
         .await
@@ -1389,6 +1798,11 @@ done
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             },
         )
         .await

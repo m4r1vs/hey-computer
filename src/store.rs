@@ -28,7 +28,7 @@ pub const DB_FILE: &str = "history.db";
 pub const LAST_FILE: &str = "last.json";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
 pub const SCHEMA_VERSION: u32 = 1;
-pub const DB_SCHEMA_VERSION: i32 = 5;
+pub const DB_SCHEMA_VERSION: i32 = 6;
 
 const PRUNE_EVERY_TURNS: u64 = 100;
 
@@ -36,6 +36,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn default_version() -> u32 {
     SCHEMA_VERSION
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Execution lane recorded for each turn.
@@ -204,6 +208,12 @@ pub struct TurnRecord {
     pub origin: TurnOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
 }
 
 /// The most recent successful answer, returned by `load_last` and used for
@@ -284,6 +294,9 @@ pub struct NewTurn {
     pub attachments: Vec<AttachmentMeta>,
     pub origin: TurnOrigin,
     pub schedule_id: Option<u64>,
+    pub hidden: bool,
+    pub caller: Option<String>,
+    pub project_slug: Option<String>,
 }
 
 enum StoreCmd {
@@ -348,6 +361,24 @@ enum StoreCmd {
     GetDraftCheckpoint {
         token_or_id: String,
         reply: oneshot::Sender<Result<Option<DraftCheckpoint>>>,
+    },
+    TagConversationProject {
+        root_conv_id: u64,
+        project_slug: Option<String>,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    UpsertCodingSession {
+        record: CodingSessionRecord,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    UpdateCodingSessionState {
+        id: String,
+        update: CodingSessionStateUpdate,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    DeleteCodingSession {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
     },
     Flush(oneshot::Sender<()>),
     Shutdown,
@@ -583,6 +614,27 @@ impl Store {
                         StoreCmd::GetDraftCheckpoint { token_or_id, reply } => {
                             let _ = reply.send(lookup_draft_checkpoint(&conn, &token_or_id));
                         }
+                        StoreCmd::TagConversationProject {
+                            root_conv_id,
+                            project_slug,
+                            reply,
+                        } => {
+                            let _ = reply.send(tag_conversation_project_conn(
+                                &conn,
+                                root_conv_id,
+                                project_slug.as_deref(),
+                            ));
+                        }
+                        StoreCmd::UpsertCodingSession { record, reply } => {
+                            let _ = reply.send(upsert_coding_session_conn(&conn, &record));
+                        }
+                        StoreCmd::UpdateCodingSessionState { id, update, reply } => {
+                            let _ =
+                                reply.send(update_coding_session_state_conn(&conn, &id, &update));
+                        }
+                        StoreCmd::DeleteCodingSession { id, reply } => {
+                            let _ = reply.send(delete_coding_session_conn(&conn, &id));
+                        }
                         StoreCmd::Flush(ack) => {
                             let _ = ack.send(());
                         }
@@ -774,6 +826,61 @@ impl Store {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::GetDraftCheckpoint { token_or_id, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Atomically tag (or clear) `project_slug` across every turn belonging to
+    /// conversation `root_conv_id` (`WHERE id = ?1 OR conversation_id = ?1`).
+    pub async fn tag_conversation_project(
+        &self,
+        root_conv_id: u64,
+        project_slug: Option<String>,
+    ) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::TagConversationProject {
+                root_conv_id,
+                project_slug,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Insert or replace an orchestrated coding-CLI session row.
+    pub async fn upsert_coding_session(&self, record: CodingSessionRecord) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpsertCodingSession { record, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Apply a partial state update to an existing orchestrated coding-CLI
+    /// session row. Returns `Ok(true)` if a row was updated.
+    pub async fn update_coding_session_state(
+        &self,
+        id: String,
+        update: CodingSessionStateUpdate,
+    ) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateCodingSessionState { id, update, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Delete an orchestrated coding-CLI session row by ID. Returns `Ok(true)`
+    /// if a row was deleted.
+    pub async fn delete_coding_session(&self, id: String) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::DeleteCodingSession { id, reply })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
@@ -1083,6 +1190,80 @@ CREATE INDEX idx_draft_checkpoints_source_notif
     WHERE source_notif_id IS NOT NULL;
 "#;
 
+const SCHEMA_V6: &str = r#"
+ALTER TABLE turns ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1));
+ALTER TABLE turns ADD COLUMN caller TEXT;
+ALTER TABLE turns ADD COLUMN project_slug TEXT;
+
+DROP TRIGGER turns_ai;
+DROP TRIGGER turns_ad;
+DROP TRIGGER turns_au;
+DROP VIEW recallable_turns;
+DROP INDEX IF EXISTS idx_turns_distill;
+
+CREATE VIEW recallable_turns AS
+SELECT id, request, answer
+FROM turns
+WHERE status = 'completed' AND length(trim(answer)) > 0 AND hidden = 0;
+
+CREATE TRIGGER turns_ai AFTER INSERT ON turns
+WHEN NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0
+BEGIN
+    INSERT INTO turns_fts(rowid, request, answer)
+    VALUES (NEW.id, NEW.request, NEW.answer);
+END;
+
+CREATE TRIGGER turns_ad AFTER DELETE ON turns
+WHEN OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0
+BEGIN
+    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
+    VALUES ('delete', OLD.id, OLD.request, OLD.answer);
+END;
+
+CREATE TRIGGER turns_au AFTER UPDATE OF status, request, answer, hidden ON turns
+BEGIN
+    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
+        SELECT 'delete', OLD.id, OLD.request, OLD.answer
+        WHERE OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0;
+    INSERT INTO turns_fts(rowid, request, answer)
+        SELECT NEW.id, NEW.request, NEW.answer
+        WHERE NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0;
+END;
+
+CREATE INDEX idx_turns_distill ON turns(created_at DESC, id DESC)
+    WHERE status = 'completed'
+      AND hidden = 0
+      AND schedule_id IS NULL
+      AND origin NOT IN ('schedule', 'schedule_script', 'distill');
+
+CREATE INDEX idx_turns_project_slug ON turns(project_slug, id DESC)
+    WHERE project_slug IS NOT NULL;
+
+CREATE TABLE coding_sessions (
+    id                  TEXT PRIMARY KEY,
+    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+    conv_id             TEXT,
+    project_slug        TEXT,
+    cwd                 TEXT NOT NULL,
+    title               TEXT NOT NULL DEFAULT '',
+    model               TEXT NOT NULL DEFAULT '',
+    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
+    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
+    tmux_pane           TEXT,
+    tmux_window         TEXT,
+    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    handed_off_at       INTEGER,
+    last_summary        TEXT NOT NULL DEFAULT '',
+    last_error          TEXT
+) STRICT;
+
+CREATE INDEX idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
+    WHERE project_slug IS NOT NULL;
+CREATE INDEX idx_coding_sessions_status ON coding_sessions(status, updated_at DESC);
+"#;
+
 const IDX_TURNS_SCHEDULE_ID: &str = "CREATE INDEX IF NOT EXISTS idx_turns_schedule_id \
     ON turns(schedule_id, id DESC) WHERE schedule_id IS NOT NULL;";
 
@@ -1124,6 +1305,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(SCHEMA_V5)
             .context("migrating history database schema v4 -> v5")?;
         version = 5;
+    }
+    if version == 5 {
+        tx.execute_batch(SCHEMA_V6)
+            .context("migrating history database schema v5 -> v6")?;
+        version = 6;
     }
     tx.pragma_update(None, "user_version", version)?;
     tx.commit()?;
@@ -1236,8 +1422,8 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
         serde_json::to_string(&turn.attachments).unwrap_or_else(|_| "[]".to_string());
     let started = (turn.status == TurnStatus::Running).then_some(turn.created_at_ms);
     conn.execute(
-        "INSERT INTO turns (id, lane, status, profile, created_at, started_at, request, attachments_json, origin, schedule_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO turns (id, lane, status, profile, created_at, started_at, request, attachments_json, origin, schedule_id, hidden, caller, project_slug)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             turn.id as i64,
             turn.lane.as_str(),
@@ -1249,6 +1435,9 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             attachments_json,
             turn.origin.as_str(),
             turn.schedule_id.map(|s| s as i64),
+            i64::from(turn.hidden),
+            turn.caller,
+            turn.project_slug,
         ],
     )?;
     Ok(())
@@ -1256,6 +1445,22 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
 
 fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> Result<usize> {
     let mut deleted = 0usize;
+    let has_v6 = has_v6_schema(conn).unwrap_or(false);
+    if has_v6 {
+        // Hidden caller turns expire after `suppressed_days` (or 7 days when
+        // `suppressed_days <= 0`) so they never accumulate indefinitely.
+        let hidden_days = if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
+            history.suppressed_days
+        } else {
+            7.0
+        };
+        let hidden_cutoff = now_ms - (hidden_days * 86_400_000.0) as i64;
+        deleted += conn.execute(
+            "DELETE FROM turns
+             WHERE hidden = 1 AND status NOT IN ('queued', 'running') AND created_at < ?1",
+            params![hidden_cutoff],
+        )?;
+    }
     if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
         let cutoff = now_ms - (history.suppressed_days * 86_400_000.0) as i64;
         deleted += conn.execute(
@@ -1279,9 +1484,18 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
         }
     }
     if history.max_entries > 0 {
-        // Prioritize preserving completed/failed/cancelled user turns ahead of
-        // suppressed heartbeat rows when enforcing `max_entries`.
-        deleted += conn.execute(
+        // Evict hidden caller turns first, then suppressed heartbeats,
+        // preserving normal visible user turns longest.
+        let eviction_sql = if has_v6 {
+            "DELETE FROM turns
+             WHERE status NOT IN ('queued', 'running')
+               AND id NOT IN (
+                   SELECT id FROM turns
+                   WHERE status NOT IN ('queued', 'running')
+                   ORDER BY CASE WHEN hidden = 1 THEN 2 WHEN status = 'suppressed' THEN 1 ELSE 0 END ASC, id DESC
+                   LIMIT ?1
+               )"
+        } else {
             "DELETE FROM turns
              WHERE status NOT IN ('queued', 'running')
                AND id NOT IN (
@@ -1289,9 +1503,9 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
                    WHERE status NOT IN ('queued', 'running')
                    ORDER BY CASE WHEN status = 'suppressed' THEN 1 ELSE 0 END ASC, id DESC
                    LIMIT ?1
-               )",
-            params![history.max_entries as i64],
-        )?;
+               )"
+        };
+        deleted += conn.execute(eviction_sql, params![history.max_entries as i64])?;
     }
     if has_draft_checkpoints_table(conn).unwrap_or(false) {
         // Expire overdue pending draft checkpoints and prune aged/excess terminal rows.
@@ -1335,6 +1549,19 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
     Ok(deleted)
 }
 
+fn has_v6_schema(conn: &Connection) -> Result<bool> {
+    let version: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    Ok(version >= 6)
+}
+
+fn turn_columns_for(has_v6: bool) -> &'static str {
+    if has_v6 {
+        TURN_COLUMNS
+    } else {
+        TURN_COLUMNS_V5
+    }
+}
+
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let id: i64 = row.get(0)?;
     let lane_str: String = row.get(1)?;
@@ -1355,6 +1582,9 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let widgets_json: String = row.get(16)?;
     let origin_str: String = row.get(17)?;
     let schedule_id: Option<i64> = row.get(18)?;
+    let hidden: i64 = row.get(19)?;
+    let caller: Option<String> = row.get(20)?;
+    let project_slug: Option<String> = row.get(21)?;
 
     Ok(TurnRecord {
         id: id.max(0) as u64,
@@ -1376,24 +1606,37 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
         widgets: serde_json::from_str(&widgets_json).unwrap_or_default(),
         origin: TurnOrigin::parse(&origin_str),
         schedule_id: schedule_id.map(|s| s.max(0) as u64),
+        hidden: hidden != 0,
+        caller,
+        project_slug,
     })
 }
 
 const TURN_COLUMNS: &str = "id, lane, status, profile, session_id, conversation_id, \
     created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
-    fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id";
+    fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
+    hidden, caller, project_slug";
+
+const TURN_COLUMNS_V5: &str = "id, lane, status, profile, session_id, conversation_id, \
+    created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
+    fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
+    0 AS hidden, NULL AS caller, NULL AS project_slug";
 
 /// Load the newest completed answer in `lane` (`None` searches across all lanes),
 /// falling back to legacy `<state_dir>/last.json` when `history.db` does not exist.
 pub fn load_last_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option<LastAnswer>> {
     if let Some(conn) = open_reader_connection(state_dir)? {
+        let has_v6 = has_v6_schema(&conn)?;
+        let cols = turn_columns_for(has_v6);
+        let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
         let turn = match lane {
             Some(lane) => conn
                 .query_row(
                     &format!(
-                        "SELECT {TURN_COLUMNS} FROM turns
+                        "SELECT {cols} FROM turns
                          WHERE status = 'completed'
                            AND (length(trim(answer)) > 0 OR widgets_json != '[]')
+                           {hidden_filter}
                            AND lane = ?1
                          ORDER BY id DESC LIMIT 1"
                     ),
@@ -1404,9 +1647,10 @@ pub fn load_last_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option
             None => conn
                 .query_row(
                     &format!(
-                        "SELECT {TURN_COLUMNS} FROM turns
+                        "SELECT {cols} FROM turns
                          WHERE status = 'completed'
                            AND (length(trim(answer)) > 0 OR widgets_json != '[]')
+                           {hidden_filter}
                          ORDER BY id DESC LIMIT 1"
                     ),
                     [],
@@ -1479,6 +1723,8 @@ pub struct ListFilter {
     pub lane: Option<Lane>,
     pub status: Option<TurnStatus>,
     pub include_suppressed: bool,
+    pub include_hidden: bool,
+    pub project: Option<String>,
     pub limit: usize,
 }
 
@@ -1487,22 +1733,42 @@ pub fn list_turns(state_dir: &Path, filter: &ListFilter) -> Result<Vec<TurnRecor
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    if !has_v6 && filter.project.is_some() {
+        return Ok(Vec::new());
+    }
+    let cols = turn_columns_for(has_v6);
     let limit = filter.limit.clamp(1, 200) as i64;
     let lane_param = filter.lane.map(Lane::as_str);
     let status_param = filter.status.map(TurnStatus::as_str);
     let hide_suppressed = i64::from(filter.status.is_none() && !filter.include_suppressed);
+    let show_hidden = i64::from(filter.include_hidden);
+    let project_param = filter.project.as_deref();
 
+    let v6_clause = if has_v6 {
+        "AND (?4 = 1 OR hidden = 0) AND (?5 IS NULL OR project_slug = ?5)"
+    } else {
+        "AND (?4 = ?4) AND (?5 IS NULL)"
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS}
+        "SELECT {cols}
          FROM turns
          WHERE (?1 IS NULL OR lane = ?1)
            AND (?2 IS NULL OR status = ?2)
            AND (?3 = 0 OR status != 'suppressed')
+           {v6_clause}
          ORDER BY id DESC
-         LIMIT ?4"
+         LIMIT ?6"
     ))?;
     let rows = stmt.query_map(
-        params![lane_param, status_param, hide_suppressed, limit],
+        params![
+            lane_param,
+            status_param,
+            hide_suppressed,
+            show_hidden,
+            project_param,
+            limit
+        ],
         row_to_turn,
     )?;
     let mut out = Vec::new();
@@ -1517,9 +1783,10 @@ pub fn get_turn(state_dir: &Path, id: u64) -> Result<Option<TurnRecord>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
+    let cols = turn_columns_for(has_v6_schema(&conn)?);
     let turn = conn
         .query_row(
-            &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
+            &format!("SELECT {cols} FROM turns WHERE id = ?1"),
             params![id as i64],
             row_to_turn,
         )
@@ -1541,11 +1808,15 @@ pub fn list_turns_for_schedule(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    let cols = turn_columns_for(has_v6);
+    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
     let cap = limit.clamp(1, 200) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS}
+        "SELECT {cols}
          FROM turns
          WHERE schedule_id = ?1
+           {hidden_filter}
          ORDER BY id DESC
          LIMIT ?2"
     ))?;
@@ -1567,9 +1838,10 @@ pub fn list_turns_for_schedule(
             != 0;
         if is_distill {
             let mut fallback = conn.prepare(&format!(
-                "SELECT {TURN_COLUMNS}
+                "SELECT {cols}
                  FROM turns
                  WHERE origin = 'distill'
+                   {hidden_filter}
                  ORDER BY id DESC
                  LIMIT ?1"
             ))?;
@@ -1601,11 +1873,15 @@ pub fn list_turns_for_schedule_job(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    let cols = turn_columns_for(has_v6);
+    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
     let cap = limit.clamp(1, 200) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS}
+        "SELECT {cols}
          FROM turns
          WHERE origin = 'distill'
+           {hidden_filter}
          ORDER BY id DESC
          LIMIT ?1"
     ))?;
@@ -1620,7 +1896,8 @@ pub fn list_turns_for_schedule_job(
 /// Load completed turns belonging to the same conversation as `target_id`,
 /// ordered chronologically (`id ASC`) up to and including `target_id` (or the
 /// whole thread when `include_later` is `true`). Handles pre-v4 background
-/// rows whose `conversation_id` was `NULL` by including `id = root_cid`.
+/// rows whose `conversation_id` was `NULL` by including `id = root_cid`, and
+/// never mixes `hidden = 0` and `hidden = 1` turns in one thread.
 pub fn conversation_turns(
     state_dir: &Path,
     target_id: u64,
@@ -1633,21 +1910,30 @@ pub fn conversation_turns(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    let cols = turn_columns_for(has_v6);
     let root_cid = target.conversation_id.unwrap_or(target.id) as i64;
     let upper = if include_later {
         i64::MAX
     } else {
         target_id as i64
     };
+    let hidden_val = i64::from(target.hidden);
+    let hidden_clause = if has_v6 {
+        "AND hidden = ?3"
+    } else {
+        "AND (?3 = ?3)"
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS}
+        "SELECT {cols}
          FROM turns
          WHERE (conversation_id = ?1 OR id = ?1)
            AND id <= ?2
            AND status = 'completed'
+           {hidden_clause}
          ORDER BY id ASC"
     ))?;
-    let rows = stmt.query_map(params![root_cid, upper], row_to_turn)?;
+    let rows = stmt.query_map(params![root_cid, upper, hidden_val], row_to_turn)?;
     let mut turns = Vec::new();
     for row in rows {
         turns.push(row?);
@@ -1659,6 +1945,18 @@ pub fn conversation_turns(
     Ok(turns)
 }
 
+/// Project scope for [`query_distill_candidates`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DistillScope {
+    /// All visible user-originated turns regardless of project tag.
+    #[default]
+    All,
+    /// Only unscoped turns (`project_slug IS NULL`) for global memory distillation.
+    GlobalOnly,
+    /// Only turns tagged with a specific project slug.
+    Project(String),
+}
+
 /// Eligible user-originated turns for `hey-computer distill`, plus how many
 /// automated/scheduled turns were skipped in the same time window.
 #[derive(Debug, Clone, Default)]
@@ -1667,43 +1965,68 @@ pub struct DistillCandidates {
     pub skipped_scheduled_turns: usize,
 }
 
-/// Query completed user-originated turns (`schedule_id IS NULL`, non-scheduled
-/// `origin`, no `suppressed_token`) since `since_ms`, ordered chronologically
-/// (`id ASC`) after selecting up to `limit` most recent turns.
+/// Query completed visible user-originated turns (`hidden = 0`,
+/// `schedule_id IS NULL`, non-scheduled `origin`, no `suppressed_token`) since
+/// `since_ms` filtered by `project_scope`, ordered chronologically (`id ASC`)
+/// after selecting up to `limit` most recent turns.
 pub fn query_distill_candidates(
     state_dir: &Path,
     since_ms: Option<i64>,
     limit: usize,
+    project_scope: &DistillScope,
 ) -> Result<DistillCandidates> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(DistillCandidates::default());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    if !has_v6 && matches!(project_scope, DistillScope::Project(_)) {
+        return Ok(DistillCandidates::default());
+    }
+    let cols = turn_columns_for(has_v6);
+    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
+    let (scope_clause, scope_param): (&str, Option<&str>) = match project_scope {
+        DistillScope::All => ("AND (?2 IS NULL OR 1 = 1)", None),
+        DistillScope::GlobalOnly => {
+            if has_v6 {
+                ("AND project_slug IS NULL AND (?2 IS NULL OR 1 = 1)", None)
+            } else {
+                ("AND (?2 IS NULL OR 1 = 1)", None)
+            }
+        }
+        DistillScope::Project(slug) => ("AND project_slug = ?2", Some(slug.as_str())),
+    };
     let skipped: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM turns
-         WHERE (?1 IS NULL OR created_at >= ?1)
-           AND status IN ('completed', 'suppressed')
-           AND (schedule_id IS NOT NULL
-                OR origin IN ('schedule', 'schedule_script', 'distill')
-                OR lane = 'restricted'
-                OR suppressed_token IS NOT NULL
-                OR status = 'suppressed')",
-        params![since_ms],
+        &format!(
+            "SELECT COUNT(*) FROM turns
+             WHERE (?1 IS NULL OR created_at >= ?1)
+               {hidden_filter}
+               {scope_clause}
+               AND status IN ('completed', 'suppressed')
+               AND (schedule_id IS NOT NULL
+                    OR origin IN ('schedule', 'schedule_script', 'distill')
+                    OR lane = 'restricted'
+                    OR suppressed_token IS NOT NULL
+                    OR status = 'suppressed')"
+        ),
+        params![since_ms, scope_param],
         |r| r.get(0),
     )?;
     let cap = limit.clamp(1, 500) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TURN_COLUMNS} FROM turns
+        "SELECT {cols} FROM turns
          WHERE status = 'completed'
            AND length(trim(answer)) > 0
+           {hidden_filter}
+           {scope_clause}
            AND schedule_id IS NULL
            AND origin NOT IN ('schedule', 'schedule_script', 'distill')
            AND lane != 'restricted'
            AND suppressed_token IS NULL
            AND (?1 IS NULL OR created_at >= ?1)
          ORDER BY created_at DESC, id DESC
-         LIMIT ?2"
+         LIMIT ?3"
     ))?;
-    let rows = stmt.query_map(params![since_ms, cap], row_to_turn)?;
+    let rows = stmt.query_map(params![since_ms, scope_param, cap], row_to_turn)?;
     let mut turns = Vec::new();
     for row in rows {
         turns.push(row?);
@@ -1789,6 +2112,7 @@ pub struct RecallOptions {
     pub match_any: bool,
     pub raw_fts: bool,
     pub user_only: bool,
+    pub project: Option<String>,
 }
 
 impl Default for RecallOptions {
@@ -1803,6 +2127,7 @@ impl Default for RecallOptions {
             match_any: false,
             raw_fts: false,
             user_only: false,
+            project: None,
         }
     }
 }
@@ -1829,6 +2154,8 @@ pub struct RecallHit {
     pub ans_snippet: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
 }
 
 /// Build a safe FTS5 `MATCH` expression from free-form text, neutralizing
@@ -1891,14 +2218,20 @@ pub fn build_fts_query(input: &str, match_any: bool) -> Option<String> {
     }
 }
 
-/// Search completed non-empty turns using FTS5 (or chronological scan when no
-/// query is provided).
+/// Search completed non-empty visible turns using FTS5 (or chronological scan
+/// when no query is provided). Hidden turns (`hidden = 1`) are unconditionally
+/// excluded regardless of `opts.user_only`.
 pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
+    let has_v6 = has_v6_schema(&conn)?;
+    if !has_v6 && opts.project.is_some() {
+        return Ok(Vec::new());
+    }
     let limit = opts.limit.clamp(1, 50) as i64;
     let lane_param = opts.lane.map(Lane::as_str);
+    let project_param = opts.project.as_deref();
 
     let raw_query = opts
         .query
@@ -1909,9 +2242,15 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
     let user_only_flag = i64::from(opts.user_only);
 
     let Some(raw_query) = raw_query else {
-        let mut stmt = conn.prepare(
+        let project_col = if has_v6 { "project_slug" } else { "NULL" };
+        let v6_clause = if has_v6 {
+            "AND hidden = 0 AND (?5 IS NULL OR project_slug = ?5)"
+        } else {
+            "AND (?5 IS NULL)"
+        };
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, lane, profile, conversation_id, origin, schedule_id, widgets_json,
-                    created_at, request, answer
+                    created_at, request, answer, {project_col}
              FROM turns
              WHERE status = 'completed'
                AND (length(trim(answer)) > 0 OR widgets_json != '[]')
@@ -1919,15 +2258,17 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                AND (?2 IS NULL OR created_at >= ?2)
                AND (?3 IS NULL OR created_at < ?3)
                AND (?4 = 0 OR (schedule_id IS NULL AND origin NOT IN ('schedule', 'schedule_script', 'distill') AND lane != 'restricted'))
+               {v6_clause}
              ORDER BY created_at DESC, id DESC
-             LIMIT ?5",
-        )?;
+             LIMIT ?6"
+        ))?;
         let rows = stmt.query_map(
             params![
                 lane_param,
                 opts.since_ms,
                 opts.until_ms,
                 user_only_flag,
+                project_param,
                 limit
             ],
             |row| {
@@ -1941,6 +2282,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 let created_at_ms: i64 = row.get(7)?;
                 let request: String = row.get(8)?;
                 let answer: String = row.get(9)?;
+                let project_slug: Option<String> = row.get(10)?;
                 let widgets: Vec<WidgetSpec> =
                     serde_json::from_str(&widgets_json).unwrap_or_default();
                 let widget_count = widgets.len();
@@ -1964,6 +2306,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                     request,
                     answer,
                     score: None,
+                    project_slug,
                 })
             },
         )?;
@@ -1988,6 +2331,12 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
         RecallSort::Relevance => "score ASC, t.created_at DESC, t.id DESC",
         RecallSort::Recent => "t.created_at DESC, t.id DESC",
     };
+    let project_col = if has_v6 { "t.project_slug" } else { "NULL" };
+    let v6_clause = if has_v6 {
+        "AND t.hidden = 0 AND (?7 IS NULL OR t.project_slug = ?7)"
+    } else {
+        "AND (?7 IS NULL)"
+    };
     let sql = format!(
         "SELECT
              t.id, t.lane, t.profile, t.conversation_id, t.origin, t.schedule_id, t.widgets_json,
@@ -1995,7 +2344,8 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
              snippet(turns_fts, 0, '«', '»', '…', 20) AS req_snippet,
              snippet(turns_fts, 1, '«', '»', '…', 48) AS ans_snippet,
              bm25(turns_fts, 1.5, 1.0)
-               / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
+               / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score,
+             {project_col}
          FROM turns_fts
          JOIN turns t ON t.id = turns_fts.rowid
          WHERE turns_fts MATCH ?2
@@ -2005,8 +2355,9 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
            AND (?4 IS NULL OR t.created_at >= ?4)
            AND (?5 IS NULL OR t.created_at < ?5)
            AND (?6 = 0 OR (t.schedule_id IS NULL AND t.origin NOT IN ('schedule', 'schedule_script', 'distill') AND t.lane != 'restricted'))
+           {v6_clause}
          ORDER BY {order}
-         LIMIT ?7"
+         LIMIT ?8"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -2018,6 +2369,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 opts.since_ms,
                 opts.until_ms,
                 user_only_flag,
+                project_param,
                 limit
             ],
             |row| {
@@ -2034,6 +2386,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 let req_snippet: String = row.get(10)?;
                 let ans_snippet: String = row.get(11)?;
                 let score: f64 = row.get(12)?;
+                let project_slug: Option<String> = row.get(13)?;
                 let widget_count = serde_json::from_str::<Vec<serde_json::Value>>(&widgets_json)
                     .map(|v| v.len())
                     .unwrap_or(0);
@@ -2052,6 +2405,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                     req_snippet,
                     ans_snippet,
                     score: Some(score),
+                    project_slug,
                 })
             },
         )
@@ -2567,6 +2921,8 @@ pub struct HistoryFeedOptions {
     pub no_threads: bool,
     pub include_failed: bool,
     pub include_suppressed: bool,
+    pub include_hidden: bool,
+    pub project: Option<String>,
 }
 
 impl Default for HistoryFeedOptions {
@@ -2579,6 +2935,8 @@ impl Default for HistoryFeedOptions {
             no_threads: false,
             include_failed: false,
             include_suppressed: false,
+            include_hidden: false,
+            project: None,
         }
     }
 }
@@ -2602,6 +2960,8 @@ pub struct ActiveTaskItem {
     pub schedule_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
 }
 
 /// Compact single-line sanitized past conversation or turn entry for Rofi / UI feeds.
@@ -2630,6 +2990,8 @@ pub struct HistoryItem {
     pub has_answer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
 }
 
 /// Single-shot read-only SQLite feed returned by `hey-computer history --json`.
@@ -2794,6 +3156,19 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         });
     };
 
+    let has_v6 = has_v6_schema(&conn)?;
+    if !has_v6 && opts.project.is_some() {
+        return Ok(HistoryFeed {
+            now_ms,
+            query: raw_query,
+            active_tasks: Vec::new(),
+            items: Vec::new(),
+        });
+    }
+    let show_hidden = i64::from(opts.include_hidden);
+    let project_param = opts.project.as_deref();
+    let project_col = if has_v6 { "t.project_slug" } else { "NULL" };
+
     let has_sched = has_schedules_table(&conn)?;
     let sched_join = if has_sched {
         "LEFT JOIN schedules s ON s.id = t.schedule_id"
@@ -2805,17 +3180,23 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     // 1. Active & queued tasks.
     let mut active_tasks = Vec::new();
     {
+        let active_v6_clause = if has_v6 {
+            "AND (?1 = 1 OR t.hidden = 0) AND (?2 IS NULL OR t.project_slug = ?2)"
+        } else {
+            "AND (?1 = ?1) AND (?2 IS NULL)"
+        };
         let sql = format!(
             "SELECT t.id, t.lane, t.status, t.profile, t.created_at, t.started_at,
-                    t.request, t.origin, t.schedule_id, {sched_col}
+                    t.request, t.origin, t.schedule_id, {sched_col}, {project_col}
              FROM turns t
              {sched_join}
              WHERE t.status IN ('queued', 'running')
+               {active_v6_clause}
              ORDER BY CASE WHEN t.status = 'running' THEN 0 ELSE 1 END ASC, t.id ASC
              LIMIT 20"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![show_hidden, project_param], |row| {
             let id: i64 = row.get(0)?;
             let lane_str: String = row.get(1)?;
             let status_str: String = row.get(2)?;
@@ -2826,6 +3207,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
             let origin_str: String = row.get(7)?;
             let schedule_id: Option<i64> = row.get(8)?;
             let schedule_name: Option<String> = row.get(9)?;
+            let project_slug: Option<String> = row.get(10)?;
             let origin = TurnOrigin::parse(&origin_str);
             let ref_ms = started_at_ms.unwrap_or(created_at_ms);
             let elapsed_secs = ((now_ms - ref_ms).max(0) / 1000) as u64;
@@ -2857,6 +3239,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                 origin,
                 schedule_id: schedule_id.map(|v| v.max(0) as u64),
                 schedule_name,
+                project_slug,
             })
         })?;
         for row in rows {
@@ -2871,11 +3254,17 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     let mut items = Vec::new();
     if let Some(ref q) = raw_query {
         if let Some(fts_query) = build_fts_query(q, false) {
+            let fts_v6_clause = if has_v6 {
+                "AND t.hidden = 0 AND (?5 IS NULL OR t.project_slug = ?5)"
+            } else {
+                "AND (?5 IS NULL)"
+            };
             let sql = format!(
                 "SELECT t.id, COALESCE(t.conversation_id, t.id) AS conv_id, 1 AS turn_count,
                         t.lane, t.status, t.origin, t.profile, t.schedule_id, {sched_col},
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
+                        {project_col},
                         bm25(turns_fts, 1.5, 1.0)
                           / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
                  FROM turns_fts
@@ -2886,13 +3275,21 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                    AND length(trim(t.answer)) > 0
                    AND (?3 IS NULL OR t.lane = ?3)
                    AND (?4 IS NULL OR t.created_at >= ?4)
+                   {fts_v6_clause}
                  ORDER BY score ASC, t.created_at DESC, t.id DESC
-                 LIMIT ?5"
+                 LIMIT ?6"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
                 .query_map(
-                    params![now_ms, fts_query, lane_param, opts.since_ms, limit],
+                    params![
+                        now_ms,
+                        fts_query,
+                        lane_param,
+                        opts.since_ms,
+                        project_param,
+                        limit
+                    ],
                     |row| row_to_history_item(row, now_ms),
                 )
                 .context("running FTS5 history feed query")?;
@@ -2910,20 +3307,27 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         } else {
             "(t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]'))"
         };
+        let list_v6_clause = if has_v6 {
+            "AND (?3 = 1 OR t.hidden = 0) AND (?4 IS NULL OR t.project_slug = ?4)"
+        } else {
+            "AND (?3 = ?3) AND (?4 IS NULL)"
+        };
 
         let sql = if opts.no_threads {
             format!(
                 "SELECT t.id, COALESCE(t.conversation_id, t.id) AS conv_id, 1 AS turn_count,
                         t.lane, t.status, t.origin, t.profile, t.schedule_id, {sched_col},
                         t.created_at, t.request, t.request AS root_request, t.answer,
-                        t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token
+                        t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
+                        {project_col}
                  FROM turns t
                  {sched_join}
                  WHERE {status_clause}
                    AND (?1 IS NULL OR t.lane = ?1)
                    AND (?2 IS NULL OR t.created_at >= ?2)
+                   {list_v6_clause}
                  ORDER BY t.created_at DESC, t.id DESC
-                 LIMIT ?3"
+                 LIMIT ?5"
             )
         } else {
             format!(
@@ -2933,6 +3337,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                             {sched_col} AS schedule_name,
                             t.created_at, t.request, t.answer, t.widgets_json,
                             t.error_message, t.fail_reason, t.suppressed_token,
+                            {project_col} AS project_slug,
                             ROW_NUMBER() OVER (
                                 PARTITION BY COALESCE(t.conversation_id, t.id)
                                 ORDER BY t.id DESC
@@ -2949,20 +3354,23 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                      WHERE {status_clause}
                        AND (?1 IS NULL OR t.lane = ?1)
                        AND (?2 IS NULL OR t.created_at >= ?2)
+                       {list_v6_clause}
                  )
                  SELECT id, conv_id, turn_count, lane, status, origin, profile,
                         schedule_id, schedule_name, created_at, request, root_request,
-                        answer, widgets_json, error_message, fail_reason, suppressed_token
+                        answer, widgets_json, error_message, fail_reason, suppressed_token,
+                        project_slug
                  FROM filtered
                  WHERE rn = 1
                  ORDER BY created_at DESC, id DESC
-                 LIMIT ?3"
+                 LIMIT ?5"
             )
         };
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![lane_param, opts.since_ms, limit], |row| {
-            row_to_history_item(row, now_ms)
-        })?;
+        let rows = stmt.query_map(
+            params![lane_param, opts.since_ms, show_hidden, project_param, limit],
+            |row| row_to_history_item(row, now_ms),
+        )?;
         for row in rows {
             items.push(row?);
         }
@@ -2994,6 +3402,7 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
     let error_message: Option<String> = row.get(14)?;
     let fail_reason: Option<String> = row.get(15)?;
     let suppressed_token: Option<String> = row.get(16)?;
+    let project_slug: Option<String> = row.get(17)?;
 
     let status = TurnStatus::parse(&status_str).unwrap_or(TurnStatus::Failed);
     let origin = TurnOrigin::parse(&origin_str);
@@ -3062,6 +3471,7 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
         widget_count,
         has_answer,
         error_preview,
+        project_slug,
     })
 }
 
@@ -4275,6 +4685,496 @@ pub fn get_draft_checkpoint(
     lookup_draft_checkpoint(&conn, token_or_id)
 }
 
+fn tag_conversation_project_conn(
+    conn: &Connection,
+    root_conv_id: u64,
+    project_slug: Option<&str>,
+) -> Result<usize> {
+    let updated = conn.execute(
+        "UPDATE turns SET project_slug = ?2 WHERE id = ?1 OR conversation_id = ?1",
+        params![root_conv_id as i64, project_slug],
+    )?;
+    Ok(updated)
+}
+
+/// Offline helper: atomically tag (or clear) `project_slug` across every turn
+/// in conversation `root_conv_id`.
+pub fn tag_conversation_project(
+    state_dir: &Path,
+    root_conv_id: u64,
+    project_slug: Option<&str>,
+) -> Result<usize> {
+    let conn = open_migrated_writer(state_dir)?;
+    tag_conversation_project_conn(&conn, root_conv_id, project_slug)
+}
+
+/// Offline helper: rewrite `project_slug` across `turns` and `coding_sessions`
+/// when renaming a project slug.
+pub fn rename_project_slug(state_dir: &Path, old_slug: &str, new_slug: &str) -> Result<usize> {
+    let mut conn = open_migrated_writer(state_dir)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let n_turns = tx.execute(
+        "UPDATE turns SET project_slug = ?2 WHERE project_slug = ?1",
+        params![old_slug, new_slug],
+    )?;
+    let n_sessions = tx.execute(
+        "UPDATE coding_sessions SET project_slug = ?2 WHERE project_slug = ?1",
+        params![old_slug, new_slug],
+    )?;
+    tx.commit()?;
+    Ok(n_turns + n_sessions)
+}
+
+/// Single-writer ownership state for an orchestrated coding-CLI session (schema v6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingSessionOwner {
+    #[default]
+    Orchestrator,
+    Transitioning,
+    User,
+}
+
+impl CodingSessionOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Transitioning => "transitioning",
+            Self::User => "user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "orchestrator" => Some(Self::Orchestrator),
+            "transitioning" => Some(Self::Transitioning),
+            "user" => Some(Self::User),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CodingSessionOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lifecycle state for an orchestrated coding-CLI session (schema v6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingSessionStatus {
+    #[default]
+    Spawning,
+    Idle,
+    Running,
+    NeedsAttention,
+    HandedOff,
+    HandingBack,
+    Exited,
+    Failed,
+}
+
+impl CodingSessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spawning => "spawning",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::NeedsAttention => "needs_attention",
+            Self::HandedOff => "handed_off",
+            Self::HandingBack => "handing_back",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "spawning" => Some(Self::Spawning),
+            "idle" => Some(Self::Idle),
+            "running" => Some(Self::Running),
+            "needs_attention" => Some(Self::NeedsAttention),
+            "handed_off" => Some(Self::HandedOff),
+            "handing_back" => Some(Self::HandingBack),
+            "exited" => Some(Self::Exited),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Exited | Self::Failed)
+    }
+}
+
+impl fmt::Display for CodingSessionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One row from the `coding_sessions` table (schema v6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingSessionRecord {
+    pub id: String,
+    pub cli: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    pub owner: CodingSessionOwner,
+    pub status: CodingSessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_pane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_window: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub handback_requested: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Partial state update for an existing row in `coding_sessions`.
+#[derive(Debug, Default, Clone)]
+pub struct CodingSessionStateUpdate {
+    pub conv_id: Option<Option<String>>,
+    pub project_slug: Option<Option<String>>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub owner: Option<CodingSessionOwner>,
+    pub status: Option<CodingSessionStatus>,
+    pub tmux_pane: Option<Option<String>>,
+    pub tmux_window: Option<Option<String>>,
+    pub handback_requested: Option<bool>,
+    pub handed_off_at_ms: Option<Option<i64>>,
+    pub last_summary: Option<String>,
+    pub last_error: Option<Option<String>>,
+    pub updated_at_ms: i64,
+}
+
+const CODING_SESSION_COLUMNS: &str = "id, cli, conv_id, project_slug, cwd, title, model, \
+    owner, status, tmux_pane, tmux_window, handback_requested, created_at, updated_at, \
+    handed_off_at, last_summary, last_error";
+
+fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSessionRecord> {
+    let id: String = row.get(0)?;
+    let cli: String = row.get(1)?;
+    let conv_id: Option<String> = row.get(2)?;
+    let project_slug: Option<String> = row.get(3)?;
+    let cwd: String = row.get(4)?;
+    let title: String = row.get(5)?;
+    let model: String = row.get(6)?;
+    let owner_str: String = row.get(7)?;
+    let status_str: String = row.get(8)?;
+    let tmux_pane: Option<String> = row.get(9)?;
+    let tmux_window: Option<String> = row.get(10)?;
+    let handback_requested: i64 = row.get(11)?;
+    let created_at_ms: i64 = row.get(12)?;
+    let updated_at_ms: i64 = row.get(13)?;
+    let handed_off_at_ms: Option<i64> = row.get(14)?;
+    let last_summary: String = row.get(15)?;
+    let last_error: Option<String> = row.get(16)?;
+
+    Ok(CodingSessionRecord {
+        id,
+        cli,
+        conv_id,
+        project_slug,
+        cwd,
+        title,
+        model,
+        owner: CodingSessionOwner::parse(&owner_str).unwrap_or_default(),
+        status: CodingSessionStatus::parse(&status_str).unwrap_or(CodingSessionStatus::Failed),
+        tmux_pane,
+        tmux_window,
+        handback_requested: handback_requested != 0,
+        created_at_ms,
+        updated_at_ms,
+        handed_off_at_ms,
+        last_summary,
+        last_error,
+    })
+}
+
+fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO coding_sessions (
+            id, cli, conv_id, project_slug, cwd, title, model,
+            owner, status, tmux_pane, tmux_window, handback_requested,
+            created_at, updated_at, handed_off_at, last_summary, last_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+            cli = excluded.cli,
+            conv_id = excluded.conv_id,
+            project_slug = excluded.project_slug,
+            cwd = excluded.cwd,
+            title = excluded.title,
+            model = excluded.model,
+            owner = excluded.owner,
+            status = excluded.status,
+            tmux_pane = excluded.tmux_pane,
+            tmux_window = excluded.tmux_window,
+            handback_requested = excluded.handback_requested,
+            updated_at = excluded.updated_at,
+            handed_off_at = excluded.handed_off_at,
+            last_summary = excluded.last_summary,
+            last_error = excluded.last_error",
+        params![
+            rec.id,
+            rec.cli,
+            rec.conv_id,
+            rec.project_slug,
+            rec.cwd,
+            rec.title,
+            rec.model,
+            rec.owner.as_str(),
+            rec.status.as_str(),
+            rec.tmux_pane,
+            rec.tmux_window,
+            i64::from(rec.handback_requested),
+            rec.created_at_ms,
+            rec.updated_at_ms,
+            rec.handed_off_at_ms,
+            rec.last_summary,
+            rec.last_error,
+        ],
+    )
+    .with_context(|| format!("upserting coding session `{}`", rec.id))?;
+    Ok(())
+}
+
+fn lookup_coding_session(conn: &Connection, id: &str) -> Result<Option<CodingSessionRecord>> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {CODING_SESSION_COLUMNS} FROM coding_sessions WHERE id = ?1"),
+            params![id],
+            row_to_coding_session,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn update_coding_session_state_conn(
+    conn: &Connection,
+    id: &str,
+    update: &CodingSessionStateUpdate,
+) -> Result<bool> {
+    let Some(mut rec) = lookup_coding_session(conn, id)? else {
+        return Ok(false);
+    };
+    if let Some(conv_id) = &update.conv_id {
+        rec.conv_id = conv_id.clone();
+    }
+    if let Some(project_slug) = &update.project_slug {
+        rec.project_slug = project_slug.clone();
+    }
+    if let Some(title) = &update.title {
+        rec.title = title.clone();
+    }
+    if let Some(model) = &update.model {
+        rec.model = model.clone();
+    }
+    if let Some(owner) = update.owner {
+        rec.owner = owner;
+    }
+    if let Some(status) = update.status {
+        rec.status = status;
+    }
+    if let Some(tmux_pane) = &update.tmux_pane {
+        rec.tmux_pane = tmux_pane.clone();
+    }
+    if let Some(tmux_window) = &update.tmux_window {
+        rec.tmux_window = tmux_window.clone();
+    }
+    if let Some(handback_requested) = update.handback_requested {
+        rec.handback_requested = handback_requested;
+    }
+    if let Some(handed_off_at_ms) = update.handed_off_at_ms {
+        rec.handed_off_at_ms = handed_off_at_ms;
+    }
+    if let Some(last_summary) = &update.last_summary {
+        rec.last_summary = last_summary.clone();
+    }
+    if let Some(last_error) = &update.last_error {
+        rec.last_error = last_error.clone();
+    }
+    rec.updated_at_ms = if update.updated_at_ms > 0 {
+        update.updated_at_ms
+    } else {
+        unix_timestamp_ms()
+    };
+    let changed = conn.execute(
+        "UPDATE coding_sessions
+         SET conv_id = ?2,
+             project_slug = ?3,
+             title = ?4,
+             model = ?5,
+             owner = ?6,
+             status = ?7,
+             tmux_pane = ?8,
+             tmux_window = ?9,
+             handback_requested = ?10,
+             updated_at = ?11,
+             handed_off_at = ?12,
+             last_summary = ?13,
+             last_error = ?14
+         WHERE id = ?1",
+        params![
+            rec.id,
+            rec.conv_id,
+            rec.project_slug,
+            rec.title,
+            rec.model,
+            rec.owner.as_str(),
+            rec.status.as_str(),
+            rec.tmux_pane,
+            rec.tmux_window,
+            i64::from(rec.handback_requested),
+            rec.updated_at_ms,
+            rec.handed_off_at_ms,
+            rec.last_summary,
+            rec.last_error,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+fn delete_coding_session_conn(conn: &Connection, id: &str) -> Result<bool> {
+    let changed = conn.execute("DELETE FROM coding_sessions WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+/// Offline helper: insert or update a row in `coding_sessions`.
+pub fn upsert_coding_session(state_dir: &Path, rec: &CodingSessionRecord) -> Result<()> {
+    let conn = open_migrated_writer(state_dir)?;
+    upsert_coding_session_conn(&conn, rec)
+}
+
+/// Offline helper: apply a partial state update to a row in `coding_sessions`.
+pub fn update_coding_session_state(
+    state_dir: &Path,
+    id: &str,
+    update: &CodingSessionStateUpdate,
+) -> Result<bool> {
+    let conn = open_migrated_writer(state_dir)?;
+    update_coding_session_state_conn(&conn, id, update)
+}
+
+/// Offline helper: delete a row from `coding_sessions`.
+pub fn delete_coding_session(state_dir: &Path, id: &str) -> Result<bool> {
+    let conn = open_migrated_writer(state_dir)?;
+    delete_coding_session_conn(&conn, id)
+}
+
+/// Read-only helper: list rows from `coding_sessions`, newest-updated first.
+pub fn list_coding_sessions(
+    state_dir: &Path,
+    project_slug: Option<&str>,
+    include_terminal: bool,
+) -> Result<Vec<CodingSessionRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    if !has_v6_schema(&conn)? {
+        return Ok(Vec::new());
+    }
+    let show_terminal = i64::from(include_terminal);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CODING_SESSION_COLUMNS}
+         FROM coding_sessions
+         WHERE (?1 IS NULL OR project_slug = ?1)
+           AND (?2 = 1 OR status NOT IN ('exited', 'failed'))
+         ORDER BY updated_at DESC, id DESC"
+    ))?;
+    let rows = stmt.query_map(params![project_slug, show_terminal], row_to_coding_session)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Read-only helper: fetch one `coding_sessions` row by ID.
+pub fn get_coding_session(state_dir: &Path, id: &str) -> Result<Option<CodingSessionRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    if !has_v6_schema(&conn)? {
+        return Ok(None);
+    }
+    lookup_coding_session(&conn, id)
+}
+
+/// Read-only helper: find the most recently updated non-terminal (or any)
+/// `coding_sessions` row attached to `tmux_pane` (e.g. `"%11"`).
+pub fn find_coding_session_by_pane(
+    state_dir: &Path,
+    tmux_pane: &str,
+) -> Result<Option<CodingSessionRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    if !has_v6_schema(&conn)? {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT {CODING_SESSION_COLUMNS}
+                 FROM coding_sessions
+                 WHERE tmux_pane = ?1
+                 ORDER BY CASE WHEN status IN ('exited', 'failed') THEN 1 ELSE 0 END ASC,
+                          updated_at DESC
+                 LIMIT 1"
+            ),
+            params![tmux_pane],
+            row_to_coding_session,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Read-only helper: find the most recently updated `coding_sessions` row
+/// matching `(cli, conv_id)`.
+pub fn find_coding_session_by_conv(
+    state_dir: &Path,
+    cli: &str,
+    conv_id: &str,
+) -> Result<Option<CodingSessionRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    if !has_v6_schema(&conn)? {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            &format!(
+                "SELECT {CODING_SESSION_COLUMNS}
+                 FROM coding_sessions
+                 WHERE cli = ?1 AND conv_id = ?2
+                 ORDER BY updated_at DESC
+                 LIMIT 1"
+            ),
+            params![cli, conv_id],
+            row_to_coding_session,
+        )
+        .optional()?;
+    Ok(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4357,6 +5257,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             1,
@@ -4376,6 +5279,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             2,
@@ -4397,6 +5303,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_suppressed(3, "HEARTBEAT_OK".to_string(), now - 1_500);
 
@@ -4410,6 +5319,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
 
         store.flush().await;
@@ -4425,6 +5337,8 @@ mod tests {
                 lane: None,
                 status: None,
                 include_suppressed: false,
+                include_hidden: false,
+                project: None,
                 limit: 20,
             },
         )
@@ -4705,6 +5619,9 @@ mod tests {
                 attachments: vec![],
                 origin: TurnOrigin::Cli,
                 schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: None,
             });
             store.finish_completed(id, format!("important answer {id}"), vec![], now + 100);
         }
@@ -4718,6 +5635,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_suppressed(3, "HEARTBEAT_OK".to_string(), now + 600);
         store.shutdown().await;
@@ -4764,6 +5684,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Voice,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             1,
@@ -4791,6 +5714,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             2,
@@ -4819,6 +5745,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: Some(9),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(3, "PR failed.".to_string(), vec![], now - 2_500);
 
@@ -4833,6 +5762,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Distill,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(4, "Proposed 1 hunk.".to_string(), vec![], now - 1_500);
 
@@ -4845,7 +5777,8 @@ mod tests {
         assert_eq!(thread[1].id, 2);
         assert_eq!(thread[1].widgets, vec![widget]);
 
-        let cands = query_distill_candidates(&dir, Some(now - 10_000), 50).unwrap();
+        let cands =
+            query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();
         assert_eq!(cands.skipped_scheduled_turns, 2);
         assert_eq!(
             cands.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -4920,6 +5853,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Voice,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             1,
@@ -4946,6 +5882,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             2,
@@ -4973,6 +5912,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: Some(morning.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             3,
@@ -4998,6 +5940,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Voice,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed_with_widgets(4, String::new(), vec![], vec![widget], now - 7_500);
 
@@ -5012,6 +5957,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Distill,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             5,
@@ -5031,6 +5979,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
 
         store.flush().await;
@@ -5298,6 +6249,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Typed,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             100,
@@ -5316,6 +6270,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             101,
@@ -5325,7 +6282,8 @@ mod tests {
         );
         store.flush().await;
 
-        let distill = query_distill_candidates(&dir, Some(now - 10_000), 50).unwrap();
+        let distill =
+            query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();
         assert_eq!(
             distill.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
             vec![100]
@@ -5667,6 +6625,9 @@ mod tests {
             attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed_with_widgets(1, "Brief".to_string(), vec![], vec![initial], now + 5);
         store.flush().await;
@@ -5683,6 +6644,607 @@ mod tests {
         assert_eq!(reloaded.widgets, vec![spun]);
 
         assert!(update_turn_widgets(&dir, 999, &[]).is_err());
+
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn schema_v6_migration_hidden_isolation_and_fts_integrity() {
+        let dir = scratch("v5-to-v6-hidden");
+        let now = unix_timestamp_ms();
+        // Seed a schema v5 database with an existing completed turn.
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.execute_batch(SCHEMA_V4).unwrap();
+            conn.execute_batch(SCHEMA_V5).unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, lane, status, profile, created_at, started_at, finished_at, request, answer, origin)
+                 VALUES (1, 'interactive', 'completed', '', ?1, ?1, ?2, 'pre-v6 visible quasar', 'visible quasar answer', 'cli')",
+                params![now - 60_000, now - 59_500],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 5).unwrap();
+        }
+
+        // Verify v6 reader safely reads a v5 DB before migration (upgrade-window safety).
+        let pre_last = load_last(&dir).unwrap().unwrap();
+        assert_eq!(pre_last.id, 1);
+        assert!(list_coding_sessions(&dir, None, true).unwrap().is_empty());
+
+        // Opening Store migrates v5 -> v6 in place.
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 1);
+
+        // Turn 2: visible completed turn with unique token `quasar`.
+        store.create_turn(NewTurn {
+            id: 2,
+            lane: Lane::Interactive,
+            status: TurnStatus::Running,
+            profile: String::new(),
+            created_at_ms: now - 10_000,
+            request: "visible turn about quasar".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Typed,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+        });
+        store.mark_running(
+            2,
+            Lane::Interactive,
+            "s-vis".to_string(),
+            Some(2),
+            String::new(),
+            now - 10_000,
+        );
+        store.finish_completed(2, "Visible quasar reply.".to_string(), vec![], now - 9_500);
+
+        // Turn 3: HIDDEN completed caller turn (newest interactive!) with token `quasar` + `stealthsecret`.
+        store.create_turn(NewTurn {
+            id: 3,
+            lane: Lane::Interactive,
+            status: TurnStatus::Running,
+            profile: "fast".to_string(),
+            created_at_ms: now - 5_000,
+            request: "claude callback quasar stealthsecret".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: true,
+            caller: Some("claude".to_string()),
+            project_slug: None,
+        });
+        store.mark_running(
+            3,
+            Lane::Interactive,
+            "s-caller".to_string(),
+            Some(2), // even if conversation_id collides, conversation_turns must not mix!
+            "fast".to_string(),
+            now - 5_000,
+        );
+        store.finish_completed(
+            3,
+            "Hidden quasar stealthsecret reply.".to_string(),
+            vec![],
+            now - 4_500,
+        );
+
+        // Turn 4: HIDDEN still-running caller turn (must never appear in history_feed.active_tasks!).
+        store.create_turn(NewTurn {
+            id: 4,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "fast".to_string(),
+            created_at_ms: now - 2_000,
+            request: "in-flight agy callback".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: true,
+            caller: Some("agy".to_string()),
+            project_slug: None,
+        });
+
+        store.flush().await;
+
+        // Direct `get_turn` returns the hidden turn with `hidden = true` and `caller = Some("claude")`.
+        let raw_hidden = get_turn(&dir, 3).unwrap().unwrap();
+        assert!(raw_hidden.hidden);
+        assert_eq!(raw_hidden.caller.as_deref(), Some("claude"));
+
+        // 1. `load_last` & `load_last_for_lane` skip hidden turn #3 and return #2.
+        assert_eq!(load_last(&dir).unwrap().unwrap().id, 2);
+        assert_eq!(load_last_for_lane(&dir, None).unwrap().unwrap().id, 2);
+
+        // 2. `list_turns` excludes hidden turns by default; includes them only when `include_hidden = true`.
+        let default_list = list_turns(
+            &dir,
+            &ListFilter {
+                limit: 20,
+                ..ListFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(!default_list.iter().any(|t| t.hidden));
+        let with_hidden = list_turns(
+            &dir,
+            &ListFilter {
+                include_hidden: true,
+                limit: 20,
+                ..ListFilter::default()
+            },
+        )
+        .unwrap();
+        assert!(with_hidden.iter().any(|t| t.id == 3 && t.hidden));
+        assert!(with_hidden.iter().any(|t| t.id == 4 && t.hidden));
+
+        // 3. `recall` excludes hidden turns unconditionally (both empty-query and FTS5, even with `user_only = false`).
+        let empty_recall = recall(
+            &dir,
+            &RecallOptions {
+                user_only: false,
+                limit: 20,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!empty_recall.iter().any(|h| h.id == 3));
+        assert!(empty_recall.iter().any(|h| h.id == 2));
+
+        let fts_secret = recall(
+            &dir,
+            &RecallOptions {
+                query: Some("stealthsecret".to_string()),
+                user_only: false,
+                limit: 20,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(fts_secret.is_empty());
+
+        let fts_quasar = recall(
+            &dir,
+            &RecallOptions {
+                query: Some("quasar".to_string()),
+                user_only: false,
+                limit: 20,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fts_quasar.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        // 4. `history_feed`: ALL 4 branches exclude hidden turns by default.
+        let feed_threads = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+        assert!(feed_threads.active_tasks.is_empty());
+        assert!(!feed_threads.items.iter().any(|i| i.id == 3));
+
+        let feed_flat = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                no_threads: true,
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(feed_flat.active_tasks.is_empty());
+        assert!(!feed_flat.items.iter().any(|i| i.id == 3));
+
+        let feed_fts = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                query: Some("stealthsecret".to_string()),
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(feed_fts.items.is_empty());
+
+        let feed_inc_hidden = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                include_hidden: true,
+                no_threads: true,
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(feed_inc_hidden.active_tasks.len(), 1);
+        assert_eq!(feed_inc_hidden.active_tasks[0].id, 4);
+        assert!(feed_inc_hidden.items.iter().any(|i| i.id == 3));
+
+        // 5. `query_distill_candidates`: hidden turns neither appear in `turns` nor bump `skipped_scheduled_turns`.
+        let distill =
+            query_distill_candidates(&dir, Some(now - 20_000), 50, &DistillScope::All).unwrap();
+        assert_eq!(
+            distill.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(distill.skipped_scheduled_turns, 0);
+
+        // 6. `conversation_turns`: never mixes hidden and visible turns.
+        let vis_thread = conversation_turns(&dir, 2, true, 10).unwrap();
+        assert_eq!(vis_thread.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2]);
+        let hid_thread = conversation_turns(&dir, 3, true, 10).unwrap();
+        assert_eq!(hid_thread.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3]);
+
+        store.shutdown().await;
+
+        // 7. `turns_fts` has ZERO entries for hidden turn #3 and passes `integrity-check`
+        //    (including after flipping `hidden` via UPDATE trigger and FTS5 rebuild).
+        let conn = open_writer_connection(&dir).unwrap();
+        let fts_hits_for_hidden: i64 = conn
+            .query_row("SELECT COUNT(*) FROM turns_fts WHERE rowid = 3", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fts_hits_for_hidden, 0);
+        conn.execute(
+            "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap();
+        // Flipping `hidden` 0 -> 1 on turn #2 removes it from FTS5 cleanly.
+        conn.execute("UPDATE turns SET hidden = 1 WHERE id = 2", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap();
+        let fts_hits_for_2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM turns_fts WHERE rowid = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fts_hits_for_2, 0);
+        // Flipping back 1 -> 0 restores it in FTS5 cleanly.
+        conn.execute("UPDATE turns SET hidden = 0 WHERE id = 2", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 8. Eviction priority: hidden rows are evicted before suppressed and visible rows.
+        let (store2, _) = Store::open(
+            &dir,
+            &HistoryConfig {
+                retention_days: 90.0,
+                max_entries: 2,
+                suppressed_days: 7.0,
+            },
+        )
+        .unwrap();
+        assert!(get_turn(&dir, 2).unwrap().is_some());
+        assert!(get_turn(&dir, 3).unwrap().is_none());
+        store2.shutdown().await;
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tag_conversation_project_and_project_scoped_queries() {
+        let dir = scratch("project-tagging");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = unix_timestamp_ms();
+
+        // Thread 1 (turns #1 and #2): initially unscoped, then backfilled to `meetovo-mcp`.
+        for (id, req, ans) in [
+            (1u64, "design mcp auth", "use oauth pkce"),
+            (2u64, "add rate limit", "use token bucket"),
+        ] {
+            store.create_turn(NewTurn {
+                id,
+                lane: Lane::Interactive,
+                status: TurnStatus::Running,
+                profile: String::new(),
+                created_at_ms: now - (30_000 - (id as i64) * 1_000),
+                request: req.to_string(),
+                attachments: vec![],
+                origin: TurnOrigin::Typed,
+                schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: None,
+            });
+            store.mark_running(
+                id,
+                Lane::Interactive,
+                "s1".to_string(),
+                Some(1),
+                String::new(),
+                now - (30_000 - (id as i64) * 1_000),
+            );
+            store.finish_completed(
+                id,
+                ans.to_string(),
+                vec![],
+                now - (29_500 - (id as i64) * 1_000),
+            );
+        }
+
+        // Turn #3: unscoped global turn.
+        store.create_turn(NewTurn {
+            id: 3,
+            lane: Lane::Interactive,
+            status: TurnStatus::Running,
+            profile: String::new(),
+            created_at_ms: now - 10_000,
+            request: "buy oauth book for home".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Voice,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+        });
+        store.finish_completed(
+            3,
+            "Added to shopping list.".to_string(),
+            vec![],
+            now - 9_500,
+        );
+
+        // Turn #4: different project `petrinet`.
+        store.create_turn(NewTurn {
+            id: 4,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            created_at_ms: now - 5_000,
+            request: "check petrinet parser".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: Some("petrinet".to_string()),
+        });
+        store.finish_completed(4, "Parser passes.".to_string(), vec![], now - 4_500);
+
+        // Turn #5: active task for `meetovo-mcp`.
+        store.create_turn(NewTurn {
+            id: 5,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            created_at_ms: now - 1_000,
+            request: "review meetovo mr".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Typed,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: Some("meetovo-mcp".to_string()),
+        });
+
+        store.flush().await;
+
+        // Backfill entire conversation 1 -> `meetovo-mcp`.
+        let tagged = store
+            .tag_conversation_project(1, Some("meetovo-mcp".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(tagged, 2);
+        assert_eq!(
+            get_turn(&dir, 1).unwrap().unwrap().project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+        assert_eq!(
+            get_turn(&dir, 2).unwrap().unwrap().project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+
+        // `history_feed` filtered by project `meetovo-mcp`.
+        let proj_feed = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                project: Some("meetovo-mcp".to_string()),
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(proj_feed.active_tasks.len(), 1);
+        assert_eq!(proj_feed.active_tasks[0].id, 5);
+        assert_eq!(
+            proj_feed.active_tasks[0].project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+        assert_eq!(proj_feed.items.len(), 1);
+        assert_eq!(proj_feed.items[0].id, 2);
+        assert_eq!(proj_feed.items[0].turn_count, 2);
+        assert_eq!(
+            proj_feed.items[0].project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+
+        // `recall` filtered by project (both empty-query and FTS5).
+        let proj_recall_empty = recall(
+            &dir,
+            &RecallOptions {
+                project: Some("meetovo-mcp".to_string()),
+                limit: 10,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proj_recall_empty.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            proj_recall_empty[0].project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+
+        let proj_recall_fts = recall(
+            &dir,
+            &RecallOptions {
+                query: Some("oauth".to_string()),
+                project: Some("meetovo-mcp".to_string()),
+                limit: 10,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proj_recall_fts.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        // `query_distill_candidates` respects `All`, `GlobalOnly`, and `Project(slug)`.
+        let all_distill =
+            query_distill_candidates(&dir, Some(now - 60_000), 50, &DistillScope::All).unwrap();
+        assert_eq!(
+            all_distill.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let global_distill =
+            query_distill_candidates(&dir, Some(now - 60_000), 50, &DistillScope::GlobalOnly)
+                .unwrap();
+        assert_eq!(
+            global_distill
+                .turns
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        let mcp_distill = query_distill_candidates(
+            &dir,
+            Some(now - 60_000),
+            50,
+            &DistillScope::Project("meetovo-mcp".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp_distill.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // Clearing project_slug via `None` works too.
+        let cleared = store.tag_conversation_project(1, None).await.unwrap();
+        assert_eq!(cleared, 2);
+        assert_eq!(get_turn(&dir, 1).unwrap().unwrap().project_slug, None);
+        assert_eq!(get_turn(&dir, 2).unwrap().unwrap().project_slug, None);
+
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn coding_sessions_crud_round_trip() {
+        let dir = scratch("coding-sessions-crud");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = unix_timestamp_ms();
+
+        let rec = CodingSessionRecord {
+            id: "cs-001".to_string(),
+            cli: "claude".to_string(),
+            conv_id: Some("uuid-1111".to_string()),
+            project_slug: Some("meetovo-mcp".to_string()),
+            cwd: "/home/mn/Projects/meetovo/meetovo".to_string(),
+            title: "Investigate auth middleware".to_string(),
+            model: "sonnet".to_string(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: Some("%42".to_string()),
+            tmux_window: Some("@12".to_string()),
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: "Inspecting handlers".to_string(),
+            last_error: None,
+        };
+        store.upsert_coding_session(rec.clone()).await.unwrap();
+
+        let fetched = get_coding_session(&dir, "cs-001").unwrap().unwrap();
+        assert_eq!(fetched, rec);
+        assert_eq!(
+            find_coding_session_by_pane(&dir, "%42").unwrap(),
+            Some(rec.clone())
+        );
+        assert_eq!(
+            find_coding_session_by_conv(&dir, "claude", "uuid-1111").unwrap(),
+            Some(rec.clone())
+        );
+        assert_eq!(
+            list_coding_sessions(&dir, Some("meetovo-mcp"), false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            list_coding_sessions(&dir, Some("other-project"), false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Partial state update: takeover -> User + HandedOff.
+        let updated = store
+            .update_coding_session_state(
+                "cs-001".to_string(),
+                CodingSessionStateUpdate {
+                    owner: Some(CodingSessionOwner::User),
+                    status: Some(CodingSessionStatus::HandedOff),
+                    handed_off_at_ms: Some(Some(now + 1_000)),
+                    handback_requested: Some(false),
+                    last_summary: Some("User took over".to_string()),
+                    updated_at_ms: now + 1_000,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated);
+        let after_takeover = get_coding_session(&dir, "cs-001").unwrap().unwrap();
+        assert_eq!(after_takeover.owner, CodingSessionOwner::User);
+        assert_eq!(after_takeover.status, CodingSessionStatus::HandedOff);
+        assert_eq!(after_takeover.handed_off_at_ms, Some(now + 1_000));
+        assert_eq!(after_takeover.last_summary, "User took over");
+
+        // Mark exited: hidden when `include_terminal = false`, visible when `true`.
+        store
+            .update_coding_session_state(
+                "cs-001".to_string(),
+                CodingSessionStateUpdate {
+                    status: Some(CodingSessionStatus::Exited),
+                    updated_at_ms: now + 2_000,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(list_coding_sessions(&dir, None, false).unwrap().is_empty());
+        assert_eq!(list_coding_sessions(&dir, None, true).unwrap().len(), 1);
+
+        // Delete session.
+        assert!(
+            store
+                .delete_coding_session("cs-001".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_coding_session("cs-001".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(get_coding_session(&dir, "cs-001").unwrap().is_none());
 
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();

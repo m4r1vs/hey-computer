@@ -286,6 +286,39 @@
     subagents.enable = false;
   };
 
+  withProjectsCallerCoding = evaluate {
+    projects = {
+      enable = true;
+      vaultDir = "Work/Projects";
+      memoryMaxChars = 8000;
+      doneVisibleDays = 14;
+      indexMaxChars = 2400;
+      hubExcerptMaxChars = 3000;
+    };
+    caller = {
+      maxConcurrent = 2;
+      maxQueued = 16;
+      profile = "fast";
+    };
+    coding = {
+      enable = true;
+      defaultCli = "agy";
+      workCli = "claude";
+      maxConcurrent = 3;
+      claudeBin = "claude";
+      agyBin = "agy";
+      claudePermissionMode = "auto";
+      claudeBgWaitCeilingMs = 4000;
+      agyModel = "gemini-4-hydrogen";
+    };
+    settings.profiles.fast.model = "gemini-3.8-flash-low";
+  };
+
+  withProjectsAndCodingDisabled = evaluate {
+    projects.enable = false;
+    coding.enable = false;
+  };
+
   withSecureTmux = evaluateWith {
     programs.tmux.enable = true;
   } {};
@@ -382,17 +415,21 @@
   "the default viewer passes the turn id placeholder";
   assert lib.assertMsg ((settingsOf withMemory).present.speak.voice_only == true)
   "speak defaults to voice_only = true";
-  assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 12)
-  "twelve skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, four from obsidian-skills, openhue, and messenger";
+  assert lib.assertMsg (lib.length (settingsOf full).instructions.skills == 14)
+  "fourteen skills with a vault, openhue, and messengerBridge: hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, four from obsidian-skills, openhue, messenger, projects, and coding";
+  assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/projects") (settingsOf full).instructions.skills)
+  "projects skill is linked by default";
+  assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/coding") (settingsOf full).instructions.skills)
+  "coding.enable defaults to true and links the coding skill";
   assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf full).instructions.skills)
   "dayPlan.enable defaults to true and links the day-plan skill";
   assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/defuddle") (settingsOf full).instructions.skills)
   "defuddle.enable defaults to true and links the defuddle skill";
-  assert lib.assertMsg (lib.length (settingsOf noDayPlan).instructions.skills == 5 && !(lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf noDayPlan).instructions.skills))
+  assert lib.assertMsg (lib.length (settingsOf noDayPlan).instructions.skills == 7 && !(lib.any (lib.hasSuffix "/skills/day-plan") (settingsOf noDayPlan).instructions.skills))
   "dayPlan.enable = false omits the bundled day-plan skill";
   assert lib.assertMsg (
     lib.length (settingsOf noDefuddle).instructions.skills
-    == 5
+    == 7
     && !(lib.any (lib.hasSuffix "/skills/defuddle") (settingsOf noDefuddle).instructions.skills)
     && !(lib.any (e: lib.hasPrefix "PATH=" e && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.defuddle}/bin") (builtins.unsafeDiscardStringContext e)) noDefuddle.systemd.user.services.hey-computer.Service.Environment)
   )
@@ -405,7 +442,7 @@
   "ytDlp, gh, and desktopContext default to disabled";
   assert lib.assertMsg (
     lib.length (settingsOf withTools).instructions.skills
-    == 9
+    == 11
     && lib.any (lib.hasSuffix "/skills/yt-dlp") (settingsOf withTools).instructions.skills
     && lib.any (lib.hasSuffix "/skills/gh") (settingsOf withTools).instructions.skills
     && lib.any (lib.hasSuffix "/skills/desktop-context") (settingsOf withTools).instructions.skills
@@ -490,6 +527,45 @@
   "subagents.* options lower cleanly into settings.subagents";
   assert lib.assertMsg ((settingsOf withSubagentsDisabled).subagents == {enabled = false;})
   "setting only subagents.enable omits unset subagents fields";
+  assert lib.assertMsg (!((settingsOf full) ? projects) && !((settingsOf full) ? caller) && !((settingsOf full) ? coding))
+  "unset projects.*, caller.*, and coding.* options keep settings free of [projects]/[caller]/[coding]";
+  assert lib.assertMsg (
+    (settingsOf withProjectsCallerCoding).projects
+    == {
+      enabled = true;
+      vault_dir = "Work/Projects";
+      memory_max_chars = 8000;
+      done_visible_days = 14;
+      index_max_chars = 2400;
+      hub_excerpt_max_chars = 3000;
+    }
+    && (settingsOf withProjectsCallerCoding).caller
+    == {
+      max_concurrent = 2;
+      max_queued = 16;
+      profile = "fast";
+    }
+    && (settingsOf withProjectsCallerCoding).coding
+    == {
+      default_cli = "agy";
+      work_cli = "claude";
+      max_concurrent = 3;
+      claude_bin = "claude";
+      agy_bin = "agy";
+      claude_permission_mode = "auto";
+      claude_bg_wait_ceiling_ms = 4000;
+      agy_model = "gemini-4-hydrogen";
+    }
+  )
+  "projects.*, caller.*, and coding.* options lower cleanly into settings";
+  assert lib.assertMsg (
+    (settingsOf withProjectsAndCodingDisabled).projects
+    == {enabled = false;}
+    && !((settingsOf withProjectsAndCodingDisabled) ? coding)
+    && !(lib.any (lib.hasSuffix "/skills/projects") (settingsOf withProjectsAndCodingDisabled).instructions.skills)
+    && !(lib.any (lib.hasSuffix "/skills/coding") (settingsOf withProjectsAndCodingDisabled).instructions.skills)
+  )
+  "disabling projects and coding omits their bundled skills and does not emit invalid coding.enabled";
   assert lib.assertMsg ((settingsOf full).instructions.memory_file == "/home/alice/.config/hey-computer/memory.md")
   "the module defaults instructions.memory_file to xdg.configHome";
   assert lib.assertMsg (lib.hasSuffix "/bin/wl-copy" (lib.head (settingsOf full).present.clipboard))
@@ -500,8 +576,8 @@
   "settings.mcp entries merge alongside programs.hey-computer.mcp.servers";
   assert lib.assertMsg ((settingsOf custom).present.clipboard == ["my-clip"])
   "a user's clipboard command replaces the default";
-  assert lib.assertMsg (lib.length (settingsOf custom).instructions.skills == 6)
-  "without a vault or openhue only the bundled hyprland-desktop, recall, tmux, schedule, day-plan, and defuddle skills";
+  assert lib.assertMsg (lib.length (settingsOf custom).instructions.skills == 8)
+  "without a vault or openhue only the bundled hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, projects, and coding skills";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? skills))
   "skills.enable = false links no skills";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? memory_file))
@@ -521,6 +597,8 @@
 
   configFile = full.xdg.configFile."hey-computer/config.toml".source;
   subagentsConfig = withSubagents.xdg.configFile."hey-computer/config.toml".source;
+  projectsCallerCodingConfig = withProjectsCallerCoding.xdg.configFile."hey-computer/config.toml".source;
+  projectsCodingDisabledConfig = withProjectsAndCodingDisabled.xdg.configFile."hey-computer/config.toml".source;
   bridgeConfigFile = full.xdg.configFile."hey-computer/bridge.toml".source;
   bareConfig = bare.xdg.configFile."hey-computer/config.toml".source;
   memoryConfig = withMemory.xdg.configFile."hey-computer/config.toml".source;
@@ -542,6 +620,8 @@ in
 
       $hc --config ${configFile} debug config > /dev/null
       $hc --config ${subagentsConfig} debug config > /dev/null
+      $hc --config ${projectsCallerCodingConfig} debug config > /dev/null
+      $hc --config ${projectsCodingDisabledConfig} debug config > /dev/null
       $hc --config ${bareConfig} debug config > /dev/null
       $hc --config ${memoryConfig} debug config > /dev/null
       $hc --config ${googleWorkspaceConfig} debug config > /dev/null
@@ -553,7 +633,7 @@ in
       export XDG_STATE_HOME=$TMPDIR/state
       $hc --config ${configFile} debug prepare
       skills=$XDG_STATE_HOME/hey-computer/agy/config/skills
-      for skill in hyprland-desktop recall tmux schedule day-plan defuddle obsidian-cli obsidian-markdown obsidian-bases json-canvas openhue messenger; do
+      for skill in hyprland-desktop recall tmux schedule day-plan defuddle obsidian-cli obsidian-markdown obsidian-bases json-canvas openhue messenger projects coding; do
         test -e "$skills/$skill/SKILL.md" || { echo "missing skill $skill" >&2; exit 1; }
       done
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }

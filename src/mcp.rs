@@ -1965,6 +1965,7 @@ mod tests {
                                     conversation_id: None,
                                     profile: None,
                                     tool_icons: vec![],
+                                    project_slug: None,
                                 });
                                 out.push('\n');
                                 let _ = w.write_all(out.as_bytes()).await;
@@ -1979,6 +1980,7 @@ mod tests {
                                     conversation_id: None,
                                     profile: None,
                                     tool_icons: vec![],
+                                    project_slug: None,
                                 });
                                 out.push('\n');
                                 let _ = w.write_all(out.as_bytes()).await;

@@ -354,6 +354,9 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         attachments: vec![],
         origin: hey_computer::store::TurnOrigin::Cli,
         schedule_id: None,
+        hidden: false,
+        caller: None,
+        project_slug: None,
     });
     store.finish_completed(
         1,
@@ -371,6 +374,9 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         attachments: vec![],
         origin: hey_computer::store::TurnOrigin::Cli,
         schedule_id: None,
+        hidden: false,
+        caller: None,
+        project_slug: None,
     });
     store.finish_completed(
         2,
@@ -645,6 +651,9 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         attachments: vec![],
         origin: TurnOrigin::Voice,
         schedule_id: None,
+        hidden: false,
+        caller: None,
+        project_slug: None,
     });
     store.mark_running(
         10,
@@ -671,6 +680,9 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         attachments: vec![],
         origin: TurnOrigin::ScheduleScript,
         schedule_id: Some(sched.id),
+        hidden: false,
+        caller: None,
+        project_slug: None,
     });
     store.finish_completed(
         11,
@@ -689,6 +701,9 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         attachments: vec![],
         origin: TurnOrigin::Typed,
         schedule_id: None,
+        hidden: false,
+        caller: None,
+        project_slug: None,
     });
     store.shutdown().await;
 
@@ -978,5 +993,172 @@ fn memory_cli_path_add_show_json_and_edit() {
     assert!(vlog.contains("--memory"), "{vlog}");
 
     let _ = std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o600));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ask_rejects_agent_turn_without_caller_and_depth_two() {
+    let dir = scratch("ask-guards");
+    let sock = dir.join("missing.sock");
+
+    // Inside an active agent turn without `--caller`: exit 2 before touching socket.
+    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--socket")
+        .arg(&sock)
+        .args(["ask", "--print", "hello"])
+        .env("HEY_COMPUTER_AGENT_TURN", "1")
+        .env_remove("HEY_COMPUTER_DEPTH")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--caller"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // At depth >= 2: exit 2 even when `--caller` is set.
+    let out_depth = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--socket")
+        .arg(&sock)
+        .args(["ask", "--caller", "claude", "hello"])
+        .env_remove("HEY_COMPUTER_AGENT_TURN")
+        .env("HEY_COMPUTER_DEPTH", "2")
+        .output()
+        .unwrap();
+    assert_eq!(out_depth.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_depth.stderr).contains("depth 2"),
+        "{}",
+        String::from_utf8_lossy(&out_depth.stderr)
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn projects_and_coding_cli_smoke() {
+    let dir = scratch("proj-coding-cli");
+    let state = dir.join("state");
+    let vault = dir.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let config = dir.join("config.toml");
+    let sock = dir.join("missing.sock");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\n[instructions]\nvault = {:?}\n",
+            state, vault
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Create project.
+    let out = run(&[
+        "projects", "create", "Alpha", "--slug", "alpha", "--work", "--cli", "claude", "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["summary"]["slug"], "alpha");
+    assert_eq!(created["agent"]["preferred_cli"], "claude");
+
+    // List & show.
+    let list_out = run(&["projects", "list", "--json"]);
+    assert!(list_out.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["slug"], "alpha");
+
+    // Set pin + routing tag.
+    let set_out = run(&[
+        "projects",
+        "set",
+        "alpha",
+        "--pin",
+        "toggle",
+        "--add-routing-tag",
+        "rust",
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let updated: serde_json::Value = serde_json::from_slice(&set_out.stdout).unwrap();
+    assert_eq!(updated["summary"]["pinned"], true);
+    assert_eq!(
+        updated["agent"]["routing_tags"],
+        serde_json::json!(["rust"])
+    );
+
+    // Memory add & show.
+    let mem_add = run(&[
+        "projects",
+        "memory",
+        "add",
+        "alpha",
+        "--section",
+        "Notes",
+        "Uses",
+        "Rust",
+    ]);
+    assert!(
+        mem_add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mem_add.stderr)
+    );
+    let mem_show = run(&["projects", "memory", "show", "alpha", "--json"]);
+    assert!(mem_show.status.success());
+    let mem_json: serde_json::Value = serde_json::from_slice(&mem_show.stdout).unwrap();
+    assert!(
+        mem_json["target_content"]
+            .as_str()
+            .unwrap()
+            .contains("Uses Rust")
+    );
+
+    // Doctor reports clean.
+    let doc_out = run(&["projects", "doctor", "--json"]);
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["project_count"], 1);
+    assert!(doc_json["duplicate_slugs"].as_array().unwrap().is_empty());
+
+    // Rename alpha -> beta.
+    let ren_out = run(&["projects", "rename", "alpha", "beta"]);
+    assert!(
+        ren_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ren_out.stderr)
+    );
+    let show_beta = run(&["projects", "show", "beta", "--json"]);
+    assert!(show_beta.status.success());
+
+    // Coding status offline fallback returns empty JSON array cleanly.
+    let coding_status = run(&["coding", "status", "--json"]);
+    assert!(
+        coding_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&coding_status.stderr)
+    );
+    let sessions: serde_json::Value = serde_json::from_slice(&coding_status.stdout).unwrap();
+    assert_eq!(sessions, serde_json::json!([]));
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

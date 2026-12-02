@@ -186,8 +186,44 @@ impl std::fmt::Display for DraftAction {
     }
 }
 
+/// Coding-CLI caller identity (`--caller claude|agy`) for isolated, hidden
+/// assistant callbacks from external coding CLIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerKind {
+    Claude,
+    Agy,
+}
+
+impl CallerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "claude" => Some(Self::Claude),
+            "agy" => Some(Self::Agy),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CallerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +275,23 @@ pub enum Request {
         /// agent (`[automation]`), never on the OAuth login.
         #[serde(default, skip_serializing_if = "is_false")]
         automated: bool,
+        /// Optional project slug to scope this turn to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// External coding-CLI caller (`claude` or `agy`) routing into the
+        /// isolated, hidden caller lane.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<CallerKind>,
+        /// Working directory reported by the external coding-CLI caller.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_cwd: Option<PathBuf>,
+        /// Orchestration recursion depth (`0` for direct user-started CLIs,
+        /// `1` for orchestrated CLIs, rejected at `>= 2`).
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        depth: u8,
+        /// Optional orchestrated coding-session ID for callback correlation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orchestrated_session_id: Option<String>,
     },
     Cancel {
         /// When omitted, cancels the active interactive request (or ongoing TTS
@@ -313,6 +366,51 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_false")]
         automated: bool,
     },
+    /// Atomically tag (or clear) `project_slug` across every turn of a conversation.
+    TagConversationProject {
+        conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+    },
+    /// Rescan Obsidian vault project hubs and refresh the in-memory project index.
+    ProjectsReload,
+    /// Spawn a new orchestrated coding-CLI session.
+    CodingStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cli: Option<String>,
+        cwd: PathBuf,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Send a follow-up prompt to an idle orchestrated coding-CLI session.
+    CodingSend {
+        id: String,
+        prompt: String,
+    },
+    /// Query status for one orchestrated coding session (or all when `id` is `None`).
+    CodingStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Hand live control of an orchestrated coding session over to the user.
+    CodingTakeover {
+        id: String,
+    },
+    /// Hand an interactively taken-over coding session back to the orchestrator.
+    CodingHandback {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    /// Stop and clean up an orchestrated coding session.
+    CodingStop {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -362,6 +460,9 @@ pub enum Reply {
         /// Sequential Nerd Font tool/MCP icons collected during this turn.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_icons: Vec<String>,
+        /// Project slug associated with this turn, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
     },
     Failed {
         id: u64,
@@ -419,6 +520,10 @@ pub enum Reply {
         status: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
+    },
+    /// Structured result payload for orchestrated coding-CLI control requests.
+    CodingResult {
+        payload: serde_json::Value,
     },
     Error {
         message: String,
@@ -595,6 +700,11 @@ mod tests {
                 distill: false,
                 schedule_id: None,
                 automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
             }
         );
         let cancel: Request = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
@@ -624,6 +734,11 @@ mod tests {
                 distill: false,
                 schedule_id: Some(7),
                 automated: false,
+                project: Some("meetovo-mcp".to_string()),
+                caller: Some(CallerKind::Claude),
+                caller_cwd: Some(PathBuf::from("/home/user/repo")),
+                depth: 1,
+                orchestrated_session_id: Some("hc-sess-1".to_string()),
             },
             Request::Cancel { id: None },
             Request::Cancel { id: Some(9) },
@@ -671,11 +786,55 @@ mod tests {
                 parent_session: None,
                 automated: false,
             },
+            Request::TagConversationProject {
+                conversation_id: 12,
+                project_slug: Some("meetovo-mcp".to_string()),
+            },
+            Request::TagConversationProject {
+                conversation_id: 12,
+                project_slug: None,
+            },
+            Request::ProjectsReload,
+            Request::CodingStart {
+                cli: Some("claude".to_string()),
+                cwd: PathBuf::from("/tmp/repo"),
+                prompt: "Fix test".to_string(),
+                project_slug: Some("meetovo-mcp".to_string()),
+                title: Some("Fix test".to_string()),
+                model: None,
+            },
+            Request::CodingSend {
+                id: "cs-1".to_string(),
+                prompt: "Run clippy".to_string(),
+            },
+            Request::CodingStatus {
+                id: Some("cs-1".to_string()),
+            },
+            Request::CodingStatus { id: None },
+            Request::CodingTakeover {
+                id: "cs-1".to_string(),
+            },
+            Request::CodingHandback {
+                id: "cs-1".to_string(),
+                prompt: Some("Continue".to_string()),
+            },
+            Request::CodingStop {
+                id: "cs-1".to_string(),
+            },
         ] {
             let line = encode(&request);
             assert!(!line.contains('\n'));
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
         }
+        assert_eq!(CallerKind::Claude.as_str(), "claude");
+        assert_eq!(CallerKind::Agy.to_string(), "agy");
+        assert_eq!(CallerKind::parse("claude"), Some(CallerKind::Claude));
+        assert_eq!(CallerKind::parse("agy"), Some(CallerKind::Agy));
+        assert_eq!(CallerKind::parse("other"), None);
+        assert_eq!(
+            encode(&Request::ProjectsReload),
+            r#"{"type":"projects_reload"}"#
+        );
         assert_eq!(
             encode(&Request::MemoryReload),
             r#"{"type":"memory_reload"}"#
@@ -717,6 +876,7 @@ mod tests {
                 conversation_id: Some(3),
                 profile: None,
                 tool_icons: vec![],
+                project_slug: None,
             },
             Reply::Answer {
                 id: 4,
@@ -727,6 +887,7 @@ mod tests {
                 conversation_id: None,
                 profile: Some("deep".to_string()),
                 tool_icons: vec!["\u{e8a4}".to_string()],
+                project_slug: Some("meetovo-mcp".to_string()),
             },
             Reply::Failed {
                 id: 5,
@@ -784,6 +945,9 @@ mod tests {
                 action: DraftAction::Copy,
                 status: "claimed".to_string(),
                 message: "copied".to_string(),
+            },
+            Reply::CodingResult {
+                payload: serde_json::json!({"id": "cs-1", "status": "idle"}),
             },
             Reply::Error {
                 message: "bad".to_string(),

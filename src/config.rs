@@ -39,6 +39,110 @@ pub struct Config {
     pub present: Present,
     pub notifications: crate::notify_filter::NotificationsConfig,
     pub messenger: MessengerConfig,
+    #[serde(default)]
+    pub projects: ProjectsConfig,
+    #[serde(default)]
+    pub caller: CallerConfig,
+    #[serde(default)]
+    pub coding: CodingConfig,
+}
+
+/// Default character cap for per-project mutable `memory.md`.
+pub const DEFAULT_PROJECT_MEMORY_MAX_CHARS: usize = 6_000;
+
+/// Configuration for the Projects dual-store (`[projects]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectsConfig {
+    /// Enable project discovery, context injection, and viewer/CLI project views.
+    pub enabled: bool,
+    /// Relative subfolder under `instructions.vault` for newly created projects.
+    pub vault_dir: String,
+    /// Default per-project mutable `memory.md` character budget (`1..=32_768`).
+    pub memory_max_chars: usize,
+    /// Number of days `done` projects remain visible in the plain unscoped
+    /// Active Projects Index (pinned projects remain visible regardless).
+    pub done_visible_days: u32,
+    /// Character cap for the compact Active Projects Index injected into plain
+    /// unscoped turns.
+    pub index_max_chars: usize,
+    /// Character cap for the Obsidian hub note excerpt injected into project-scoped turns.
+    pub hub_excerpt_max_chars: usize,
+}
+
+impl Default for ProjectsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            vault_dir: "Projects".to_string(),
+            memory_max_chars: DEFAULT_PROJECT_MEMORY_MAX_CHARS,
+            done_visible_days: 30,
+            index_max_chars: 1_800,
+            hub_excerpt_max_chars: 2_500,
+        }
+    }
+}
+
+/// Configuration for the dedicated coding-CLI `--caller` lane (`[caller]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CallerConfig {
+    /// Maximum concurrent `--caller` turns (`>= 1`).
+    pub max_concurrent: usize,
+    /// Maximum queued `--caller` turns (`>= 1`).
+    pub max_queued: usize,
+    /// Optional named profile for `--caller` turns (`None` falls back to
+    /// `"fast"` when configured in `[profiles]`, else base `[agent]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+impl Default for CallerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 4,
+            max_queued: 32,
+            profile: None,
+        }
+    }
+}
+
+/// Configuration for coding-CLI orchestration (`[coding]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodingConfig {
+    /// Default coding CLI for non-work projects (`"agy"` or `"claude"`).
+    pub default_cli: String,
+    /// Default coding CLI for work projects (`"agy"` or `"claude"`).
+    pub work_cli: String,
+    /// Maximum concurrent orchestrated coding sessions (`>= 1`).
+    pub max_concurrent: usize,
+    /// Executable name or path for Claude Code.
+    pub claude_bin: String,
+    /// Executable name or path for Antigravity CLI.
+    pub agy_bin: String,
+    /// Permission mode passed to orchestrated Claude Code sessions.
+    pub claude_permission_mode: String,
+    /// Ceiling in milliseconds for waiting on Claude Code background tasks.
+    pub claude_bg_wait_ceiling_ms: u64,
+    /// Optional default model override for orchestrated `agy` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_model: Option<String>,
+}
+
+impl Default for CodingConfig {
+    fn default() -> Self {
+        Self {
+            default_cli: "agy".to_string(),
+            work_cli: "claude".to_string(),
+            max_concurrent: 4,
+            claude_bin: "claude".to_string(),
+            agy_bin: "agy".to_string(),
+            claude_permission_mode: "auto".to_string(),
+            claude_bg_wait_ceiling_ms: 5_000,
+            agy_model: None,
+        }
+    }
 }
 
 /// Lane used for verified phone self-chat turns (`[messenger]`).
@@ -1380,6 +1484,9 @@ impl Config {
         {
             bail!("messenger.self_chat_profile: {msg}");
         }
+        self.validate_projects()?;
+        self.validate_caller()?;
+        self.validate_coding()?;
         Ok(())
     }
 
@@ -1493,6 +1600,16 @@ impl Config {
         })
     }
 
+    /// Effective default profile name for `--caller` turns when the client
+    /// omits `--profile`: `caller.profile`, else `"fast"` when `[profiles.fast]`
+    /// is configured, else `None` (base `[agent]`).
+    pub fn default_caller_profile(&self) -> Option<&str> {
+        self.caller
+            .profile
+            .as_deref()
+            .or_else(|| self.profiles.contains_key("fast").then_some("fast"))
+    }
+
     /// `state_dir`, or `$HEY_COMPUTER_STATE_DIR`, or `$XDG_STATE_HOME/hey-computer`.
     pub fn state_dir(&self) -> Result<PathBuf> {
         if !self.state_dir.as_os_str().is_empty() {
@@ -1533,6 +1650,116 @@ impl Config {
             config.agent.settings.insert(key.clone(), value.clone());
         }
         config
+    }
+
+    fn validate_projects(&self) -> Result<()> {
+        let p = &self.projects;
+        let trimmed_dir = p.vault_dir.trim();
+        if trimmed_dir.is_empty()
+            || trimmed_dir.chars().any(char::is_control)
+            || Path::new(trimmed_dir).is_absolute()
+            || Path::new(trimmed_dir)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "projects.vault_dir must be a non-empty relative path without `..`, not {:?}",
+                p.vault_dir
+            );
+        }
+        if !(1..=MAX_MEMORY_MAX_CHARS).contains(&p.memory_max_chars) {
+            bail!(
+                "projects.memory_max_chars must be between 1 and {MAX_MEMORY_MAX_CHARS}, not {}",
+                p.memory_max_chars
+            );
+        }
+        if p.done_visible_days > 3650 {
+            bail!(
+                "projects.done_visible_days must be at most 3650, not {}",
+                p.done_visible_days
+            );
+        }
+        if !(1..=MAX_MEMORY_MAX_CHARS).contains(&p.index_max_chars) {
+            bail!(
+                "projects.index_max_chars must be between 1 and {MAX_MEMORY_MAX_CHARS}, not {}",
+                p.index_max_chars
+            );
+        }
+        if !(1..=MAX_MEMORY_MAX_CHARS).contains(&p.hub_excerpt_max_chars) {
+            bail!(
+                "projects.hub_excerpt_max_chars must be between 1 and {MAX_MEMORY_MAX_CHARS}, not {}",
+                p.hub_excerpt_max_chars
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_caller(&self) -> Result<()> {
+        let c = &self.caller;
+        if !(1..=32).contains(&c.max_concurrent) {
+            bail!(
+                "caller.max_concurrent must be between 1 and 32, not {}",
+                c.max_concurrent
+            );
+        }
+        if !(1..=256).contains(&c.max_queued) {
+            bail!(
+                "caller.max_queued must be between 1 and 256, not {}",
+                c.max_queued
+            );
+        }
+        if let Some(profile) = c.profile.as_deref()
+            && let Err(msg) = self.resolve_profile(Some(profile))
+        {
+            bail!("caller.profile: {msg}");
+        }
+        Ok(())
+    }
+
+    fn validate_coding(&self) -> Result<()> {
+        let c = &self.coding;
+        if !matches!(c.default_cli.as_str(), "agy" | "claude") {
+            bail!(
+                "coding.default_cli must be \"agy\" or \"claude\", not {:?}",
+                c.default_cli
+            );
+        }
+        if !matches!(c.work_cli.as_str(), "agy" | "claude") {
+            bail!(
+                "coding.work_cli must be \"agy\" or \"claude\", not {:?}",
+                c.work_cli
+            );
+        }
+        if !(1..=32).contains(&c.max_concurrent) {
+            bail!(
+                "coding.max_concurrent must be between 1 and 32, not {}",
+                c.max_concurrent
+            );
+        }
+        for (key, val) in [
+            ("coding.claude_bin", c.claude_bin.as_str()),
+            ("coding.agy_bin", c.agy_bin.as_str()),
+            (
+                "coding.claude_permission_mode",
+                c.claude_permission_mode.as_str(),
+            ),
+        ] {
+            if val.trim().is_empty() || val.chars().any(char::is_control) {
+                bail!("{key} must be a non-empty string without control characters");
+            }
+        }
+        if c.claude_bg_wait_ceiling_ms > 600_000 {
+            bail!(
+                "coding.claude_bg_wait_ceiling_ms must be at most 600000 ms, not {}",
+                c.claude_bg_wait_ceiling_ms
+            );
+        }
+        if let Some(model) = &c.agy_model
+            && (model.trim().is_empty() || model.chars().any(char::is_control))
+        {
+            bail!("coding.agy_model must be non-empty without control characters when set");
+        }
+        Ok(())
     }
 
     fn validate_automation(&self) -> Result<()> {
@@ -2325,6 +2552,87 @@ mod tests {
             "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"\"\n",
             "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\nclient_secret = \"inline\"\nclient_secret_file = \"/run/secrets/obs\"\n",
             "[mcp.obs]\nurl = \"https://obs.example.test/mcp\"\n[mcp.obs.oauth]\nclient_id = \"mcp-cli\"\nclient_secret_file = \"relative/secret\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+    }
+
+    #[test]
+    fn projects_caller_and_coding_config_defaults_and_validation() {
+        let cfg = Config::default();
+        cfg.validate().unwrap();
+        assert!(cfg.projects.enabled);
+        assert_eq!(cfg.projects.vault_dir, "Projects");
+        assert_eq!(cfg.projects.memory_max_chars, 6_000);
+        assert_eq!(cfg.projects.done_visible_days, 30);
+        assert_eq!(cfg.projects.index_max_chars, 1_800);
+        assert_eq!(cfg.projects.hub_excerpt_max_chars, 2_500);
+        assert_eq!(cfg.caller.max_concurrent, 4);
+        assert_eq!(cfg.caller.max_queued, 32);
+        assert_eq!(cfg.caller.profile, None);
+        assert_eq!(cfg.default_caller_profile(), None);
+        assert_eq!(cfg.coding.default_cli, "agy");
+        assert_eq!(cfg.coding.work_cli, "claude");
+        assert_eq!(cfg.coding.max_concurrent, 4);
+        assert_eq!(cfg.coding.claude_bin, "claude");
+        assert_eq!(cfg.coding.agy_bin, "agy");
+        assert_eq!(cfg.coding.claude_permission_mode, "auto");
+        assert_eq!(cfg.coding.claude_bg_wait_ceiling_ms, 5_000);
+        assert_eq!(cfg.coding.agy_model, None);
+
+        let with_fast: Config = toml::from_str(
+            r#"
+            [profiles.fast]
+            thought_level = "low"
+            [projects]
+            vault_dir = "Areas/Projects"
+            memory_max_chars = 8000
+            done_visible_days = 0
+            [caller]
+            max_concurrent = 6
+            max_queued = 64
+            [coding]
+            default_cli = "claude"
+            work_cli = "agy"
+            max_concurrent = 2
+            agy_model = "gemini-4-neon"
+            "#,
+        )
+        .unwrap();
+        with_fast.validate().unwrap();
+        assert_eq!(with_fast.default_caller_profile(), Some("fast"));
+
+        // Unknown fields are rejected by `deny_unknown_fields`.
+        for unknown in [
+            "[projects]\nunknown_key = true\n",
+            "[caller]\nunknown_key = true\n",
+            "[coding]\nunknown_key = true\n",
+        ] {
+            assert!(
+                toml::from_str::<Config>(unknown).is_err(),
+                "{unknown} should reject unknown fields"
+            );
+        }
+
+        for bad in [
+            "[projects]\nvault_dir = \"\"\n",
+            "[projects]\nvault_dir = \"/abs/path\"\n",
+            "[projects]\nvault_dir = \"../escape\"\n",
+            "[projects]\nmemory_max_chars = 0\n",
+            "[projects]\nmemory_max_chars = 32769\n",
+            "[projects]\nindex_max_chars = 0\n",
+            "[projects]\nhub_excerpt_max_chars = 0\n",
+            "[caller]\nmax_concurrent = 0\n",
+            "[caller]\nmax_queued = 0\n",
+            "[caller]\nprofile = \"nonexistent\"\n",
+            "[coding]\ndefault_cli = \"codex\"\n",
+            "[coding]\nwork_cli = \"vim\"\n",
+            "[coding]\nmax_concurrent = 0\n",
+            "[coding]\nclaude_bin = \"\"\n",
+            "[coding]\nagy_bin = \"   \"\n",
+            "[coding]\nclaude_permission_mode = \"\"\n",
+            "[coding]\nagy_model = \"\"\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");

@@ -30,7 +30,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use hey_computer::config::Config;
 use hey_computer::ipc;
-use hey_computer::protocol::WidgetSpec;
+use hey_computer::projects::{self, ProjectStatus};
+use hey_computer::protocol::{Request, WidgetSpec};
 use hey_computer::store;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,18 +45,20 @@ use webkit6::{
 
 use self::actions::{
     SnippetOutcome, ViewerResumeState, approve_distill_changes, copy_to_clipboard_persistent,
-    execute_snippet_with_timeout, load_viewer_resume_state, normalize_lexical,
+    execute_snippet_with_timeout, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
     plan_openhue_commands, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
     save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
 };
 use self::loader::{
-    ViewerThread, load_activated_day_plan_dates, load_schedule_detail, load_schedule_summaries,
-    load_thread_for_turn, query_history_entries, resolve_initial_thread,
+    ViewerThread, load_activated_day_plan_dates, load_project_detail, load_project_summaries,
+    load_schedule_detail, load_schedule_summaries, load_thread_for_turn, preview_project_subpage,
+    query_history_entries, resolve_initial_thread,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
-    StreamUiEvent, TtsUiEvent, normalize_ask_profile, query_running_schedule_ids,
-    send_schedule_reload_best_effort, send_schedule_run, spawn_ask_stream, spawn_tts_stream,
+    StreamUiEvent, TtsUiEvent, coding_action, normalize_ask_profile, query_running_schedule_ids,
+    send_projects_reload_best_effort, send_schedule_reload_best_effort, send_schedule_run,
+    spawn_ask_stream, spawn_tts_stream, tag_conversation_project,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -206,6 +209,21 @@ pub struct Cli {
     #[arg(long, value_name = "TARGET")]
     pub schedule: Option<String>,
 
+    /// Open the Projects overview.
+    #[arg(
+        long,
+        conflicts_with_all = ["turn_id", "schedule", "schedules", "resume", "project"]
+    )]
+    pub projects: bool,
+
+    /// Open the Project Detail view for a project slug.
+    #[arg(
+        long,
+        value_name = "SLUG",
+        conflicts_with_all = ["turn_id", "schedule", "schedules", "resume", "projects"]
+    )]
+    pub project: Option<String>,
+
     /// Open the History & FTS5 Recall drawer on startup.
     #[arg(long)]
     pub history: bool,
@@ -266,6 +284,7 @@ struct AppState {
     active_thread: RefCell<ViewerThread>,
     latest_turn_id: Cell<Option<u64>>,
     active_schedule_target: RefCell<Option<String>>,
+    active_project_slug: RefCell<Option<String>>,
     last_view_state: RefCell<ViewerResumeState>,
     boot_json: String,
     initial_palette: Option<WallpaperPalette>,
@@ -418,6 +437,83 @@ const START_BRIDGE_JS: &str = r#"
     saveMemory(content) {
       post({ type: "save_memory", content: String(content ?? "") });
     },
+    loadProjects(opts) {
+      if (opts && typeof opts === "object") {
+        post({ type: "load_projects", ...opts });
+      } else {
+        post({ type: "load_projects", includeAll: Boolean(opts) });
+      }
+    },
+    openProject(slugOrOpts) {
+      if (slugOrOpts && typeof slugOrOpts === "object") {
+        post({ type: "open_project", ...slugOrOpts });
+      } else {
+        post({ type: "open_project", slug: String(slugOrOpts ?? "") });
+      }
+    },
+    saveProjectMemory(slugOrOpts, content) {
+      if (slugOrOpts && typeof slugOrOpts === "object") {
+        post({ type: "save_project_memory", ...slugOrOpts });
+      } else {
+        post({
+          type: "save_project_memory",
+          slug: String(slugOrOpts ?? ""),
+          content: String(content ?? ""),
+        });
+      }
+    },
+    updateProjectMeta(opts) {
+      if (opts && typeof opts === "object") {
+        post({ type: "update_project_meta", ...opts });
+      }
+    },
+    openObsidianNote(relPathOrOpts) {
+      if (relPathOrOpts && typeof relPathOrOpts === "object") {
+        post({ type: "open_obsidian_note", ...relPathOrOpts });
+      } else {
+        post({ type: "open_obsidian_note", relPath: String(relPathOrOpts ?? "") });
+      }
+    },
+    previewProjectPage(slugOrOpts, relPath) {
+      if (slugOrOpts && typeof slugOrOpts === "object") {
+        post({ type: "preview_project_page", ...slugOrOpts });
+      } else {
+        post({
+          type: "preview_project_page",
+          slug: String(slugOrOpts ?? ""),
+          relPath: String(relPath ?? ""),
+        });
+      }
+    },
+    setThreadProject(convIdOrOpts, slug) {
+      if (convIdOrOpts && typeof convIdOrOpts === "object") {
+        post({ type: "set_thread_project", ...convIdOrOpts });
+      } else {
+        post({
+          type: "set_thread_project",
+          conversationId: convIdOrOpts,
+          slug: slug == null ? null : String(slug),
+        });
+      }
+    },
+    codingTakeover(idOrOpts) {
+      if (idOrOpts && typeof idOrOpts === "object") {
+        post({ type: "coding_takeover", ...idOrOpts });
+      } else {
+        post({ type: "coding_takeover", id: String(idOrOpts ?? "") });
+      }
+    },
+    codingHandback(idOrOpts, prompt) {
+      if (idOrOpts && typeof idOrOpts === "object") {
+        post({ type: "coding_handback", ...idOrOpts });
+      } else {
+        post({
+          type: "coding_handback",
+          id: String(idOrOpts ?? ""),
+          prompt: prompt == null ? undefined : String(prompt),
+        });
+      }
+    },
     widgetAction(widget, actionOrPayload, payload) {
       if (widget && typeof widget === "object") {
         post({ type: "widget_action", ...widget });
@@ -560,6 +656,24 @@ struct IncomingMessage {
     schedule_target: Option<String>,
     #[serde(default, alias = "scroll_y")]
     scroll_y: Option<f64>,
+    #[serde(default, alias = "include_all")]
+    include_all: bool,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default, alias = "project_slug")]
+    project_slug: Option<String>,
+    #[serde(default, rename = "new")]
+    new_conversation: bool,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default, alias = "rel_path")]
+    rel_path: Option<String>,
+    #[serde(default, alias = "conversation_id")]
+    conversation_id: Option<Value>,
 }
 
 fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
@@ -605,9 +719,12 @@ struct ResolvedStartup {
     initial_view: &'static str,
     schedule_detail: Option<loader::ViewerScheduleDetail>,
     initial_schedule_target: Option<String>,
+    project_detail: Option<loader::ViewerProjectDetail>,
+    initial_project_slug: Option<String>,
     initial_scroll_y: f64,
     resume_state: ViewerResumeState,
     schedules: Vec<loader::ViewerScheduleSummary>,
+    projects: Vec<loader::ViewerProjectSummary>,
 }
 
 fn absolutize_path(path: PathBuf) -> PathBuf {
@@ -622,11 +739,16 @@ fn absolutize_path(path: PathBuf) -> PathBuf {
 
 fn resolve_startup(
     cli: &Cli,
+    config: &Config,
     state_dir: Option<&Path>,
     socket: Option<&Path>,
 ) -> Result<ResolvedStartup> {
-    let explicit_target =
-        cli.turn_id.is_some() || cli.file.is_some() || cli.schedule.is_some() || cli.schedules;
+    let explicit_target = cli.turn_id.is_some()
+        || cli.file.is_some()
+        || cli.schedule.is_some()
+        || cli.schedules
+        || cli.project.is_some()
+        || cli.projects;
     let saved_resume = if cli.resume && !explicit_target {
         load_viewer_resume_state(state_dir)
     } else {
@@ -637,6 +759,8 @@ fn resolve_startup(
     let mut effective_file = cli.file.clone();
     let mut effective_schedule = cli.schedule.clone();
     let mut effective_schedules = cli.schedules;
+    let mut effective_project = cli.project.clone();
+    let mut effective_projects = cli.projects;
     let mut initial_scroll_y = 0.0;
 
     if let Some(ref saved) = saved_resume {
@@ -647,6 +771,14 @@ fn resolve_startup(
             }
             "schedule_inspector" if saved.schedule_target.is_some() => {
                 effective_schedule = saved.schedule_target.clone();
+                initial_scroll_y = saved.scroll_y;
+            }
+            "projects_overview" => {
+                effective_projects = true;
+                initial_scroll_y = saved.scroll_y;
+            }
+            "project_detail" if saved.project_slug.is_some() => {
+                effective_project = saved.project_slug.clone();
                 initial_scroll_y = saved.scroll_y;
             }
             _ => {
@@ -688,11 +820,37 @@ fn resolve_startup(
         Default::default()
     };
     let schedules = load_schedule_summaries(state_dir, &running_ids);
+    let projects_list = load_project_summaries(config, state_dir);
 
     let mut initial_view = "thread";
     let mut schedule_detail = None;
     let mut initial_schedule_target = None;
-    if let Some(ref target) = effective_schedule {
+    let mut project_detail = None;
+    let mut initial_project_slug = None;
+
+    if let Some(ref slug) = effective_project {
+        match load_project_detail(config, state_dir, slug) {
+            Ok(Some(detail)) => {
+                initial_project_slug = Some(detail.summary.slug.clone());
+                project_detail = Some(detail);
+                initial_view = "project_detail";
+            }
+            Ok(None) => {
+                eprintln!(
+                    "hey-computer-viewer: project `{slug}` not found; opening projects overview"
+                );
+                initial_view = "projects_overview";
+                initial_scroll_y = 0.0;
+            }
+            Err(err) => {
+                tracing::warn!("cannot load project `{slug}`: {err:#}");
+                initial_view = "projects_overview";
+                initial_scroll_y = 0.0;
+            }
+        }
+    } else if effective_projects {
+        initial_view = "projects_overview";
+    } else if let Some(ref target) = effective_schedule {
         match load_schedule_detail(state_dir, target, &running_ids, cli.drop_cap) {
             Ok(Some(detail)) => {
                 if let Some(lt_id) = detail.latest_turn.as_ref().and_then(|t| t.turn_id) {
@@ -728,6 +886,7 @@ fn resolve_startup(
             None
         },
         schedule_target: initial_schedule_target.clone(),
+        project_slug: initial_project_slug.clone(),
         scroll_y: initial_scroll_y,
     }
     .normalized();
@@ -738,9 +897,12 @@ fn resolve_startup(
         initial_view,
         schedule_detail,
         initial_schedule_target,
+        project_detail,
+        initial_project_slug,
         initial_scroll_y,
         resume_state,
         schedules,
+        projects: projects_list,
     })
 }
 
@@ -749,6 +911,15 @@ fn persist_view_state(state: &AppState) {
         return;
     }
     let current = state.last_view_state.borrow().clone();
+    // Guard: never persist hidden caller/automated turns into `viewer_last.json`.
+    if current.view_mode == "thread"
+        && let Some(turn_id) = current.turn_id
+        && let Some(ref dir) = state.state_dir
+        && let Ok(Some(rec)) = store::get_turn(dir, turn_id)
+        && rec.hidden
+    {
+        return;
+    }
     if let Err(err) = save_viewer_resume_state(state.state_dir.as_deref(), &current) {
         tracing::debug!("failed saving viewer resume state: {err:#}");
     }
@@ -776,15 +947,18 @@ pub fn run() -> Result<()> {
     let skills_dir = config.user_skills_dir();
     let assets_dir = resolve_assets_dir();
 
-    let startup = resolve_startup(&cli, state_dir.as_deref(), socket.as_deref())?;
+    let startup = resolve_startup(&cli, &config, state_dir.as_deref(), socket.as_deref())?;
     let initial_thread = startup.thread;
     let latest_turn_id = startup.latest_turn_id;
     let initial_view = startup.initial_view;
     let schedule_detail = startup.schedule_detail;
     let initial_schedule_target = startup.initial_schedule_target;
+    let project_detail = startup.project_detail;
+    let initial_project_slug = startup.initial_project_slug;
     let initial_scroll_y = startup.initial_scroll_y;
     let initial_resume_state = startup.resume_state;
     let schedules = startup.schedules;
+    let projects_list = startup.projects;
 
     let initial_recall_query = cli.recall.as_deref().unwrap_or("");
     let history_entries = query_history_entries(state_dir.as_deref(), initial_recall_query, 30);
@@ -816,6 +990,9 @@ pub fn run() -> Result<()> {
         "scheduleTarget": initial_schedule_target,
         "schedules": schedules,
         "scheduleDetail": schedule_detail,
+        "projectSlug": initial_project_slug,
+        "projects": projects_list,
+        "projectDetail": project_detail,
         "vaultConfigured": vault.is_some(),
         "skillsDirConfigured": skills_dir.is_some(),
         "stateDirConfigured": state_dir.is_some(),
@@ -850,6 +1027,7 @@ pub fn run() -> Result<()> {
         active_thread: RefCell::new(initial_thread),
         latest_turn_id: Cell::new(latest_turn_id),
         active_schedule_target: RefCell::new(initial_schedule_target),
+        active_project_slug: RefCell::new(initial_project_slug),
         last_view_state: RefCell::new(initial_resume_state),
         boot_json,
         initial_palette,
@@ -928,9 +1106,15 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let initial_dark = resolve_is_dark(state.cli.force_theme, detect_system_dark());
     apply_webview_bg(&webview, state.cli.force_theme, initial_dark);
 
-    let window_title = if let Some(ref target) = *state.active_schedule_target.borrow() {
+    let window_title = if let Some(ref slug) = *state.active_project_slug.borrow() {
+        format_window_title(slug)
+    } else if state.last_view_state.borrow().view_mode == "projects_overview" {
+        format_window_title("Projects")
+    } else if let Some(ref target) = *state.active_schedule_target.borrow() {
         format_window_title(target)
-    } else if state.cli.schedules {
+    } else if state.last_view_state.borrow().view_mode == "schedules_overview"
+        || state.cli.schedules
+    {
         format_window_title("Scheduled Actions")
     } else {
         let t = state.active_thread.borrow();
@@ -1239,12 +1423,14 @@ fn dispatch_open_schedule(
                 }
                 *state_clone.active_schedule_target.borrow_mut() =
                     Some(detail.summary.name.clone());
+                *state_clone.active_project_slug.borrow_mut() = None;
                 {
                     let mut last = state_clone.last_view_state.borrow_mut();
                     last.view_mode = "schedule_inspector".to_string();
                     last.turn_id = detail.latest_turn.as_ref().and_then(|t| t.turn_id);
                     last.file = None;
                     last.schedule_target = Some(detail.summary.name.clone());
+                    last.project_slug = None;
                     last.scroll_y = 0.0;
                 }
                 persist_view_state(&state_clone);
@@ -1276,6 +1462,92 @@ fn dispatch_open_schedule(
                         "type": "toast",
                         "kind": "error",
                         "message": format!("Failed loading schedule `{target_for_err}`: {err:#}"),
+                    }),
+                );
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+fn dispatch_projects_refresh(state: &Rc<AppState>, webview: &WebView, include_all: bool) {
+    let config = effective_memory_config(state);
+    let state_dir = state.state_dir.clone();
+    let wv = webview.clone();
+    glib::spawn_future_local(async move {
+        let projects_list =
+            gio::spawn_blocking(move || load_project_summaries(&config, state_dir.as_deref()))
+                .await
+                .unwrap_or_default();
+        dispatch_to_js(
+            &wv,
+            &json!({
+                "type": "projects_loaded",
+                "projects": projects_list,
+                "includeAll": include_all,
+            }),
+        );
+    });
+}
+
+fn dispatch_open_project(
+    state: &Rc<AppState>,
+    webview: &WebView,
+    window: &gtk4::ApplicationWindow,
+    slug: String,
+) {
+    let config = effective_memory_config(state);
+    let state_dir = state.state_dir.clone();
+    let wv = webview.clone();
+    let win = window.clone();
+    let state_clone = Rc::clone(state);
+    let slug_for_err = slug.clone();
+    glib::spawn_future_local(async move {
+        let result =
+            gio::spawn_blocking(move || load_project_detail(&config, state_dir.as_deref(), &slug))
+                .await;
+
+        match result {
+            Ok(Ok(Some(detail))) => {
+                *state_clone.active_project_slug.borrow_mut() = Some(detail.summary.slug.clone());
+                *state_clone.active_schedule_target.borrow_mut() = None;
+                {
+                    let mut last = state_clone.last_view_state.borrow_mut();
+                    last.view_mode = "project_detail".to_string();
+                    last.file = None;
+                    last.schedule_target = None;
+                    last.project_slug = Some(detail.summary.slug.clone());
+                    last.scroll_y = 0.0;
+                }
+                persist_view_state(&state_clone);
+                win.set_title(Some(&format_window_title(&detail.summary.title)));
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "project_loaded",
+                        "slug": detail.summary.slug,
+                        "detail": detail,
+                    }),
+                );
+            }
+            Ok(Ok(None)) => {
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "toast",
+                        "kind": "warn",
+                        "message": format!("Project `{slug_for_err}` not found"),
+                    }),
+                );
+                dispatch_projects_refresh(&state_clone, &wv, false);
+            }
+            Ok(Err(err)) => {
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": format!("Failed loading project `{slug_for_err}`: {err:#}"),
                     }),
                 );
             }
@@ -1428,12 +1700,31 @@ fn handle_ipc_message(
                     {
                         last.schedule_target = Some(target.trim().to_string());
                     }
+                    last.project_slug = None;
                     last.file = None;
                 } else if last.view_mode == "schedules_overview" {
                     last.schedule_target = None;
+                    last.project_slug = None;
+                    last.file = None;
+                } else if last.view_mode == "project_detail" {
+                    if let Some(slug) = msg
+                        .project_slug
+                        .as_deref()
+                        .or(msg.slug.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        last.project_slug = Some(slug.to_string());
+                    }
+                    last.schedule_target = None;
+                    last.file = None;
+                } else if last.view_mode == "projects_overview" {
+                    last.schedule_target = None;
+                    last.project_slug = None;
                     last.file = None;
                 } else {
                     last.schedule_target = None;
+                    last.project_slug = None;
                 }
                 if let Some(y) = msg.scroll_y
                     && y.is_finite()
@@ -1446,6 +1737,493 @@ fn handle_ipc_message(
         "load_schedules" => {
             stop_active_tts(state, webview);
             dispatch_schedules_refresh(state, webview);
+        }
+        "load_projects" => {
+            stop_active_tts(state, webview);
+            dispatch_projects_refresh(state, webview, msg.include_all);
+        }
+        "open_project" => {
+            stop_active_tts(state, webview);
+            if let Some(slug) = msg
+                .slug
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .or(msg.project.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dispatch_open_project(state, webview, window, slug.to_string());
+            }
+        }
+        "save_project_memory" => {
+            let Some(slug) = msg
+                .slug
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return;
+            };
+            let content = msg
+                .content
+                .as_deref()
+                .or(msg.text.as_deref())
+                .unwrap_or("")
+                .to_string();
+            let config = effective_memory_config(state);
+            let Some(dir) = state.state_dir.clone() else {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "project_memory_error",
+                        "slug": slug,
+                        "message": "No state directory configured",
+                    }),
+                );
+                return;
+            };
+            let socket = state.socket.clone();
+            let wv = webview.clone();
+            let slug_for_cb = slug.clone();
+            glib::spawn_future_local(async move {
+                let outcome =
+                    gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
+                        projects::validate_slug(&slug)?;
+                        let _ =
+                            projects::write_project_memory(&config, &dir, &slug, &content, true)?;
+                        send_projects_reload_best_effort(socket.as_deref());
+                        projects::inspect_project_memory(&config, &dir, &slug)
+                    })
+                    .await;
+                match outcome {
+                    Ok(Ok(snapshot)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "project_memory_saved",
+                                "slug": slug_for_cb,
+                                "memory": snapshot,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "ok",
+                                "message": format!(
+                                    "Saved project memory ({}/{} chars)",
+                                    snapshot.target_used_chars,
+                                    snapshot.target_max_chars
+                                ),
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "project_memory_error",
+                                "slug": slug_for_cb,
+                                "message": err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Project memory save failed: {err_msg}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+        "update_project_meta" => {
+            let Some(slug) = msg
+                .slug
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return;
+            };
+            let status_raw = msg.status.clone();
+            let pinned = msg.pinned;
+            let config = effective_memory_config(state);
+            let Some(dir) = state.state_dir.clone() else {
+                return;
+            };
+            let socket = state.socket.clone();
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            let slug_for_cb = slug.clone();
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || -> Result<projects::ProjectSummary> {
+                    projects::validate_slug(&slug)?;
+                    let status = match status_raw
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(raw) => Some(raw.parse::<ProjectStatus>()?),
+                        None => None,
+                    };
+                    let updated =
+                        projects::update_project_meta(&config, &dir, &slug, status, pinned, None)?;
+                    send_projects_reload_best_effort(socket.as_deref());
+                    Ok(updated)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(summary)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "project_meta_updated",
+                                "slug": slug_for_cb,
+                                "summary": summary,
+                            }),
+                        );
+                        dispatch_projects_refresh(&state_clone, &wv, false);
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "ok",
+                                "message": format!(
+                                    "Updated `{}` ({}{})",
+                                    summary.title,
+                                    summary.status.as_str(),
+                                    if summary.pinned { ", pinned" } else { "" }
+                                ),
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Project update failed: {err:#}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+        "open_obsidian_note" => {
+            if state.cli.snapshot.is_some() {
+                return;
+            }
+            let Some(rel_path) = msg
+                .rel_path
+                .as_deref()
+                .or(msg.path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            match open_obsidian_note(state.vault.as_deref(), rel_path) {
+                Ok(_) => {
+                    dispatch_to_js(
+                        webview,
+                        &json!({
+                            "type": "toast",
+                            "kind": "info",
+                            "message": format!("Opened in Obsidian: {rel_path}"),
+                        }),
+                    );
+                }
+                Err(err) => {
+                    dispatch_to_js(
+                        webview,
+                        &json!({
+                            "type": "toast",
+                            "kind": "error",
+                            "message": format!("Cannot open Obsidian note: {err:#}"),
+                        }),
+                    );
+                }
+            }
+        }
+        "preview_project_page" => {
+            let Some(slug) = msg
+                .slug
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return;
+            };
+            let Some(rel_path) = msg
+                .rel_path
+                .as_deref()
+                .or(msg.path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return;
+            };
+            let Some(dir) = state.state_dir.clone() else {
+                return;
+            };
+            let config = effective_memory_config(state);
+            let wv = webview.clone();
+            let slug_for_cb = slug.clone();
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    preview_project_subpage(&config, &dir, &slug, &rel_path)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(preview)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "project_page_preview",
+                                "slug": slug_for_cb,
+                                "title": preview.title,
+                                "relPath": preview.rel_path,
+                                "html": preview.html,
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Cannot preview page: {err:#}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+        "set_thread_project" => {
+            let Some(conv_id) = parse_optional_u64(
+                msg.conversation_id
+                    .as_ref()
+                    .or(msg.turn_id.as_ref())
+                    .or(msg.id.as_ref()),
+            )
+            .or_else(|| {
+                state
+                    .active_thread
+                    .borrow()
+                    .turns
+                    .first()
+                    .and_then(|t| t.conversation_id.or(t.turn_id))
+            })
+            .or_else(|| state.latest_turn_id.get()) else {
+                return;
+            };
+            let slug = msg
+                .slug
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .or(msg.project.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref s) = slug
+                && let Err(err) = projects::validate_slug(s)
+            {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": format!("Invalid project slug: {err:#}"),
+                    }),
+                );
+                return;
+            }
+            let socket = state.socket.clone();
+            let state_dir = state.state_dir.clone();
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            let slug_for_cb = slug.clone();
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || -> Result<String> {
+                    match tag_conversation_project(socket.as_deref(), conv_id, slug.clone()) {
+                        Ok(msg) => Ok(msg),
+                        Err(err) => {
+                            if let Some(ref dir) = state_dir {
+                                let _ =
+                                    store::tag_conversation_project(dir, conv_id, slug.as_deref())?;
+                                Ok(match slug {
+                                    Some(ref s) => format!("Tagged thread with project `{s}`"),
+                                    None => "Cleared thread project tag".to_string(),
+                                })
+                            } else {
+                                Err(err)
+                            }
+                        }
+                    }
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(message)) => {
+                        {
+                            let mut th = state_clone.active_thread.borrow_mut();
+                            th.project_slug = slug_for_cb.clone();
+                            for t in &mut th.turns {
+                                t.project_slug = slug_for_cb.clone();
+                            }
+                        }
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "thread_project_updated",
+                                "conversationId": conv_id,
+                                "projectSlug": slug_for_cb,
+                            }),
+                        );
+                        let history =
+                            query_history_entries(state_clone.state_dir.as_deref(), "", 30);
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "history_results",
+                                "query": "",
+                                "results": history,
+                                "items": history,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "ok",
+                                "message": message,
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Failed updating thread project: {err:#}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+        "coding_takeover" | "coding_handback" => {
+            let is_takeover = msg.msg_type == "coding_takeover";
+            let Some(session_id) = msg
+                .id
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return;
+            };
+            let handback_prompt = msg
+                .prompt
+                .as_deref()
+                .or(msg.text.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let socket = state.socket.clone();
+            let wv = webview.clone();
+            let win = window.clone();
+            let state_clone = Rc::clone(state);
+            let id_for_cb = session_id.clone();
+            let action_name = if is_takeover { "takeover" } else { "handback" };
+            glib::spawn_future_local(async move {
+                let req = if is_takeover {
+                    Request::CodingTakeover { id: session_id }
+                } else {
+                    Request::CodingHandback {
+                        id: session_id,
+                        prompt: handback_prompt,
+                    }
+                };
+                let outcome =
+                    gio::spawn_blocking(move || coding_action(socket.as_deref(), req)).await;
+                match outcome {
+                    Ok(Ok(payload)) => {
+                        let summary = payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                if is_takeover {
+                                    format!("Handed off coding session `{id_for_cb}`")
+                                } else {
+                                    format!("Handed back coding session `{id_for_cb}`")
+                                }
+                            });
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "coding_action_done",
+                                "action": action_name,
+                                "id": id_for_cb,
+                                "ok": true,
+                                "payload": payload,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "ok",
+                                "message": summary,
+                            }),
+                        );
+                        if let Some(slug) = state_clone.active_project_slug.borrow().clone() {
+                            dispatch_open_project(&state_clone, &wv, &win, slug);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "coding_action_done",
+                                "action": action_name,
+                                "id": id_for_cb,
+                                "ok": false,
+                                "error": err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Coding {action_name} failed: {err_msg}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
         }
         "load_memory" => {
             let mem_cfg = effective_memory_config(state);
@@ -1713,8 +2491,47 @@ fn handle_ipc_message(
             if prompt.is_empty() {
                 return;
             }
-            let explicit_reply = parse_optional_u64(msg.reply_to.as_ref());
+            let explicit_reply = if msg.new_conversation {
+                None
+            } else {
+                parse_optional_u64(msg.reply_to.as_ref())
+            };
             let profile = normalize_ask_profile(msg.profile.as_deref());
+            let project = msg
+                .project
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref slug) = project
+                && let Err(err) = projects::validate_slug(slug)
+            {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "stream_error",
+                        "message": format!("Invalid project slug `{slug}`: {err:#}"),
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": format!("Invalid project slug `{slug}`: {err:#}"),
+                    }),
+                );
+                return;
+            }
+            if msg.new_conversation {
+                state.latest_turn_id.set(None);
+                let mut fresh = loader::empty_thread(state.cli.drop_cap);
+                fresh.project_slug = project.clone();
+                *state.active_thread.borrow_mut() = fresh;
+            }
+            *state.active_project_slug.borrow_mut() = None;
+            *state.active_schedule_target.borrow_mut() = None;
             start_live_stream(
                 state,
                 webview,
@@ -1722,6 +2539,8 @@ fn handle_ipc_message(
                 LiveStreamOptions {
                     profile,
                     explicit_reply_to: explicit_reply,
+                    new_conversation: msg.new_conversation,
+                    project,
                     emit_optimistic_card: false,
                     hide_prompt: msg.hide_prompt,
                     origin_widget_action: None,
@@ -1858,12 +2677,14 @@ fn handle_ipc_message(
                 Ok(Some((thread, latest_id))) => {
                     state.latest_turn_id.set(Some(latest_id));
                     *state.active_schedule_target.borrow_mut() = None;
+                    *state.active_project_slug.borrow_mut() = None;
                     {
                         let mut last = state.last_view_state.borrow_mut();
                         last.view_mode = "thread".to_string();
                         last.turn_id = Some(latest_id);
                         last.file = None;
                         last.schedule_target = None;
+                        last.project_slug = None;
                         last.scroll_y = 0.0;
                     }
                     persist_view_state(state);
@@ -1944,6 +2765,13 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                 fallback_data.as_ref(),
             ) {
                 Ok(out) => {
+                    if out.applied_hunks > 0 {
+                        if out.project_slug.is_some() {
+                            send_projects_reload_best_effort(state.socket.as_deref());
+                        } else {
+                            stream::send_memory_reload_best_effort(state.socket.as_deref());
+                        }
+                    }
                     dispatch_to_js(
                         webview,
                         &json!({
@@ -1956,6 +2784,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                             "appliedHunks": out.applied_hunks,
                             "combinedChars": out.combined_chars,
                             "maxChars": out.max_chars,
+                            "projectSlug": out.project_slug,
                             "message": out.message,
                         }),
                     );
@@ -2048,6 +2877,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                                 emit_optimistic_card: true,
                                 hide_prompt: true,
                                 origin_widget_action: None,
+                                ..LiveStreamOptions::default()
                             },
                         );
                     }
@@ -2135,6 +2965,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     emit_optimistic_card: true,
                     hide_prompt: true,
                     origin_widget_action: None,
+                    ..LiveStreamOptions::default()
                 },
             );
         }
@@ -2160,6 +2991,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     emit_optimistic_card: true,
                     hide_prompt: true,
                     origin_widget_action: None,
+                    ..LiveStreamOptions::default()
                 },
             );
         }
@@ -2179,6 +3011,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     emit_optimistic_card: true,
                     hide_prompt: true,
                     origin_widget_action: None,
+                    ..LiveStreamOptions::default()
                 },
             );
         }
@@ -2197,6 +3030,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     emit_optimistic_card: true,
                     hide_prompt: true,
                     origin_widget_action: None,
+                    ..LiveStreamOptions::default()
                 },
             );
         }
@@ -2226,6 +3060,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                         action: "confirm_plan".to_string(),
                         widget_id,
                     }),
+                    ..LiveStreamOptions::default()
                 },
             );
         }
@@ -2995,9 +3830,12 @@ fn format_day_plan_confirm_prompt(payload: &Value, now_local: (&str, u32, u32)) 
     out
 }
 
+#[derive(Default)]
 struct LiveStreamOptions {
     profile: Option<String>,
     explicit_reply_to: Option<u64>,
+    new_conversation: bool,
+    project: Option<String>,
     emit_optimistic_card: bool,
     hide_prompt: bool,
     origin_widget_action: Option<WidgetActionOrigin>,
@@ -3013,6 +3851,7 @@ struct LiveCompletedTurnInput<'a> {
     widgets: &'a [WidgetSpec],
     denied: &'a [String],
     profile: Option<&'a str>,
+    project_slug: Option<&'a str>,
     duration_ms: u64,
     created_at: &'a str,
     drop_cap: bool,
@@ -3092,6 +3931,7 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         suppressed_token: None,
         schedule_id: None,
         schedule_name: None,
+        project_slug: input.project_slug.map(ToString::to_string),
         created_at: input.created_at.to_string(),
         duration_ms: Some(input.duration_ms),
         reading_time,
@@ -3116,6 +3956,7 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         "widgets": input.widgets,
         "denied": input.denied,
         "profile": input.profile,
+        "projectSlug": input.project_slug,
         "badge": badge,
         "durationMs": input.duration_ms,
         "createdAt": input.created_at,
@@ -3134,6 +3975,8 @@ fn start_live_stream(
     let LiveStreamOptions {
         profile,
         explicit_reply_to,
+        new_conversation,
+        project,
         emit_optimistic_card,
         hide_prompt,
         origin_widget_action,
@@ -3178,8 +4021,13 @@ fn start_live_stream(
         return;
     };
 
-    let reply_to = explicit_reply_to.or_else(|| state.latest_turn_id.get());
+    let reply_to = if new_conversation {
+        None
+    } else {
+        explicit_reply_to.or_else(|| state.latest_turn_id.get())
+    };
     let start_profile = profile.clone();
+    let requested_project = project.clone();
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
 
@@ -3260,9 +4108,11 @@ fn start_live_stream(
             widgets,
             denied,
             profile,
+            project_slug,
             duration_ms,
         } => {
             state_clone.latest_turn_id.set(Some(id));
+            let resolved_project = project_slug.or_else(|| requested_project.clone());
             let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
             let activated_day_plan_dates =
                 load_activated_day_plan_dates(state_clone.state_dir.as_deref());
@@ -3276,17 +4126,32 @@ fn start_live_stream(
                 widgets: &widgets,
                 denied: &denied,
                 profile: profile.as_deref(),
+                project_slug: resolved_project.as_deref(),
                 duration_ms,
                 created_at: &created_at,
                 drop_cap: state_clone.cli.drop_cap,
                 activated_day_plan_dates: &activated_day_plan_dates,
             });
 
-            state_clone
-                .active_thread
-                .borrow_mut()
-                .turns
-                .push(viewer_turn);
+            {
+                let mut th = state_clone.active_thread.borrow_mut();
+                if let Some(ref slug) = resolved_project {
+                    th.project_slug = Some(slug.clone());
+                    for existing in &mut th.turns {
+                        existing.project_slug = Some(slug.clone());
+                    }
+                }
+                th.turns.push(viewer_turn);
+            }
+            {
+                let mut last = state_clone.last_view_state.borrow_mut();
+                last.view_mode = "thread".to_string();
+                last.turn_id = Some(id);
+                last.file = None;
+                last.schedule_target = None;
+                last.project_slug = None;
+            }
+            persist_view_state(&state_clone);
 
             dispatch_to_js(&wv, &done_ev);
 
@@ -3354,7 +4219,15 @@ fn start_live_stream(
     });
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamUiEvent>();
-    spawn_ask_stream(socket_path, prompt, profile, reply_to, tx);
+    spawn_ask_stream(
+        socket_path,
+        prompt,
+        profile,
+        reply_to,
+        new_conversation,
+        project,
+        tx,
+    );
 
     let _ = std::thread::Builder::new()
         .name("hc-viewer-idle-bridge".to_string())
@@ -4324,6 +5197,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Schedule,
             schedule_id: Some(sched.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.mark_running(
             1,
@@ -4356,6 +5232,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Schedule,
             schedule_id: Some(sched.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_suppressed(2, "HEARTBEAT_OK".to_string(), 1_764_070_000_500);
 
@@ -4369,6 +5248,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Schedule,
             schedule_id: Some(sched.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_failed(
             3,
@@ -4678,6 +5560,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             10,
@@ -4695,6 +5580,9 @@ mod tests {
             attachments: Vec::new(),
             origin: TurnOrigin::Cli,
             schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
         });
         store.finish_completed(
             20,
@@ -4706,6 +5594,7 @@ mod tests {
         store.shutdown().await;
 
         // 1. Save older thread (#10) with an exact scroll offset; verify 0600 permissions.
+        let cfg = Config::default();
         save_viewer_resume_state(
             Some(&dir),
             &ViewerResumeState {
@@ -4713,6 +5602,7 @@ mod tests {
                 turn_id: Some(10),
                 file: None,
                 schedule_target: None,
+                project_slug: None,
                 scroll_y: 432.6,
             },
         )
@@ -4728,7 +5618,8 @@ mod tests {
 
         // 2. `--resume` reopens turn #10 (not newer #20) at scroll_y = 433.
         let cli_resume = Cli::try_parse_from(["hey-computer-viewer", "--resume"]).unwrap();
-        let resumed = resolve_startup(&cli_resume, Some(&dir), None).expect("resolve --resume");
+        let resumed =
+            resolve_startup(&cli_resume, &cfg, Some(&dir), None).expect("resolve --resume");
         assert_eq!(resumed.initial_view, "thread");
         assert_eq!(resumed.latest_turn_id, Some(10));
         assert_eq!(resumed.initial_scroll_y, 433.0);
@@ -4736,7 +5627,8 @@ mod tests {
         // 3. Explicit `--turn-id` overrides `--resume` and starts at scroll 0.
         let cli_explicit =
             Cli::try_parse_from(["hey-computer-viewer", "--resume", "--turn-id", "20"]).unwrap();
-        let explicit = resolve_startup(&cli_explicit, Some(&dir), None).expect("resolve explicit");
+        let explicit =
+            resolve_startup(&cli_explicit, &cfg, Some(&dir), None).expect("resolve explicit");
         assert_eq!(explicit.latest_turn_id, Some(20));
         assert_eq!(explicit.initial_scroll_y, 0.0);
 
@@ -4748,12 +5640,13 @@ mod tests {
                 turn_id: None,
                 file: None,
                 schedule_target: None,
+                project_slug: None,
                 scroll_y: 180.0,
             },
         )
         .unwrap();
-        let resumed_sched =
-            resolve_startup(&cli_resume, Some(&dir), None).expect("resolve schedules overview");
+        let resumed_sched = resolve_startup(&cli_resume, &cfg, Some(&dir), None)
+            .expect("resolve schedules overview");
         assert_eq!(resumed_sched.initial_view, "schedules_overview");
         assert_eq!(resumed_sched.initial_scroll_y, 180.0);
 
@@ -4765,11 +5658,13 @@ mod tests {
                 turn_id: Some(9999),
                 file: None,
                 schedule_target: None,
+                project_slug: None,
                 scroll_y: 500.0,
             },
         )
         .unwrap();
-        let pruned = resolve_startup(&cli_resume, Some(&dir), None).expect("resolve pruned turn");
+        let pruned =
+            resolve_startup(&cli_resume, &cfg, Some(&dir), None).expect("resolve pruned turn");
         assert_eq!(pruned.initial_scroll_y, 0.0);
 
         // 6. Negative / NaN scroll offsets clamp safely to 0.
@@ -4780,6 +5675,7 @@ mod tests {
                 turn_id: Some(20),
                 file: None,
                 schedule_target: None,
+                project_slug: None,
                 scroll_y: -42.0,
             },
         )
@@ -4853,6 +5749,7 @@ mod tests {
             widgets: &[],
             denied: &[],
             profile: None,
+            project_slug: None,
             duration_ms: 1200,
             created_at: "2026-11-26 09:00",
             drop_cap: false,
@@ -4919,6 +5816,7 @@ mod tests {
             widgets: &[],
             denied: &[],
             profile: Some("fast"),
+            project_slug: Some("meetovo-mcp"),
             duration_ms: 800,
             created_at: "2026-11-26 09:02",
             drop_cap: false,
@@ -5016,6 +5914,9 @@ mod tests {
                 attachments: vec![],
                 origin: TurnOrigin::Typed,
                 schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: None,
             });
             let init_widget = WidgetSpec {
                 id: "aotd-1".to_string(),
@@ -5047,6 +5948,8 @@ mod tests {
                 turn_id: None,
                 schedules: false,
                 schedule: None,
+                projects: false,
+                project: None,
                 history: false,
                 recall: None,
                 drop_cap: false,
@@ -5071,6 +5974,7 @@ mod tests {
                 title: "Morning Brief".to_string(),
                 badge: "bg".to_string(),
                 created_at: "2026-12-01".to_string(),
+                project_slug: None,
                 drop_cap_hint: false,
                 turns: vec![ViewerTurn {
                     id: "1".to_string(),
@@ -5088,6 +5992,7 @@ mod tests {
                     suppressed_token: None,
                     schedule_id: None,
                     schedule_name: None,
+                    project_slug: None,
                     duration_ms: Some(120),
                     reading_time: "1 min".to_string(),
                     word_count: 10,
@@ -5107,6 +6012,7 @@ mod tests {
             }),
             latest_turn_id: Cell::new(Some(1)),
             active_schedule_target: RefCell::new(None),
+            active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
             boot_json: "{}".to_string(),
             initial_palette: None,
@@ -5126,5 +6032,315 @@ mod tests {
         let persisted = get_turn(&dir, 1).unwrap().unwrap();
         assert_eq!(persisted.widgets[0].data, next_data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_project_flags_parse_and_enforce_mutual_exclusion() {
+        let cli_overview =
+            Cli::try_parse_from(["hey-computer-viewer", "--projects"]).expect("parse --projects");
+        assert!(cli_overview.projects);
+        assert!(cli_overview.project.is_none());
+
+        let cli_detail = Cli::try_parse_from(["hey-computer-viewer", "--project", "meetovo-mcp"])
+            .expect("parse --project");
+        assert_eq!(cli_detail.project.as_deref(), Some("meetovo-mcp"));
+        assert!(!cli_detail.projects);
+
+        for bad in [
+            vec!["hey-computer-viewer", "--projects", "--project", "foo"],
+            vec!["hey-computer-viewer", "--projects", "--turn-id", "12"],
+            vec!["hey-computer-viewer", "--projects", "--schedules"],
+            vec!["hey-computer-viewer", "--projects", "--schedule", "daily"],
+            vec!["hey-computer-viewer", "--projects", "--resume"],
+            vec!["hey-computer-viewer", "--project", "foo", "--turn-id", "12"],
+            vec!["hey-computer-viewer", "--project", "foo", "--schedules"],
+            vec![
+                "hey-computer-viewer",
+                "--project",
+                "foo",
+                "--schedule",
+                "daily",
+            ],
+            vec!["hey-computer-viewer", "--project", "foo", "--resume"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad).is_err(),
+                "expected CLI conflict for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_safe_obsidian_uris_and_blocks_traversal() {
+        use super::actions::build_obsidian_open_uri;
+
+        let vault = Path::new("/home/mn/Documents/Marius' Remote Vault");
+        let uri = build_obsidian_open_uri(vault, "Projects/Meetovo MCP/Meetovo MCP.md")
+            .expect("valid obsidian URI");
+        assert!(uri.starts_with("obsidian://open?vault="));
+        assert!(uri.contains("Marius%27%20Remote%20Vault"));
+        assert!(uri.contains("Projects%2FMeetovo%20MCP%2FMeetovo%20MCP.md"));
+
+        assert!(build_obsidian_open_uri(vault, "../secret.md").is_err());
+        assert!(build_obsidian_open_uri(vault, "/etc/passwd").is_err());
+        assert!(build_obsidian_open_uri(vault, "").is_err());
+        assert!(build_obsidian_open_uri(Path::new(""), "note.md").is_err());
+    }
+
+    #[test]
+    fn loads_project_views_previews_subpages_and_blocks_traversal() {
+        use super::loader::{load_project_detail, load_project_summaries, preview_project_subpage};
+        use super::resolve_startup;
+        use hey_computer::projects::{CreateProjectOpts, ProjectStatus, create_project};
+        use hey_computer::store::{
+            CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, upsert_coding_session,
+        };
+
+        let root = temp_test_dir("projects-view");
+        let vault = root.join("vault");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.instructions.vault = vault.clone();
+        cfg.state_dir = state_dir.clone();
+
+        let created = create_project(
+            &cfg,
+            &state_dir,
+            CreateProjectOpts {
+                title: "Meetovo MCP".to_string(),
+                slug: Some("meetovo-mcp".to_string()),
+                status: ProjectStatus::Active,
+                repos: vec!["meetovo/meetovo".to_string()],
+                tags: vec!["mcp".to_string()],
+                ..CreateProjectOpts::default()
+            },
+        )
+        .expect("create project");
+
+        // Add a linked sub-page inside project_dir and a sibling file outside project_dir.
+        let subpage_path = created.project_dir.join("Architecture.md");
+        std::fs::write(&subpage_path, "# Architecture\n\nDetails here.\n").unwrap();
+        std::fs::write(vault.join("Outside.md"), "# Secret Outside\n").unwrap();
+
+        // Add a doc inside `<state_dir>/projects/meetovo-mcp/docs/`.
+        let docs_dir = hey_computer::projects::project_docs_dir(&state_dir, "meetovo-mcp").unwrap();
+        std::fs::write(docs_dir.join("api-spec.md"), "spec").unwrap();
+
+        // Record a project-scoped turn + a hidden turn + a coding session.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (s, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+            let now = unix_timestamp_ms();
+            s.create_turn(NewTurn {
+                id: 1,
+                lane: Lane::Interactive,
+                status: TurnStatus::Queued,
+                profile: "fast".to_string(),
+                created_at_ms: now,
+                request: "Check MCP auth".to_string(),
+                attachments: vec![],
+                origin: TurnOrigin::Typed,
+                schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: Some("meetovo-mcp".to_string()),
+            });
+            s.finish_completed(1, "Auth looks good.".to_string(), vec![], now + 50);
+
+            s.create_turn(NewTurn {
+                id: 2,
+                lane: Lane::Interactive,
+                status: TurnStatus::Queued,
+                profile: "fast".to_string(),
+                created_at_ms: now + 100,
+                request: "Hidden caller ask".to_string(),
+                attachments: vec![],
+                origin: TurnOrigin::Cli,
+                schedule_id: None,
+                hidden: true,
+                caller: Some("claude".to_string()),
+                project_slug: Some("meetovo-mcp".to_string()),
+            });
+            s.finish_completed(2, "Hidden answer.".to_string(), vec![], now + 150);
+            s.flush().await;
+            s.shutdown().await;
+        });
+
+        upsert_coding_session(
+            &state_dir,
+            &CodingSessionRecord {
+                id: "sess-1".to_string(),
+                cli: "claude".to_string(),
+                conv_id: Some("uuid-1".to_string()),
+                project_slug: Some("meetovo-mcp".to_string()),
+                cwd: "/tmp/repo".to_string(),
+                title: "Refactor auth".to_string(),
+                model: String::new(),
+                owner: CodingSessionOwner::Orchestrator,
+                status: CodingSessionStatus::Running,
+                tmux_pane: Some("%11".to_string()),
+                tmux_window: Some("@11".to_string()),
+                handback_requested: false,
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+                handed_off_at_ms: None,
+                last_summary: "Running tests".to_string(),
+                last_error: None,
+            },
+        )
+        .unwrap();
+
+        let summaries = load_project_summaries(&cfg, Some(&state_dir));
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].summary.slug, "meetovo-mcp");
+        assert_eq!(summaries[0].thread_count, 1);
+        assert_eq!(summaries[0].active_coding_count, 1);
+
+        let detail = load_project_detail(&cfg, Some(&state_dir), "meetovo-mcp")
+            .unwrap()
+            .expect("detail loaded");
+        assert!(detail.hub_html.contains("Meetovo MCP"));
+        assert_eq!(detail.subpages.len(), 1);
+        assert_eq!(detail.docs, vec!["api-spec.md".to_string()]);
+        assert_eq!(detail.threads.len(), 1);
+        assert_eq!(
+            detail.threads[0].project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+        assert_eq!(detail.coding_sessions.len(), 1);
+        assert_eq!(detail.coding_sessions[0].id, "sess-1");
+
+        // Sub-page preview succeeds inside project_dir and rejects escapes outside project_dir.
+        let prev = preview_project_subpage(
+            &cfg,
+            &state_dir,
+            "meetovo-mcp",
+            &detail.subpages[0].rel_path,
+        )
+        .expect("preview valid subpage");
+        assert_eq!(prev.title, "Architecture");
+        assert!(prev.html.contains("Details here."));
+
+        assert!(
+            preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "Outside.md").is_err(),
+            "must reject vault note outside project_dir"
+        );
+        assert!(
+            preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "../Outside.md").is_err(),
+            "must reject parent traversal"
+        );
+
+        // `--project` startup and `--resume` project restoration.
+        let cli_proj =
+            Cli::try_parse_from(["hey-computer-viewer", "--project", "meetovo-mcp"]).unwrap();
+        let startup = resolve_startup(&cli_proj, &cfg, Some(&state_dir), None).unwrap();
+        assert_eq!(startup.initial_view, "project_detail");
+        assert_eq!(startup.initial_project_slug.as_deref(), Some("meetovo-mcp"));
+        assert_eq!(
+            startup.resume_state.project_slug.as_deref(),
+            Some("meetovo-mcp")
+        );
+
+        super::actions::save_viewer_resume_state(
+            Some(&state_dir),
+            &ViewerResumeState {
+                view_mode: "project_detail".to_string(),
+                turn_id: None,
+                file: None,
+                schedule_target: None,
+                project_slug: Some("meetovo-mcp".to_string()),
+                scroll_y: 240.0,
+            },
+        )
+        .unwrap();
+        let cli_resume = Cli::try_parse_from(["hey-computer-viewer", "--resume"]).unwrap();
+        let resumed = resolve_startup(&cli_resume, &cfg, Some(&state_dir), None).unwrap();
+        assert_eq!(resumed.initial_view, "project_detail");
+        assert_eq!(resumed.initial_project_slug.as_deref(), Some("meetovo-mcp"));
+        assert_eq!(resumed.initial_scroll_y, 240.0);
+
+        // `persist_view_state` must NOT overwrite `viewer_last.json` with a hidden turn.
+        let app_state = AppState {
+            cli: cli_resume,
+            config: cfg.clone(),
+            state_dir: Some(state_dir.clone()),
+            socket: None,
+            vault: Some(vault.clone()),
+            skills_dir: None,
+            assets_dir: root.clone(),
+            active_thread: RefCell::new(super::loader::empty_thread(false)),
+            latest_turn_id: Cell::new(Some(2)),
+            active_schedule_target: RefCell::new(None),
+            active_project_slug: RefCell::new(None),
+            last_view_state: RefCell::new(ViewerResumeState {
+                view_mode: "thread".to_string(),
+                turn_id: Some(2),
+                file: None,
+                schedule_target: None,
+                project_slug: None,
+                scroll_y: 50.0,
+            }),
+            boot_json: "{}".to_string(),
+            initial_palette: None,
+            theme_monitors: RefCell::new(vec![]),
+            tts_cancel: RefCell::new(None),
+            tts_gen: Cell::new(0),
+            clipboard_workers: RefCell::new(vec![]),
+        };
+        super::persist_view_state(&app_state);
+        let after_hidden = super::actions::load_viewer_resume_state(Some(&state_dir)).unwrap();
+        assert_eq!(after_hidden.view_mode, "project_detail");
+        assert_eq!(after_hidden.project_slug.as_deref(), Some("meetovo-mcp"));
+
+        // `approve_distill_changes` accepts validated `<state_dir>/projects/<slug>/memory.md`
+        // with independent project budget and rejects invalid slugs.
+        let proj_mem_path =
+            hey_computer::projects::project_memory_path(&state_dir, "meetovo-mcp").unwrap();
+        let outcome = approve_distill_changes(
+            &cfg,
+            Some(&state_dir),
+            None,
+            &json!({
+                "targetFile": proj_mem_path,
+                "hunks": [
+                    {
+                        "id": "h1",
+                        "kind": "add",
+                        "section": "## Decisions",
+                        "after": "- Use OAuth PKCE for MCP server"
+                    }
+                ]
+            }),
+            None,
+        )
+        .expect("approve project memory distill");
+        assert_eq!(outcome.project_slug.as_deref(), Some("meetovo-mcp"));
+        assert_eq!(outcome.applied_hunks, 1);
+        let mem_disk = std::fs::read_to_string(&proj_mem_path).unwrap();
+        assert!(mem_disk.contains("Use OAuth PKCE for MCP server"));
+
+        let bad_slug_path = state_dir
+            .join("projects")
+            .join("BAD_SLUG!")
+            .join("memory.md");
+        assert!(
+            approve_distill_changes(
+                &cfg,
+                Some(&state_dir),
+                None,
+                &json!({
+                    "targetFile": bad_slug_path,
+                    "hunks": [{"id": "h1", "kind": "add", "section": "## Notes", "after": "- nope"}]
+                }),
+                None,
+            )
+            .is_err(),
+            "must reject invalid project slug in distill targetFile"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
