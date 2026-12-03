@@ -69,6 +69,8 @@ pub struct ViewerTurn {
     pub is_morning_brief: bool,
     #[serde(default)]
     pub drop_cap_hint: bool,
+    #[serde(default, skip_serializing)]
+    pub hidden: bool,
 }
 
 fn default_turn_status() -> String {
@@ -557,6 +559,7 @@ pub fn turn_record_to_viewer_turn(
         html,
         is_morning_brief: morning_brief,
         drop_cap_hint: drop_cap_flag,
+        hidden: turn.hidden,
     }
 }
 
@@ -705,6 +708,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         html,
         is_morning_brief: morning_brief,
         drop_cap_hint: drop_cap_flag,
+        hidden: false,
     };
 
     Ok(ViewerThread {
@@ -1273,20 +1277,10 @@ pub fn load_schedule_summaries(
             return Vec::new();
         }
     };
+    let latest_by_schedule = store::latest_turn_ids_for_schedules(dir, &jobs).unwrap_or_default();
     jobs.into_iter()
         .map(|job| {
-            let latest_turn_id = store::list_turns_for_schedule_job(dir, &job, 5)
-                .ok()
-                .and_then(|turns| {
-                    turns
-                        .iter()
-                        .find(|t| {
-                            t.status == TurnStatus::Completed
-                                && (!t.answer.trim().is_empty() || !t.widgets.is_empty())
-                        })
-                        .or_else(|| turns.first())
-                        .map(|t| t.id)
-                });
+            let latest_turn_id = latest_by_schedule.get(&job.id).copied();
             let running = running_ids.contains(&job.id);
             build_schedule_summary(&job, running, latest_turn_id)
         })

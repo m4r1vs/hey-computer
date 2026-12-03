@@ -37,8 +37,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use webkit6::prelude::*;
 use webkit6::{
-    FindOptions, LoadEvent, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
-    Settings as WebSettings, SnapshotOptions, SnapshotRegion, URISchemeRequest,
+    FindOptions, HardwareAccelerationPolicy, LoadEvent, NavigationPolicyDecision, NavigationType,
+    PolicyDecisionType, Settings as WebSettings, SnapshotOptions, SnapshotRegion, URISchemeRequest,
     UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
     WebView,
 };
@@ -56,9 +56,9 @@ use self::loader::{
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
-    StreamUiEvent, TtsUiEvent, coding_action, normalize_ask_profile, query_running_schedule_ids,
-    send_projects_reload_best_effort, send_schedule_reload_best_effort, send_schedule_run,
-    spawn_ask_stream, spawn_tts_stream, tag_conversation_project,
+    AskStreamParams, StreamUiEvent, TtsUiEvent, coding_action, normalize_ask_profile,
+    query_running_schedule_ids, send_projects_reload_best_effort, send_schedule_reload_best_effort,
+    send_schedule_run, spawn_ask_stream, spawn_tts_stream, tag_conversation_project,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -286,6 +286,16 @@ struct AppState {
     active_schedule_target: RefCell<Option<String>>,
     active_project_slug: RefCell<Option<String>>,
     last_view_state: RefCell<ViewerResumeState>,
+    hidden_turn_cache: RefCell<HashMap<u64, bool>>,
+    last_persisted_state: RefCell<Option<ViewerResumeState>>,
+    pending_persist: RefCell<Option<ViewerResumeState>>,
+    persist_in_flight: Cell<bool>,
+    history_search_gen: Cell<u64>,
+    thread_load_gen: Cell<u64>,
+    startup_deferred_schedules: bool,
+    startup_deferred_projects: bool,
+    startup_deferred_history: bool,
+    initial_system_dark: bool,
     boot_json: String,
     initial_palette: Option<WallpaperPalette>,
     theme_monitors: RefCell<Vec<gio::FileMonitor>>,
@@ -725,6 +735,8 @@ struct ResolvedStartup {
     resume_state: ViewerResumeState,
     schedules: Vec<loader::ViewerScheduleSummary>,
     projects: Vec<loader::ViewerProjectSummary>,
+    deferred_schedules: bool,
+    deferred_projects: bool,
 }
 
 fn absolutize_path(path: PathBuf) -> PathBuf {
@@ -814,13 +826,25 @@ fn resolve_startup(
         }
     }
 
+    let eager_all = cli.snapshot.is_some();
+    let load_schedules_eager = eager_all || effective_schedules || effective_schedule.is_some();
+    let load_projects_eager = eager_all || effective_projects || effective_project.is_some();
+
     let running_ids = if effective_schedules || effective_schedule.is_some() {
         query_running_schedule_ids(socket)
     } else {
         Default::default()
     };
-    let schedules = load_schedule_summaries(state_dir, &running_ids);
-    let projects_list = load_project_summaries(config, state_dir);
+    let schedules = if load_schedules_eager {
+        load_schedule_summaries(state_dir, &running_ids)
+    } else {
+        Vec::new()
+    };
+    let projects_list = if load_projects_eager {
+        load_project_summaries(config, state_dir)
+    } else {
+        Vec::new()
+    };
 
     let mut initial_view = "thread";
     let mut schedule_detail = None;
@@ -903,26 +927,153 @@ fn resolve_startup(
         resume_state,
         schedules,
         projects: projects_list,
+        deferred_schedules: !load_schedules_eager,
+        deferred_projects: !load_projects_eager,
     })
 }
 
+fn seed_hidden_cache_from_thread(state: &AppState, thread: &ViewerThread) {
+    let mut cache = state.hidden_turn_cache.borrow_mut();
+    for turn in &thread.turns {
+        if let Some(id) = turn.turn_id {
+            cache.insert(id, turn.hidden);
+        }
+    }
+}
+
+/// Synchronously persist `last_view_state` (used on startup, window close, and
+/// unit tests). Live scroll/navigation updates should use
+/// [`persist_view_state_async`] so the GTK4 main thread never blocks on SQLite
+/// or disk I/O.
 fn persist_view_state(state: &AppState) {
     if state.cli.snapshot.is_some() {
         return;
     }
-    let current = state.last_view_state.borrow().clone();
+    let current = state.last_view_state.borrow().normalized();
+    if state.last_persisted_state.borrow().as_ref() == Some(&current) {
+        return;
+    }
     // Guard: never persist hidden caller/automated turns into `viewer_last.json`.
     if current.view_mode == "thread"
         && let Some(turn_id) = current.turn_id
-        && let Some(ref dir) = state.state_dir
-        && let Ok(Some(rec)) = store::get_turn(dir, turn_id)
-        && rec.hidden
+    {
+        let cached = state.hidden_turn_cache.borrow().get(&turn_id).copied();
+        let is_hidden = match cached {
+            Some(v) => v,
+            None => {
+                let queried = state
+                    .state_dir
+                    .as_deref()
+                    .and_then(|dir| store::is_turn_hidden(dir, turn_id).ok())
+                    .unwrap_or(false);
+                state
+                    .hidden_turn_cache
+                    .borrow_mut()
+                    .insert(turn_id, queried);
+                queried
+            }
+        };
+        if is_hidden {
+            return;
+        }
+    }
+    match save_viewer_resume_state(state.state_dir.as_deref(), &current) {
+        Ok(()) => {
+            *state.last_persisted_state.borrow_mut() = Some(current);
+        }
+        Err(err) => {
+            tracing::debug!("failed saving viewer resume state: {err:#}");
+        }
+    }
+}
+
+/// Single-flight, latest-wins background persistence for scroll and view-mode
+/// updates so the GTK4 main thread never touches SQLite or disk while reading.
+fn persist_view_state_async(state: &Rc<AppState>) {
+    if state.cli.snapshot.is_some() || state.state_dir.is_none() {
+        return;
+    }
+    let current = state.last_view_state.borrow().normalized();
+    if state.last_persisted_state.borrow().as_ref() == Some(&current)
+        && state.pending_persist.borrow().is_none()
     {
         return;
     }
-    if let Err(err) = save_viewer_resume_state(state.state_dir.as_deref(), &current) {
-        tracing::debug!("failed saving viewer resume state: {err:#}");
+    if current.view_mode == "thread"
+        && let Some(turn_id) = current.turn_id
+        && state.hidden_turn_cache.borrow().get(&turn_id) == Some(&true)
+    {
+        return;
     }
+
+    *state.pending_persist.borrow_mut() = Some(current);
+    if state.persist_in_flight.get() {
+        return;
+    }
+    state.persist_in_flight.set(true);
+
+    let state_clone = Rc::clone(state);
+    glib::spawn_future_local(async move {
+        loop {
+            let Some(next_state) = state_clone.pending_persist.borrow_mut().take() else {
+                state_clone.persist_in_flight.set(false);
+                break;
+            };
+            if state_clone.last_persisted_state.borrow().as_ref() == Some(&next_state) {
+                continue;
+            }
+            let turn_id_for_check = if next_state.view_mode == "thread" {
+                next_state.turn_id
+            } else {
+                None
+            };
+            let cached_hidden = turn_id_for_check
+                .and_then(|tid| state_clone.hidden_turn_cache.borrow().get(&tid).copied());
+            if cached_hidden == Some(true) {
+                continue;
+            }
+            let state_dir = state_clone.state_dir.clone();
+            let to_save = next_state.clone();
+            let outcome = gio::spawn_blocking(move || -> (Option<(u64, bool)>, Result<bool>) {
+                let mut learned_hidden = None;
+                if let Some(tid) = turn_id_for_check
+                    && cached_hidden.is_none()
+                {
+                    let hidden = state_dir
+                        .as_deref()
+                        .and_then(|dir| store::is_turn_hidden(dir, tid).ok())
+                        .unwrap_or(false);
+                    learned_hidden = Some((tid, hidden));
+                    if hidden {
+                        return (learned_hidden, Ok(false));
+                    }
+                }
+                match save_viewer_resume_state(state_dir.as_deref(), &to_save) {
+                    Ok(()) => (learned_hidden, Ok(true)),
+                    Err(err) => (learned_hidden, Err(err)),
+                }
+            })
+            .await;
+
+            if let Ok((learned, res)) = outcome {
+                if let Some((tid, hidden)) = learned {
+                    state_clone
+                        .hidden_turn_cache
+                        .borrow_mut()
+                        .insert(tid, hidden);
+                }
+                match res {
+                    Ok(true) => {
+                        *state_clone.last_persisted_state.borrow_mut() = Some(next_state);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::debug!("failed saving viewer resume state: {err:#}");
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn run() -> Result<()> {
@@ -961,7 +1112,12 @@ pub fn run() -> Result<()> {
     let projects_list = startup.projects;
 
     let initial_recall_query = cli.recall.as_deref().unwrap_or("");
-    let history_entries = query_history_entries(state_dir.as_deref(), initial_recall_query, 30);
+    let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
+    let history_entries = if load_history_eager {
+        query_history_entries(state_dir.as_deref(), initial_recall_query, 30)
+    } else {
+        Vec::new()
+    };
 
     let system_dark = detect_system_dark();
     let resolved_dark = resolve_is_dark(cli.force_theme, system_dark);
@@ -1029,6 +1185,16 @@ pub fn run() -> Result<()> {
         active_schedule_target: RefCell::new(initial_schedule_target),
         active_project_slug: RefCell::new(initial_project_slug),
         last_view_state: RefCell::new(initial_resume_state),
+        hidden_turn_cache: RefCell::new(HashMap::new()),
+        last_persisted_state: RefCell::new(None),
+        pending_persist: RefCell::new(None),
+        persist_in_flight: Cell::new(false),
+        history_search_gen: Cell::new(0),
+        thread_load_gen: Cell::new(0),
+        startup_deferred_schedules: startup.deferred_schedules,
+        startup_deferred_projects: startup.deferred_projects,
+        startup_deferred_history: !load_history_eager,
+        initial_system_dark: system_dark,
         boot_json,
         initial_palette,
         theme_monitors: RefCell::new(Vec::new()),
@@ -1036,6 +1202,7 @@ pub fn run() -> Result<()> {
         tts_gen: Cell::new(0),
         clipboard_workers: RefCell::new(Vec::new()),
     });
+    seed_hidden_cache_from_thread(&state, &state.active_thread.borrow());
     persist_view_state(&state);
 
     let app = gtk4::Application::builder()
@@ -1069,6 +1236,9 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let boot_json = state.boot_json.clone();
     let force_theme = state.cli.force_theme;
     let fallback_palette = state.initial_palette.clone();
+    let initial_system_dark = state.initial_system_dark;
+    let first_index_load = Cell::new(true);
+    let asset_cache: RefCell<HashMap<String, glib::Bytes>> = RefCell::new(HashMap::new());
 
     web_context.register_uri_scheme("hc", move |request| {
         serve_hc_scheme_request(
@@ -1077,6 +1247,9 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             &boot_json,
             force_theme,
             fallback_palette.as_ref(),
+            initial_system_dark,
+            &first_index_load,
+            &asset_cache,
         );
     });
 
@@ -1093,7 +1266,11 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     let settings = WebSettings::new();
     settings.set_enable_javascript(true);
+    settings.set_enable_smooth_scrolling(true);
     settings.set_enable_developer_extras(state.cli.snapshot.is_none());
+    if state.cli.snapshot.is_none() {
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Always);
+    }
 
     let webview = WebView::builder()
         .web_context(&web_context)
@@ -1103,7 +1280,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .vexpand(true)
         .build();
 
-    let initial_dark = resolve_is_dark(state.cli.force_theme, detect_system_dark());
+    let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
     apply_webview_bg(&webview, state.cli.force_theme, initial_dark);
 
     let window_title = if let Some(ref slug) = *state.active_project_slug.borrow() {
@@ -1268,15 +1445,25 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     setup_live_theme_watcher(&webview, state);
 
-    // Always grab focus on LoadEvent::Finished and mark page_ready for Escape precedence.
+    // Always grab focus on LoadEvent::Finished, mark page_ready for Escape
+    // precedence, and kick off one-shot background warmup for deferred drawers.
     let focus_composer = state.cli.focus_composer;
     let ready_for_load = Rc::clone(&page_ready);
+    let state_for_warmup = Rc::clone(state);
+    let warmup_started = Cell::new(false);
     webview.connect_load_changed(move |wv, event| {
         if event == LoadEvent::Finished {
             ready_for_load.set(true);
             wv.grab_focus();
             if focus_composer {
                 dispatch_to_js(wv, &json!({ "type": "focus_composer" }));
+            }
+            if !warmup_started.replace(true) && state_for_warmup.cli.snapshot.is_none() {
+                let st = Rc::clone(&state_for_warmup);
+                let wv_warm = wv.clone();
+                glib::idle_add_local_once(move || {
+                    dispatch_startup_warmup(&st, &wv_warm);
+                });
             }
         }
     });
@@ -1355,24 +1542,65 @@ fn start_tts(state: &Rc<AppState>, webview: &WebView, text: String) {
         }
     });
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TtsUiEvent>();
     spawn_tts_stream(
         state.socket.clone(),
         state.config.present.speak.clone(),
         text,
         cancel_rx,
-        tx,
+        move |ev| {
+            deliver_tts_event(seq, ev);
+        },
     );
+}
 
-    let _ = std::thread::Builder::new()
-        .name("hc-viewer-tts-bridge".to_string())
-        .spawn(move || {
-            while let Some(ev) = rx.blocking_recv() {
-                glib::idle_add_once(move || {
-                    deliver_tts_event(seq, ev);
-                });
-            }
-        });
+fn dispatch_history_refresh(
+    state: &Rc<AppState>,
+    webview: &WebView,
+    query: String,
+    bump_gen: bool,
+) {
+    let expected_gen = if bump_gen {
+        let next = state.history_search_gen.get().wrapping_add(1);
+        state.history_search_gen.set(next);
+        next
+    } else {
+        state.history_search_gen.get()
+    };
+    let state_dir = state.state_dir.clone();
+    let wv = webview.clone();
+    let state_clone = Rc::clone(state);
+    glib::spawn_future_local(async move {
+        let query_for_bg = query.clone();
+        let results = gio::spawn_blocking(move || {
+            query_history_entries(state_dir.as_deref(), &query_for_bg, 30)
+        })
+        .await
+        .unwrap_or_default();
+        if state_clone.history_search_gen.get() != expected_gen {
+            return;
+        }
+        dispatch_to_js(
+            &wv,
+            &json!({
+                "type": "history_results",
+                "query": query,
+                "results": results,
+                "items": results,
+            }),
+        );
+    });
+}
+
+fn dispatch_startup_warmup(state: &Rc<AppState>, webview: &WebView) {
+    if state.startup_deferred_history {
+        dispatch_history_refresh(state, webview, String::new(), false);
+    }
+    if state.startup_deferred_schedules {
+        dispatch_schedules_refresh(state, webview);
+    }
+    if state.startup_deferred_projects {
+        dispatch_projects_refresh(state, webview, false);
+    }
 }
 
 fn dispatch_schedules_refresh(state: &Rc<AppState>, webview: &WebView) {
@@ -1433,7 +1661,7 @@ fn dispatch_open_schedule(
                     last.project_slug = None;
                     last.scroll_y = 0.0;
                 }
-                persist_view_state(&state_clone);
+                persist_view_state_async(&state_clone);
                 win.set_title(Some(&format_window_title(&detail.summary.title)));
                 dispatch_to_js(
                     &wv,
@@ -1519,7 +1747,7 @@ fn dispatch_open_project(
                     last.project_slug = Some(detail.summary.slug.clone());
                     last.scroll_y = 0.0;
                 }
-                persist_view_state(&state_clone);
+                persist_view_state_async(&state_clone);
                 win.set_title(Some(&format_window_title(&detail.summary.title)));
                 dispatch_to_js(
                     &wv,
@@ -1661,6 +1889,7 @@ fn handle_ipc_message(
             if let Some(ref th_val) = msg.thread
                 && let Ok(parsed) = serde_json::from_value::<ViewerThread>(th_val.clone())
             {
+                seed_hidden_cache_from_thread(state, &parsed);
                 *state.active_thread.borrow_mut() = parsed;
             }
             if let Some(latest) = parse_optional_u64(msg.latest_turn_id.as_ref()) {
@@ -1672,7 +1901,7 @@ fn handle_ipc_message(
             if let Some(ref title) = msg.title {
                 window.set_title(Some(&format_window_title(title)));
             }
-            persist_view_state(state);
+            persist_view_state_async(state);
         }
         "save_view_state" => {
             {
@@ -1732,7 +1961,7 @@ fn handle_ipc_message(
                     last.scroll_y = y.max(0.0).round();
                 }
             }
-            persist_view_state(state);
+            persist_view_state_async(state);
         }
         "load_schedules" => {
             stop_active_tts(state, webview);
@@ -1930,31 +2159,41 @@ fn handle_ipc_message(
                 .or(msg.path.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
             else {
                 return;
             };
-            match open_obsidian_note(state.vault.as_deref(), rel_path) {
-                Ok(_) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "kind": "info",
-                            "message": format!("Opened in Obsidian: {rel_path}"),
-                        }),
-                    );
+            let vault = state.vault.clone();
+            let wv = webview.clone();
+            glib::spawn_future_local(async move {
+                let rel_for_bg = rel_path.clone();
+                let outcome =
+                    gio::spawn_blocking(move || open_obsidian_note(vault.as_deref(), &rel_for_bg))
+                        .await;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "info",
+                                "message": format!("Opened in Obsidian: {rel_path}"),
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Cannot open Obsidian note: {err:#}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "kind": "error",
-                            "message": format!("Cannot open Obsidian note: {err:#}"),
-                        }),
-                    );
-                }
-            }
+            });
         }
         "preview_project_page" => {
             let Some(slug) = msg
@@ -2095,17 +2334,7 @@ fn handle_ipc_message(
                                 "projectSlug": slug_for_cb,
                             }),
                         );
-                        let history =
-                            query_history_entries(state_clone.state_dir.as_deref(), "", 30);
-                        dispatch_to_js(
-                            &wv,
-                            &json!({
-                                "type": "history_results",
-                                "query": "",
-                                "results": history,
-                                "items": history,
-                            }),
-                        );
+                        dispatch_history_refresh(&state_clone, &wv, String::new(), false);
                         dispatch_to_js(
                             &wv,
                             &json!({
@@ -2227,29 +2456,36 @@ fn handle_ipc_message(
         }
         "load_memory" => {
             let mem_cfg = effective_memory_config(state);
-            match hey_computer::memory::inspect_memory(&mem_cfg) {
-                Ok(snapshot) => {
-                    dispatch_to_js(webview, &memory_snapshot_payload(&snapshot));
+            let wv = webview.clone();
+            glib::spawn_future_local(async move {
+                let outcome =
+                    gio::spawn_blocking(move || hey_computer::memory::inspect_memory(&mem_cfg))
+                        .await;
+                match outcome {
+                    Ok(Ok(snapshot)) => {
+                        dispatch_to_js(&wv, &memory_snapshot_payload(&snapshot));
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "memory_error",
+                                "message": err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Failed loading memory: {err_msg}"),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    let err_msg = format!("{err:#}");
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "memory_error",
-                            "message": err_msg,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "kind": "error",
-                            "message": format!("Failed loading memory: {err_msg}"),
-                        }),
-                    );
-                }
-            }
+            });
         }
         "save_memory" => {
             let content = msg
@@ -2553,176 +2789,212 @@ fn handle_ipc_message(
                 .as_deref()
                 .or(msg.content.as_deref())
                 .or(msg.text.as_deref())
-                .unwrap_or("");
-            let mode = msg.mode.as_deref().unwrap_or("append");
+                .unwrap_or("")
+                .to_string();
+            let mode = msg.mode.as_deref().unwrap_or("append").to_string();
             let title = msg
                 .title
                 .as_deref()
                 .or(msg.path.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Ask Computer");
+                .unwrap_or("Ask Computer")
+                .to_string();
+            let vault = state.vault.clone();
+            let wv = webview.clone();
 
-            match save_to_vault(state.vault.as_deref(), mode, title, markdown) {
-                Ok(out) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "vault_saved",
-                            "saved": out.saved,
-                            "previewOnly": out.preview_only,
-                            "quiet": out.quiet,
-                            "path": out.path,
-                            "preview": out.preview,
-                            "message": out.message,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": out.message,
-                            "kind": if out.saved { "ok" } else { "info" }
-                        }),
-                    );
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    save_to_vault(vault.as_deref(), &mode, &title, &markdown)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(out)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "vault_saved",
+                                "saved": out.saved,
+                                "previewOnly": out.preview_only,
+                                "quiet": out.quiet,
+                                "path": out.path,
+                                "preview": out.preview,
+                                "message": out.message,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": out.message,
+                                "kind": if out.saved { "ok" } else { "info" }
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Vault write failed: {err:#}"),
+                                "kind": "error"
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": format!("Vault write failed: {err:#}"),
-                            "kind": "error"
-                        }),
-                    );
-                }
-            }
+            });
         }
         "save_skill_template" => {
             let raw_name = msg
                 .skill_name
                 .as_deref()
                 .or(msg.name.as_deref())
-                .unwrap_or("widget-custom");
+                .unwrap_or("widget-custom")
+                .to_string();
             let skill_markdown = msg
                 .skill_markdown
                 .as_deref()
                 .or(msg.markdown.as_deref())
-                .unwrap_or("");
-            let template_html = msg.template_html.as_deref().unwrap_or("");
+                .unwrap_or("")
+                .to_string();
+            let template_html = msg.template_html.as_deref().unwrap_or("").to_string();
+            let skills_dir = state.skills_dir.clone();
+            let wv = webview.clone();
 
-            match save_skill_files(
-                state.skills_dir.as_deref(),
-                raw_name,
-                skill_markdown,
-                template_html,
-                true,
-            ) {
-                Ok(out) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "skill_template_saved",
-                            "saved": out.saved,
-                            "previewOnly": out.preview_only,
-                            "skillName": out.skill_name,
-                            "path": out.path,
-                            "message": out.message,
-                            "skillMarkdown": skill_markdown,
-                            "templateHtml": template_html,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": out.message,
-                            "kind": if out.saved { "ok" } else { "info" }
-                        }),
-                    );
+            glib::spawn_future_local(async move {
+                let sm_for_cb = skill_markdown.clone();
+                let th_for_cb = template_html.clone();
+                let outcome = gio::spawn_blocking(move || {
+                    save_skill_files(
+                        skills_dir.as_deref(),
+                        &raw_name,
+                        &skill_markdown,
+                        &template_html,
+                        true,
+                    )
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(out)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "skill_template_saved",
+                                "saved": out.saved,
+                                "previewOnly": out.preview_only,
+                                "skillName": out.skill_name,
+                                "path": out.path,
+                                "message": out.message,
+                                "skillMarkdown": sm_for_cb,
+                                "templateHtml": th_for_cb,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": out.message,
+                                "kind": if out.saved { "ok" } else { "info" }
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Failed saving skill template: {err:#}"),
+                                "kind": "error"
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": format!("Failed saving skill template: {err:#}"),
-                            "kind": "error"
-                        }),
-                    );
-                }
-            }
+            });
         }
         "search_history" => {
-            let query = msg.query.as_deref().unwrap_or("");
-            let results = query_history_entries(state.state_dir.as_deref(), query, 30);
-            dispatch_to_js(
-                webview,
-                &json!({
-                    "type": "history_results",
-                    "query": query,
-                    "results": results,
-                    "items": results,
-                }),
-            );
+            let query = msg.query.as_deref().unwrap_or("").to_string();
+            dispatch_history_refresh(state, webview, query, true);
         }
         "open_history_turn" => {
             stop_active_tts(state, webview);
             let Some(turn_id) = parse_optional_u64(msg.turn_id.as_ref().or(msg.id.as_ref())) else {
                 return;
             };
-            let Some(ref dir) = state.state_dir else {
+            let Some(dir) = state.state_dir.clone() else {
                 return;
             };
-            match load_thread_for_turn(dir, turn_id, state.cli.drop_cap) {
-                Ok(Some((thread, latest_id))) => {
-                    state.latest_turn_id.set(Some(latest_id));
-                    *state.active_schedule_target.borrow_mut() = None;
-                    *state.active_project_slug.borrow_mut() = None;
-                    {
-                        let mut last = state.last_view_state.borrow_mut();
-                        last.view_mode = "thread".to_string();
-                        last.turn_id = Some(latest_id);
-                        last.file = None;
-                        last.schedule_target = None;
-                        last.project_slug = None;
-                        last.scroll_y = 0.0;
+            let load_gen = state.thread_load_gen.get().wrapping_add(1);
+            state.thread_load_gen.set(load_gen);
+            let drop_cap = state.cli.drop_cap;
+            let wv = webview.clone();
+            let win = window.clone();
+            let state_clone = Rc::clone(state);
+
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    let loaded = load_thread_for_turn(&dir, turn_id, drop_cap)?;
+                    let dates = load_activated_day_plan_dates(Some(&dir));
+                    Ok::<_, anyhow::Error>((loaded, dates))
+                })
+                .await;
+
+                if state_clone.thread_load_gen.get() != load_gen {
+                    return;
+                }
+
+                match outcome {
+                    Ok(Ok((Some((thread, latest_id)), activated_day_plan_dates))) => {
+                        seed_hidden_cache_from_thread(&state_clone, &thread);
+                        state_clone.latest_turn_id.set(Some(latest_id));
+                        *state_clone.active_schedule_target.borrow_mut() = None;
+                        *state_clone.active_project_slug.borrow_mut() = None;
+                        {
+                            let mut last = state_clone.last_view_state.borrow_mut();
+                            last.view_mode = "thread".to_string();
+                            last.turn_id = Some(latest_id);
+                            last.file = None;
+                            last.schedule_target = None;
+                            last.project_slug = None;
+                            last.scroll_y = 0.0;
+                        }
+                        persist_view_state_async(&state_clone);
+                        win.set_title(Some(&format_window_title(&thread.title)));
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "thread_loaded",
+                                "turnId": turn_id,
+                                "latestTurnId": latest_id,
+                                "thread": &thread,
+                                "activatedDayPlanDates": activated_day_plan_dates,
+                            }),
+                        );
+                        *state_clone.active_thread.borrow_mut() = thread;
                     }
-                    persist_view_state(state);
-                    window.set_title(Some(&format_window_title(&thread.title)));
-                    let activated_day_plan_dates = load_activated_day_plan_dates(Some(dir));
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "thread_loaded",
-                            "turnId": turn_id,
-                            "latestTurnId": latest_id,
-                            "thread": &thread,
-                            "activatedDayPlanDates": activated_day_plan_dates,
-                        }),
-                    );
-                    *state.active_thread.borrow_mut() = thread;
+                    Ok(Ok((None, _))) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Turn #{turn_id} was not found in history.db"),
+                                "kind": "warn"
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Failed loading turn #{turn_id}: {err:#}"),
+                                "kind": "error"
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Ok(None) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": format!("Turn #{turn_id} was not found in history.db"),
-                            "kind": "warn"
-                        }),
-                    );
-                }
-                Err(err) => {
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": format!("Failed loading turn #{turn_id}: {err:#}"),
-                            "kind": "error"
-                        }),
-                    );
-                }
-            }
+            });
         }
         "widget_action" => {
             handle_widget_action(msg, state, webview);
@@ -2754,71 +3026,85 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
 
     match (widget_kind, action) {
         ("distill_diff", "approve_changes") => {
-            let empty_obj = json!({});
-            let p = payload.unwrap_or(&empty_obj);
-            let fallback_data = find_active_widget_data(state, "distill_diff", p);
-            match approve_distill_changes(
-                &state.config,
-                state.state_dir.as_deref(),
-                state.skills_dir.as_deref(),
-                p,
-                fallback_data.as_ref(),
-            ) {
-                Ok(out) => {
+            let p = payload.cloned().unwrap_or_else(|| json!({}));
+            let fallback_data = find_active_widget_data(state, "distill_diff", &p);
+            let cfg = state.config.clone();
+            let state_dir = state.state_dir.clone();
+            let skills_dir = state.skills_dir.clone();
+            let socket = state.socket.clone();
+            let wv = webview.clone();
+
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    let out = approve_distill_changes(
+                        &cfg,
+                        state_dir.as_deref(),
+                        skills_dir.as_deref(),
+                        &p,
+                        fallback_data.as_ref(),
+                    )?;
                     if out.applied_hunks > 0 {
                         if out.project_slug.is_some() {
-                            send_projects_reload_best_effort(state.socket.as_deref());
+                            send_projects_reload_best_effort(socket.as_deref());
                         } else {
-                            stream::send_memory_reload_best_effort(state.socket.as_deref());
+                            stream::send_memory_reload_best_effort(socket.as_deref());
                         }
                     }
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "distill_diff",
-                            "action": "approve_changes",
-                            "targetFile": out.target_file,
-                            "skillSavedPath": out.skill_saved_path,
-                            "appliedHunks": out.applied_hunks,
-                            "combinedChars": out.combined_chars,
-                            "maxChars": out.max_chars,
-                            "projectSlug": out.project_slug,
-                            "message": out.message,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": out.message,
-                            "kind": "ok"
-                        }),
-                    );
+                    Ok::<_, anyhow::Error>(out)
+                })
+                .await;
+
+                match outcome {
+                    Ok(Ok(out)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": true,
+                                "widgetKind": "distill_diff",
+                                "action": "approve_changes",
+                                "targetFile": out.target_file,
+                                "skillSavedPath": out.skill_saved_path,
+                                "appliedHunks": out.applied_hunks,
+                                "combinedChars": out.combined_chars,
+                                "maxChars": out.max_chars,
+                                "projectSlug": out.project_slug,
+                                "message": out.message,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": out.message,
+                                "kind": "ok"
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": false,
+                                "widgetKind": "distill_diff",
+                                "action": "approve_changes",
+                                "error": err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": format!("Distill apply failed: {err_msg}"),
+                                "kind": "error"
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    let err_msg = format!("{err:#}");
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "distill_diff",
-                            "action": "approve_changes",
-                            "error": err_msg,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": format!("Distill apply failed: {err_msg}"),
-                            "kind": "error"
-                        }),
-                    );
-                }
-            }
+            });
         }
         ("hue_rooms", "activate_scene" | "toggle_room" | "set_brightness" | "set_temp") => {
             let plan = match plan_openhue_commands(action, payload) {
@@ -2888,52 +3174,64 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
             let text = payload
                 .and_then(|p| p.get("text"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
             let done = payload.and_then(|p| p.get("done")).and_then(Value::as_bool);
-            match toggle_vault_journal_task(state.vault.as_deref(), text, done) {
-                Ok((path, new_done)) => {
-                    let msg_text = format!(
-                        "{} task in {}",
-                        if new_done { "Completed" } else { "Reopened" },
-                        path.display()
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "tasks_journal",
-                            "action": "toggle_journal_task",
-                            "done": new_done,
-                            "message": msg_text,
-                        }),
-                    );
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": msg_text,
-                            "kind": "ok"
-                        }),
-                    );
+            let vault = state.vault.clone();
+            let has_vault = vault.is_some();
+            let wv = webview.clone();
+
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    toggle_vault_journal_task(vault.as_deref(), &text, done)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok((path, new_done))) => {
+                        let msg_text = format!(
+                            "{} task in {}",
+                            if new_done { "Completed" } else { "Reopened" },
+                            path.display()
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "widget_ack",
+                                "ok": true,
+                                "widgetKind": "tasks_journal",
+                                "action": "toggle_journal_task",
+                                "done": new_done,
+                                "message": msg_text,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": msg_text,
+                                "kind": "ok"
+                            }),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let msg_text = if !has_vault {
+                            "Preview only (configure instructions.vault to update Journal tasks)"
+                                .to_string()
+                        } else {
+                            format!("Journal task update failed: {err:#}")
+                        };
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "message": msg_text,
+                                "kind": if !has_vault { "info" } else { "warn" }
+                            }),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(err) => {
-                    let msg_text = if state.vault.is_none() {
-                        "Preview only (configure instructions.vault to update Journal tasks)"
-                            .to_string()
-                    } else {
-                        format!("Journal task update failed: {err:#}")
-                    };
-                    dispatch_to_js(
-                        webview,
-                        &json!({
-                            "type": "toast",
-                            "message": msg_text,
-                            "kind": if state.vault.is_none() { "info" } else { "warn" }
-                        }),
-                    );
-                }
-            }
+            });
         }
         ("tasks_journal", "toggle_dated_task") => {
             let text = payload
@@ -3185,16 +3483,12 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     gio::spawn_blocking(move || run_album_spin(Duration::from_secs(15))).await;
                 match res {
                     Ok(Ok(album_val)) => {
-                        if let Err(err) = update_active_widget_data(
+                        update_active_widget_data_async(
                             &state_clone,
                             "album_of_the_day",
                             widget_id.as_deref(),
                             &album_val,
-                        ) {
-                            tracing::debug!(
-                                "persisting spun album_of_the_day widget failed: {err:#}"
-                            );
-                        }
+                        );
                         let artist = album_val
                             .get("artist")
                             .and_then(Value::as_str)
@@ -3303,28 +3597,60 @@ fn find_active_widget_data(state: &AppState, widget_kind: &str, payload: &Value)
     None
 }
 
+fn update_active_widget_data_in_memory(
+    state: &AppState,
+    widget_kind: &str,
+    target_id: Option<&str>,
+    new_data: &Value,
+) -> Option<(Option<u64>, Vec<WidgetSpec>)> {
+    let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut thread = state.active_thread.borrow_mut();
+    for turn in thread.turns.iter_mut().rev() {
+        if let Some(w) = turn.widgets.iter_mut().rev().find(|w| {
+            w.kind == widget_kind && (target_id.is_none() || target_id == Some(w.id.as_str()))
+        }) {
+            w.data = new_data.clone();
+            return Some((turn.turn_id, turn.widgets.clone()));
+        }
+    }
+    None
+}
+
+fn update_active_widget_data_async(
+    state: &AppState,
+    widget_kind: &str,
+    target_id: Option<&str>,
+    new_data: &Value,
+) {
+    let updated_turn = update_active_widget_data_in_memory(state, widget_kind, target_id, new_data);
+    if let Some((Some(turn_id), widgets)) = updated_turn
+        && let Some(state_dir) = state.state_dir.clone()
+        && let Ok(turn_id_i64) = i64::try_from(turn_id)
+    {
+        glib::spawn_future_local(async move {
+            let outcome = gio::spawn_blocking(move || {
+                if state_dir.join(store::DB_FILE).exists() {
+                    store::update_turn_widgets(&state_dir, turn_id_i64, &widgets)
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+            if let Ok(Err(err)) = outcome {
+                tracing::debug!("persisting spun widget failed: {err:#}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 fn update_active_widget_data(
     state: &AppState,
     widget_kind: &str,
     target_id: Option<&str>,
     new_data: &Value,
 ) -> Result<()> {
-    let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
-    let updated_turn = {
-        let mut thread = state.active_thread.borrow_mut();
-        let mut matched: Option<(Option<u64>, Vec<WidgetSpec>)> = None;
-        for turn in thread.turns.iter_mut().rev() {
-            if let Some(w) = turn.widgets.iter_mut().rev().find(|w| {
-                w.kind == widget_kind && (target_id.is_none() || target_id == Some(w.id.as_str()))
-            }) {
-                w.data = new_data.clone();
-                matched = Some((turn.turn_id, turn.widgets.clone()));
-                break;
-            }
-        }
-        matched
-    };
-
+    let updated_turn = update_active_widget_data_in_memory(state, widget_kind, target_id, new_data);
     if let Some((Some(turn_id), widgets)) = updated_turn
         && let Some(ref state_dir) = state.state_dir
         && state_dir.join(store::DB_FILE).exists()
@@ -3942,6 +4268,7 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         html: input.html.to_string(),
         is_morning_brief: false,
         drop_cap_hint: input.drop_cap,
+        hidden: false,
     };
 
     let event = json!({
@@ -4055,12 +4382,7 @@ fn start_live_stream(
                 }),
             );
         }
-        StreamUiEvent::Chunk {
-            id,
-            delta,
-            markdown,
-            html,
-        } => {
+        StreamUiEvent::Chunk { id, delta, html } => {
             dispatch_to_js(
                 &wv,
                 &json!({
@@ -4069,7 +4391,6 @@ fn start_live_stream(
                     "turnId": id,
                     "chunk": delta,
                     "delta": delta,
-                    "markdown": markdown,
                     "html": html,
                 }),
             );
@@ -4110,12 +4431,12 @@ fn start_live_stream(
             profile,
             project_slug,
             duration_ms,
+            activated_day_plan_dates,
         } => {
             state_clone.latest_turn_id.set(Some(id));
+            state_clone.hidden_turn_cache.borrow_mut().insert(id, false);
             let resolved_project = project_slug.or_else(|| requested_project.clone());
             let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-            let activated_day_plan_dates =
-                load_activated_day_plan_dates(state_clone.state_dir.as_deref());
             let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
                 id,
                 conversation_id,
@@ -4151,7 +4472,7 @@ fn start_live_stream(
                 last.schedule_target = None;
                 last.project_slug = None;
             }
-            persist_view_state(&state_clone);
+            persist_view_state_async(&state_clone);
 
             dispatch_to_js(&wv, &done_ev);
 
@@ -4172,16 +4493,7 @@ fn start_live_stream(
                 );
             }
 
-            let history = query_history_entries(state_clone.state_dir.as_deref(), "", 30);
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "history_results",
-                    "query": "",
-                    "results": history,
-                    "items": history,
-                }),
-            );
+            dispatch_history_refresh(&state_clone, &wv, String::new(), false);
         }
         StreamUiEvent::Error { id, message } => {
             if let Some(ref origin) = origin_widget_action
@@ -4218,34 +4530,32 @@ fn start_live_stream(
         }
     });
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamUiEvent>();
     spawn_ask_stream(
-        socket_path,
-        prompt,
-        profile,
-        reply_to,
-        new_conversation,
-        project,
-        tx,
+        AskStreamParams {
+            socket: socket_path,
+            state_dir: state.state_dir.clone(),
+            prompt,
+            profile,
+            reply_to,
+            new_conversation,
+            project,
+        },
+        move |ev| {
+            deliver_stream_event(seq, ev);
+        },
     );
-
-    let _ = std::thread::Builder::new()
-        .name("hc-viewer-idle-bridge".to_string())
-        .spawn(move || {
-            while let Some(ev) = rx.blocking_recv() {
-                glib::idle_add_once(move || {
-                    deliver_stream_event(seq, ev);
-                });
-            }
-        });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_hc_scheme_request(
     request: &URISchemeRequest,
     assets_dir: &Path,
     boot_json: &str,
     force_theme: Option<ForceTheme>,
     fallback_palette: Option<&WallpaperPalette>,
+    initial_system_dark: bool,
+    first_index_load: &Cell<bool>,
+    asset_cache: &RefCell<HashMap<String, glib::Bytes>>,
 ) {
     let raw_path = request
         .path()
@@ -4254,24 +4564,42 @@ fn serve_hc_scheme_request(
     let rel = raw_path.trim_start_matches('/');
 
     if rel.is_empty() || rel == "index.html" {
-        let system_dark = detect_system_dark();
+        let is_first = first_index_load.replace(false);
+        let system_dark = if is_first {
+            initial_system_dark
+        } else {
+            detect_system_dark()
+        };
         let resolved = if resolve_is_dark(force_theme, system_dark) {
             "dark"
         } else {
             "light"
         };
         let theme_attr = force_theme.map_or("auto", ForceTheme::as_str);
-        let live_palette = load_wallpaper_palette();
+        let live_palette = if is_first {
+            None
+        } else {
+            load_wallpaper_palette()
+        };
         let palette = live_palette.as_ref().or(fallback_palette);
         let html = build_shell_html(boot_json, theme_attr, resolved, system_dark, palette);
         finish_bytes(request, html.into_bytes(), "text/html; charset=utf-8");
         return;
     }
 
+    if let Some(cached) = asset_cache.borrow().get(rel).cloned() {
+        finish_gbytes(request, &cached, mime_for_path(rel));
+        return;
+    }
+
     if let Some(asset_path) = safe_join_asset(assets_dir, rel)
         && let Ok(bytes) = std::fs::read(&asset_path)
     {
-        finish_bytes(request, bytes, mime_for_path(rel));
+        let gbytes = glib::Bytes::from_owned(bytes);
+        asset_cache
+            .borrow_mut()
+            .insert(rel.to_string(), gbytes.clone());
+        finish_gbytes(request, &gbytes, mime_for_path(rel));
         return;
     }
 
@@ -4319,9 +4647,13 @@ pub fn build_shell_html(
 }
 
 fn finish_bytes(request: &URISchemeRequest, bytes: Vec<u8>, content_type: &str) {
-    let len = bytes.len() as i64;
     let gbytes = glib::Bytes::from_owned(bytes);
-    let stream = gio::MemoryInputStream::from_bytes(&gbytes);
+    finish_gbytes(request, &gbytes, content_type);
+}
+
+fn finish_gbytes(request: &URISchemeRequest, gbytes: &glib::Bytes, content_type: &str) {
+    let len = gbytes.len() as i64;
+    let stream = gio::MemoryInputStream::from_bytes(gbytes);
     request.finish(&stream, len, Some(content_type));
 }
 
@@ -4628,11 +4960,22 @@ pub fn dispatch_to_js(webview: &WebView, payload: &Value) {
 }
 
 pub fn escape_json_for_inline_script(json_str: &str) -> String {
-    json_str
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    let mut out = String::with_capacity(json_str.len());
+    let mut last = 0usize;
+    for (idx, ch) in json_str.char_indices() {
+        let replacement = match ch {
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '\u{2028}' => "\\u2028",
+            '\u{2029}' => "\\u2029",
+            _ => continue,
+        };
+        out.push_str(&json_str[last..idx]);
+        out.push_str(replacement);
+        last = idx + ch.len_utf8();
+    }
+    out.push_str(&json_str[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -4664,7 +5007,7 @@ mod tests {
     };
     use serde_json::json;
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4779,10 +5122,34 @@ mod tests {
         assert!(safe_join_asset(base, "fonts/../../secret").is_none());
         assert!(safe_join_asset(base, "/etc/passwd").is_none());
 
-        let raw = "{\"html\":\"</script><script>alert(1)</script>\"}";
+        let raw = "{\"html\":\"</script><script>alert(1)</script>\",\"sep\":\"\u{2028}\u{2029}\"}";
         let escaped = escape_json_for_inline_script(raw);
         assert!(!escaped.contains("</script>"));
         assert!(escaped.contains("\\u003c/script\\u003e"));
+        assert!(escaped.contains("\\u2028\\u2029"));
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn resolve_startup_defers_non_active_lists_except_in_snapshot_mode() {
+        let root = temp_test_dir("startup-defer");
+        let cfg = Config::default();
+
+        // Normal thread startup defers schedules & projects loading.
+        let cli_normal = Cli::try_parse_from(["hey-computer-viewer"]).unwrap();
+        let normal = super::resolve_startup(&cli_normal, &cfg, Some(&root), None).unwrap();
+        assert!(normal.deferred_schedules);
+        assert!(normal.deferred_projects);
+
+        // Snapshot mode keeps eager deterministic loading.
+        let cli_snap =
+            Cli::try_parse_from(["hey-computer-viewer", "--snapshot", "/tmp/snap.png"]).unwrap();
+        let snap = super::resolve_startup(&cli_snap, &cfg, Some(&root), None).unwrap();
+        assert!(!snap.deferred_schedules);
+        assert!(!snap.deferred_projects);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6007,6 +6374,7 @@ mod tests {
                     html: "<p>Morning</p>".to_string(),
                     is_morning_brief: true,
                     drop_cap_hint: false,
+                    hidden: false,
                     created_at: "2026-12-01".to_string(),
                 }],
             }),
@@ -6014,6 +6382,16 @@ mod tests {
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
+            hidden_turn_cache: RefCell::new(HashMap::new()),
+            last_persisted_state: RefCell::new(None),
+            pending_persist: RefCell::new(None),
+            persist_in_flight: Cell::new(false),
+            history_search_gen: Cell::new(0),
+            thread_load_gen: Cell::new(0),
+            startup_deferred_schedules: false,
+            startup_deferred_projects: false,
+            startup_deferred_history: false,
+            initial_system_dark: false,
             boot_json: "{}".to_string(),
             initial_palette: None,
             theme_monitors: RefCell::new(vec![]),
@@ -6283,6 +6661,16 @@ mod tests {
                 project_slug: None,
                 scroll_y: 50.0,
             }),
+            hidden_turn_cache: RefCell::new(HashMap::new()),
+            last_persisted_state: RefCell::new(None),
+            pending_persist: RefCell::new(None),
+            persist_in_flight: Cell::new(false),
+            history_search_gen: Cell::new(0),
+            thread_load_gen: Cell::new(0),
+            startup_deferred_schedules: false,
+            startup_deferred_projects: false,
+            startup_deferred_history: false,
+            initial_system_dark: false,
             boot_json: "{}".to_string(),
             initial_palette: None,
             theme_monitors: RefCell::new(vec![]),

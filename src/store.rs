@@ -991,19 +991,19 @@ fn open_reader_connection(state_dir: &Path) -> Result<Option<Connection>> {
         return Ok(None);
     }
 
-    let try_ro = || -> rusqlite::Result<Connection> {
+    let try_ro = || -> rusqlite::Result<(Connection, i32)> {
         let conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         // Probe schema readability (triggers WAL-shm check if a crash left an unrecovered WAL).
-        let _: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        Ok(conn)
+        let version: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        Ok((conn, version))
     };
 
-    let conn = match try_ro() {
-        Ok(conn) => conn,
+    let (conn, version) = match try_ro() {
+        Ok(pair) => pair,
         Err(_) => {
             // If a prior SIGKILL left an unrecovered -wal without -shm, SQLite
             // needs RW once to recover it; lock the handle to query_only after.
@@ -1014,13 +1014,13 @@ fn open_reader_connection(state_dir: &Path) -> Result<Option<Connection>> {
             .with_context(|| format!("opening {}", db_path.display()))?;
             conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
                 .context("configuring read-only history database")?;
-            conn
+            let version: i32 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .context("reading history database schema version")?;
+            (conn, version)
         }
     };
 
-    let version: i32 = conn
-        .query_row("PRAGMA user_version;", [], |r| r.get(0))
-        .context("reading history database schema version")?;
     if version > DB_SCHEMA_VERSION {
         bail!(
             "history database {} was created by a newer version of hey-computer (schema v{version}, supported v{DB_SCHEMA_VERSION})",
@@ -1794,6 +1794,123 @@ pub fn get_turn(state_dir: &Path, id: u64) -> Result<Option<TurnRecord>> {
     Ok(turn)
 }
 
+/// Lightweight check for whether turn `id` is marked `hidden = 1` without
+/// reading large text/JSON columns.
+pub fn is_turn_hidden(state_dir: &Path, id: u64) -> Result<bool> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(false);
+    };
+    if !has_v6_schema(&conn)? {
+        return Ok(false);
+    }
+    let hidden: Option<i64> = conn
+        .query_row(
+            "SELECT hidden FROM turns WHERE id = ?1",
+            params![id as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(hidden.unwrap_or(0) != 0)
+}
+
+/// Batch-resolve the latest displayable turn ID for each schedule in `jobs`
+/// using a single SQLite reader connection (eliminating N+1 connection opens).
+///
+/// Mirrors [`list_turns_for_schedule_job`]: prefers the newest completed turn
+/// with non-empty `answer` or `widgets` among the latest 5 turns for each
+/// schedule, falling back to the newest turn for that schedule, and falling
+/// back to `origin = 'distill'` for distill jobs with zero linked turns.
+pub fn latest_turn_ids_for_schedules(
+    state_dir: &Path,
+    jobs: &[ScheduleRecord],
+) -> Result<std::collections::HashMap<u64, u64>> {
+    let mut out = std::collections::HashMap::new();
+    if jobs.is_empty() {
+        return Ok(out);
+    }
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(out);
+    };
+    let has_v6 = has_v6_schema(&conn)?;
+    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
+
+    let mut per_sched = conn.prepare(&format!(
+        "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
+         FROM turns
+         WHERE schedule_id = ?1
+           {hidden_filter}
+         ORDER BY id DESC
+         LIMIT 5"
+    ))?;
+
+    let pick_latest = |rows: &[(u64, String, bool, bool)]| -> Option<u64> {
+        rows.iter()
+            .find(|(_, st, has_ans, has_widgets)| st == "completed" && (*has_ans || *has_widgets))
+            .or_else(|| rows.first())
+            .map(|(id, _, _, _)| *id)
+    };
+
+    let mut distill_latest: Option<Option<u64>> = None;
+
+    for job in jobs {
+        let mut candidates: Vec<(u64, String, bool, bool)> = Vec::new();
+        let mapped = per_sched.query_map(params![job.id as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        for row in mapped {
+            candidates.push(row?);
+        }
+
+        if let Some(id) = pick_latest(&candidates) {
+            out.insert(job.id, id);
+            continue;
+        }
+
+        let looks_distill = job.name.to_ascii_lowercase().contains("distill")
+            || job.script.to_ascii_lowercase().contains("distill");
+        if looks_distill {
+            let cached = match distill_latest {
+                Some(v) => v,
+                None => {
+                    let mut fb = conn.prepare(&format!(
+                        "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
+                         FROM turns
+                         WHERE origin = 'distill'
+                           {hidden_filter}
+                         ORDER BY id DESC
+                         LIMIT 5"
+                    ))?;
+                    let mut fb_rows = Vec::new();
+                    let mapped_fb = fb.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as u64,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get::<_, i64>(3)? != 0,
+                        ))
+                    })?;
+                    for row in mapped_fb {
+                        fb_rows.push(row?);
+                    }
+                    let resolved = pick_latest(&fb_rows);
+                    distill_latest = Some(resolved);
+                    resolved
+                }
+            };
+            if let Some(id) = cached {
+                out.insert(job.id, id);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// List recent turns linked to `schedule_id`, newest first (`ORDER BY id DESC`).
 ///
 /// When `schedule_id` has zero directly linked turns and the schedule row in
@@ -1904,21 +2021,35 @@ pub fn conversation_turns(
     include_later: bool,
     max_turns: usize,
 ) -> Result<Vec<TurnRecord>> {
-    let Some(target) = get_turn(state_dir, target_id)? else {
-        return Ok(Vec::new());
-    };
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
     let has_v6 = has_v6_schema(&conn)?;
+    let target_meta: Option<(Option<i64>, i64)> = if has_v6 {
+        conn.query_row(
+            "SELECT conversation_id, hidden FROM turns WHERE id = ?1",
+            params![target_id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    } else {
+        conn.query_row(
+            "SELECT conversation_id, 0 FROM turns WHERE id = ?1",
+            params![target_id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    };
+    let Some((target_cid, hidden_val)) = target_meta else {
+        return Ok(Vec::new());
+    };
     let cols = turn_columns_for(has_v6);
-    let root_cid = target.conversation_id.unwrap_or(target.id) as i64;
+    let root_cid = target_cid.unwrap_or(target_id as i64);
     let upper = if include_later {
         i64::MAX
     } else {
         target_id as i64
     };
-    let hidden_val = i64::from(target.hidden);
     let hidden_clause = if has_v6 {
         "AND hidden = ?3"
     } else {
@@ -7248,5 +7379,133 @@ mod tests {
 
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn is_turn_hidden_and_batched_schedule_latest_turns() {
+        let dir = scratch("viewer-batch-helpers");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = unix_timestamp_ms();
+
+        let s1 = create_schedule(
+            &dir,
+            &NewSchedule {
+                name: "morning-brief".to_string(),
+                schedule_spec: "0 8 * * *".to_string(),
+                prompt: "brief".to_string(),
+                profile: "deep".to_string(),
+                script: String::new(),
+                no_agent: false,
+                suppress_token: None,
+                failure_deliver: FailureDeliver::Notify,
+                max_runs: None,
+                expires_at: None,
+                next_run_at: now + 60_000,
+            },
+            10,
+        )
+        .unwrap();
+
+        let s2 = create_schedule(
+            &dir,
+            &NewSchedule {
+                name: "weekly-distill".to_string(),
+                schedule_spec: "0 18 * * 0".to_string(),
+                prompt: String::new(),
+                profile: String::new(),
+                script: "hey-computer distill --since 7d".to_string(),
+                no_agent: true,
+                suppress_token: None,
+                failure_deliver: FailureDeliver::Notify,
+                max_runs: None,
+                expires_at: None,
+                next_run_at: now + 120_000,
+            },
+            10,
+        )
+        .unwrap();
+
+        store.create_turn(NewTurn {
+            id: 10,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            created_at_ms: now,
+            request: "brief".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Schedule,
+            schedule_id: Some(s1.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
+        });
+        store.finish_completed(10, "Today's brief".to_string(), vec![], now + 500);
+
+        store.create_turn(NewTurn {
+            id: 11,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            created_at_ms: now + 1_000,
+            request: "brief".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Schedule,
+            schedule_id: Some(s1.id),
+            hidden: false,
+            caller: None,
+            project_slug: None,
+        });
+        store.finish_failed(
+            11,
+            FailReason::Timeout,
+            "timed out".to_string(),
+            now + 1_500,
+        );
+
+        store.create_turn(NewTurn {
+            id: 12,
+            lane: Lane::Background,
+            status: TurnStatus::Running,
+            profile: String::new(),
+            created_at_ms: now + 2_000,
+            request: "distill".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Distill,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+        });
+        store.finish_completed(12, "Distilled".to_string(), vec![], now + 2_500);
+
+        store.create_turn(NewTurn {
+            id: 13,
+            lane: Lane::Interactive,
+            status: TurnStatus::Running,
+            profile: String::new(),
+            created_at_ms: now + 3_000,
+            request: "hidden caller".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: true,
+            caller: Some("agy".to_string()),
+            project_slug: None,
+        });
+        store.finish_completed(13, "secret".to_string(), vec![], now + 3_500);
+
+        store.flush().await;
+
+        assert!(!is_turn_hidden(&dir, 10).unwrap());
+        assert!(is_turn_hidden(&dir, 13).unwrap());
+        assert!(!is_turn_hidden(&dir, 9999).unwrap());
+
+        let jobs = list_schedules(&dir, true).unwrap();
+        let batched = latest_turn_ids_for_schedules(&dir, &jobs).unwrap();
+        assert_eq!(batched.get(&s1.id), Some(&10));
+        assert_eq!(batched.get(&s2.id), Some(&12));
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

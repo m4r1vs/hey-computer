@@ -1,16 +1,47 @@
 //! Background streaming, TTS, and schedule control IPC clients over
 //! `$XDG_RUNTIME_DIR/hey-computer.sock`.
+//!
+//! All daemon socket traffic shares one lazily initialized Tokio runtime
+//! (`viewer_runtime`) instead of spinning up a fresh runtime and OS threads per
+//! request. Live streaming turns throttle Markdown/Syntect rendering to ~20 Hz
+//! with a per-stream code-block highlight cache and coalesce chunk delivery into
+//! the GLib main loop so the GTK4 UI thread is never flooded.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use gtk4::glib;
 use hey_computer::config::Speak as SpeakConfig;
 use hey_computer::ipc;
 use hey_computer::protocol::{InputSource, Reply, Request, WidgetSpec};
-use hey_computer::render::render_markdown;
-use tokio::sync::mpsc::UnboundedSender;
+use hey_computer::render::{CodeHighlightCache, render_markdown_cached};
+
+use super::loader::load_activated_day_plan_dates;
+
+/// Minimum interval between consecutive full Markdown renders while a response
+/// is actively streaming (~20 Hz). The very first chunk renders immediately for
+/// zero-latency TTFT.
+const STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(50);
+
+static VIEWER_RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+fn viewer_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    match VIEWER_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("hc-viewer-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start viewer IPC runtime: {e}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => bail!("{msg}"),
+    }
+}
 
 #[derive(Debug)]
 pub enum StreamUiEvent {
@@ -24,7 +55,6 @@ pub enum StreamUiEvent {
     Chunk {
         id: u64,
         delta: String,
-        markdown: String,
         html: String,
     },
     Widget {
@@ -45,6 +75,7 @@ pub enum StreamUiEvent {
         profile: Option<String>,
         project_slug: Option<String>,
         duration_ms: u64,
+        activated_day_plan_dates: Vec<String>,
     },
     Error {
         id: Option<u64>,
@@ -70,186 +101,296 @@ pub fn normalize_ask_profile(raw: Option<&str>) -> Option<String> {
     }
 }
 
-pub fn spawn_ask_stream(
-    socket: PathBuf,
-    prompt: String,
-    profile: Option<String>,
-    reply_to: Option<u64>,
-    new_conversation: bool,
-    project: Option<String>,
-    tx: UnboundedSender<StreamUiEvent>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("hc-viewer-stream".to_string())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = tx.send(StreamUiEvent::Error {
-                        id: None,
-                        message: format!("cannot start viewer IPC runtime: {err}"),
+struct PendingChunk {
+    id: u64,
+    delta: String,
+    html: String,
+}
+
+struct ChunkCoalescer<F> {
+    slot: Mutex<Option<PendingChunk>>,
+    scheduled: AtomicBool,
+    deliver: F,
+}
+
+impl<F> ChunkCoalescer<F>
+where
+    F: Fn(StreamUiEvent) + Send + Sync + 'static,
+{
+    fn new(deliver: F) -> Arc<Self> {
+        Arc::new(Self {
+            slot: Mutex::new(None),
+            scheduled: AtomicBool::new(false),
+            deliver,
+        })
+    }
+
+    fn push_chunk(self: &Arc<Self>, id: u64, delta: String, html: String) {
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(existing) if existing.id == id => {
+                    existing.delta.push_str(&delta);
+                    existing.html = html;
+                }
+                _ => {
+                    *guard = Some(PendingChunk { id, delta, html });
+                }
+            }
+        }
+        if !self.scheduled.swap(true, Ordering::AcqRel) {
+            let this = Arc::clone(self);
+            glib::idle_add_once(move || {
+                this.scheduled.store(false, Ordering::Release);
+                let taken = {
+                    let mut guard = this.slot.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.take()
+                };
+                if let Some(chunk) = taken {
+                    (this.deliver)(StreamUiEvent::Chunk {
+                        id: chunk.id,
+                        delta: chunk.delta,
+                        html: chunk.html,
                     });
-                    return;
-                }
-            };
-
-            rt.block_on(async move {
-                let request = Request::Ask {
-                    text: prompt,
-                    wait: true,
-                    new: new_conversation,
-                    profile,
-                    background: false,
-                    suppress_token: None,
-                    attachments: Vec::new(),
-                    source: InputSource::Typed,
-                    reply_to: if new_conversation { None } else { reply_to },
-                    stream: true,
-                    distill: false,
-                    schedule_id: None,
-                    // Typed into the viewer by a person; a reply to automated
-                    // work is moved to the API-key agent by the daemon.
-                    automated: false,
-                    project,
-                    caller: None,
-                    caller_cwd: None,
-                    depth: 0,
-                    orchestrated_session_id: None,
-                };
-
-                let started = Instant::now();
-                let (accepted_id, mut client) = match ipc::ask_request(&socket, &request).await {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = tx.send(StreamUiEvent::Error {
-                            id: None,
-                            message: format!("{err:#}"),
-                        });
-                        return;
-                    }
-                };
-
-                if tx.send(StreamUiEvent::Started { id: accepted_id }).is_err() {
-                    return;
-                }
-
-                let mut text_buf = String::new();
-                let mut widgets_buf: Vec<WidgetSpec> = Vec::new();
-
-                loop {
-                    match client.next(None).await {
-                        Ok(Reply::Progress { id, status }) => {
-                            if tx.send(StreamUiEvent::Progress { id, status }).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Reply::Chunk { id, text }) => {
-                            text_buf.push_str(&text);
-                            let html = render_markdown(&text_buf);
-                            if tx
-                                .send(StreamUiEvent::Chunk {
-                                    id,
-                                    delta: text,
-                                    markdown: text_buf.clone(),
-                                    html,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Reply::Widget { id, widget }) => {
-                            widgets_buf.push(widget.clone());
-                            if tx
-                                .send(StreamUiEvent::Widget {
-                                    id,
-                                    widget,
-                                    widgets: widgets_buf.clone(),
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(Reply::Reset { id }) => {
-                            text_buf.clear();
-                            widgets_buf.clear();
-                            if tx.send(StreamUiEvent::Reset { id }).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Reply::Answer {
-                            id,
-                            text,
-                            denied,
-                            widgets,
-                            conversation_id,
-                            profile,
-                            project_slug,
-                            ..
-                        }) => {
-                            let final_md = if text.is_empty() && !text_buf.is_empty() {
-                                text_buf
-                            } else {
-                                text
-                            };
-                            let final_widgets = if widgets.is_empty() && !widgets_buf.is_empty() {
-                                widgets_buf
-                            } else {
-                                widgets
-                            };
-                            let final_html = render_markdown(&final_md);
-                            let _ = tx.send(StreamUiEvent::Done {
-                                id,
-                                conversation_id: conversation_id.unwrap_or(id),
-                                markdown: final_md,
-                                html: final_html,
-                                widgets: final_widgets,
-                                denied,
-                                profile,
-                                project_slug,
-                                duration_ms: started.elapsed().as_millis() as u64,
-                            });
-                            break;
-                        }
-                        Ok(Reply::Failed {
-                            id,
-                            reason,
-                            message,
-                        }) => {
-                            let msg = if message.trim().is_empty() {
-                                reason.headline().to_string()
-                            } else {
-                                format!("{}: {message}", reason.headline())
-                            };
-                            let _ = tx.send(StreamUiEvent::Error {
-                                id: Some(id),
-                                message: msg,
-                            });
-                            break;
-                        }
-                        Ok(Reply::Error { message }) => {
-                            let _ = tx.send(StreamUiEvent::Error {
-                                id: Some(accepted_id),
-                                message,
-                            });
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            let _ = tx.send(StreamUiEvent::Error {
-                                id: Some(accepted_id),
-                                message: format!("{err:#}"),
-                            });
-                            break;
-                        }
-                    }
                 }
             });
+        }
+    }
+
+    fn clear_pending_chunk(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take();
+    }
+
+    fn send_immediate(self: &Arc<Self>, event: StreamUiEvent) {
+        let this = Arc::clone(self);
+        glib::idle_add_once(move || {
+            (this.deliver)(event);
         });
+    }
+}
+
+pub struct AskStreamParams {
+    pub socket: PathBuf,
+    pub state_dir: Option<PathBuf>,
+    pub prompt: String,
+    pub profile: Option<String>,
+    pub reply_to: Option<u64>,
+    pub new_conversation: bool,
+    pub project: Option<String>,
+}
+
+pub fn spawn_ask_stream(
+    params: AskStreamParams,
+    deliver: impl Fn(StreamUiEvent) + Send + Sync + 'static,
+) {
+    let coalescer = ChunkCoalescer::new(deliver);
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            coalescer.send_immediate(StreamUiEvent::Error {
+                id: None,
+                message: format!("{err:#}"),
+            });
+            return;
+        }
+    };
+
+    rt.spawn(async move {
+        let request = Request::Ask {
+            text: params.prompt,
+            wait: true,
+            new: params.new_conversation,
+            profile: params.profile,
+            background: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: if params.new_conversation {
+                None
+            } else {
+                params.reply_to
+            },
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            // Typed into the viewer by a person; a reply to automated
+            // work is moved to the API-key agent by the daemon.
+            automated: false,
+            project: params.project,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+        };
+
+        let started = Instant::now();
+        let (accepted_id, mut client) = match ipc::ask_request(&params.socket, &request).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                coalescer.send_immediate(StreamUiEvent::Error {
+                    id: None,
+                    message: format!("{err:#}"),
+                });
+                return;
+            }
+        };
+
+        coalescer.send_immediate(StreamUiEvent::Started { id: accepted_id });
+
+        let mut text_buf = String::new();
+        let mut pending_delta = String::new();
+        let mut pending_chunk_id = accepted_id;
+        let mut widgets_buf: Vec<WidgetSpec> = Vec::new();
+        let mut code_cache = CodeHighlightCache::new();
+        let mut last_render: Option<Instant> = None;
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let reply_opt = match flush_deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        biased;
+                        res = client.next(None) => Some(res),
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                }
+                None => Some(client.next(None).await),
+            };
+
+            let Some(reply_res) = reply_opt else {
+                flush_deadline = None;
+                if !pending_delta.is_empty() {
+                    let delta = std::mem::take(&mut pending_delta);
+                    let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                    last_render = Some(Instant::now());
+                    coalescer.push_chunk(pending_chunk_id, delta, html);
+                }
+                continue;
+            };
+
+            match reply_res {
+                Ok(Reply::Progress { id, status }) => {
+                    coalescer.send_immediate(StreamUiEvent::Progress { id, status });
+                }
+                Ok(Reply::Chunk { id, text }) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    text_buf.push_str(&text);
+                    pending_delta.push_str(&text);
+                    pending_chunk_id = id;
+
+                    let should_render_now = match last_render {
+                        None => true,
+                        Some(prev) => prev.elapsed() >= STREAM_RENDER_INTERVAL,
+                    };
+                    if should_render_now {
+                        flush_deadline = None;
+                        let delta = std::mem::take(&mut pending_delta);
+                        let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                        last_render = Some(Instant::now());
+                        coalescer.push_chunk(id, delta, html);
+                    } else if flush_deadline.is_none() {
+                        let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
+                        let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
+                        flush_deadline = Some(tokio::time::Instant::now() + wait);
+                    }
+                }
+                Ok(Reply::Widget { id, widget }) => {
+                    widgets_buf.push(widget.clone());
+                    coalescer.send_immediate(StreamUiEvent::Widget {
+                        id,
+                        widget,
+                        widgets: widgets_buf.clone(),
+                    });
+                }
+                Ok(Reply::Reset { id }) => {
+                    text_buf.clear();
+                    pending_delta.clear();
+                    widgets_buf.clear();
+                    code_cache.clear();
+                    last_render = None;
+                    flush_deadline = None;
+                    coalescer.clear_pending_chunk();
+                    coalescer.send_immediate(StreamUiEvent::Reset { id });
+                }
+                Ok(Reply::Answer {
+                    id,
+                    text,
+                    denied,
+                    widgets,
+                    conversation_id,
+                    profile,
+                    project_slug,
+                    ..
+                }) => {
+                    coalescer.clear_pending_chunk();
+
+                    let final_md = if text.is_empty() && !text_buf.is_empty() {
+                        text_buf
+                    } else {
+                        text
+                    };
+                    let final_widgets = if widgets.is_empty() && !widgets_buf.is_empty() {
+                        widgets_buf
+                    } else {
+                        widgets
+                    };
+                    let final_html = render_markdown_cached(&final_md, Some(&mut code_cache));
+                    let activated_day_plan_dates =
+                        load_activated_day_plan_dates(params.state_dir.as_deref());
+                    coalescer.send_immediate(StreamUiEvent::Done {
+                        id,
+                        conversation_id: conversation_id.unwrap_or(id),
+                        markdown: final_md,
+                        html: final_html,
+                        widgets: final_widgets,
+                        denied,
+                        profile,
+                        project_slug,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        activated_day_plan_dates,
+                    });
+                    break;
+                }
+                Ok(Reply::Failed {
+                    id,
+                    reason,
+                    message,
+                }) => {
+                    coalescer.clear_pending_chunk();
+                    let msg = if message.trim().is_empty() {
+                        reason.headline().to_string()
+                    } else {
+                        format!("{}: {message}", reason.headline())
+                    };
+                    coalescer.send_immediate(StreamUiEvent::Error {
+                        id: Some(id),
+                        message: msg,
+                    });
+                    break;
+                }
+                Ok(Reply::Error { message }) => {
+                    coalescer.clear_pending_chunk();
+                    coalescer.send_immediate(StreamUiEvent::Error {
+                        id: Some(accepted_id),
+                        message,
+                    });
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    coalescer.clear_pending_chunk();
+                    coalescer.send_immediate(StreamUiEvent::Error {
+                        id: Some(accepted_id),
+                        message: format!("{err:#}"),
+                    });
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Stream TTS playback over `hey-computer.sock` (`Request::ReadAloud`) with
@@ -259,100 +400,96 @@ pub fn spawn_tts_stream(
     speak_config: SpeakConfig,
     text: String,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-    tx: UnboundedSender<TtsUiEvent>,
+    deliver: impl Fn(TtsUiEvent) + Send + Sync + 'static,
 ) {
-    let _ = std::thread::Builder::new()
-        .name("hc-viewer-tts".to_string())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                let _ = tx.send(TtsUiEvent::Error(
-                    "cannot start viewer TTS runtime".to_string(),
-                ));
-                return;
-            };
-            rt.block_on(async move {
-                if *cancel_rx.borrow() {
-                    let _ = tx.send(TtsUiEvent::Finished);
-                    return;
-                }
+    let deliver = Arc::new(deliver);
+    let send_ui = |deliver: &Arc<dyn Fn(TtsUiEvent) + Send + Sync>, ev: TtsUiEvent| {
+        let cb = Arc::clone(deliver);
+        glib::idle_add_once(move || cb(ev));
+    };
+    let deliver_dyn: Arc<dyn Fn(TtsUiEvent) + Send + Sync> = deliver;
 
-                let mut fallback_offline = socket.is_none();
-                if let Some(ref sock_path) = socket {
-                    let req = Request::ReadAloud { text: text.clone() };
-                    match ipc::Client::send(sock_path, &req).await {
-                        Ok(mut client) => {
-                            let mut started = false;
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    res = cancel_rx.changed() => {
-                                        if res.is_err() || *cancel_rx.borrow() {
-                                            // Dropping `client` closes the socket so the daemon
-                                            // stops `piper | pw-play` and unpauses ducked media.
-                                            drop(client);
-                                            let _ = tx.send(TtsUiEvent::Finished);
-                                            return;
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            send_ui(&deliver_dyn, TtsUiEvent::Error(format!("{err:#}")));
+            return;
+        }
+    };
+
+    rt.spawn(async move {
+        if *cancel_rx.borrow() {
+            send_ui(&deliver_dyn, TtsUiEvent::Finished);
+            return;
+        }
+
+        let mut fallback_offline = socket.is_none();
+        if let Some(ref sock_path) = socket {
+            let req = Request::ReadAloud { text: text.clone() };
+            match ipc::Client::send(sock_path, &req).await {
+                Ok(mut client) => {
+                    let mut started = false;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = cancel_rx.changed() => {
+                                if res.is_err() || *cancel_rx.borrow() {
+                                    // Dropping `client` closes the socket so the daemon
+                                    // stops `piper | pw-play` and unpauses ducked media.
+                                    drop(client);
+                                    send_ui(&deliver_dyn, TtsUiEvent::Finished);
+                                    return;
+                                }
+                            }
+                            reply = client.next(None) => {
+                                match reply {
+                                    Ok(Reply::SpeakStarted { .. }) => {
+                                        if !started {
+                                            started = true;
+                                            send_ui(&deliver_dyn, TtsUiEvent::Started);
                                         }
                                     }
-                                    reply = client.next(None) => {
-                                        match reply {
-                                            Ok(Reply::SpeakStarted { .. }) => {
-                                                if !started {
-                                                    started = true;
-                                                    let _ = tx.send(TtsUiEvent::Started);
-                                                }
-                                            }
-                                            Ok(Reply::SpeakFinished { .. }) => {
-                                                let _ = tx.send(TtsUiEvent::Finished);
-                                                return;
-                                            }
-                                            Ok(Reply::Error { message }) => {
-                                                let _ = tx.send(TtsUiEvent::Error(message));
-                                                return;
-                                            }
-                                            Ok(_) => {}
-                                            Err(err) => {
-                                                if started {
-                                                    let _ = tx.send(TtsUiEvent::Finished);
-                                                } else {
-                                                    let _ = tx.send(TtsUiEvent::Error(format!("{err:#}")));
-                                                }
-                                                return;
-                                            }
+                                    Ok(Reply::SpeakFinished { .. }) => {
+                                        send_ui(&deliver_dyn, TtsUiEvent::Finished);
+                                        return;
+                                    }
+                                    Ok(Reply::Error { message }) => {
+                                        send_ui(&deliver_dyn, TtsUiEvent::Error(message));
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        if started {
+                                            send_ui(&deliver_dyn, TtsUiEvent::Finished);
+                                        } else {
+                                            send_ui(&deliver_dyn, TtsUiEvent::Error(format!("{err:#}")));
                                         }
+                                        return;
                                     }
                                 }
                             }
                         }
-                        Err(err) => {
-                            if err.downcast_ref::<ipc::NotRunning>().is_some() {
-                                fallback_offline = true;
-                            } else {
-                                let _ = tx.send(TtsUiEvent::Error(format!("{err:#}")));
-                                return;
-                            }
-                        }
                     }
                 }
+                Err(err) => {
+                    if err.downcast_ref::<ipc::NotRunning>().is_some() {
+                        fallback_offline = true;
+                    } else {
+                        send_ui(&deliver_dyn, TtsUiEvent::Error(format!("{err:#}")));
+                        return;
+                    }
+                }
+            }
+        }
 
-                if fallback_offline {
-                    let _ = tx.send(TtsUiEvent::Started);
-                    match hey_computer::present::speak_text_local(&speak_config, text, cancel_rx)
-                        .await
-                    {
-                        Ok(_) => {
-                            let _ = tx.send(TtsUiEvent::Finished);
-                        }
-                        Err(err) => {
-                            let _ = tx.send(TtsUiEvent::Error(format!("{err:#}")));
-                        }
-                    }
-                }
-            });
-        });
+        if fallback_offline {
+            send_ui(&deliver_dyn, TtsUiEvent::Started);
+            match hey_computer::present::speak_text_local(&speak_config, text, cancel_rx).await {
+                Ok(_) => send_ui(&deliver_dyn, TtsUiEvent::Finished),
+                Err(err) => send_ui(&deliver_dyn, TtsUiEvent::Error(format!("{err:#}"))),
+            }
+        }
+    });
 }
 
 /// Query currently running schedule IDs from the daemon (gracefully returning
@@ -361,10 +498,7 @@ pub fn query_running_schedule_ids(socket: Option<&Path>) -> HashSet<u64> {
     let Some(path) = socket else {
         return HashSet::new();
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(rt) = viewer_runtime() else {
         return HashSet::new();
     };
     rt.block_on(async move {
@@ -383,9 +517,7 @@ pub fn send_schedule_run(socket: Option<&Path>, target: &str) -> Result<String> 
     let Some(path) = socket else {
         bail!("No daemon socket path configured");
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = viewer_runtime()?;
     let target = target.to_string();
     rt.block_on(async move {
         match ipc::request(path, &Request::ScheduleRun { target }).await? {
@@ -400,10 +532,7 @@ fn send_fire_and_forget_request(socket: Option<&Path>, request: Request) {
     let Some(path) = socket else {
         return;
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(rt) = viewer_runtime() else {
         return;
     };
     rt.block_on(async move {
@@ -440,9 +569,7 @@ pub fn tag_conversation_project(
     let Some(path) = socket else {
         bail!("No daemon socket path configured");
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = viewer_runtime()?;
     rt.block_on(async move {
         let req = Request::TagConversationProject {
             conversation_id: Some(conversation_id),
@@ -462,9 +589,7 @@ pub fn coding_action(socket: Option<&Path>, req: Request) -> Result<serde_json::
     let Some(path) = socket else {
         bail!("No daemon socket path configured");
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = viewer_runtime()?;
     rt.block_on(async move {
         match ipc::request(path, &req).await? {
             Reply::CodingResult { payload } => Ok(payload),

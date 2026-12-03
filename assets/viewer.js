@@ -305,9 +305,13 @@
   }
 
   function hostSyncActiveThread(thread, latestTurnId, title) {
+    const includeThread = thread && thread !== lastSyncedThreadRef ? thread : null;
+    if (includeThread) {
+      lastSyncedThreadRef = includeThread;
+    }
     return hostPost({
       type: "sync_active_thread",
-      thread: thread || null,
+      thread: includeThread,
       latestTurnId: latestTurnId !== undefined ? latestTurnId : null,
       title: title || ""
     });
@@ -439,20 +443,36 @@
     });
   }
 
-  function hostSaveViewState() {
+  function hostSaveViewState(force) {
+    const viewMode = state.viewMode || "thread";
+    const turnId = state.latestTurnId !== undefined ? state.latestTurnId : null;
+    const scheduleTarget = state.activeScheduleTarget || null;
+    const projectSlug = state.activeProjectSlug || null;
+    const scrollY = Math.max(0, Math.round(window.scrollY || 0));
+    const key = [
+      viewMode,
+      turnId === null ? "" : String(turnId),
+      scheduleTarget || "",
+      projectSlug || "",
+      String(scrollY)
+    ].join("|");
+    if (!force && key === lastSentViewStateKey) {
+      return false;
+    }
+    lastSentViewStateKey = key;
     return hostPost({
       type: "save_view_state",
-      viewMode: state.viewMode || "thread",
-      turnId: state.latestTurnId !== undefined ? state.latestTurnId : null,
-      scheduleTarget: state.activeScheduleTarget || null,
-      projectSlug: state.activeProjectSlug || null,
-      scrollY: Math.max(0, Math.round(window.scrollY || 0))
+      viewMode: viewMode,
+      turnId: turnId,
+      scheduleTarget: scheduleTarget,
+      projectSlug: projectSlug,
+      scrollY: scrollY
     });
   }
 
   function hostCloseWindow() {
     if (bootRestoreComplete) {
-      hostSaveViewState();
+      hostSaveViewState(true);
     }
     if (rawHost && typeof rawHost.closeWindow === "function") {
       rawHost.closeWindow();
@@ -1039,6 +1059,7 @@
   let scrollAnimTarget = null;
   let scrollAnimStartY = 0;
   let scrollAnimStartT = 0;
+  let scrollAnimMaxY = null;
 
   // 100-entry JumpList (`Ctrl-o` / `Ctrl-i`)
   let jumpList = [];
@@ -1047,6 +1068,8 @@
   let bootRestoreComplete = false;
   let userScrolledSinceBoot = false;
   let viewStateSaveTimer = null;
+  let lastSentViewStateKey = "";
+  let lastSyncedThreadRef = state.thread;
 
   function scheduleSaveViewState(immediate) {
     if (!bootRestoreComplete) return;
@@ -1055,7 +1078,7 @@
         clearTimeout(viewStateSaveTimer);
         viewStateSaveTimer = null;
       }
-      hostSaveViewState();
+      hostSaveViewState(true);
       return;
     }
     if (viewStateSaveTimer !== null) {
@@ -1063,8 +1086,8 @@
     }
     viewStateSaveTimer = setTimeout(function () {
       viewStateSaveTimer = null;
-      hostSaveViewState();
-    }, 180);
+      hostSaveViewState(false);
+    }, 600);
   }
 
   // Find bar origin scroll Y (for recording jump point on committed Enter jump)
@@ -1072,6 +1095,8 @@
 
   // Drawer keyboard list selection state
   let drawerSelectedIdx = 0;
+  let drawerItemNodes = [];
+  let selectedDrawerNode = null;
 
   const dom = {};
 
@@ -1291,6 +1316,7 @@
       scrollAnimRaf = null;
     }
     scrollAnimTarget = null;
+    scrollAnimMaxY = null;
   }
 
   function maxScrollY() {
@@ -1298,14 +1324,23 @@
   }
 
   function vimScrollBy(delta, isRepeat) {
+    const curY = window.scrollY;
+    const maxY = scrollAnimMaxY !== null ? scrollAnimMaxY : maxScrollY();
+    scrollAnimMaxY = maxY;
+    const base = scrollAnimTarget !== null ? scrollAnimTarget : curY;
+    let target = base + delta;
     if (isRepeat) {
-      cancelScrollAnim();
-      window.scrollBy({ top: delta, behavior: "instant" });
-      return;
+      // Bound lookahead while key is held so scrolling stays smooth at display
+      // refresh rate instead of snapping at 30 Hz key-repeat, yet stops crisply.
+      const cap = Math.abs(delta) * 2.5;
+      if (delta > 0) {
+        target = Math.min(target, curY + cap);
+      } else {
+        target = Math.max(target, curY - cap);
+      }
     }
-    const base = scrollAnimTarget !== null ? scrollAnimTarget : window.scrollY;
-    const target = Math.max(0, Math.min(maxScrollY(), base + delta));
-    scrollAnimStartY = window.scrollY;
+    target = Math.max(0, Math.min(maxY, target));
+    scrollAnimStartY = curY;
     scrollAnimTarget = target;
     scrollAnimStartT = performance.now();
 
@@ -1313,6 +1348,7 @@
       const step = function (now) {
         if (scrollAnimTarget === null) {
           scrollAnimRaf = null;
+          scrollAnimMaxY = null;
           return;
         }
         const t = Math.min(1, (now - scrollAnimStartT) / SCROLL_LERP_MS);
@@ -1325,6 +1361,7 @@
           window.scrollTo({ top: scrollAnimTarget, behavior: "instant" });
           scrollAnimRaf = null;
           scrollAnimTarget = null;
+          scrollAnimMaxY = null;
         }
       };
       scrollAnimRaf = requestAnimationFrame(step);
@@ -3709,6 +3746,13 @@
     }
   }
 
+  function cancelStreamRenderRaf(streamRef) {
+    if (streamRef && streamRef.renderRaf !== null && streamRef.renderRaf !== undefined) {
+      cancelAnimationFrame(streamRef.renderRaf);
+      streamRef.renderRaf = null;
+    }
+  }
+
   function handleStreamChunk(ev) {
     if (!activeStreamRef) {
       handleStreamStart(ev);
@@ -3729,11 +3773,23 @@
     }
 
     activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
-    activeStreamRef.turn.html = html
+    const nextHtml = html
       ? ensureMarkdownWrapper(html, activeStreamRef.rawBuffer)
       : renderFallbackMarkdown(activeStreamRef.rawBuffer);
+    activeStreamRef.turn.html = nextHtml;
+    activeStreamRef.pendingHtml = nextHtml;
 
-    activeStreamRef.refs.body.innerHTML = activeStreamRef.turn.html;
+    if (!activeStreamRef.renderRaf) {
+      const ref = activeStreamRef;
+      ref.renderRaf = requestAnimationFrame(function () {
+        ref.renderRaf = null;
+        if (activeStreamRef !== ref) return;
+        if (ref.pendingHtml !== null && ref.pendingHtml !== undefined) {
+          ref.refs.body.innerHTML = ref.pendingHtml;
+          ref.pendingHtml = null;
+        }
+      });
+    }
   }
 
   function handleStreamWidget(ev) {
@@ -3755,6 +3811,8 @@
 
   function handleStreamReset() {
     if (!activeStreamRef) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef.pendingHtml = null;
     activeStreamRef.rawBuffer = "";
     activeStreamRef.turn.markdown = "";
     activeStreamRef.turn.widgets = [];
@@ -3769,6 +3827,8 @@
 
   function handleStreamDone(ev) {
     if (!activeStreamRef) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef.pendingHtml = null;
     const html = ev.html || ev.renderedHtml || ev.rendered_html || "";
     const md = ev.markdown !== undefined ? ev.markdown : activeStreamRef.rawBuffer;
     const finishedTurnId = parsePositiveTurnId(ev.turnId || ev.id);
@@ -3860,6 +3920,7 @@
     }
 
     activeStreamRef.refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    lastSyncedThreadRef = state.thread;
     activeStreamRef = null;
     syncComposerBusy(false);
     updateActivatedDayPlanDates(ev.activatedDayPlanDates || ev.activated_day_plan_dates || null);
@@ -3868,6 +3929,8 @@
   function handleStreamError(ev) {
     const errMsg = String(ev.message || "Request failed.");
     if (activeStreamRef) {
+      cancelStreamRenderRaf(activeStreamRef);
+      activeStreamRef.pendingHtml = null;
       if (activeStreamRef.refs.streamIndicator) {
         activeStreamRef.refs.streamIndicator.remove();
       }
@@ -4164,27 +4227,37 @@
   }
 
   function getDrawerItemNodes() {
+    if (drawerItemNodes.length > 0 && drawerItemNodes[0].isConnected) {
+      return drawerItemNodes;
+    }
     if (!dom.drawerHistoryList) return [];
-    return Array.prototype.slice.call(
+    drawerItemNodes = Array.prototype.slice.call(
       dom.drawerHistoryList.querySelectorAll(".drawer-item")
     );
+    return drawerItemNodes;
   }
 
-  function syncDrawerSelection() {
+  function syncDrawerSelection(shouldScroll) {
     const items = getDrawerItemNodes();
     if (items.length === 0) {
       drawerSelectedIdx = 0;
+      if (selectedDrawerNode) {
+        selectedDrawerNode.classList.remove("is-selected");
+        selectedDrawerNode = null;
+      }
       return;
     }
     if (drawerSelectedIdx < 0) drawerSelectedIdx = 0;
     if (drawerSelectedIdx >= items.length) drawerSelectedIdx = items.length - 1;
-    items.forEach(function (node, idx) {
-      const sel = idx === drawerSelectedIdx;
-      node.classList.toggle("is-selected", sel);
-      if (sel) {
-        node.scrollIntoView({ block: "nearest" });
-      }
-    });
+    const nextNode = items[drawerSelectedIdx];
+    if (selectedDrawerNode && selectedDrawerNode !== nextNode) {
+      selectedDrawerNode.classList.remove("is-selected");
+    }
+    nextNode.classList.add("is-selected");
+    selectedDrawerNode = nextNode;
+    if (shouldScroll !== false) {
+      nextNode.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function moveDrawerSelection(delta) {
@@ -4208,6 +4281,8 @@
     state.history = list;
     if (!dom.drawerHistoryList || state.drawerTab !== "history") return;
     dom.drawerHistoryList.innerHTML = "";
+    drawerItemNodes = [];
+    selectedDrawerNode = null;
     drawerSelectedIdx = 0;
 
     if (list.length === 0) {
@@ -4264,7 +4339,7 @@
 
       btn.addEventListener("mouseenter", function () {
         drawerSelectedIdx = idx;
-        syncDrawerSelection();
+        syncDrawerSelection(false);
       });
 
       btn.addEventListener("click", function () {
@@ -4284,6 +4359,8 @@
   function renderDrawerSchedules(filterQuery) {
     if (!dom.drawerHistoryList || state.drawerTab !== "schedules") return;
     dom.drawerHistoryList.innerHTML = "";
+    drawerItemNodes = [];
+    selectedDrawerNode = null;
     drawerSelectedIdx = 0;
 
     const q = String(filterQuery || "").trim().toLowerCase();
@@ -4333,7 +4410,7 @@
 
       btn.addEventListener("mouseenter", function () {
         drawerSelectedIdx = idx;
-        syncDrawerSelection();
+        syncDrawerSelection(false);
       });
 
       btn.addEventListener("click", function () {
@@ -4363,6 +4440,8 @@
   function renderDrawerProjects(filterQuery) {
     if (!dom.drawerHistoryList || state.drawerTab !== "projects") return;
     dom.drawerHistoryList.innerHTML = "";
+    drawerItemNodes = [];
+    selectedDrawerNode = null;
     drawerSelectedIdx = 0;
 
     const q = String(filterQuery || "").trim();
@@ -4429,7 +4508,7 @@
 
         btn.addEventListener("mouseenter", function () {
           drawerSelectedIdx = idx;
-          syncDrawerSelection();
+          syncDrawerSelection(false);
         });
         btn.addEventListener("click", function () {
           openProjectDetailView(s.slug);
@@ -4818,6 +4897,7 @@
         break;
 
       case "thread_loaded": {
+        cancelStreamRenderRaf(activeStreamRef);
         activeStreamRef = null;
         syncComposerBusy(false);
         if (Array.isArray(ev.activatedDayPlanDates || ev.activated_day_plan_dates)) {
@@ -4827,6 +4907,7 @@
           window.__HC_ACTIVATED_DAY_PLAN_DATES__ = state.activatedDayPlanDates.slice();
         }
         state.thread = normalizeThread(ev.thread, dropCapEnabled);
+        lastSyncedThreadRef = state.thread;
         const latest = parsePositiveTurnId(ev.latestTurnId);
         if (latest !== null) {
           state.latestTurnId = latest;

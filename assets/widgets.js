@@ -6,6 +6,47 @@
 (function () {
   "use strict";
 
+  // Central self-pruning event registries so re-rendering threads/widgets never
+  // leaks detached DOM trees or permanent `window.addEventListener` closures.
+  const widgetAckSubscribers = new Set();
+  const widgetErrorSubscribers = new Set();
+
+  function onWidgetAck(card, handler) {
+    widgetAckSubscribers.add({ card: card, handler: handler });
+  }
+
+  function onWidgetError(card, handler) {
+    widgetErrorSubscribers.add({ card: card, handler: handler });
+  }
+
+  window.addEventListener("hc:widget_ack", function (ev) {
+    for (const sub of Array.from(widgetAckSubscribers)) {
+      if (!sub.card || !sub.card.isConnected) {
+        widgetAckSubscribers.delete(sub);
+        continue;
+      }
+      try {
+        sub.handler(ev);
+      } catch (err) {
+        console.error("[hc-widgets] widget_ack handler error", err);
+      }
+    }
+  });
+
+  window.addEventListener("hc:widget-error", function (ev) {
+    for (const sub of Array.from(widgetErrorSubscribers)) {
+      if (!sub.card || !sub.card.isConnected) {
+        widgetErrorSubscribers.delete(sub);
+        continue;
+      }
+      try {
+        sub.handler(ev);
+      } catch (err) {
+        console.error("[hc-widgets] widget-error handler error", err);
+      }
+    }
+  });
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -1172,7 +1213,7 @@
         skillPath: skillDraft ? skillDraft.path : null
       });
     });
-    window.addEventListener("hc:widget_ack", function (ev) {
+    onWidgetAck(shell.card, function (ev) {
       const d = ev && ev.detail ? ev.detail : {};
       if (d.widgetKind === "distill_diff" && d.action === "approve_changes") {
         if (d.ok === false) {
@@ -1889,8 +1930,7 @@
       emitWidgetAction("day_plan", "confirm_plan", buildLivePayload());
     });
 
-    window.addEventListener("hc:widget_ack", function (ev) {
-      if (!shell.card.isConnected) return;
+    onWidgetAck(shell.card, function (ev) {
       const d = ev && ev.detail ? ev.detail : {};
       if (d.widgetKind !== "day_plan" || d.action !== "confirm_plan") return;
       const ackId = d.widgetId ? String(d.widgetId) : null;
@@ -2217,8 +2257,7 @@
 
     renderCardContent();
 
-    window.addEventListener("hc:widget_ack", function (ev) {
-      if (!shell.card.isConnected) return;
+    onWidgetAck(shell.card, function (ev) {
       const d = ev && ev.detail ? ev.detail : {};
       if (d.widgetKind !== "album_of_the_day") return;
       const ackId = d.widgetId ? String(d.widgetId) : null;
@@ -2345,10 +2384,8 @@
       errBanner.hidden = true;
     });
 
-    window.addEventListener("hc:widget-error", function (ev) {
-      if (shell.card.isConnected) {
-        surfaceWidgetError(ev.detail || {});
-      }
+    onWidgetError(shell.card, function (ev) {
+      surfaceWidgetError(ev.detail || {});
     });
 
     try {

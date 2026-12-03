@@ -5,12 +5,19 @@
 //! semantic Flexoki token classes so CSS themes switch light/dark cleanly via
 //! custom properties without re-rendering HTML.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+
+thread_local! {
+    static SCOPE_CLASS_CACHE: RefCell<HashMap<Scope, Option<&'static str>>> =
+        RefCell::new(HashMap::with_capacity(128));
+}
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
@@ -56,6 +63,7 @@ pub fn highlight_code(code: &str, lang: &str) -> String {
 
     let mut html = String::with_capacity(trimmed.len() * 2 + 64);
     let mut first_line = true;
+    let mut pending_text = String::with_capacity(64);
 
     for raw_line in LinesWithEndings::from(trimmed) {
         if !first_line {
@@ -77,7 +85,7 @@ pub fn highlight_code(code: &str, lang: &str) -> String {
             Ok(ops) => {
                 let mut prev_pos = 0usize;
                 let mut pending_class: Option<&'static str> = None;
-                let mut pending_text = String::new();
+                pending_text.clear();
 
                 let flush_run = |out: &mut String, cls: Option<&'static str>, buf: &mut String| {
                     if let Some(c) = cls
@@ -201,131 +209,148 @@ fn resolve_syntax<'a>(ss: &'a SyntaxSet, raw_lang: &str) -> &'a SyntaxReference 
 }
 
 /// Map the active TextMate `ScopeStack` (from innermost to outermost) to one of
-/// the 12 Flexoki token classes.
+/// the 12 Flexoki token classes. Individual interned [`Scope`] IDs are cached
+/// per thread so `Scope::build_string` only runs once per unique scope.
 fn classify_scopes(stack: &ScopeStack) -> &'static str {
-    for scope in stack.as_slice().iter().rev() {
-        let s = scope.build_string();
-        let s = s.as_str();
-
-        if s.starts_with("comment.block.documentation")
-            || s.starts_with("comment.line.documentation")
-            || s.starts_with("string.quoted.docstring")
-            || (s.starts_with("comment") && s.contains("documentation"))
-        {
-            return "tk-doc";
-        }
-        if s.starts_with("comment") || s.starts_with("punctuation.definition.comment") {
-            return "tk-comment";
-        }
-
-        if s.starts_with("meta.annotation")
-            || s.starts_with("meta.attribute")
-            || s.starts_with("meta.preprocessor")
-            || s.starts_with("punctuation.definition.annotation")
-            || s.starts_with("entity.name.function.macro")
-            || s.starts_with("support.macro")
-            || s.starts_with("keyword.control.directive")
-            || s.starts_with("keyword.other.at-rule")
-            || s.starts_with("meta.diff.header")
-            || s.starts_with("meta.diff.range")
-        {
-            return "tk-meta";
-        }
-
-        if s.starts_with("keyword.operator")
-            || s.starts_with("storage.type.function.arrow")
-            || s.starts_with("punctuation.accessor")
-            || s.starts_with("punctuation.separator.key-value")
-            || s.starts_with("punctuation.section.interpolation")
-            || s.starts_with("punctuation.definition.interpolation")
-            || s.starts_with("constant.character.escape")
-        {
-            return "tk-op";
-        }
-
-        if s.starts_with("keyword")
-            || s.starts_with("storage.type")
-            || s.starts_with("storage.modifier")
-            || s.starts_with("markup.deleted")
-        {
-            return "tk-kw";
-        }
-
-        if s.starts_with("constant.numeric")
-            || s.starts_with("constant.language")
-            || s.starts_with("constant.character")
-            || s.starts_with("constant.other.color")
-        {
-            return "tk-num";
-        }
-
-        if s.starts_with("entity.name.function")
-            || s.starts_with("support.function")
-            || s.starts_with("variable.function")
-            || s.starts_with("meta.function-call.generic")
-        {
-            return "tk-fn";
-        }
-
-        if s.starts_with("entity.name.type")
-            || s.starts_with("entity.name.struct")
-            || s.starts_with("entity.name.enum")
-            || s.starts_with("entity.name.trait")
-            || s.starts_with("entity.name.interface")
-            || s.starts_with("entity.name.class")
-            || s.starts_with("entity.name.impl")
-            || s.starts_with("support.type.primitive")
-            || s.starts_with("support.type.builtin")
-        {
-            return "tk-type";
-        }
-
-        if s.starts_with("support.type.property-name")
-            || s.starts_with("punctuation.support.type.property-name")
-            || s.starts_with("entity.other.attribute-name")
-            || s.starts_with("variable.other.property")
-            || s.starts_with("variable.other.member")
-            || s.starts_with("variable.other.readwrite.member")
-            || s.starts_with("variable.parameter")
-            || s.starts_with("meta.object-literal.key")
-            || s.starts_with("entity.name.tag.yaml")
-        {
-            return "tk-prop";
-        }
-
-        if s.starts_with("entity.name.tag")
-            || s.starts_with("entity.name.section")
-            || s.starts_with("entity.name.namespace")
-            || s.starts_with("entity.name.module")
-            || s.starts_with("entity.other.inherited-class")
-            || s.starts_with("support.class")
-        {
-            return "tk-entity";
-        }
-
-        if s.starts_with("support.type") {
-            return "tk-type";
-        }
-
-        // Stop before an outer `string` scope when inside `${...}` interpolation.
-        if s.starts_with("variable")
-            || s.starts_with("meta.interpolation")
-            || s.starts_with("meta.template.expression")
-            || s.starts_with("meta.embedded")
-        {
-            return "tk-fg";
-        }
-
-        if s.starts_with("string")
-            || s.starts_with("constant.other.symbol")
-            || s.starts_with("markup.inserted")
-            || s.starts_with("markup.inline.raw")
-        {
-            return "tk-str";
+    for &scope in stack.as_slice().iter().rev() {
+        if let Some(cls) = classify_single_scope(scope) {
+            return cls;
         }
     }
-
     "tk-fg"
+}
+
+fn classify_single_scope(scope: Scope) -> Option<&'static str> {
+    SCOPE_CLASS_CACHE.with(|cache| {
+        if let Some(&cached) = cache.borrow().get(&scope) {
+            return cached;
+        }
+        let s = scope.build_string();
+        let resolved = classify_scope_str(s.as_str());
+        cache.borrow_mut().insert(scope, resolved);
+        resolved
+    })
+}
+
+fn classify_scope_str(s: &str) -> Option<&'static str> {
+    if s.starts_with("comment.block.documentation")
+        || s.starts_with("comment.line.documentation")
+        || s.starts_with("string.quoted.docstring")
+        || (s.starts_with("comment") && s.contains("documentation"))
+    {
+        return Some("tk-doc");
+    }
+    if s.starts_with("comment") || s.starts_with("punctuation.definition.comment") {
+        return Some("tk-comment");
+    }
+
+    if s.starts_with("meta.annotation")
+        || s.starts_with("meta.attribute")
+        || s.starts_with("meta.preprocessor")
+        || s.starts_with("punctuation.definition.annotation")
+        || s.starts_with("entity.name.function.macro")
+        || s.starts_with("support.macro")
+        || s.starts_with("keyword.control.directive")
+        || s.starts_with("keyword.other.at-rule")
+        || s.starts_with("meta.diff.header")
+        || s.starts_with("meta.diff.range")
+    {
+        return Some("tk-meta");
+    }
+
+    if s.starts_with("keyword.operator")
+        || s.starts_with("storage.type.function.arrow")
+        || s.starts_with("punctuation.accessor")
+        || s.starts_with("punctuation.separator.key-value")
+        || s.starts_with("punctuation.section.interpolation")
+        || s.starts_with("punctuation.definition.interpolation")
+        || s.starts_with("constant.character.escape")
+    {
+        return Some("tk-op");
+    }
+
+    if s.starts_with("keyword")
+        || s.starts_with("storage.type")
+        || s.starts_with("storage.modifier")
+        || s.starts_with("markup.deleted")
+    {
+        return Some("tk-kw");
+    }
+
+    if s.starts_with("constant.numeric")
+        || s.starts_with("constant.language")
+        || s.starts_with("constant.character")
+        || s.starts_with("constant.other.color")
+    {
+        return Some("tk-num");
+    }
+
+    if s.starts_with("entity.name.function")
+        || s.starts_with("support.function")
+        || s.starts_with("variable.function")
+        || s.starts_with("meta.function-call.generic")
+    {
+        return Some("tk-fn");
+    }
+
+    if s.starts_with("entity.name.type")
+        || s.starts_with("entity.name.struct")
+        || s.starts_with("entity.name.enum")
+        || s.starts_with("entity.name.trait")
+        || s.starts_with("entity.name.interface")
+        || s.starts_with("entity.name.class")
+        || s.starts_with("entity.name.impl")
+        || s.starts_with("support.type.primitive")
+        || s.starts_with("support.type.builtin")
+    {
+        return Some("tk-type");
+    }
+
+    if s.starts_with("support.type.property-name")
+        || s.starts_with("punctuation.support.type.property-name")
+        || s.starts_with("entity.other.attribute-name")
+        || s.starts_with("variable.other.property")
+        || s.starts_with("variable.other.member")
+        || s.starts_with("variable.other.readwrite.member")
+        || s.starts_with("variable.parameter")
+        || s.starts_with("meta.object-literal.key")
+        || s.starts_with("entity.name.tag.yaml")
+    {
+        return Some("tk-prop");
+    }
+
+    if s.starts_with("entity.name.tag")
+        || s.starts_with("entity.name.section")
+        || s.starts_with("entity.name.namespace")
+        || s.starts_with("entity.name.module")
+        || s.starts_with("entity.other.inherited-class")
+        || s.starts_with("support.class")
+    {
+        return Some("tk-entity");
+    }
+
+    if s.starts_with("support.type") {
+        return Some("tk-type");
+    }
+
+    // Stop before an outer `string` scope when inside `${...}` interpolation.
+    if s.starts_with("variable")
+        || s.starts_with("meta.interpolation")
+        || s.starts_with("meta.template.expression")
+        || s.starts_with("meta.embedded")
+    {
+        return Some("tk-fg");
+    }
+
+    if s.starts_with("string")
+        || s.starts_with("constant.other.symbol")
+        || s.starts_with("markup.inserted")
+        || s.starts_with("markup.inline.raw")
+    {
+        return Some("tk-str");
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -357,5 +382,29 @@ mod tests {
         assert!(!html.contains("<ok>"));
         assert!(html.contains("&lt;ok&gt;"));
         assert!(html.contains("&amp;&amp;"));
+    }
+
+    #[test]
+    fn scope_cache_matches_repeated_highlights_across_languages() {
+        let samples = [
+            (
+                "rust",
+                "#[derive(Debug)]\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            ),
+            (
+                "nix",
+                "{ lib, pkgs }: pkgs.writeShellScriptBin \"hi\" ''echo ${pkgs.hello}''\n",
+            ),
+            (
+                "typescript",
+                "export const greet = (n: string) => `hi ${n}`;\n",
+            ),
+            ("yaml", "services:\n  viewer:\n    enable: true # comment\n"),
+        ];
+        for (lang, code) in samples {
+            let first = highlight_code(code, lang);
+            let second = highlight_code(code, lang);
+            assert_eq!(first, second, "cached highlight mismatch for {lang}");
+        }
     }
 }

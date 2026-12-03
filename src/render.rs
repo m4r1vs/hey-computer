@@ -1,11 +1,17 @@
 //! Markdown-to-HTML rendering pipeline with native MathML, GFM callouts, and
 //! interactive Shiki/Flexoki code blocks.
 
+use std::collections::HashMap;
+
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use pulldown_latex::config::{DisplayMode, RenderConfig};
 
 use crate::highlight::{escape_html, highlight_code};
 use crate::present::disarm_html;
+
+/// Cache of already-highlighted code blocks keyed by `(lang, raw_code)` so
+/// streaming re-renders don't re-run `syntect` on unchanged blocks.
+pub type CodeHighlightCache = HashMap<(String, String), String>;
 
 /// Whether a fenced code block language supports click-to-run in the viewer.
 pub fn is_runnable_lang(lang: &str) -> bool {
@@ -15,6 +21,15 @@ pub fn is_runnable_lang(lang: &str) -> bool {
 /// Convert raw Markdown into `<div class="markdown-content">…</div>` after
 /// disarming untrusted HTML and remote images.
 pub fn render_markdown(markdown: &str) -> String {
+    render_markdown_cached(markdown, None)
+}
+
+/// Like [`render_markdown`], optionally reusing highlighted code-block HTML
+/// across repeated streaming renders.
+pub fn render_markdown_cached(
+    markdown: &str,
+    mut code_cache: Option<&mut CodeHighlightCache>,
+) -> String {
     let safe_md = disarm_html(markdown);
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
@@ -95,7 +110,8 @@ pub fn render_markdown(markdown: &str) -> String {
                         _ => i += 1,
                     }
                 }
-                let block_html = render_code_block(code_index, &lang, &code_buf);
+                let block_html =
+                    render_code_block(code_index, lang, code_buf, code_cache.as_deref_mut());
                 code_index += 1;
                 transformed.push(Event::Html(block_html.into()));
             }
@@ -275,11 +291,9 @@ fn render_math(latex: &str, display: bool) -> String {
     }
 
     let storage = pulldown_latex::Storage::new();
-    let check_parser = pulldown_latex::Parser::new(trimmed, &storage);
-    let has_error = check_parser.into_iter().any(|ev| ev.is_err());
+    let parsed_events: Result<Vec<_>, _> = pulldown_latex::Parser::new(trimmed, &storage).collect();
 
-    if !has_error {
-        let parser = pulldown_latex::Parser::new(trimmed, &storage);
+    if let Ok(events) = parsed_events {
         let config = RenderConfig {
             display_mode: if display {
                 DisplayMode::Block
@@ -289,7 +303,12 @@ fn render_math(latex: &str, display: bool) -> String {
             ..RenderConfig::default()
         };
         let mut raw_mathml = String::new();
-        if pulldown_latex::push_mathml(&mut raw_mathml, parser, config).is_ok()
+        if pulldown_latex::push_mathml(
+            &mut raw_mathml,
+            events.into_iter().map(Ok::<_, std::convert::Infallible>),
+            config,
+        )
+        .is_ok()
             && raw_mathml.contains("<math")
             && !raw_mathml.contains("<merror")
         {
@@ -310,15 +329,31 @@ fn render_math(latex: &str, display: bool) -> String {
     }
 }
 
-fn render_code_block(index: usize, lang: &str, raw_code: &str) -> String {
-    let runnable = is_runnable_lang(lang);
+fn render_code_block(
+    index: usize,
+    lang: String,
+    raw_code: String,
+    code_cache: Option<&mut CodeHighlightCache>,
+) -> String {
+    let runnable = is_runnable_lang(&lang);
     let clean_raw = raw_code
         .strip_suffix("\r\n")
         .or_else(|| raw_code.strip_suffix('\n'))
-        .unwrap_or(raw_code);
+        .unwrap_or(&raw_code);
     let escaped_raw = escape_html(clean_raw);
-    let escaped_lang = escape_html(lang);
-    let highlighted = highlight_code(raw_code, lang);
+    let escaped_lang = escape_html(&lang);
+    let highlighted = if let Some(cache) = code_cache {
+        let key = (lang, raw_code);
+        if let Some(hit) = cache.get(&key) {
+            hit.clone()
+        } else {
+            let rendered = highlight_code(&key.1, &key.0);
+            cache.insert(key, rendered.clone());
+            rendered
+        }
+    } else {
+        highlight_code(&raw_code, &lang)
+    };
     let run_btn = if runnable {
         "\n    <button type=\"button\" class=\"code-btn code-btn-run\" data-action=\"run-code\" title=\"Run snippet\">▶ Run</button>"
     } else {
@@ -332,7 +367,7 @@ fn render_code_block(index: usize, lang: &str, raw_code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_markdown;
+    use super::{CodeHighlightCache, render_markdown, render_markdown_cached};
 
     #[test]
     fn renders_inline_and_display_mathml_and_falls_back_on_error() {
@@ -410,5 +445,25 @@ mod tests {
              </ul>\n\
              </div>"
         );
+    }
+
+    #[test]
+    fn render_markdown_cached_matches_uncached_and_reuses_code_blocks() {
+        let md_v1 = "Intro\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n";
+        let md_v2 = "Intro\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\nMore prose.\n\n```nix\n{ pkgs }: pkgs.hello\n```\n";
+        let mut cache = CodeHighlightCache::new();
+
+        let h1 = render_markdown_cached(md_v1, Some(&mut cache));
+        assert_eq!(h1, render_markdown(md_v1));
+        assert_eq!(cache.len(), 1);
+
+        let h2 = render_markdown_cached(md_v2, Some(&mut cache));
+        assert_eq!(h2, render_markdown(md_v2));
+        assert_eq!(cache.len(), 2);
+
+        // Re-rendering the same markdown hits the cache without adding entries.
+        let h2_again = render_markdown_cached(md_v2, Some(&mut cache));
+        assert_eq!(h2_again, h2);
+        assert_eq!(cache.len(), 2);
     }
 }
