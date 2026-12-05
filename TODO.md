@@ -179,6 +179,13 @@
 
 ---
 
+## Backlog
+
+- [ ] `[Config]` **Add a quick-toggle floating `hey-computer` prompt/chat bind (like the old `ALT + d` Google Gemini floating popup window) using `hey-computer` itself.**
+	- Old `ALT + d` binding launched/toggled a centered floating window (`1790x1144`) of Google Gemini via Chromium `--app=https://gemini.google.com` using `launch-once` with `toggle = true` (press once to open/focus, press again to close/hide); removed as part of the Brave -> Zen Browser refactor.
+
+---
+
 ## Completed
 
 - [x] `[Upstream]` **Hide all remaining system-generated prompts in the `hey-computer` viewer UI.**
