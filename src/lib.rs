@@ -12,6 +12,7 @@
 pub mod acp;
 pub mod attachments;
 pub mod bridge;
+pub mod browser;
 pub mod coding;
 pub mod conductor;
 pub mod config;

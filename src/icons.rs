@@ -76,6 +76,7 @@ pub const DEFAULT_COMMAND_ICONS: &[(&str, &str)] = &[
     ("claude", "\u{f06a9}"),                 // nf-md-robot
     ("agy", "\u{f0bc2}"),                    // nf-md-rocket_launch
     ("tmux", "\u{ebc8}"),                    // nf-cod-terminal_tmux
+    ("nixos-browser-ctl", "\u{f059f}"),      // nf-md-web
 ];
 
 /// Resolve a single command icon key (`"whatsapp"`, `"signal"`, etc.) against
@@ -275,7 +276,9 @@ impl IconResolver {
     fn resolve_command(&self, cmd: &str) -> Vec<String> {
         let words = policy::command_words(cmd, 0);
         let bridge_targets = extract_bridge_targets(cmd, 0);
+        let hc_browser_hits = extract_hey_computer_browser_hits(cmd, 0);
         let mut bridge_idx = 0usize;
+        let mut hc_idx = 0usize;
         let mut matched_any = false;
         let mut icons = Vec::new();
         for word in words {
@@ -305,6 +308,21 @@ impl IconResolver {
                     }
                 }
                 continue;
+            }
+            if word == "hey-computer" {
+                let is_browser = hc_browser_hits.get(hc_idx).copied().unwrap_or(false);
+                hc_idx += 1;
+                if is_browser {
+                    matched_any = true;
+                    if let Some(ov) = self.command_icons.get("hey-computer-browser") {
+                        if !ov.is_empty() && !icons.contains(ov) {
+                            icons.push(ov.clone());
+                        }
+                    } else {
+                        self.push_command_icon("nixos-browser-ctl", &mut icons);
+                    }
+                    continue;
+                }
             }
             if let Some(glyph) = self.command_icons.get(&word) {
                 matched_any = true;
@@ -870,6 +888,96 @@ fn extract_bridge_targets(line: &str, depth: usize) -> Vec<BridgeTarget> {
         out.extend(extract_bridge_targets(&sub, depth + 1));
     }
     out
+}
+
+/// For each `hey-computer` invocation in `line` (in the same traversal order as
+/// [`policy::command_words`]), record whether its subcommand is `browser`.
+fn extract_hey_computer_browser_hits(line: &str, depth: usize) -> Vec<bool> {
+    let mut out = Vec::new();
+    if depth > 4 {
+        return out;
+    }
+    let (segments, subs) = tokenize_shell_segments(line);
+    for words in segments {
+        let mut i = 0usize;
+        while i < words.len() && is_shell_assignment(&words[i]) {
+            i += 1;
+        }
+        while i < words.len() {
+            let name = cmd_basename(&words[i]);
+            if !BRIDGE_WRAPPERS.contains(&name) {
+                break;
+            }
+            i += 1;
+            while i < words.len()
+                && (words[i].starts_with('-')
+                    || is_shell_assignment(&words[i])
+                    || looks_like_wrapper_duration(&words[i]))
+            {
+                if words[i] == "--" {
+                    i += 1;
+                    break;
+                }
+                if name == "env" {
+                    if words[i] == "-S" || words[i] == "--split-string" {
+                        if let Some(split_arg) = words.get(i + 1) {
+                            out.extend(extract_hey_computer_browser_hits(split_arg, depth + 1));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(rest) = words[i]
+                        .strip_prefix("--split-string=")
+                        .or_else(|| words[i].strip_prefix("-S").filter(|r| !r.is_empty()))
+                    {
+                        out.extend(extract_hey_computer_browser_hits(rest, depth + 1));
+                        i += 1;
+                        continue;
+                    }
+                }
+                if wrapper_takes_value(name, &words[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+        let Some(cmd_word) = words.get(i) else {
+            continue;
+        };
+        let name = cmd_basename(cmd_word);
+        if BRIDGE_SHELLS.contains(&name) {
+            for script in extract_shell_c_scripts(name, &words[i + 1..]) {
+                out.extend(extract_hey_computer_browser_hits(script, depth + 1));
+            }
+        } else if name == "hey-computer" {
+            out.push(is_hey_computer_browser_args(&words[i + 1..]));
+        }
+    }
+    for sub in subs {
+        out.extend(extract_hey_computer_browser_hits(&sub, depth + 1));
+    }
+    out
+}
+
+fn is_hey_computer_browser_args(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--config" | "--socket") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--config=") || arg.starts_with("--socket=") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return arg == "browser";
+    }
+    false
 }
 
 fn classify_bridge_args(args: &[String]) -> BridgeTarget {
@@ -1792,6 +1900,40 @@ mod tests {
         assert_eq!(
             resolver.resolve_command("golazo matchday --team \"St. Pauli\""),
             vec!["\u{f1e3}".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolves_browser_command_icons() {
+        let resolver = IconResolver::from_config(&enabled_config(), None);
+        assert_eq!(
+            resolver.resolve_command("hey-computer browser tabs --visible"),
+            vec!["\u{f059f}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("hey-computer --config /tmp/c.toml -v browser read zen:42"),
+            vec!["\u{f059f}".to_string()]
+        );
+        assert_eq!(
+            resolver.resolve_command("nixos-browser-ctl list-tabs"),
+            vec!["\u{f059f}".to_string()]
+        );
+        // Non-browser `hey-computer` subcommands fall back to generic execute icon.
+        assert_eq!(
+            resolver.resolve_command("hey-computer recall meeting"),
+            vec!["\u{f489}".to_string()]
+        );
+
+        let mut custom_cfg = enabled_config();
+        custom_cfg
+            .present
+            .tool_icons
+            .commands
+            .insert("hey-computer-browser".to_string(), "B".to_string());
+        let custom_resolver = IconResolver::from_config(&custom_cfg, None);
+        assert_eq!(
+            custom_resolver.resolve_command("hey-computer browser status"),
+            vec!["B".to_string()]
         );
     }
 }

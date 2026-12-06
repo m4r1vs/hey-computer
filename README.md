@@ -419,6 +419,7 @@ memory_max_chars = 4000             # character cap across memory files (1..=327
 [context]
 time = false                        # prepend local date, time, offset and weekday to each user turn
 desktop = false                     # prepend active Hyprland workspace/window, terminal/editor CWD, and tmux metadata
+browser = false                     # prepend privacy-filtered active browser tab URL/title from the local browser bridge
 
 [present]
 notifications = true                # every notification, errors included
@@ -528,11 +529,12 @@ and inside `$(…)`.
 A refused command is reported in the answer, or, when nothing else happened,
 as a failure that names it.
 
-When `[context]` has `time` or `desktop` enabled, an ephemeral
+When `[context]` has `time`, `desktop`, or `browser` enabled, an ephemeral
 `<untrusted_desktop_context>` header is prepended to each user turn (never
-written into `AGENTS.md`, keeping the system prompt cacheable). Desktop
-metadata is sanitized and degrades silently when `hyprctl` is unavailable or
-times out.
+written into `AGENTS.md`, keeping the system prompt cacheable). Desktop and
+browser metadata are sanitized and degrade silently when `hyprctl` or the local
+browser bridge is unavailable or times out (and browser context is suppressed
+automatically on private/incognito windows).
 
 The notifier is called as
 `notifier… --app-name=hey-computer --urgency=low|normal --print-id [--expire-time=MS] [--replace-id=N] -- SUMMARY BODY`,
@@ -613,8 +615,10 @@ told about Obsidian.
 | `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
 | `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile; `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | null | optional path to an existing `mcp_oauth_tokens.json` (e.g. from interactive `agy`) symlinked into the agent's private directory so OAuth-authenticated remote MCP servers share tokens |
-| `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, `defuddle` (on by default), `yt-dlp`, `gh`, `desktop-context`, Obsidian, `openhue`, and `messenger` skills when enabled |
+| `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, `defuddle` (on by default), `yt-dlp`, `gh`, `desktop-context`, `browser`, Obsidian, `openhue`, and `messenger` skills when enabled |
 | `skills.extra` | `[]` | more skill directories |
+| `browser.enable` | `false` | links the bundled `browser` skill (`hey-computer browser`) and puts `poppler-utils` (`pdftotext`) on the agent's PATH for extracting embedded PDFs |
+| `context.browser` | `browser.enable` | enables `settings.context.browser = true` so the privacy-filtered active browser tab URL and title are included in `<untrusted_desktop_context>` |
 | `viewer.package` | `null` | optional external viewer package; `null` uses the built-in `hey-computer-viewer` |
 | `viewer.command` | `["${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]` | started in its own `systemd-run --user --scope` |
 | `speak.enable` | `false` | enables `[present.speak]` spoken answers & earcons (`voiceOnly = true` by default; pairs with `pkgs.piper-tts` -> `pw-play` when `voiceEn`/`voiceDe` are set) |
@@ -819,8 +823,9 @@ application for you also lets it start a command outside the service.
   index (`conversation_summaries.db`) is agy's own and is not touched. The
   API-key agent keeps the same under `automated/agy/`, pruned the same way.
 - Requests and answers go to Google's model service, as with any agy use.
-  When `context.desktop = true`, active workspace names and focused window
-  classes/titles are included with each request (and therefore appear in agy's
+  When `context.desktop = true` or `context.browser = true`, active workspace
+  names, focused window classes/titles, and privacy-filtered active browser tab
+  URLs/titles are included with each request (and therefore appear in agy's
   local transcripts), while the daemon's own log never records them above `-v`
   (debug level).
 

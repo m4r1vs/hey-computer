@@ -717,11 +717,15 @@ pub struct Context {
     /// Prepend active Hyprland workspace and focused window class/title to each
     /// user turn (requires `hyprctl` on PATH; degrades silently when unavailable).
     pub desktop: bool,
+    /// Prepend the privacy-filtered active browser tab URL and title from the
+    /// local browser bridge (degrades silently when unavailable; suppressed on
+    /// private/incognito windows).
+    pub browser: bool,
 }
 
 impl Context {
     pub fn is_enabled(&self) -> bool {
-        self.time || self.desktop
+        self.time || self.desktop || self.browser
     }
 }
 
@@ -2023,13 +2027,22 @@ mod tests {
         let default = Config::default();
         assert!(!default.context.time);
         assert!(!default.context.desktop);
+        assert!(!default.context.browser);
         assert!(!default.context.is_enabled());
 
         let parsed: Config = toml::from_str("[context]\ntime = true\n").unwrap();
         assert!(parsed.context.time);
         assert!(!parsed.context.desktop);
+        assert!(!parsed.context.browser);
         assert!(parsed.context.is_enabled());
         parsed.validate().unwrap();
+
+        let browser_only: Config = toml::from_str("[context]\nbrowser = true\n").unwrap();
+        assert!(!browser_only.context.time);
+        assert!(!browser_only.context.desktop);
+        assert!(browser_only.context.browser);
+        assert!(browser_only.context.is_enabled());
+        browser_only.validate().unwrap();
     }
 
     #[test]

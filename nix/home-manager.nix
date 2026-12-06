@@ -43,6 +43,7 @@
       ++ lib.optionals cfg.ytDlp.enable ["${cfg.package}/share/hey-computer/skills/yt-dlp"]
       ++ lib.optionals cfg.gh.enable ["${cfg.package}/share/hey-computer/skills/gh"]
       ++ lib.optionals cfg.desktopContext.enable ["${cfg.package}/share/hey-computer/skills/desktop-context"]
+      ++ lib.optionals cfg.browser.enable ["${cfg.package}/share/hey-computer/skills/browser"]
       ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs
       ++ lib.optionals cfg.openhue.enable ["${cfg.package}/share/hey-computer/skills/openhue"]
       ++ lib.optionals cfg.messengerBridge.enable ["${cfg.package}/share/hey-computer/skills/messenger"]
@@ -392,6 +393,7 @@
         ++ lib.optional cfg.ytDlp.enable cfg.ytDlp.package
         ++ lib.optional cfg.gh.enable cfg.gh.package
         ++ lib.optional cfg.desktopContext.enable desktopContextPkg
+        ++ lib.optional cfg.browser.enable pkgs.poppler-utils
         ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
         ++ lib.optional (cfg.agent.package != null) cfg.agent.package
         ++ [cfg.package]
@@ -1288,6 +1290,28 @@ in {
       };
     };
 
+    browser = {
+      enable = mkEnableOption ''
+        read-only browser bridge integration (`hey-computer browser`): links
+        the bundled `browser` skill when {option}`skills.enable` is set and
+        adds `poppler-utils` (`pdftotext`) to the agent's PATH for extracting
+        embedded PDFs
+      '';
+    };
+
+    context = {
+      browser = mkOption {
+        type = types.bool;
+        default = cfg.browser.enable;
+        defaultText = literalExpression "config.programs.hey-computer.browser.enable";
+        description = ''
+          Include the privacy-filtered active browser tab URL and title in
+          `<untrusted_desktop_context>` (`settings.context.browser`). Defaults
+          to {option}`browser.enable`.
+        '';
+      };
+    };
+
     subagents = {
       enable = mkOption {
         type = types.nullOr types.bool;
@@ -1500,7 +1524,8 @@ in {
           `defuddle` skill when {option}`defuddle.enable` is set, the bundled
           `yt-dlp` skill when {option}`ytDlp.enable` is set, the bundled `gh`
           skill when {option}`gh.enable` is set, the bundled `desktop-context`
-          skill when {option}`desktopContext.enable` is set, the Obsidian
+          skill when {option}`desktopContext.enable` is set, the bundled
+          `browser` skill when {option}`browser.enable` is set, the Obsidian
           skills when {option}`obsidian.enable` is set, the bundled `openhue`
           skill when {option}`openhue.enable` is set, the bundled `messenger`
           skill when {option}`messengerBridge.enable` is set, the bundled
@@ -2071,6 +2096,9 @@ in {
         memory_file = mkIf (cfg.memory.file != null) (mkDefault cfg.memory.file);
         memory_files = mkIf (cfg.memory.extraFiles != []) (mkDefault (map toString cfg.memory.extraFiles));
         skills = mkIf (skillDirs != []) skillDirs;
+      };
+      context = mkIf cfg.context.browser {
+        browser = mkDefault true;
       };
       present = {
         viewer = mkIf (cfg.viewer.command != []) (mkDefault (viewerLauncher ++ cfg.viewer.command));

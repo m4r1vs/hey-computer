@@ -17,6 +17,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use hey_computer::attachments;
+use hey_computer::browser::{self, BrowserCommand};
 use hey_computer::config::Config;
 use hey_computer::distill::{self, DistillOptions};
 use hey_computer::ipc::{self, NotRunning};
@@ -254,6 +255,11 @@ enum Command {
     Coding {
         #[command(subcommand)]
         action: Option<CodingCommand>,
+    },
+    /// Read open tabs, search, capture screenshots, history, and localhost diagnostics from connected browsers.
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCommand,
     },
     /// Inspect, append to, edit, or reload durable user memory.
     Memory {
@@ -1004,6 +1010,8 @@ enum DebugCommand {
     Instructions,
     /// Print the ambient context block that would be prepended to a turn.
     Context,
+    /// Print only the ambient browser context block (testing the live private-window guard).
+    BrowserContext,
     /// Prepare the agent's directory and print where everything is.
     Prepare,
     /// Say whether an answer would go to a notification or the viewer.
@@ -1197,6 +1205,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             | Command::Memory { .. }
             | Command::Projects { .. }
             | Command::Coding { .. }
+            | Command::Browser { .. }
+            | Command::Debug {
+                what: DebugCommand::BrowserContext,
+            }
             | Command::Draft {
                 action: None | Some(DraftCommand::List { .. } | DraftCommand::Show { .. }),
             },
@@ -1410,6 +1422,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             lane,
             json,
         } => last(&config, copy, open, lane.into_lane(), json).await,
+        Command::Browser { action } => {
+            browser::run_command(&config, action).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Debug { what } => {
             let ok = match what {
                 DebugCommand::Config => {
@@ -1422,6 +1438,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 }
                 DebugCommand::Context => {
                     debug::context(&config).await;
+                    true
+                }
+                DebugCommand::BrowserContext => {
+                    debug::browser_context().await;
                     true
                 }
                 DebugCommand::Prepare => {

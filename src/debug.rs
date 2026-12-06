@@ -35,6 +35,15 @@ pub async fn context(config: &Config) {
     }
 }
 
+/// Print only the ambient browser context block (exercising the live Hyprland
+/// PID / private-window guard regardless of `config.context.browser`).
+pub async fn browser_context() {
+    match context::gather_browser_only().await {
+        Some(header) => println!("{header}"),
+        None => eprintln!("no ambient browser context available"),
+    }
+}
+
 /// Prepare the agent's directory, as the daemon does before starting it.
 pub fn prepare(config: &Config) -> Result<()> {
     let paths = environment::prepare(config)?;

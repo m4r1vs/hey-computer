@@ -226,6 +226,15 @@
     desktopContext.enable = true;
   };
 
+  withBrowser = evaluate {
+    browser.enable = true;
+  };
+
+  withBrowserNoAmbient = evaluate {
+    browser.enable = true;
+    context.browser = false;
+  };
+
   withDefaultVoices = evaluate {
     speak = {
       enable = true;
@@ -456,8 +465,27 @@
     !(lib.any (lib.hasSuffix "/skills/yt-dlp") (settingsOf custom).instructions.skills)
     && !(lib.any (lib.hasSuffix "/skills/gh") (settingsOf custom).instructions.skills)
     && !(lib.any (lib.hasSuffix "/skills/desktop-context") (settingsOf custom).instructions.skills)
+    && !(lib.any (lib.hasSuffix "/skills/browser") (settingsOf custom).instructions.skills)
   )
-  "ytDlp, gh, and desktopContext default to disabled";
+  "ytDlp, gh, desktopContext, and browser default to disabled";
+  assert lib.assertMsg (
+    lib.length (settingsOf withBrowser).instructions.skills
+    == 9
+    && lib.any (lib.hasSuffix "/skills/browser") (settingsOf withBrowser).instructions.skills
+    && (settingsOf withBrowser).context.browser == true
+    && lib.any (
+      e:
+        lib.hasPrefix "PATH=" e
+        && lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.poppler-utils}/bin") (builtins.unsafeDiscardStringContext e)
+    )
+    withBrowser.systemd.user.services.hey-computer.Service.Environment
+  )
+  "browser.enable links the bundled browser skill, enables context.browser by default, and puts poppler-utils on agentPath";
+  assert lib.assertMsg (
+    lib.any (lib.hasSuffix "/skills/browser") (settingsOf withBrowserNoAmbient).instructions.skills
+    && !((settingsOf withBrowserNoAmbient) ? context)
+  )
+  "context.browser = false keeps settings.context.browser unset even when browser.enable = true";
   assert lib.assertMsg (
     lib.length (settingsOf withTools).instructions.skills
     == 11
@@ -622,6 +650,8 @@
   bareConfig = bare.xdg.configFile."hey-computer/config.toml".source;
   memoryConfig = withMemory.xdg.configFile."hey-computer/config.toml".source;
   googleWorkspaceConfig = withGoogleWorkspace.xdg.configFile."hey-computer/config.toml".source;
+  browserConfig = withBrowser.xdg.configFile."hey-computer/config.toml".source;
+  browserUnit = withBrowser.xdg.configFile."systemd/user/hey-computer.service".source;
   googleWorkspaceAuthPkg = lib.findFirst (p: (p.name or "") == "google-workspace-auth") null withGoogleWorkspace.home.packages;
   unit = full.xdg.configFile."systemd/user/hey-computer.service".source;
   secureTmuxUnit = withSecureTmux.xdg.configFile."systemd/user/hey-computer.service".source;
@@ -645,6 +675,8 @@ in
       $hc --config ${bareConfig} debug config > /dev/null
       $hc --config ${memoryConfig} debug config > /dev/null
       $hc --config ${googleWorkspaceConfig} debug config > /dev/null
+      $hc --config ${browserConfig} debug config > /dev/null
+      $hc --config ${browserConfig} debug instructions | grep -q "active_browser_url"
 
       test -x "${googleWorkspaceAuthPkg}/bin/google-workspace-auth" || { echo "missing google-workspace-auth binary" >&2; exit 1; }
       ${pkgs.bash}/bin/bash -n "${googleWorkspaceAuthPkg}/bin/google-workspace-auth"
@@ -713,5 +745,9 @@ in
       done
       PATH=$default_paste_path
       command -v desktop-context > /dev/null || { echo "desktop-context is not on the default-paste agent's PATH" >&2; exit 1; }
+      browser_path=$(sed -n 's/^Environment=PATH=//p' ${browserUnit})
+      PATH=$browser_path
+      command -v pdftotext > /dev/null || { echo "pdftotext is not on the browser agent's PATH" >&2; exit 1; }
+      test -f "${package}/share/hey-computer/skills/browser/SKILL.md" || { echo "missing bundled browser skill" >&2; exit 1; }
       touch $out
     ''

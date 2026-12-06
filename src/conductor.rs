@@ -2834,6 +2834,7 @@ impl Conductor {
                 let time_only = crate::config::Context {
                     time: true,
                     desktop: false,
+                    browser: false,
                 };
                 tokio::select! {
                     header = context_provider.gather(&time_only) => header,
@@ -3651,6 +3652,7 @@ impl Conductor {
                     let time_only = crate::config::Context {
                         time: true,
                         desktop: false,
+                        browser: false,
                     };
                     tokio::select! {
                         header = context_provider.gather(&time_only) => header,
@@ -3678,6 +3680,7 @@ impl Conductor {
                     let bg_ctx = crate::config::Context {
                         time: config.context.time,
                         desktop: false,
+                        browser: false,
                     };
                     let effective_ctx =
                         if (ask.background && ask.source != InputSource::Voice) || ask.restricted {
@@ -4800,6 +4803,7 @@ impl Conductor {
                 let time_only = crate::config::Context {
                     time: true,
                     desktop: false,
+                    browser: false,
                 };
                 match context_provider.gather(&time_only).await {
                     Some(header) => format!("{header}\n\n{prompt}"),
