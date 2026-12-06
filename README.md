@@ -507,6 +507,7 @@ browser = false                     # prepend privacy-filtered active browser ta
 notifications = true                # every notification, errors included
 transient = true                    # pass --hint=boolean:transient:true to routine popups; error alerts always persist in the notification center
 progress = true                     # live tool progress & narration updates in each thread's notification slot
+allow_silent_completion = true      # let apparent-action turns finish silently when the model returns SILENT_OK
 max_chars = 230                     # longer answers go to the viewer
 max_lines = 4                       # so do answers with more lines
 notifier = ["notify-send"]          # called with notify-send's options
@@ -725,6 +726,7 @@ told about Obsidian.
 | `context.browser` | `browser.enable` | enables `settings.context.browser = true` so the privacy-filtered active browser tab URL and title are included in `<untrusted_desktop_context>` |
 | `viewer.package` | `null` | optional external viewer package; `null` uses the built-in `hey-computer-viewer` |
 | `viewer.command` | `["${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]` | started in its own `systemd-run --user --scope` |
+| `present.allowSilentCompletion` | `true` | allows interactive turns to complete silently (no notification or TTS) when the model returns `SILENT_OK` for an immediately apparent action (`present.allow_silent_completion`) |
 | `speak.enable` | `false` | enables `[present.speak]` spoken answers & earcons (`voiceOnly = true` by default; pairs with `pkgs.piper-tts` -> `pw-play` when `voiceEn`/`voiceDe` are set) |
 | `toolIcons.enable` | `false` | appends sequential Nerd Font tool and MCP server icons to live progress and completion notification titles (`present.tool_icons.enabled`) |
 | `notifications.enable` | `false` | enables Hold-and-Enrich incoming desktop notification drafting (`[notifications]`, restricted lane + `draft_checkpoints` in `history.db`) |

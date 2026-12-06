@@ -39,6 +39,8 @@ const PROGRESS_EXPIRE_MS: u32 = 120_000;
 const CANCELLED_EXPIRE_MS: u32 = 2_000;
 /// Brief dismissal toast replacing a persistent runtime question card.
 const QUESTION_DISMISS_EXPIRE_MS: u32 = 1_000;
+/// Brief transient toast replacing an active progress popup when a turn completes silently.
+const SILENT_DISMISS_EXPIRE_MS: u32 = 500;
 /// Brief toast replacing an in-flight status popup when the viewer auto-opens.
 const ANSWER_OPENED_EXPIRE_MS: u32 = 1_500;
 /// Character cap for extracted completion notification headlines.
@@ -84,6 +86,12 @@ pub enum Presentation {
     /// Dismiss/replace an active runtime question notification when answered via Viewer or CLI.
     DismissThreadQuestion {
         conversation_id: u64,
+    },
+    /// Silent interactive completion (`SILENT_OK`): emits no completion toast or viewer
+    /// window, marks `turn_id` terminal, and dismisses any active live progress popup.
+    ThreadSilentComplete {
+        conversation_id: u64,
+        turn_id: u64,
     },
     /// Completed thread turn (short notification, `<= fast_return_secs` viewer auto-open, or focus-safe completion notification).
     ThreadComplete {
@@ -1486,7 +1494,8 @@ impl Presenter for Desktop {
                 }
                 return;
             }
-            Presentation::Failure { turn_id, .. } => {
+            Presentation::Failure { turn_id, .. }
+            | Presentation::ThreadSilentComplete { turn_id, .. } => {
                 let _ = self.stop_speech(Some(turn_id));
             }
             _ => {}
@@ -1910,6 +1919,12 @@ impl Worker {
             Presentation::DismissThreadQuestion { conversation_id } => {
                 self.dismiss_thread_question(conversation_id).await;
             }
+            Presentation::ThreadSilentComplete {
+                conversation_id,
+                turn_id,
+            } => {
+                self.thread_silent_complete(conversation_id, turn_id).await;
+            }
             Presentation::ThreadComplete {
                 conversation_id,
                 turn_id,
@@ -2307,6 +2322,23 @@ impl Worker {
             slot.last_summary = None;
             slot.last_status = None;
             slot.last_icons.clear();
+        }
+    }
+
+    async fn thread_silent_complete(&mut self, conversation_id: u64, turn_id: u64) {
+        self.record_terminal_turn(turn_id);
+        let replaces = self.take_slot_for_replacement(conversation_id);
+        if let Some(replaces) = replaces {
+            let _ = notify_with_options(
+                &self.config,
+                "Done",
+                "",
+                Urgency::Low,
+                SILENT_DISMISS_EXPIRE_MS,
+                Some(replaces),
+                NotifyPersistence::ForceTransient,
+            )
+            .await;
         }
     }
 
@@ -9062,5 +9094,97 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         assert_eq!(capped.len(), 1);
         assert!(capped[0].chars().count() <= 25, "{:?}", capped[0]);
         assert!(capped[0].starts_with("This is a single"));
+    }
+
+    #[tokio::test]
+    async fn thread_silent_complete_dismisses_active_progress_and_is_noop_without_progress() {
+        let dir = std::env::temp_dir().join(format!("hc-silent-dismiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = dir.join("calls.log");
+        let notifier = dir.join("notify-send");
+        let counter = dir.join("counter");
+        std::fs::write(
+            &notifier,
+            format!(
+                "#!/bin/sh\n\
+                 n=$(cat '{}' 2>/dev/null || echo 400)\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{}'\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 printf '%s\\n' \"$n\"\n",
+                counter.display(),
+                counter.display(),
+                calls.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = PresentConfig {
+            notifications: true,
+            progress: true,
+            transient: true,
+            notifier: vec![notifier.to_string_lossy().into_owned()],
+            ..PresentConfig::default()
+        };
+        let desktop = Desktop::spawn(&cfg, dir.join("answers"));
+
+        // 1. Conversation 1 showed a progress popup -> silent completion replaces that
+        //    slot with a brief transient dismissal and rejects zombie updates for turn 1.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
+            status: "Running openhue…".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadSilentComplete {
+            conversation_id: 1,
+            turn_id: 1,
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
+            status: "zombie progress after silent complete".to_string(),
+            icons: vec![],
+        });
+
+        // 2. Conversation 2 had NO progress popup -> silent completion emits ZERO notifications.
+        desktop.present(Presentation::ThreadSilentComplete {
+            conversation_id: 2,
+            turn_id: 2,
+        });
+
+        desktop.finish().await;
+        let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected exactly 1 progress popup + 1 dismissal replacement: {recorded}"
+        );
+        assert!(lines[0].contains("Running openhue"), "{recorded}");
+        assert!(
+            lines[1].contains("--replace-id=401")
+                && lines[1].contains("--urgency=low")
+                && lines[1].contains("--hint=boolean:transient:true")
+                && lines[1].contains("--expire-time=500")
+                && lines[1].contains("-- Done "),
+            "dismissal toast should replace slot 401 transiently: {recorded}"
+        );
+        assert!(
+            !recorded.contains("zombie progress"),
+            "late zombie progress must be dropped: {recorded}"
+        );
     }
 }

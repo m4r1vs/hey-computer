@@ -823,6 +823,11 @@ pub struct Present {
     /// A "Thinking…" notification while a request runs (updated with tool
     /// progress), replaced in place by the answer.
     pub progress: bool,
+    /// Allow interactive turns to complete silently (without a desktop
+    /// notification or TTS speech) when the model responds with `SILENT_OK`
+    /// for an immediately apparent action.
+    #[serde(default = "default_true")]
+    pub allow_silent_completion: bool,
     /// An answer longer than this many characters goes to the viewer.
     pub max_chars: usize,
     /// An answer with more lines than this goes to the viewer.
@@ -891,6 +896,7 @@ impl Default for Present {
             notifications: true,
             transient: true,
             progress: true,
+            allow_silent_completion: true,
             max_chars: 230,
             max_lines: 4,
             notifier: vec!["notify-send".to_string()],
@@ -1650,6 +1656,7 @@ impl Config {
         config.agent.idle_stop_secs = self.automation.idle_stop_secs;
         config.agent.wait_for_keyring = false;
         config.threads.warm_sessions = 0;
+        config.present.allow_silent_completion = false;
         for (key, value) in &self.automation.settings {
             config.agent.settings.insert(key.clone(), value.clone());
         }
@@ -2753,5 +2760,22 @@ mod tests {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");
         }
+    }
+
+    #[test]
+    fn present_allow_silent_completion_defaults_true_parses_false_and_disables_in_automated() {
+        let cfg = Config::default();
+        assert!(cfg.present.allow_silent_completion);
+        assert!(!cfg.automated_config().present.allow_silent_completion);
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [present]
+            allow_silent_completion = false
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert!(!parsed.present.allow_silent_completion);
     }
 }

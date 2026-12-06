@@ -9207,3 +9207,442 @@ async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
 
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_persists_history() {
+    let script = r##"{
+        "turns": [
+            {
+                "match": "pause_music",
+                "steps": [
+                    {"permission": {"command": "playerctl pause", "summary": "Pause music"}},
+                    {"chunk": "SILENT"},
+                    {"sleep_ms": 15},
+                    {"chunk": "_OK"}
+                ]
+            },
+            {
+                "match": "silent_stream",
+                "steps": [
+                    {"chunk": "  `"},
+                    {"chunk": "SILENT"},
+                    {"chunk": "_OK"},
+                    {"chunk": "`"}
+                ]
+            },
+            {
+                "match": "followup_info",
+                "steps": ["turn_info"]
+            }
+        ],
+        "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.present.allow_silent_completion = true;
+        cfg.present.tool_icons.enabled = true;
+        cfg.present.speak.enabled = true;
+        cfg.present.speak.voice_only = true;
+        // Disable narration buffering to prove streaming TTS still holds back `SILENT_OK`.
+        cfg.threads.narration_max_chars = 0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Fire-and-forget voice turn running an allowed tool and streaming `SILENT_OK`:
+    //    shows live progress during tool execution, dismisses it via ThreadSilentComplete,
+    //    emits zero ThreadComplete / Speech* events, and persists as Completed with tool icons.
+    let (silent_id, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "pause_music".to_string(),
+            wait: false,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Voice,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|p| {
+                matches!(
+                    p,
+                    Presentation::ThreadSilentComplete {
+                        conversation_id,
+                        turn_id,
+                    } if *conversation_id == silent_id && *turn_id == silent_id
+                )
+            })
+        })
+        .await
+        .expect("expected ThreadSilentComplete for silent interactive turn");
+
+    assert!(
+        items.iter().any(
+            |p| matches!(p, Presentation::ThreadStatus { turn_id, .. } if *turn_id == silent_id)
+        ),
+        "expected progress toast during tool call: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadComplete { turn_id, .. } if *turn_id == silent_id
+        )),
+        "SILENT_OK must not emit ThreadComplete: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|p| matches!(
+            p,
+            Presentation::SpeechStart { id, .. }
+                | Presentation::SpeechChunk { id, .. }
+                | Presentation::SpeechFinish { id, .. }
+                if *id == silent_id
+        )),
+        "SILENT_OK must never emit TTS speech: {items:?}"
+    );
+
+    let state_dir = h.dir.join("state");
+    h.eventually("silent turn persisted as completed with tool icons", || {
+        hey_computer::store::get_turn(&state_dir, silent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Completed
+                    && t.answer == "SILENT_OK"
+                    && !t.tool_icons.is_empty()
+            })
+    })
+    .await;
+
+    // Follow-up on the silently completed thread reuses the warm session.
+    let followup = h.ask_reply_to("followup_info", silent_id).await;
+    assert_eq!(answer(&followup), "turn 2 in mock-1");
+
+    // 2. Waiting (`--print`) client terminates cleanly with `suppressed: true`.
+    let (_, mut print_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "silent_stream".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    match print_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap()
+    {
+        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        other => panic!("expected suppressed Reply::Answer, got {other:?}"),
+    }
+
+    // 3. Streaming client (`stream: true`, as attached viewer uses) terminates cleanly
+    //    with `Reply::Answer { suppressed: true }` without leaking raw `SILENT_OK` chunks.
+    let (_, mut stream_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "silent_stream".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut saw_chunk = false;
+    let final_reply = loop {
+        match stream_client
+            .next(Some(Duration::from_secs(10)))
+            .await
+            .unwrap()
+        {
+            Reply::Chunk { .. } => saw_chunk = true,
+            Reply::Progress { .. } | Reply::StatusNote { .. } => {}
+            other => break other,
+        }
+    };
+    assert!(
+        !saw_chunk,
+        "silent stream should not emit raw SILENT_OK chunks"
+    );
+    match final_reply {
+        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        other => panic!("expected suppressed Reply::Answer, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_completion_guards_denied_widget_and_config_toggle() {
+    let script = r##"{
+        "turns": [
+            {
+                "match": "denied_then_silent",
+                "steps": [
+                    {"permission": {"command": "sudo -n true", "continue_on_deny": true}},
+                    {"chunk": "SILENT_OK"}
+                ]
+            },
+            {
+                "match": "widget_then_silent",
+                "steps": [
+                    {
+                        "permission": {
+                            "server": "mcp-ui",
+                            "command": "show_widget",
+                            "arguments": {
+                                "id": "w-silent-guard",
+                                "kind": "calendar_agenda",
+                                "title": "Events",
+                                "data": {"events": [{"title": "Sync", "start": "10:00"}]}
+                            }
+                        }
+                    },
+                    {"chunk": "SILENT_OK"}
+                ]
+            },
+            {
+                "match": "plain_silent",
+                "steps": [{"chunk": "SILENT"}, {"chunk": "_OK"}]
+            }
+        ],
+        "default": ["echo"]
+    }"##;
+
+    // Part 1: `allow_silent_completion = true` still refuses to suppress when a command
+    // was denied or when a widget was emitted.
+    let h = Harness::start(script, |cfg| {
+        cfg.present.allow_silent_completion = true;
+        cfg.present.speak.enabled = true;
+        cfg.present.speak.voice_only = true;
+        cfg.threads.narration_max_chars = 0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    let (denied_id, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "denied_then_silent".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Voice,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let denied_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|p| {
+                matches!(p, Presentation::ThreadComplete { turn_id, .. } if *turn_id == denied_id)
+            })
+        })
+        .await
+        .expect("denied turn returning SILENT_OK must NOT be suppressed");
+    assert!(denied_items.iter().any(|p| matches!(
+        p,
+        Presentation::ThreadComplete { turn_id, denied, .. }
+            if *turn_id == denied_id && denied.iter().any(|d| d.contains("sudo"))
+    )));
+    assert!(
+        !denied_items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadSilentComplete { turn_id, .. } if *turn_id == denied_id
+        )),
+        "denied turn must not emit ThreadSilentComplete"
+    );
+
+    let (widget_id, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "widget_then_silent".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let widget_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|p| {
+                matches!(p, Presentation::ThreadComplete { turn_id, .. } if *turn_id == widget_id)
+            })
+        })
+        .await
+        .expect("widget turn returning SILENT_OK must NOT be suppressed");
+    assert!(widget_items.iter().any(|p| matches!(
+        p,
+        Presentation::ThreadComplete { turn_id, widgets, .. }
+            if *turn_id == widget_id && widgets.len() == 1
+    )));
+    assert!(
+        !widget_items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadSilentComplete { turn_id, .. } if *turn_id == widget_id
+        )),
+        "widget turn must not emit ThreadSilentComplete"
+    );
+
+    h.stop().await;
+
+    // Part 2: `allow_silent_completion = false` disables `SILENT_OK` suppression entirely.
+    let h_off = Harness::start(script, |cfg| {
+        cfg.present.allow_silent_completion = false;
+        cfg.present.speak.enabled = true;
+        cfg.present.speak.voice_only = true;
+        cfg.threads.narration_max_chars = 0;
+    })
+    .await;
+    h_off.wait_log("new mock-1").await;
+
+    let (off_id, _) = ipc::ask_request(
+        &h_off.socket,
+        &Request::Ask {
+            text: "plain_silent".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Voice,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let off_items = h_off
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(
+                |p| matches!(p, Presentation::ThreadComplete { turn_id, .. } if *turn_id == off_id),
+            )
+        })
+        .await
+        .expect("allow_silent_completion = false must deliver SILENT_OK normally");
+    assert!(off_items.iter().any(|p| matches!(
+        p,
+        Presentation::ThreadComplete { turn_id, text, .. }
+            if *turn_id == off_id && text == "SILENT_OK"
+    )));
+    assert!(off_items.iter().any(|p| matches!(
+        p,
+        Presentation::SpeechStart { id, force: true } if *id == off_id
+    )));
+    assert!(off_items.iter().any(|p| matches!(
+        p,
+        Presentation::SpeechFinish { id, .. } if *id == off_id
+    )));
+    assert!(!off_items.iter().any(|p| matches!(
+        p,
+        Presentation::ThreadSilentComplete { turn_id, .. } if *turn_id == off_id
+    )));
+
+    // Waiting client also receives `suppressed: false`.
+    match h_off.ask("plain_silent", true).await {
+        Reply::Answer {
+            text, suppressed, ..
+        } => {
+            assert_eq!(text, "SILENT_OK");
+            assert!(!suppressed);
+        }
+        other => panic!("expected unsuppressed Reply::Answer, got {other:?}"),
+    }
+
+    h_off.stop().await;
+}

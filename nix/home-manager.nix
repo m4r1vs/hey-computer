@@ -1640,6 +1640,18 @@ in {
       };
     };
 
+    present = {
+      allowSilentCompletion = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Allow interactive turns to complete silently (without a desktop
+          notification or TTS speech) when the model responds with `SILENT_OK`
+          for an immediately apparent action (`settings.present.allow_silent_completion`).
+        '';
+      };
+    };
+
     speak = {
       enable = mkEnableOption "optional spoken voice answers and audio cues (`present.speak`)";
 
@@ -2152,6 +2164,7 @@ in {
         browser = mkDefault true;
       };
       present = {
+        allow_silent_completion = mkDefault cfg.present.allowSilentCompletion;
         viewer = mkIf (cfg.viewer.command != []) (mkDefault (viewerLauncher ++ cfg.viewer.command));
         clipboard = mkDefault [(lib.getExe' pkgs.wl-clipboard "wl-copy")];
         tool_icons = mkIf (cfg.toolIcons.enable || cfg.toolIcons.kinds != {} || cfg.toolIcons.commands != {}) {

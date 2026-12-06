@@ -2233,6 +2233,7 @@ struct TurnContext<'a> {
     profile: Option<String>,
     project_slug: Option<String>,
     narration_max_chars: Option<usize>,
+    silent_token: Option<&'a str>,
     running: Option<&'a RunningHandles>,
 }
 
@@ -2615,8 +2616,22 @@ fn canonical_json(value: &Value) -> String {
     out
 }
 
+/// Sentinel answer token that allows interactive apparent-action turns to finish
+/// silently without a desktop notification or TTS speech when
+/// `present.allow_silent_completion` is enabled.
+pub const SILENT_COMPLETION_TOKEN: &str = "SILENT_OK";
+
+fn allows_silent_completion(config: &Config, ask: &Ask) -> bool {
+    config.present.allow_silent_completion
+        && ask.suppress_token.is_none()
+        && ask.actor == Actor::Human
+        && !ask.restricted
+        && !ask.is_caller()
+        && ask.schedule_id.is_none()
+}
+
 /// Check whether a completed answer matches `suppress_token` (e.g.
-/// `HEARTBEAT_OK`). Never suppresses when commands were refused.
+/// `HEARTBEAT_OK` or `SILENT_OK`). Never suppresses when commands were refused.
 pub fn is_suppressed(text: &str, token: &str, denied: &[String]) -> bool {
     if !denied.is_empty() {
         return false;
@@ -2647,6 +2662,76 @@ pub fn is_suppressed(text: &str, token: &str, denied: &[String]) -> bool {
     }
     candidate = candidate.trim_end_matches(['.', '!']).trim();
     candidate == target
+}
+
+/// Returns `true` if `prefix` could still grow (by appending more streamed
+/// chunks) into a string for which `is_suppressed(full, token, &[])` is `true`.
+///
+/// Used by [`TurnOutput`] to hold back streaming TTS and chunks only while the
+/// buffered output is still a valid prefix of `token` (optionally wrapped in
+/// whitespace, trailing `.`/`!`, inline backticks, `**bold**`, or a fenced code
+/// block). Ordinary answers diverge on their first non-matching character and
+/// stream without delay.
+pub(crate) fn could_be_suppressed_prefix(prefix: &str, token: &str) -> bool {
+    let target = token.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let s = prefix.trim_start();
+    if s.is_empty() {
+        return true;
+    }
+
+    let matches_wrapped = |inner: &str, closing: &str| -> bool {
+        let inner = inner.trim_start();
+        if inner.is_empty() || target.starts_with(inner) {
+            return true;
+        }
+        let Some(after_tok) = inner.strip_prefix(target) else {
+            return false;
+        };
+        let tail =
+            after_tok.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!'));
+        if tail.is_empty() {
+            return true;
+        }
+        if closing.is_empty() {
+            return false;
+        }
+        if closing.starts_with(tail) {
+            return true;
+        }
+        tail.strip_prefix(closing)
+            .is_some_and(|rest| rest.trim().is_empty())
+    };
+
+    if s == "*" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("**") {
+        return matches_wrapped(rest, "**");
+    }
+
+    if s == "`" || s == "``" {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("```") {
+        return match rest.find('\n') {
+            Some(nl) => matches_wrapped(&rest[nl + 1..], "```"),
+            None => {
+                matches_wrapped(rest, "```")
+                    || (rest.len() <= 32
+                        && rest.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '\r')
+                        }))
+            }
+        };
+    }
+    if let Some(rest) = s.strip_prefix('`') {
+        return matches_wrapped(rest, "`");
+    }
+
+    matches_wrapped(s, "")
 }
 
 impl Conductor {
@@ -3706,6 +3791,7 @@ impl Conductor {
                 profile: None,
                 project_slug: None,
                 narration_max_chars: None,
+                silent_token: None,
                 running: None,
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
@@ -4418,6 +4504,8 @@ impl Conductor {
         let narration_max_chars =
             (!ask.restricted && !ask.is_caller() && self.config.threads.narration_max_chars > 0)
                 .then_some(self.config.threads.narration_max_chars);
+        let silent_token =
+            allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN);
 
         // Exempt internal MCP schema reads in `Lane::Restricted` only when an
         // explicit read-only `allowed_mcp_tools` subset is configured.
@@ -4671,6 +4759,7 @@ impl Conductor {
                 profile: shown_profile,
                 project_slug: ask.project.clone(),
                 narration_max_chars,
+                silent_token,
                 running: running_handles.as_ref(),
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
@@ -4804,7 +4893,10 @@ impl Conductor {
             }
         }
 
-        if let Some(token) = ask.suppress_token.as_deref()
+        let effective_suppress_token = ask.suppress_token.as_deref().or_else(|| {
+            allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN)
+        });
+        if let Some(token) = effective_suppress_token
             && let Outcome::Answer {
                 text,
                 denied,
@@ -4817,7 +4909,7 @@ impl Conductor {
         {
             *suppressed = true;
             tracing::info!(
-                "{} {}: suppressed (matched token)",
+                "{} {}: suppressed (matched {})",
                 if ask.is_caller() {
                     "caller"
                 } else if ask.restricted {
@@ -4825,7 +4917,12 @@ impl Conductor {
                 } else {
                     "thread"
                 },
-                ask.id
+                ask.id,
+                if ask.suppress_token.is_some() {
+                    "token"
+                } else {
+                    SILENT_COMPLETION_TOKEN
+                }
             );
         }
 
@@ -4902,7 +4999,15 @@ impl Conductor {
                     suppressed: false,
                     ..
                 }
-            ) {
+            ) || (ask.suppress_token.is_none()
+                && matches!(
+                    end.outcome,
+                    Outcome::Answer {
+                        suppressed: true,
+                        ..
+                    }
+                ))
+            {
                 if let Some(thread) = self.threads.get_mut(&root_cid) {
                     thread.last_used = Instant::now();
                     thread.turns += 1;
@@ -5010,11 +5115,12 @@ impl Conductor {
             && let Some(store) = &self.store
         {
             let now_ms = store::unix_timestamp_ms();
+            let explicit_suppress = ask.suppress_token.is_some();
             for abs_id in &ask.absorbed_turn_ids {
                 match &end.outcome {
                     Outcome::Answer {
                         suppressed: true, ..
-                    } => {
+                    } if explicit_suppress => {
                         store.finish_suppressed(
                             *abs_id,
                             ask.suppress_token.clone().unwrap_or_default(),
@@ -5414,6 +5520,7 @@ impl Conductor {
             profile: None,
             project_slug: None,
             narration_max_chars: None,
+            silent_token: None,
             running: None,
         };
         let stop = Arc::clone(&self.stop);
@@ -5511,12 +5618,13 @@ impl Conductor {
             }
             shared.handled += 1;
         }
+        let explicit_suppress = ask.suppress_token.is_some();
         if let Some(store) = &self.store {
             let now_ms = store::unix_timestamp_ms();
             match &outcome {
                 Outcome::Answer {
                     suppressed: true, ..
-                } => {
+                } if explicit_suppress => {
                     store.finish_suppressed(
                         ask.id,
                         ask.suppress_token.clone().unwrap_or_default(),
@@ -7189,6 +7297,7 @@ impl Conductor {
                 profile: None,
                 project_slug: None,
                 narration_max_chars: None,
+                silent_token: None,
                 running: None,
             };
             let blocks = vec![json!({"type": "text", "text": full_prompt})];
@@ -7945,11 +8054,12 @@ fn deliver_inner(
 ) {
     let conv_id = ask.conversation_id;
     let turn_id = ask.id;
+    let explicit_suppress = ask.suppress_token.is_some();
     let effective_fast_return_secs = if ask.actor != Actor::Human
         || ask.restricted
         || ask.schedule_id.is_some()
         || ask.thread_hop > 0
-        || ask.suppress_token.is_some()
+        || explicit_suppress
     {
         0.0
     } else {
@@ -7972,10 +8082,18 @@ fn deliver_inner(
             };
             match outcome {
                 Outcome::Answer {
-                    suppressed: true, ..
+                    suppressed: true,
+                    conversation_id,
+                    ..
                 } => {
                     if speech_started {
                         presenter.stop_speech(Some(turn_id));
+                    }
+                    if !explicit_suppress {
+                        presenter.present(Presentation::ThreadSilentComplete {
+                            conversation_id: conversation_id.unwrap_or(conv_id),
+                            turn_id,
+                        });
                     }
                 }
                 Outcome::Answer {
@@ -8272,10 +8390,16 @@ impl TurnOutput {
             return;
         }
         self.current_segment.push_str(delta);
-        if ctx.narration_max_chars.is_none_or(|max| {
-            self.current_segment.trim().chars().count() > max
-                || crate::present::is_rich(&self.current_segment)
-        }) {
+        let hold_for_silent = self.answer.is_empty()
+            && ctx
+                .silent_token
+                .is_some_and(|tok| could_be_suppressed_prefix(&self.current_segment, tok));
+        if !hold_for_silent
+            && ctx.narration_max_chars.is_none_or(|max| {
+                self.current_segment.trim().chars().count() > max
+                    || crate::present::is_rich(&self.current_segment)
+            })
+        {
             self.flush_segment(ctx);
         }
     }
@@ -8356,7 +8480,20 @@ impl TurnOutput {
 
     fn finalize(&mut self, has_widgets: bool, has_denied: bool, ctx: &TurnContext<'_>) {
         if !self.current_segment.is_empty() {
-            self.flush_segment(ctx);
+            let silent_match = self.answer.is_empty()
+                && !has_widgets
+                && !has_denied
+                && ctx
+                    .silent_token
+                    .is_some_and(|tok| is_suppressed(&self.current_segment, tok, &[]));
+            if silent_match {
+                let seg = std::mem::take(&mut self.current_segment);
+                self.segment_flushed = true;
+                self.saw_exempt_tool_since_chunk = false;
+                self.answer.push_str(&seg);
+            } else {
+                self.flush_segment(ctx);
+            }
         }
         if self.answer.trim().is_empty()
             && !has_widgets
@@ -8366,7 +8503,14 @@ impl TurnOutput {
             // Safety fallback: if a turn ONLY emitted a brief narration note before
             // running tools and produced no text afterwards, return it rather than FailReason::Empty.
             let text = last.text.clone();
-            self.flush_text(text, ctx);
+            let silent_match = ctx
+                .silent_token
+                .is_some_and(|tok| is_suppressed(&text, tok, &[]));
+            if silent_match {
+                self.answer.push_str(&text);
+            } else {
+                self.flush_text(text, ctx);
+            }
         }
     }
 }
@@ -9549,6 +9693,250 @@ mod tests {
             "HEARTBEAT_OK",
             &["sudo id".to_string()]
         ));
+    }
+
+    #[test]
+    fn silent_completion_matching_and_streaming_prefix_detection() {
+        let matched_variants = [
+            "SILENT_OK",
+            "  SILENT_OK\n",
+            "SILENT_OK.",
+            "SILENT_OK!",
+            "`SILENT_OK`",
+            "`SILENT_OK.`",
+            "**SILENT_OK**",
+            "**SILENT_OK!**",
+            "```\nSILENT_OK\n```",
+            "```text\nSILENT_OK.\n```",
+            "```SILENT_OK```",
+        ];
+        for matched in matched_variants {
+            assert!(
+                is_suppressed(matched, SILENT_COMPLETION_TOKEN, &[]),
+                "{matched:?}"
+            );
+            // Every possible char-boundary prefix must stay held back so arbitrary
+            // streaming chunk splits can never leak `SILENT_OK` into TTS mid-turn.
+            for (idx, ch) in matched.char_indices() {
+                let prefix = &matched[..idx + ch.len_utf8()];
+                assert!(
+                    could_be_suppressed_prefix(prefix, SILENT_COMPLETION_TOKEN),
+                    "prefix {prefix:?} of {matched:?} must be held back"
+                );
+            }
+        }
+        for unmatched in [
+            "silent_ok",
+            "SILENT_OK: done turning off lights",
+            "I paused the music. SILENT_OK",
+            "Sure, done.",
+            "`SILENT_OK`.",
+            "**SILENT_OK**.",
+            "",
+        ] {
+            assert!(
+                !is_suppressed(unmatched, SILENT_COMPLETION_TOKEN, &[]),
+                "{unmatched:?}"
+            );
+        }
+        // Denied commands must never be suppressed silently.
+        assert!(!is_suppressed(
+            "SILENT_OK",
+            SILENT_COMPLETION_TOKEN,
+            &["sudo openhue".to_string()]
+        ));
+
+        // Normal answers diverge immediately so streaming TTS incurs no delay.
+        assert!(!could_be_suppressed_prefix("I", SILENT_COMPLETION_TOKEN));
+        assert!(!could_be_suppressed_prefix("Su", SILENT_COMPLETION_TOKEN));
+        assert!(!could_be_suppressed_prefix("*h", SILENT_COMPLETION_TOKEN));
+        assert!(!could_be_suppressed_prefix(
+            "SILENT_OK: oops",
+            SILENT_COMPLETION_TOKEN
+        ));
+        assert!(!could_be_suppressed_prefix(
+            "```rust\nfn main()",
+            SILENT_COMPLETION_TOKEN
+        ));
+    }
+
+    #[test]
+    fn turn_output_holds_back_silent_ok_from_streaming_tts_and_streams_normal_text() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let budgets = Budgets {
+            inactivity: None,
+            max_turn: None,
+            max_tool_calls: None,
+            max_repeat_tool_calls: None,
+        };
+        fn make_ctx<'a>(
+            policy: &'a LanePolicy,
+            icons: &'a IconResolver,
+            budgets: Budgets,
+            presenter: &'a Arc<dyn Presenter>,
+            narration_max_chars: Option<usize>,
+            silent_token: Option<&'a str>,
+        ) -> TurnContext<'a> {
+            TurnContext {
+                policy,
+                icons,
+                initial_icons: &[],
+                budgets,
+                presenter: Some(presenter),
+                emit_progress_toasts: false,
+                emit_speech: true,
+                force_speech: true,
+                stream_tx: None,
+                delegate_state: None,
+                agent_dir: None,
+                store: None,
+                id: 42,
+                conversation_id: 42,
+                profile: None,
+                project_slug: None,
+                narration_max_chars,
+                silent_token,
+                running: None,
+            }
+        }
+
+        // 1. Streamed chunks forming `SILENT_OK` (plain, backtick-wrapped, or fenced)
+        //    must NEVER emit `SpeechStart` or `SpeechChunk`, even with narration buffering off.
+        for chunks in [
+            vec!["SILENT", "_OK"],
+            vec!["  ", "`", "SILENT", "_OK", "`\n"],
+            vec!["```", "text\n", "SILENT", "_OK.\n", "```"],
+        ] {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(
+                &policy,
+                &icons,
+                budgets,
+                &presenter,
+                None,
+                Some(SILENT_COMPLETION_TOKEN),
+            );
+            let mut out = TurnOutput::new();
+            for chunk in &chunks {
+                out.push_chunk(chunk, &ctx);
+            }
+            out.finalize(false, false, &ctx);
+            assert!(
+                !out.speech_started && recorder.items().is_empty(),
+                "silent chunks {chunks:?} must emit zero speech: {:?}",
+                recorder.items()
+            );
+            assert!(is_suppressed(&out.answer, SILENT_COMPLETION_TOKEN, &[]));
+        }
+
+        // 2. Safety guards: `has_denied` or `has_widgets` forces flush on finalize (never suppressed).
+        for (has_widgets, has_denied) in [(true, false), (false, true)] {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(
+                &policy,
+                &icons,
+                budgets,
+                &presenter,
+                None,
+                Some(SILENT_COMPLETION_TOKEN),
+            );
+            let mut out = TurnOutput::new();
+            out.push_chunk("SILENT", &ctx);
+            out.push_chunk("_OK", &ctx);
+            assert!(recorder.items().is_empty());
+            out.finalize(has_widgets, has_denied, &ctx);
+            assert!(out.speech_started);
+            assert!(
+                recorder.items().iter().any(
+                    |p| matches!(p, Presentation::SpeechChunk { delta, .. } if delta == "SILENT_OK")
+                ),
+                "expected speech flush when has_widgets={has_widgets} has_denied={has_denied}: {:?}",
+                recorder.items()
+            );
+        }
+
+        // 3. `allow_silent_completion = false` (`silent_token: None`) streams immediately.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter, None, None);
+            let mut out = TurnOutput::new();
+            out.push_chunk("SILENT", &ctx);
+            assert!(out.speech_started);
+            out.push_chunk("_OK", &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "SILENT_OK");
+        }
+
+        // 4. Normal text streams immediately mid-turn (before finalize), and a false-alarm
+        //    prefix (`SILENT` -> `_OK: actually failed`) flushes as soon as it diverges.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(
+                &policy,
+                &icons,
+                budgets,
+                &presenter,
+                None,
+                Some(SILENT_COMPLETION_TOKEN),
+            );
+            let mut out = TurnOutput::new();
+            out.push_chunk("I turned ", &ctx);
+            assert!(
+                out.speech_started,
+                "normal text must stream before finalize"
+            );
+            out.push_chunk("off the lamp.", &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "I turned off the lamp.");
+        }
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(
+                &policy,
+                &icons,
+                budgets,
+                &presenter,
+                None,
+                Some(SILENT_COMPLETION_TOKEN),
+            );
+            let mut out = TurnOutput::new();
+            out.push_chunk("SILENT", &ctx);
+            assert!(!out.speech_started);
+            out.push_chunk("_OK: failed to toggle light.", &ctx);
+            assert!(
+                out.speech_started,
+                "diverged text must flush immediately mid-turn"
+            );
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "SILENT_OK: failed to toggle light.");
+        }
+
+        // 5. Even with narration buffering enabled (`Some(240)`), fenced `SILENT_OK` must
+        //    not trigger `is_rich` early flush into TTS.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(
+                &policy,
+                &icons,
+                budgets,
+                &presenter,
+                Some(240),
+                Some(SILENT_COMPLETION_TOKEN),
+            );
+            let mut out = TurnOutput::new();
+            out.push_chunk("```\n", &ctx);
+            out.push_chunk("SILENT_OK\n", &ctx);
+            out.push_chunk("```", &ctx);
+            out.finalize(false, false, &ctx);
+            assert!(!out.speech_started && recorder.items().is_empty());
+        }
     }
 
     #[test]

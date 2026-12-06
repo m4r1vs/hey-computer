@@ -179,6 +179,7 @@
   # merge alongside programs.hey-computer.mcp.servers.
   custom = evaluate {
     viewer.package = null;
+    present.allowSilentCompletion = false;
     mcp.servers.nixos.command = "/bin/true";
     settings = {
       mcp.extra_srv = {
@@ -418,6 +419,10 @@
   evaluated = assert lib.assertMsg service.NoNewPrivileges "the service must set NoNewPrivileges";
   assert lib.assertMsg ((settingsOf full).agent.wait_for_keyring == true)
   "agent.waitForKeyring defaults to true";
+  assert lib.assertMsg ((settingsOf full).present.allow_silent_completion == true)
+  "present.allowSilentCompletion defaults to true";
+  assert lib.assertMsg ((settingsOf custom).present.allow_silent_completion == false)
+  "present.allowSilentCompletion = false forwards to present.allow_silent_completion";
   assert lib.assertMsg ((settingsOf full).present.tool_icons.enabled == true)
   "toolIcons.enable forwards to present.tool_icons.enabled";
   assert lib.assertMsg ((settingsOf full).mcp.demo.icon == "" && (settingsOf full).mcp.demo.tool_icons."*gmail*" == "")
