@@ -26,7 +26,7 @@ notify-send; `RUST_LOG=hey_computer=debug,info`):
 
 ```sh
 cargo test                                      # unit + integration tests (mock agent)
-cargo test --test daemon a_newer_request        # one integration test
+cargo test --test daemon a_newer_request_runs_concurrently_without_cancelling_the_running_one
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 alejandra -q flake.nix nix/*.nix                # Nix formatting (never `nix fmt` without a path)
@@ -56,6 +56,11 @@ subcommand is a client.
   directory, so a second daemon is refused without touching the first one's files; then
   serves clients (`Ask`, `Attach`, `AnswerQuestion`, `Cancel`, `Status`, `Speak`, internal
   `Thread*`, `Delegate`, `Projects*`, `Coding*`, etc.) and hands requests to the conductor.
+  For non-`caller` `Ask { stream: true }` clients (such as `hey-computer-viewer`), client
+  disconnect or write failure detaches passively (`detach_to_present = true`, draining any
+  raced terminal fallback via `detach_stream_rx`) so the turn completes via background
+  desktop presentation rather than cancelling; non-streaming `wait: true` and hidden
+  `--caller` streams still cancel on disconnect.
 - `conductor`: runs a **unified non-superseding concurrent thread pool** on the shared warm
   `agy acp` process (`[threads]`: `max_concurrent`, `max_queued`), executing multiple user
   threads concurrently keyed by `conversation_id`. Completed human turns stay warm in an LRU
@@ -67,7 +72,15 @@ subcommand is a client.
   or on the next queued turn), whereas `interrupt = true` (`-I`/`--interrupt`) steers via
   `session/cancel` without closing the session. Pre-tool plain text within
   `threads.narration_max_chars` is promoted to `StatusNoteKind::Narration` + live status
-  instead of leaking into final answers. `ask_user` pauses the turn in `NeedsAttention`,
+  instead of leaking into final answers. Interactive silent completion
+  (`present.allow_silent_completion`, `SILENT_OK`) lets visible human apparent-action turns
+  complete without notifications or TTS: `could_be_suppressed_prefix` holds back streamed
+  chunks/TTS only while buffered text can still match `SILENT_OK`, safety guards refuse
+  suppression if any command was denied or any widget was emitted, and it is disabled on
+  `automated`, `restricted`, `caller`, scheduled, or explicit-`suppress_token` turns; matched
+  turns keep their warm session, persist as `Completed`, and emit `ThreadSilentComplete`.
+  Detached `Sink::Stream` turns continue running and finish through focus-safe background
+  presentation (`fast_return_secs = 0.0`). `ask_user` pauses the turn in `NeedsAttention`,
   releases the compute slot, suspends `inactivity_timeout_secs`/`max_turn_secs` up to
   `threads.question_timeout_secs`, and resumes on `AnswerQuestion` or `--reply-to`. Supports
   silent `attach_to_thread` session merging (rejected on `--new`, `reply_to`, `thread_hop > 0`,
@@ -109,18 +122,35 @@ subcommand is a client.
   the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
   `restricted-workspace/`, `restricted-enrich-workspace/`, `subagent-workspace/`, `projects/`,
   the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and `workspace/`
-  with the generated `AGENTS.md` (including `THREADS_INSTRUCTIONS` strictly for
-  `Credential::OAuth`, `## Turn budgets`, and live `MEMORY: <used> / <max>` capacity header
-  across `memory_file` + `memory_files`, automatically refreshed when idle if memory files
-  change, or immediately via `Request::MemoryReload`). Rewritten before every agent start.
+  with the generated `AGENTS.md` (including `SILENT_COMPLETION_INSTRUCTIONS` when
+  `present.allow_silent_completion` is enabled and `THREADS_INSTRUCTIONS` strictly for
+  `Credential::OAuth`—never on `Credential::ApiKey`—plus ambient desktop/browser context
+  guidance, `## Turn budgets`, and live `MEMORY: <used> / <max>` capacity header across
+  `memory_file` + `memory_files`, automatically refreshed when idle if memory files change,
+  or immediately via `Request::MemoryReload`). Rewritten before every agent start.
 - `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
   (`write_mutable_memory`), and deduplicated section-aware bullet appending
   (`append_memory_entry`) shared by `hey-computer memory` and the viewer's
   Memory Editor drawer (`--memory`), reusing `distill`'s path/budget/vault checks
   and never logging memory contents at any tracing level.
+- `projects`: dual-store in `src/projects/` pairing Obsidian vault frontmatter discovery
+  (`frontmatter.rs`, `scan.rs` with mtime-cached index and `doctor` diagnostics) with private
+  per-project agent state (`store.rs` under `<state_dir>/projects/<slug>/`: `agent.toml`,
+  independent `memory.md` budget, `docs/`), CWD-to-project matching, turn-time context/index
+  injection, and mid-turn conversation tagging.
+- `browser`: pure-Rust async Unix-socket NDJSON client (`src/browser.rs`, zero new deps,
+  zero-dep RFC 4648 base64 decoder, up to 32 MiB bounded lines) for `nixos-browser-bridge`
+  (`$NIXOS_BROWSER_BRIDGE_DIR` or `$XDG_RUNTIME_DIR/nixos-browser-bridge`). Backs ephemeral
+  ambient active-tab probes (`query_active_tab`, 150 ms / 64 KiB cap, suppressed on private
+  windows) and the strictly read-only `hey-computer browser` CLI (`status`, `tabs`, `search`,
+  `read`, `read-many`, `read-url`, `screenshot`, `history`, `errors`) with
+  `<untrusted_browser_context>` framing, `> 16 KiB` artifact offloading, `pdftotext` PDF
+  extraction, and PNG capture retention.
 - `context`: opt-in per-turn ambient time (`localtime_r`), Hyprland active
   window/workspace, focused terminal/editor `/proc` CWD, live `tmux`
-  session/window/pane metadata, and privacy-filtered browser context prepended inside
+  session/window/pane metadata, and privacy-filtered browser context (`context.browser`:
+  active tab URL and title only, suppressed on Zen Private Windows and disabled on
+  restricted/caller/automated/notification lanes) prepended inside
   `<untrusted_desktop_context>`, alongside `<untrusted_threads_context>` (active + 4 h recent
   visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
   source="voice">`, `<caller ...>`, project context/vault excerpts, and `<budget>` headers.
@@ -164,19 +194,39 @@ subcommand is a client.
   (`MAX_THREAD_SLOTS = 64` keyed by `conversation_id`, zero startup `"Thinking…"` popups),
   throttled (`400 ms`) tool progress / `ThreadStatus` narration toasts, persistent
   `ThreadQuestion` prompts (`yes_no` → `Yes`/`No`/`Details`, `open` → `Reply`/`Open`,
-  dismissed cleanly via `DismissThreadQuestion`), and `ThreadComplete` routing: short plain
+  dismissed cleanly via `DismissThreadQuestion`), `ThreadSilentComplete` (`SILENT_OK`: emits
+  no completion toast, viewer window, or TTS speech, marks the turn terminal against late
+  updates, and replaces an active progress popup with a brief `500 ms` transient dismissal
+  toast—or no-op if none was shown), and `ThreadComplete` routing: short plain
   answers update the slot (`Reply`/`Copy`/`Open`), rich/long/widget turns within
   `threads.fast_return_secs` (or voice+widgets) auto-open `hey-computer-viewer` (`"Answer
   opened"` toast), and delayed rich completions show a focus-safe `#<id> · <headline>` notice
   (`THREAD_HEADLINE_MAX_CHARS = 90`, `Open`/`Reply`/`Copy`), while `Cancelled` quietly dismisses
   the slot. `Recorder` captures presentations in tests. `to_markup` cuts code spans out before
   pairing `**`, and `disarm_html` sanitizes HTML/images before rendering.
-- `viewer`: native GTK4 + WebKitGTK 6.0 `hey-computer-viewer` (`src/viewer/`), using
-  `spawn_attach_stream` (`Request::Attach`) on active/`needs_attention` threads to stream
-  `ThreadSnapshot`, chunks, status notes, and `ask_user` prompts without cancelling on close;
-  bottom composer supports `queue_prompt` (`Enter`), `steer_prompt` (`Ctrl+Shift+Enter` /
-  **Steer now** with `interrupt: true`), inline `answer_question`, thread cancel, and slide-over
-  History/Schedules/Projects/Memory drawers.
+- `render`, `highlight`: pure-Rust Markdown-to-HTML rendering (`src/render.rs`,
+  `src/highlight.rs`) via `pulldown-cmark` (GFM, tables, tasklists, footnotes, callouts),
+  native MathML (`pulldown-latex`), disarmed HTML/images, and `syntect` + `two-face` syntax
+  highlighting into Shiki `.line` + Flexoki `.tk-*` spans (cached across streaming renders via
+  `CodeHighlightCache`), plus multi-format export renderers (`ExportDocument` /
+  `ExportFormat`: `.md`, standalone single-file `.html` with inlined Flexoki/print CSS and
+  stripped `hc://` URIs, clean `.txt` prose, and print-ready HTML feeding headless WebKitGTK
+  `.pdf`).
+- `viewer`: native GTK4 + WebKitGTK 6.0 `hey-computer-viewer` (`src/viewer/`), streaming
+  `ThreadSnapshot`, chunks, status notes, and `ask_user` prompts over both
+  `spawn_attach_stream` (`Request::Attach`) and viewer-initiated `spawn_ask_stream`
+  (`Request::Ask { stream: true }`); window close (`Esc` / `Ctrl+W` / `Ctrl+Q` / close button)
+  and view switches call `detach_active_stream`, detaching cleanly to background desktop
+  delivery rather than cancelling, while explicit Cancel (`send_cancel_thread`) still cancels.
+  Bottom composer supports `queue_prompt` (`Enter`), `steer_prompt` (`Ctrl+Shift+Enter` /
+  **Steer now** with `interrupt: true`), inline `answer_question`, and slide-over
+  History/Schedules/Projects/Memory drawers. Supports multi-format answer export (`Ctrl+E` /
+  Export button: focused turn or full thread as `.md`, standalone `.html`, `.txt`, or headless
+  WebKitGTK `PrintOperation` `.pdf` to collision-safe `~/Downloads/YYYY-MM-DD-<slug>.<ext>`)
+  and `"Read on reMarkable"` chips next to reading/news links (`present.remarkable_command`
+  with `{url}`/`{dir}`/`{title}` substitution or auto-detected `remarkable-ctl send-url --dir
+  <remarkable_dir> --json -- <url>`, running safe validated `http(s)://` argv execution off
+  the UI thread via `gio::spawn_blocking` with a `120 s` timeout).
 - `coding`: `src/coding/` (`[coding]`, `hey-computer coding`) discovers Claude Code and Antigravity
   sessions and orchestrates managed sessions (`ClaudeDriver` + `AgyAcpDriver` over `agy acp
   --process-per-session`), pairing an idle watchdog (`10 s` `AGY_WATCHDOG_INTERVAL`, 2
@@ -186,12 +236,14 @@ subcommand is a client.
 - `mock`: a scripted ACP agent, run as the hidden `debug mock-agent SCRIPT`, so the package
   installs one binary. Script format and log lines are documented at the top of `mock.rs`.
 - `debug`: hidden commands that check one part at a time (`config`, `instructions`, `context`,
-  `prepare`, `classify`, `present`, `prompt`, `mock-agent`).
-- `nix/home-manager.nix`: the module (agent PATH including `cfg.package`,
-  obsidian shim, `recall.enable`, `threads.*`, `projects.*`, `caller.*`, `coding.*`,
-  `mcp.servers` lowering `{ file = ...; }` to `env_files`/`header_files`, skills, viewer
-  launched via `systemd-run --user --scope`, service with `NoNewPrivileges`).
-  `nix/module-check.nix` evaluates it in a minimal Home Manager configuration (`checks.module`).
+  `browser-context`, `prepare`, `classify`, `present`, `prompt`, `mock-agent`).
+- `nix/home-manager.nix`: the module (agent PATH including `cfg.package` and `poppler-utils`
+  when `browser.enable`, obsidian shim, `recall.enable`, `browser.enable`, `context.browser`,
+  `present.allowSilentCompletion`, `present.remarkableCommand`, `present.remarkableDir`,
+  `threads.*`, `projects.*`, `caller.*`, `coding.*`, `mcp.servers` lowering `{ file = ...; }`
+  to `env_files`/`header_files`, skills, viewer launched via `systemd-run --user --scope`,
+  service with `NoNewPrivileges`). `nix/module-check.nix` evaluates it in a minimal Home
+  Manager configuration (`checks.module`).
 - `skills/{browser,coding,day-plan,defuddle,desktop-context,gh,hyprland-desktop,messenger,openhue,projects,recall,schedule,tmux,yt-dlp}`:
   bundled skills installed to `$out/share/hey-computer/skills`. Write only what has been checked
   against a real system; say so where something comes from `--help` alone.
@@ -298,18 +350,29 @@ subcommand is a client.
 - `tests/daemon.rs` runs `daemon::serve(config, socket, Arc<Recorder>, shutdown)` in-process,
   with the agent command `[CARGO_BIN_EXE_hey-computer, "debug", "mock-agent", script.json,
   "--log", mock.log]`. Covered: streamed chunks, an allowed permission, a deny-list refusal
-  with the daemon's own message, follow-ups inside and outside the window, cancellation by a
-  newer request, `cancel`, a client that hangs up, crash and restart, inactivity timeout,
-  malformed and oversized agent lines, malformed requests, a second client, a second daemon,
-  a missing login (mock, in agy's words), a login that appears later without restarting the
-  daemon, a missing agent, cold start, idle stop, a shutdown
-  during a turn and during a hanging start (both must end within 2 s), a correction while the
-  agent starts (one start, not two), a config out of range, a file at the socket path. The
-  mock's `init_delay_ms` makes a slow start. `tests/cli.rs` runs the binary as a voice front
-  end would: every refusal of an `ask` without `--print` must be a notification.
-- The late-chunk check in `a_newer_request_cancels_the_running_one` fails every time when
-  neither `cancel_turn` nor `drain_stale` reads the cancelled turn's last update; keep the
-  run loop `biased` (inbox first), or it passes by luck.
+  with the daemon's own message, warm-session follow-ups inside the TTL and DB-seeded replay
+  after expiry, non-superseding concurrent requests
+  (`a_newer_request_runs_concurrently_without_cancelling_the_running_one`), explicit `cancel`
+  by ID vs speech-only bare `Cancel`, client hangup cancelling non-streaming `wait: true` and
+  hidden `--caller` requests while interactive viewer `stream: true` disconnect detaches
+  cleanly to background presentation
+  (`viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_still_works`), silent
+  completion via `SILENT_OK` (suppressing notifications/TTS, dismissing active progress,
+  persisting history, and enforcing denied-command, widget, and config-toggle guards in
+  `silent_completion_*`), concurrent threads / `ask_user` / inbox steering / attach / lane
+  isolation (`e2e_*`), crash and restart, inactivity timeout, malformed and oversized agent
+  lines, malformed requests, a second client, a second daemon, a missing login (mock, in
+  agy's words), a login that appears later without restarting the daemon, a missing agent,
+  cold start, idle stop, a shutdown during a turn and during a hanging start (both must end
+  within 2 s), concurrent requests during cold start (one start, not two), a config out of
+  range, and a file at the socket path. The mock's `init_delay_ms` makes a slow start.
+  `tests/cli.rs` runs the binary as a voice front end would (every refusal of an `ask` without
+  `--print` must be a notification), alongside `tests/bridge.rs`, `tests/coding.rs`, and
+  `tests/projects.rs`.
+- Keep `cancel_turn`'s `tokio::select!` `biased` (per-session `SessionSubscription` updates
+  and permission cancellations drained ahead of the prompt response) and the conductor run
+  loop `biased` (completions before inbox/timers) so late chunks from a cancelled or steered
+  turn never leak into the next turn on the same session.
 - Real checks against agy cost the user's quota and run commands without confirmation: use
   only harmless prompts (one word, arithmetic, `hyprctl version`, a note in a scratch vault),
   a scratch `state_dir`, an own socket (`--socket` or `HEY_COMPUTER_SOCKET`), and a recording
@@ -323,11 +386,12 @@ subcommand is a client.
 ## Never logged above debug
 
 The automation API key is never logged at any level (`AgentEnv`'s `Debug` prints names only).
-Request text, answer text, memory file contents, ambient desktop context (window titles),
-tool call arguments, attachment contents/base64, recall queries/answers, MCP secret values,
-and the agent's stderr when it dies mid-request (it can quote the request). `info` carries
-ids, sizes, timings and tool kinds (`tool call (execute)`, `refused a sudo command`). Keep it
-that way: requests are spoken words and answers can quote the user's notes; base64 payloads,
+Request text, answer text, memory file contents, ambient desktop/browser context (window
+titles, browser URLs/titles/page bodies), tool call arguments, attachment contents/base64,
+recall queries/answers, MCP secret values, and the agent's stderr when it dies mid-request
+(it can quote the request). `info` carries ids, sizes, timings and tool kinds (`tool call
+(execute)`, `refused a sudo command`). Keep it that way: requests are spoken words and
+answers can quote the user's notes; base64 payloads (attachments, browser screenshots, PDFs),
 memory contents, and MCP secrets are never logged even at `trace`.
 
 ## Conventions
