@@ -76,6 +76,24 @@ const MAX_RECENT_THREADS: usize = 8;
 /// Maximum entries remembered in `Shared::turn_meta` for fast lock-free `reply_to` checks.
 const MAX_CACHED_TURN_META: usize = 512;
 
+/// Item delivered over a streaming `Request::Ask { stream: true, .. }` channel.
+pub struct StreamDelivery {
+    pub reply: Reply,
+    /// Optional fallback desktop presentation invoked by the daemon if writing
+    /// a terminal reply to a detachable stream fails (e.g. viewer closed in the
+    /// microsecond before `deliver_inner` ran).
+    pub on_undelivered: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl StreamDelivery {
+    pub fn reply(reply: Reply) -> Self {
+        Self {
+            reply,
+            on_undelivered: None,
+        }
+    }
+}
+
 /// Where a request's result goes.
 pub enum Sink {
     /// The daemon shows it.
@@ -83,8 +101,16 @@ pub enum Sink {
     /// A waiting client gets it, and nothing is shown.
     Client(oneshot::Sender<Reply>),
     /// A streaming waiting client gets incremental `Progress` / `Chunk` /
-    /// `Widget` / `Reset` events followed by the terminal `Answer` / `Failed`.
-    Stream(mpsc::UnboundedSender<Reply>),
+    /// `Widget` / `StatusNote` / `Question` / `QuestionCleared` /
+    /// `InboxQueued` / `Reset` events followed by the terminal `Answer` /
+    /// `Failed`. When `detach_to_present` is true (non-caller interactive
+    /// streams such as `hey-computer-viewer`), disconnecting detaches passively
+    /// and transitions progress/completion to background desktop presentation
+    /// instead of cancelling the turn.
+    Stream {
+        tx: mpsc::UnboundedSender<StreamDelivery>,
+        detach_to_present: bool,
+    },
 }
 
 /// Parameters submitted to [`Handle::ask`].
@@ -468,7 +494,8 @@ pub struct Subscriber {
 }
 
 enum SubscriberTx {
-    Stream(mpsc::UnboundedSender<Reply>),
+    Attach(mpsc::UnboundedSender<Reply>),
+    Stream(mpsc::UnboundedSender<StreamDelivery>),
     Client(oneshot::Sender<Reply>),
 }
 
@@ -486,11 +513,16 @@ struct LiveTurnBuffer {
     widgets: Vec<WidgetSpec>,
     pending_question: Option<PendingQuestion>,
     queued_messages: Vec<InboxMessage>,
+    primary_stream: Option<mpsc::UnboundedSender<StreamDelivery>>,
     subscribers: Vec<Subscriber>,
 }
 
 impl LiveTurnBuffer {
-    fn new(ask: &Ask, profile: Option<String>) -> Self {
+    fn new(
+        ask: &Ask,
+        profile: Option<String>,
+        primary_stream: Option<mpsc::UnboundedSender<StreamDelivery>>,
+    ) -> Self {
         Self {
             request: ask.text.clone(),
             profile,
@@ -502,15 +534,31 @@ impl LiveTurnBuffer {
             widgets: Vec::new(),
             pending_question: None,
             queued_messages: Vec::new(),
+            primary_stream,
             subscribers: Vec::new(),
         }
     }
 
     fn broadcast_stream(&mut self, make: impl Fn(Option<u64>) -> Reply) {
         self.subscribers.retain(|sub| match &sub.tx {
-            SubscriberTx::Stream(tx) => tx.send(make(sub.id_override)).is_ok(),
+            SubscriberTx::Attach(tx) => tx.send(make(sub.id_override)).is_ok(),
+            SubscriberTx::Stream(tx) => tx
+                .send(StreamDelivery::reply(make(sub.id_override)))
+                .is_ok(),
             SubscriberTx::Client(_) => true,
         });
+    }
+
+    /// Broadcast an event emitted from the conductor loop (`notify_user`,
+    /// `ask_user`, `answer_question`, `InboxQueued`) to both the turn's primary
+    /// `Sink::Stream` client (if still attached) and all passive subscribers.
+    fn broadcast_all_streams(&mut self, make: impl Fn(Option<u64>) -> Reply) {
+        if let Some(tx) = &self.primary_stream
+            && tx.send(StreamDelivery::reply(make(None))).is_err()
+        {
+            self.primary_stream = None;
+        }
+        self.broadcast_stream(make);
     }
 }
 
@@ -2222,9 +2270,10 @@ struct TurnContext<'a> {
     budgets: Budgets,
     presenter: Option<&'a Arc<dyn Presenter>>,
     emit_progress_toasts: bool,
+    detach_to_present: bool,
     emit_speech: bool,
     force_speech: bool,
-    stream_tx: Option<&'a mpsc::UnboundedSender<Reply>>,
+    stream_tx: Option<&'a mpsc::UnboundedSender<StreamDelivery>>,
     delegate_state: Option<&'a Arc<ParentDelegateState>>,
     agent_dir: Option<&'a Path>,
     store: Option<&'a Store>,
@@ -2235,6 +2284,16 @@ struct TurnContext<'a> {
     narration_max_chars: Option<usize>,
     silent_token: Option<&'a str>,
     running: Option<&'a RunningHandles>,
+}
+
+impl TurnContext<'_> {
+    /// Emit desktop progress toasts for background (`Sink::Present`) turns,
+    /// and seamlessly resume emitting them if a detachable streaming viewer
+    /// (`detach_to_present`) disconnects mid-turn.
+    fn should_emit_progress_toasts(&self) -> bool {
+        self.emit_progress_toasts
+            || (self.detach_to_present && self.stream_tx.is_some_and(|tx| tx.is_closed()))
+    }
 }
 
 enum TurnAbort {
@@ -3411,7 +3470,7 @@ impl Conductor {
                     && let Ok(mut snap) = running.handles.snapshot.lock()
                 {
                     snap.queued_messages.push(msg.clone());
-                    snap.broadcast_stream(|_| Reply::InboxQueued {
+                    snap.broadcast_all_streams(|_| Reply::InboxQueued {
                         conversation_id: conv_id,
                         message: msg.clone(),
                     });
@@ -3780,6 +3839,7 @@ impl Conductor {
                 budgets,
                 presenter: None,
                 emit_progress_toasts: false,
+                detach_to_present: false,
                 emit_speech: false,
                 force_speech: false,
                 stream_tx: None,
@@ -4369,7 +4429,11 @@ impl Conductor {
             self.restricted_active.insert(ask.id);
             None
         } else {
-            let mut buffer = LiveTurnBuffer::new(&ask, shown_profile.clone());
+            let primary_stream = match &ask.sink {
+                Sink::Stream { tx, .. } => Some(tx.clone()),
+                Sink::Present | Sink::Client(_) => None,
+            };
+            let mut buffer = LiveTurnBuffer::new(&ask, shown_profile.clone(), primary_stream);
             buffer.subscribers.append(&mut ask.extra_subscribers);
             let snapshot = Arc::new(Mutex::new(buffer));
             let handles = RunningHandles {
@@ -4489,6 +4553,15 @@ impl Conductor {
 
         let emit_progress_toasts =
             !ask.restricted && !ask.is_caller() && matches!(ask.sink, Sink::Present);
+        let detach_to_present = !ask.restricted
+            && !ask.is_caller()
+            && matches!(
+                ask.sink,
+                Sink::Stream {
+                    detach_to_present: true,
+                    ..
+                }
+            );
         let emit_speech = !ask.restricted
             && !ask.is_caller()
             && ask.actor == Actor::Human
@@ -4497,7 +4570,7 @@ impl Conductor {
             && (ask.source == InputSource::Voice || !self.config.present.speak.voice_only);
         let force_speech = ask.source == InputSource::Voice;
         let stream_tx = match &ask.sink {
-            Sink::Stream(tx) => Some(tx.clone()),
+            Sink::Stream { tx, .. } => Some(tx.clone()),
             Sink::Present | Sink::Client(_) => None,
         };
         let presenter = (!ask.restricted && !ask.is_caller()).then(|| Arc::clone(&self.presenter));
@@ -4748,6 +4821,7 @@ impl Conductor {
                 budgets,
                 presenter: presenter.as_ref(),
                 emit_progress_toasts,
+                detach_to_present,
                 emit_speech,
                 force_speech,
                 stream_tx: stream_tx.as_ref(),
@@ -5091,14 +5165,22 @@ impl Conductor {
             if end.speech_started {
                 self.presenter.stop_speech(Some(ask.id));
             }
-            if let Sink::Stream(ref tx) = ask.sink {
-                let _ = tx.send(Reply::Reset { id: ask.id });
+            if let Sink::Stream { ref tx, .. } = ask.sink {
+                let _ = tx.send(StreamDelivery::reply(Reply::Reset { id: ask.id }));
             }
             for sub in &ask.extra_subscribers {
-                if let SubscriberTx::Stream(tx) = &sub.tx {
-                    let _ = tx.send(Reply::Reset {
-                        id: sub.id_override.unwrap_or(ask.id),
-                    });
+                match &sub.tx {
+                    SubscriberTx::Attach(tx) => {
+                        let _ = tx.send(Reply::Reset {
+                            id: sub.id_override.unwrap_or(ask.id),
+                        });
+                    }
+                    SubscriberTx::Stream(tx) => {
+                        let _ = tx.send(StreamDelivery::reply(Reply::Reset {
+                            id: sub.id_override.unwrap_or(ask.id),
+                        }));
+                    }
+                    SubscriberTx::Client(_) => {}
                 }
             }
             let mut retry = ask;
@@ -5307,14 +5389,22 @@ impl Conductor {
             ask.auto_routed_fast = false;
         }
 
-        if let Sink::Stream(ref tx) = ask.sink {
-            let _ = tx.send(Reply::Reset { id: old_id });
+        if let Sink::Stream { ref tx, .. } = ask.sink {
+            let _ = tx.send(StreamDelivery::reply(Reply::Reset { id: old_id }));
         }
         for sub in &ask.extra_subscribers {
-            if let SubscriberTx::Stream(tx) = &sub.tx {
-                let _ = tx.send(Reply::Reset {
-                    id: sub.id_override.unwrap_or(old_id),
-                });
+            match &sub.tx {
+                SubscriberTx::Attach(tx) => {
+                    let _ = tx.send(Reply::Reset {
+                        id: sub.id_override.unwrap_or(old_id),
+                    });
+                }
+                SubscriberTx::Stream(tx) => {
+                    let _ = tx.send(StreamDelivery::reply(Reply::Reset {
+                        id: sub.id_override.unwrap_or(old_id),
+                    }));
+                }
+                SubscriberTx::Client(_) => {}
             }
         }
 
@@ -5509,6 +5599,7 @@ impl Conductor {
             budgets,
             presenter: None,
             emit_progress_toasts: false,
+            detach_to_present: false,
             emit_speech: false,
             force_speech: false,
             stream_tx: None,
@@ -5674,8 +5765,11 @@ impl Conductor {
         for sub in extra {
             let target_id = sub.id_override.unwrap_or(ask.id);
             match sub.tx {
-                SubscriberTx::Stream(tx) => {
+                SubscriberTx::Attach(tx) => {
                     let _ = tx.send(outcome.clone().into_reply(target_id));
+                }
+                SubscriberTx::Stream(tx) => {
+                    let _ = tx.send(StreamDelivery::reply(outcome.clone().into_reply(target_id)));
                 }
                 SubscriberTx::Client(tx) => {
                     let _ = tx.send(outcome.clone().into_reply(target_id));
@@ -6085,7 +6179,7 @@ impl Conductor {
                         {
                             snap.queued_messages.clear();
                             match follow.sink {
-                                Sink::Stream(tx) => snap.subscribers.push(Subscriber {
+                                Sink::Stream { tx, .. } => snap.subscribers.push(Subscriber {
                                     id_override: Some(follow.id),
                                     tx: SubscriberTx::Stream(tx),
                                 }),
@@ -6182,7 +6276,7 @@ impl Conductor {
         let (tx, rx) = mpsc::unbounded_channel();
         snap.subscribers.push(Subscriber {
             id_override: None,
-            tx: SubscriberTx::Stream(tx),
+            tx: SubscriberTx::Attach(tx),
         });
         Ok((snapshot_reply, rx))
     }
@@ -6240,7 +6334,7 @@ impl Conductor {
                 });
                 if let Some(sink) = sink {
                     match sink {
-                        Sink::Stream(tx) => snap.subscribers.push(Subscriber {
+                        Sink::Stream { tx, .. } => snap.subscribers.push(Subscriber {
                             id_override: Some(running.turn_id),
                             tx: SubscriberTx::Stream(tx),
                         }),
@@ -6251,7 +6345,7 @@ impl Conductor {
                         Sink::Present => {}
                     }
                 }
-                snap.broadcast_stream(|id_ov| Reply::QuestionCleared {
+                snap.broadcast_all_streams(|id_ov| Reply::QuestionCleared {
                     id: id_ov.unwrap_or(running.turn_id),
                     conversation_id,
                     answer: clean.clone(),
@@ -6378,7 +6472,7 @@ impl Conductor {
                     if let Ok(mut snap) = running.handles.snapshot.lock() {
                         snap.progress = Some(msg.clone());
                         snap.status_notes.push(note.clone());
-                        snap.broadcast_stream(|id_ov| Reply::StatusNote {
+                        snap.broadcast_all_streams(|id_ov| Reply::StatusNote {
                             id: id_ov.unwrap_or(turn_id),
                             note: note.clone(),
                         });
@@ -6444,7 +6538,7 @@ impl Conductor {
                     if let Ok(mut snap) = running.handles.snapshot.lock() {
                         snap.status = ThreadRunState::NeedsAttention;
                         snap.pending_question = Some(pq.clone());
-                        snap.broadcast_stream(|id_ov| Reply::Question {
+                        snap.broadcast_all_streams(|id_ov| Reply::Question {
                             id: id_ov.unwrap_or(turn_id),
                             conversation_id: conv_id,
                             question: pq.clone(),
@@ -7286,6 +7380,7 @@ impl Conductor {
                 budgets,
                 presenter: None,
                 emit_progress_toasts: false,
+                detach_to_present: false,
                 emit_speech: false,
                 force_speech: false,
                 stream_tx: None,
@@ -8042,6 +8137,93 @@ fn deliver(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn present_outcome(
+    presenter: &Arc<dyn Presenter>,
+    conv_id: u64,
+    turn_id: u64,
+    request_text: String,
+    outcome: Outcome,
+    profile: Option<String>,
+    ask_project: Option<String>,
+    tool_icons: Vec<String>,
+    elapsed: Duration,
+    is_voice: bool,
+    effective_fast_return_secs: f64,
+    explicit_suppress: bool,
+    speech_started: bool,
+    suppress_failure_toast: bool,
+) {
+    match outcome {
+        Outcome::Answer {
+            suppressed: true,
+            conversation_id,
+            ..
+        } => {
+            if speech_started {
+                presenter.stop_speech(Some(turn_id));
+            }
+            if !explicit_suppress {
+                presenter.present(Presentation::ThreadSilentComplete {
+                    conversation_id: conversation_id.unwrap_or(conv_id),
+                    turn_id,
+                });
+            }
+        }
+        Outcome::Answer {
+            text,
+            denied,
+            widgets,
+            conversation_id,
+            tool_icons: answer_icons,
+            project_slug,
+            ..
+        } => {
+            let icons = if answer_icons.is_empty() {
+                tool_icons
+            } else {
+                answer_icons
+            };
+            if speech_started {
+                presenter.present(Presentation::SpeechFinish {
+                    id: turn_id,
+                    full_text: text.clone(),
+                    has_widgets: !widgets.is_empty(),
+                });
+            }
+            presenter.present(Presentation::ThreadComplete {
+                conversation_id: conversation_id.unwrap_or(conv_id),
+                turn_id,
+                request: request_text,
+                text,
+                denied,
+                profile,
+                project_slug: project_slug.or(ask_project),
+                widgets,
+                icons,
+                elapsed,
+                is_voice,
+                fast_return_secs: effective_fast_return_secs,
+            });
+        }
+        Outcome::Failed { reason, message } => {
+            if speech_started {
+                presenter.stop_speech(Some(turn_id));
+            }
+            if !suppress_failure_toast {
+                presenter.present(Presentation::Failure {
+                    conversation_id: conv_id,
+                    turn_id,
+                    reason,
+                    message,
+                    profile,
+                    icons: tool_icons,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn deliver_inner(
     presenter: Option<&Arc<dyn Presenter>>,
     ask: Ask,
@@ -8065,6 +8247,8 @@ fn deliver_inner(
     } else {
         fast_return_secs
     };
+    let can_fallback_present = !ask.restricted && !ask.is_caller();
+    let elapsed = ask.accepted_at.elapsed();
     let request_text = ask.text;
     let is_voice = ask.source == InputSource::Voice;
     let ask_project = ask.project;
@@ -8073,81 +8257,89 @@ fn deliver_inner(
         Sink::Client(reply) => {
             let _ = reply.send(outcome.into_reply(turn_id));
         }
-        Sink::Stream(tx) => {
-            let _ = tx.send(outcome.into_reply(turn_id));
+        Sink::Stream {
+            tx,
+            detach_to_present,
+        } => {
+            if detach_to_present
+                && can_fallback_present
+                && let Some(presenter) = presenter
+            {
+                // A viewer that closed or switched away already dismissed the
+                // live window: fall back to focus-safe completion notifications
+                // (`fast_return_secs = 0.0`) rather than re-popping the viewer.
+                if tx.is_closed() {
+                    present_outcome(
+                        presenter,
+                        conv_id,
+                        turn_id,
+                        request_text,
+                        outcome,
+                        profile,
+                        ask_project,
+                        tool_icons,
+                        elapsed,
+                        is_voice,
+                        0.0,
+                        explicit_suppress,
+                        speech_started,
+                        suppress_failure_toast,
+                    );
+                    return;
+                }
+                let reply = outcome.clone().into_reply(turn_id);
+                let presenter_fallback = Arc::clone(presenter);
+                let on_undelivered: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    present_outcome(
+                        &presenter_fallback,
+                        conv_id,
+                        turn_id,
+                        request_text,
+                        outcome,
+                        profile,
+                        ask_project,
+                        tool_icons,
+                        elapsed,
+                        is_voice,
+                        0.0,
+                        explicit_suppress,
+                        speech_started,
+                        suppress_failure_toast,
+                    );
+                });
+                if let Err(tokio::sync::mpsc::error::SendError(mut undelivered)) =
+                    tx.send(StreamDelivery {
+                        reply,
+                        on_undelivered: Some(on_undelivered),
+                    })
+                    && let Some(fallback) = undelivered.on_undelivered.take()
+                {
+                    fallback();
+                }
+            } else {
+                let _ = tx.send(StreamDelivery::reply(outcome.into_reply(turn_id)));
+            }
         }
         Sink::Present => {
             let Some(presenter) = presenter else {
                 return;
             };
-            match outcome {
-                Outcome::Answer {
-                    suppressed: true,
-                    conversation_id,
-                    ..
-                } => {
-                    if speech_started {
-                        presenter.stop_speech(Some(turn_id));
-                    }
-                    if !explicit_suppress {
-                        presenter.present(Presentation::ThreadSilentComplete {
-                            conversation_id: conversation_id.unwrap_or(conv_id),
-                            turn_id,
-                        });
-                    }
-                }
-                Outcome::Answer {
-                    text,
-                    denied,
-                    widgets,
-                    conversation_id,
-                    tool_icons: answer_icons,
-                    project_slug,
-                    ..
-                } => {
-                    let icons = if answer_icons.is_empty() {
-                        tool_icons
-                    } else {
-                        answer_icons
-                    };
-                    if speech_started {
-                        presenter.present(Presentation::SpeechFinish {
-                            id: turn_id,
-                            full_text: text.clone(),
-                            has_widgets: !widgets.is_empty(),
-                        });
-                    }
-                    presenter.present(Presentation::ThreadComplete {
-                        conversation_id: conversation_id.unwrap_or(conv_id),
-                        turn_id,
-                        request: request_text,
-                        text,
-                        denied,
-                        profile,
-                        project_slug: project_slug.or(ask_project),
-                        widgets,
-                        icons,
-                        elapsed: ask.accepted_at.elapsed(),
-                        is_voice,
-                        fast_return_secs: effective_fast_return_secs,
-                    });
-                }
-                Outcome::Failed { reason, message } => {
-                    if speech_started {
-                        presenter.stop_speech(Some(turn_id));
-                    }
-                    if !suppress_failure_toast {
-                        presenter.present(Presentation::Failure {
-                            conversation_id: conv_id,
-                            turn_id,
-                            reason,
-                            message,
-                            profile,
-                            icons: tool_icons,
-                        });
-                    }
-                }
-            }
+            present_outcome(
+                presenter,
+                conv_id,
+                turn_id,
+                request_text,
+                outcome,
+                profile,
+                ask_project,
+                tool_icons,
+                elapsed,
+                is_voice,
+                effective_fast_return_secs,
+                explicit_suppress,
+                speech_started,
+                suppress_failure_toast,
+            );
         }
     }
 }
@@ -8348,10 +8540,10 @@ impl TurnOutput {
             });
         }
         if let Some(tx) = ctx.stream_tx {
-            let _ = tx.send(Reply::Chunk {
+            let _ = tx.send(StreamDelivery::reply(Reply::Chunk {
                 id: ctx.id,
                 text: text.clone(),
-            });
+            }));
         }
         if let Some(r) = ctx.running
             && let Ok(mut snap) = r.snapshot.lock()
@@ -8442,10 +8634,10 @@ impl TurnOutput {
                 store.append_status_note(ctx.id, note.clone());
             }
             if let Some(tx) = ctx.stream_tx {
-                let _ = tx.send(Reply::StatusNote {
+                let _ = tx.send(StreamDelivery::reply(Reply::StatusNote {
                     id: ctx.id,
                     note: note.clone(),
-                });
+                }));
             }
             if let Some(r) = ctx.running
                 && let Ok(mut snap) = r.snapshot.lock()
@@ -8458,7 +8650,7 @@ impl TurnOutput {
                     note: note_for_stream.clone(),
                 });
             }
-            if ctx.emit_progress_toasts
+            if ctx.should_emit_progress_toasts()
                 && let Some(p) = ctx.presenter
             {
                 p.present(Presentation::ThreadStatus {
@@ -8605,7 +8797,7 @@ async fn turn(
         } else {
             String::new()
         };
-        if ctx.emit_progress_toasts
+        if ctx.should_emit_progress_toasts()
             && let Some(presenter) = ctx.presenter
         {
             presenter.present(Presentation::ThreadStatus {
@@ -8619,10 +8811,10 @@ async fn turn(
         }
         if status_changed {
             if let Some(tx) = ctx.stream_tx {
-                let _ = tx.send(Reply::Progress {
+                let _ = tx.send(StreamDelivery::reply(Reply::Progress {
                     id,
                     status: status_text.clone(),
-                });
+                }));
             }
             if let Some(r) = ctx.running
                 && let Ok(mut snap) = r.snapshot.lock()
@@ -8670,10 +8862,10 @@ async fn turn(
             && committed_widgets.insert(tc_id.to_string())
         {
             if let Some(tx) = ctx.stream_tx {
-                let _ = tx.send(Reply::Widget {
+                let _ = tx.send(StreamDelivery::reply(Reply::Widget {
                     id,
                     widget: widget.clone(),
-                });
+                }));
             }
             if let Some(r) = ctx.running
                 && let Ok(mut snap) = r.snapshot.lock()
@@ -9785,6 +9977,7 @@ mod tests {
                 budgets,
                 presenter: Some(presenter),
                 emit_progress_toasts: false,
+                detach_to_present: false,
                 emit_speech: true,
                 force_speech: true,
                 stream_tx: None,

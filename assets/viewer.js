@@ -2833,6 +2833,8 @@
 
   function renderSchedulesOverview(preserveScroll) {
     if (!dom.readingColumn) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef = null;
     state.viewMode = "schedules_overview";
     state.activeProjectSlug = null;
     syncSchedulesBtnActive();
@@ -2973,6 +2975,8 @@
 
   function renderScheduleInspector(detail, preserveScroll) {
     if (!dom.readingColumn || !detail) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef = null;
     state.viewMode = "schedule_inspector";
     state.scheduleDetail = detail;
     const s = detail.summary || {};
@@ -3283,6 +3287,8 @@
 
   function renderProjectsOverview(preserveScroll) {
     if (!dom.readingColumn) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef = null;
     state.viewMode = "projects_overview";
     state.activeScheduleTarget = null;
     state.activeProjectSlug = null;
@@ -3514,6 +3520,8 @@
 
   function renderProjectDetail(detail, preserveScroll) {
     if (!dom.readingColumn || !detail) return;
+    cancelStreamRenderRaf(activeStreamRef);
+    activeStreamRef = null;
     state.viewMode = "project_detail";
     state.projectDetail = detail;
     const s = detail.summary || {};

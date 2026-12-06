@@ -344,9 +344,14 @@ until the turn completes and emits `answer` or `failed`:
 | `empty` | the agent finished without saying anything |
 | `unconfigured` | automated work with no API-key agent configured (`[automation]`); it is not run with the OAuth login |
 
-A waiting client (`"wait": true`) that closes the connection, or shuts down
-only its writing side (as `socat` and `nc -N` do at the end of their input),
-cancels its turn. Keep the writing side open until the answer has arrived.
+A blocking waiting client (`"wait": true` without `"stream": true`, or any
+`"caller"` request) that closes the connection, or shuts down only its writing
+side (as `socat` and `nc -N` do at the end of their input), cancels its turn.
+Keep the writing side open until the answer has arrived. Interactive streaming
+clients (`"stream": true` without `"caller"`, such as `hey-computer-viewer`)
+detach passively on disconnect without cancelling the turn, transitioning
+remaining progress and completion to focus-safe background desktop
+notifications; use an explicit `cancel` request to stop them.
 
 `"automated": true` marks an ask as automated work: it runs on the API-key
 agent, or fails with `unconfigured` (see [How it works](#how-it-works)).
@@ -792,14 +797,17 @@ for dark/light portal updates):
   When opening an active or `needs_attention` turn, the viewer connects live
   over `hey-computer.sock` (`attach` → `thread_snapshot` + live chunks, status
   notes, and `ask_user` prompts) without owning or cancelling the thread if you
-  close the window. Its bottom `"Ask Computer"` composer (`i` / `c`, with
-  profile selector pill `Auto` / `Fast` / `Deep` / `Carbon` and leading
-  `/fast`, `/deep` / `/d`, `/carbon` / `/c` slash prefixes) sends `ask` with
-  `reply_to: ID` and `stream: true`: on an ongoing thread, `Enter` queues the
-  message into the running thread's inbox (or answers a pending `ask_user`
-  prompt), while `Ctrl+Shift+Enter` or **Steer now** sets `interrupt: true`
-  to cancel the active turn and steer immediately; on idle threads it reuses
-  the warm ACP session or seamlessly seeds from `history.db`. You can also
+  close the window or switch views. Its bottom `"Ask Computer"` composer
+  (`i` / `c`, with profile selector pill `Auto` / `Fast` / `Deep` / `Carbon`
+  and leading `/fast`, `/deep` / `/d`, `/carbon` / `/c` slash prefixes) sends
+  `ask` with `reply_to: ID` and `stream: true` (also detaching passively to
+  background notifications if you press `Esc` / close the window or navigate
+  away—only the explicit **Cancel** button cancels a running turn): on an
+  ongoing thread, `Enter` queues the message into the running thread's inbox
+  (or answers a pending `ask_user` prompt), while `Ctrl+Shift+Enter` or
+  **Steer now** sets `interrupt: true` to cancel the active turn and steer
+  immediately; on idle threads it reuses the warm ACP session or seamlessly
+  seeds from `history.db`. You can also
   answer runtime `yes_no` / `open` questions inline or stop an active thread. A
   slide-over drawer (`h` / `M` / `--projects` / `--project`) covers SQLite FTS5
   **History, Schedules, Projects & Memory** (editing writable memory directly

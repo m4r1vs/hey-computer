@@ -300,7 +300,6 @@ struct AppState {
     active_conversation_id: Cell<Option<u64>>,
     active_stream_abort: RefCell<Option<tokio::task::AbortHandle>>,
     active_stream_seq: Cell<u64>,
-    active_stream_is_attach: Cell<bool>,
     active_schedule_target: RefCell<Option<String>>,
     active_project_slug: RefCell<Option<String>>,
     last_view_state: RefCell<ViewerResumeState>,
@@ -1234,7 +1233,6 @@ pub fn run() -> Result<()> {
         active_conversation_id: Cell::new(initial_active_conv),
         active_stream_abort: RefCell::new(None),
         active_stream_seq: Cell::new(0),
-        active_stream_is_attach: Cell::new(false),
         active_schedule_target: RefCell::new(initial_schedule_target),
         active_project_slug: RefCell::new(initial_project_slug),
         last_view_state: RefCell::new(initial_resume_state),
@@ -1363,14 +1361,14 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .child(&webview)
         .build();
 
-    // Stop any active TTS stream, detach any attach observer, and persist last
-    // reading position on window close.
+    // Stop any active TTS stream, detach any active stream reader without
+    // cancelling the daemon turn, and persist last reading position on close.
     let state_for_close = Rc::clone(state);
     let wv_for_close = webview.clone();
     window.connect_close_request(move |_| {
         persist_view_state(&state_for_close);
         stop_active_tts(&state_for_close, &wv_for_close);
-        detach_active_stream_if_attach(&state_for_close);
+        detach_active_stream(&state_for_close);
         glib::Propagation::Proceed
     });
 
@@ -1977,6 +1975,13 @@ fn handle_ipc_message(
             persist_view_state_async(state);
         }
         "save_view_state" => {
+            let switched_away_from_thread = msg
+                .view_mode
+                .as_deref()
+                .is_some_and(|mode| !mode.is_empty() && mode != "thread");
+            if switched_away_from_thread {
+                detach_active_stream(state);
+            }
             {
                 let mut last = state.last_view_state.borrow_mut();
                 if let Some(ref mode) = msg.view_mode {
@@ -2046,6 +2051,7 @@ fn handle_ipc_message(
         }
         "open_project" => {
             stop_active_tts(state, webview);
+            detach_active_stream(state);
             if let Some(slug) = msg
                 .slug
                 .as_deref()
@@ -2619,6 +2625,7 @@ fn handle_ipc_message(
         }
         "open_schedule" => {
             stop_active_tts(state, webview);
+            detach_active_stream(state);
             if let Some(target) = msg.target.as_deref().filter(|s| !s.trim().is_empty()) {
                 dispatch_open_schedule(state, webview, window, target.to_string());
             }
@@ -2834,9 +2841,9 @@ fn handle_ipc_message(
                 return;
             }
             if msg.interrupt {
-                abort_active_stream_reader(state);
+                detach_active_stream(state);
             } else if msg.new_conversation {
-                detach_active_stream_if_attach(state);
+                detach_active_stream(state);
                 state.active_conversation_id.set(None);
                 state.latest_turn_id.set(None);
                 let mut fresh = loader::empty_thread(state.cli.drop_cap);
@@ -2998,9 +3005,9 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            // Abort local Attach (or prior stream reader) without cancelling the
-            // redirected turn; `interrupt: true` steers the conversation in-place.
-            abort_active_stream_reader(state);
+            // Detach local Attach (or prior stream reader) without cancelling
+            // the redirected turn; `interrupt: true` steers the conversation in-place.
+            detach_active_stream(state);
             *state.active_project_slug.borrow_mut() = None;
             *state.active_schedule_target.borrow_mut() = None;
             start_live_stream(
@@ -3272,7 +3279,7 @@ fn handle_ipc_message(
         }
         "open_history_turn" => {
             stop_active_tts(state, webview);
-            detach_active_stream_if_attach(state);
+            detach_active_stream(state);
             let Some(turn_id) = parse_optional_u64(msg.turn_id.as_ref().or(msg.id.as_ref())) else {
                 return;
             };
@@ -5045,19 +5052,16 @@ fn resolve_thread_conversation_id(msg: &IncomingMessage, state: &AppState) -> Op
     .or_else(|| state.latest_turn_id.get())
 }
 
-fn abort_active_stream_reader(state: &AppState) {
+/// Detach any active viewer stream reader (`Attach` or `Ask { stream: true }`)
+/// by aborting the local IPC reader task and dropping its UI callback. Because
+/// the daemon detaches interactive streams passively on socket close, the
+/// running turn continues uninterrupted in the background.
+fn detach_active_stream(state: &AppState) {
     if let Some(handle) = state.active_stream_abort.borrow_mut().take() {
         handle.abort();
     }
     let old_seq = state.active_stream_seq.replace(0);
     unregister_stream_handler(old_seq);
-    state.active_stream_is_attach.set(false);
-}
-
-fn detach_active_stream_if_attach(state: &AppState) {
-    if state.active_stream_is_attach.get() {
-        abort_active_stream_reader(state);
-    }
 }
 
 fn reload_current_thread_best_effort(
@@ -5225,7 +5229,6 @@ fn clear_stream_slot_if_current(state: &AppState, seq: u64) {
     if state.active_stream_seq.get() == seq {
         state.active_stream_abort.borrow_mut().take();
         state.active_stream_seq.set(0);
-        state.active_stream_is_attach.set(false);
     }
 }
 
@@ -5624,7 +5627,7 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
         return;
     };
 
-    abort_active_stream_reader(state);
+    detach_active_stream(state);
 
     let (prompt_for_ui, hide_prompt, start_profile, requested_project, status_notes) = {
         let th = state.active_thread.borrow();
@@ -5673,7 +5676,6 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
     seq_cell.set(seq);
 
     state.active_stream_seq.set(seq);
-    state.active_stream_is_attach.set(true);
     state.active_conversation_id.set(Some(conversation_id));
 
     let abort_handle = spawn_attach_stream(
@@ -5745,7 +5747,7 @@ fn start_live_stream(
         return;
     };
 
-    detach_active_stream_if_attach(state);
+    detach_active_stream(state);
 
     let reply_to = if new_conversation {
         None
@@ -5770,7 +5772,6 @@ fn start_live_stream(
     seq_cell.set(seq);
 
     state.active_stream_seq.set(seq);
-    state.active_stream_is_attach.set(false);
 
     let abort_handle = spawn_ask_stream(
         AskStreamParams {
@@ -7644,7 +7645,6 @@ mod tests {
             active_conversation_id: Cell::new(None),
             active_stream_abort: RefCell::new(None),
             active_stream_seq: Cell::new(0),
-            active_stream_is_attach: Cell::new(false),
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
@@ -7928,7 +7928,6 @@ mod tests {
             active_conversation_id: Cell::new(None),
             active_stream_abort: RefCell::new(None),
             active_stream_seq: Cell::new(0),
-            active_stream_is_attach: Cell::new(false),
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState {
@@ -8152,7 +8151,6 @@ mod tests {
             active_conversation_id: Cell::new(None),
             active_stream_abort: RefCell::new(None),
             active_stream_seq: Cell::new(0),
-            active_stream_is_attach: Cell::new(false),
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
@@ -8193,5 +8191,92 @@ mod tests {
         assert_eq!(full_doc.turns.len(), 2);
         assert_eq!(full_doc.title, "Export Verification");
         assert_eq!(full_doc.project_slug.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn detach_active_stream_aborts_reader_and_unregisters_handler_for_any_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let join = rt.spawn(async move {
+            let _keep = tx;
+            std::future::pending::<()>().await;
+        });
+        let seq = super::register_stream_handler(|_| {});
+        let app_state = AppState {
+            cli: Cli::try_parse_from(["hey-computer-viewer"]).unwrap(),
+            config: Config::default(),
+            state_dir: None,
+            socket: None,
+            vault: None,
+            skills_dir: None,
+            assets_dir: PathBuf::new(),
+            active_thread: RefCell::new(super::loader::empty_thread(false)),
+            latest_turn_id: Cell::new(Some(42)),
+            active_conversation_id: Cell::new(Some(42)),
+            active_stream_abort: RefCell::new(Some(join.abort_handle())),
+            active_stream_seq: Cell::new(seq),
+            active_schedule_target: RefCell::new(None),
+            active_project_slug: RefCell::new(None),
+            last_view_state: RefCell::new(ViewerResumeState::default()),
+            hidden_turn_cache: RefCell::new(HashMap::new()),
+            last_persisted_state: RefCell::new(None),
+            pending_persist: RefCell::new(None),
+            persist_in_flight: Cell::new(false),
+            history_search_gen: Cell::new(0),
+            thread_load_gen: Cell::new(0),
+            startup_deferred_schedules: false,
+            startup_deferred_projects: false,
+            startup_deferred_history: false,
+            initial_system_dark: false,
+            boot_json: "{}".to_string(),
+            initial_palette: None,
+            theme_monitors: RefCell::new(vec![]),
+            tts_cancel: RefCell::new(None),
+            tts_gen: Cell::new(0),
+            clipboard_workers: RefCell::new(vec![]),
+            active_print_op: RefCell::new(None),
+            exported_paths: RefCell::new(super::HashSet::new()),
+            exported_dirs: RefCell::new(super::HashSet::new()),
+            exported_text_cache: RefCell::new(HashMap::new()),
+        };
+
+        super::detach_active_stream(&app_state);
+        assert!(app_state.active_stream_abort.borrow().is_none());
+        assert_eq!(app_state.active_stream_seq.get(), 0);
+        // Handler was unregistered from thread-local map.
+        super::STREAM_HANDLERS.with(|map| {
+            assert!(!map.borrow().contains_key(&seq));
+        });
+        // Aborted task dropped its resources (closing any underlying socket without sending Cancel).
+        rt.block_on(async {
+            let err = join.await.unwrap_err();
+            assert!(err.is_cancelled());
+            assert!(rx.await.is_err());
+        });
+    }
+
+    #[test]
+    fn viewer_js_escape_handler_never_cancels_threads() {
+        let js = include_str!("../../assets/viewer.js");
+        let esc_start = js
+            .find("if (ev.key === \"Escape\")")
+            .expect("global Escape handler present");
+        let global_esc = &js[esc_start..];
+        let esc_block_start = global_esc
+            .find("/* Exact 5-step Escape precedence chain */")
+            .expect("5-step Escape precedence block present");
+        let esc_section = &global_esc[esc_block_start..];
+        let next_key_check = esc_section
+            .find("const lowerKey =")
+            .expect("end of Escape handler");
+        let escape_body = &esc_section[..next_key_check];
+        assert!(
+            escape_body.contains("hostCloseWindow()"),
+            "Step 5 of Escape must close the window"
+        );
+        assert!(
+            !escape_body.contains("hostCancelThread") && !escape_body.contains("cancel_thread"),
+            "Escape handler must NEVER send cancel_thread"
+        );
     }
 }

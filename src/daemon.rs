@@ -544,26 +544,65 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 thread_hop,
             };
             if stream {
+                // Interactive streaming clients (such as `hey-computer-viewer`)
+                // detach passively on close/disconnect and transition to normal
+                // background desktop presentation instead of cancelling work.
+                // Hidden `--caller` streams have no desktop presentation and
+                // still cancel if the caller disappears.
+                let detach_to_present = caller.is_none();
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let id = match handle.ask(params, Sink::Stream(tx)) {
+                let id = match handle.ask(
+                    params,
+                    Sink::Stream {
+                        tx,
+                        detach_to_present,
+                    },
+                ) {
                     Ok(id) => id,
                     Err(message) => return send(&mut write, &Reply::Error { message }).await,
                 };
-                send(&mut write, &Reply::Accepted { id }).await?;
+                if let Err(err) = send(&mut write, &Reply::Accepted { id }).await {
+                    if detach_to_present {
+                        detach_stream_rx(&mut rx);
+                        return Ok(());
+                    }
+                    handle.cancel(Some(id), FailReason::Cancelled);
+                    return Err(err);
+                }
                 loop {
                     let next = tokio::select! {
                         item = rx.recv() => item,
                         () = hung_up(&mut reader) => {
-                            tracing::debug!("the streaming client of request {id} left");
-                            handle.cancel(Some(id), FailReason::Cancelled);
+                            if detach_to_present {
+                                tracing::debug!(
+                                    "streaming client of request {id} detached; continuing in background"
+                                );
+                                detach_stream_rx(&mut rx);
+                            } else {
+                                tracing::debug!("the streaming client of request {id} left");
+                                handle.cancel(Some(id), FailReason::Cancelled);
+                            }
                             return Ok(());
                         }
                     };
                     match next {
-                        Some(reply) => {
+                        Some(mut item) => {
                             let terminal =
-                                matches!(reply, Reply::Answer { .. } | Reply::Failed { .. });
-                            send(&mut write, &reply).await?;
+                                matches!(item.reply, Reply::Answer { .. } | Reply::Failed { .. });
+                            if let Err(err) = send(&mut write, &item.reply).await {
+                                if detach_to_present {
+                                    tracing::debug!(
+                                        "streaming client of request {id} write failed ({err:#}); detaching to background"
+                                    );
+                                    if let Some(fallback) = item.on_undelivered.take() {
+                                        fallback();
+                                    }
+                                    detach_stream_rx(&mut rx);
+                                    return Ok(());
+                                }
+                                handle.cancel(Some(id), FailReason::Cancelled);
+                                return Err(err);
+                            }
                             if terminal {
                                 return Ok(());
                             }
@@ -1580,6 +1619,17 @@ async fn handle_draft_resume(
                 },
             )
             .await
+        }
+    }
+}
+
+/// Close a detached streaming receiver and invoke any terminal fallback
+/// presentation that raced into the buffer right as the viewer closed.
+fn detach_stream_rx(rx: &mut tokio::sync::mpsc::UnboundedReceiver<conductor::StreamDelivery>) {
+    rx.close();
+    while let Ok(mut item) = rx.try_recv() {
+        if let Some(fallback) = item.on_undelivered.take() {
+            fallback();
         }
     }
 }

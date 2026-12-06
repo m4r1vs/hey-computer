@@ -9646,3 +9646,307 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
 
     h_off.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_still_works() {
+    let script = r##"{
+        "turns": [
+            {"match": "detach_work", "steps": [
+                {"chunk": "# part-1\n"},
+                {"wait_for": "finish_detach"},
+                {"permission": {"command": "hyprctl version", "summary": "Checking workspace"}},
+                {"chunk": "part-2"}
+            ]},
+            {"match": "release_detach", "steps": [
+                {"signal": "finish_detach"},
+                {"chunk": "released"}
+            ]},
+            {"match": "connected_stream", "steps": [
+                {"chunk": "live answer"}
+            ]},
+            {"match": "cancel_me", "steps": [
+                {"chunk": "# working\n"},
+                "hang"
+            ]},
+            {"match": "caller_hang", "steps": [
+                {"chunk": "caller start"},
+                "hang"
+            ]}
+        ],
+        "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        c.threads.max_concurrent = 3;
+        c.threads.warm_sessions = 4;
+        c.threads.fast_return_secs = 8.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Start a viewer-style `stream: true` turn, read the first chunk, then drop the socket
+    //    (simulating pressing `Esc` / closing `hey-computer-viewer` or switching tabs).
+    let (detach_id, mut viewer_stream) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "detach_work".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    match viewer_stream
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Chunk { id, text } => {
+            assert_eq!(id, detach_id);
+            assert_eq!(text, "# part-1\n");
+        }
+        other => panic!("expected initial streamed chunk, got {other:?}"),
+    }
+
+    // Close the viewer socket while the turn is still running.
+    drop(viewer_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        h.log_count("cancel "),
+        0,
+        "closing a viewer stream must NEVER cancel the running turn"
+    );
+    let status = h.status().await;
+    assert!(
+        status.active_threads.iter().any(|t| t.turn_id == detach_id),
+        "detached turn #{detach_id} must remain active in daemon: {:?}",
+        status.active_threads
+    );
+
+    // Unblock the detached turn: subsequent tool progress + completion transition cleanly
+    // to focus-safe background desktop presentation (`fast_return_secs == 0.0`) and history.db.
+    assert_eq!(answer(&h.ask("release_detach", true).await), "released");
+    let items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|p| {
+                matches!(
+                    p,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == detach_id
+                )
+            })
+        })
+        .await
+        .expect("detached stream turn must emit Presentation::ThreadComplete on finish");
+    assert!(
+        items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadStatus { turn_id, status, .. }
+                if *turn_id == detach_id && status.contains("Checking workspace")
+        )),
+        "post-detach tool progress should transition to ThreadStatus: {items:?}"
+    );
+    assert!(
+        items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadComplete {
+                turn_id,
+                text,
+                fast_return_secs,
+                ..
+            } if *turn_id == detach_id && text == "# part-1\npart-2" && *fast_return_secs == 0.0
+        )),
+        "detached completion must present full text with focus-safe fast_return_secs=0.0: {items:?}"
+    );
+    let state_dir = h.dir.join("state");
+    h.eventually("detached turn persisted as completed in history.db", || {
+        hey_computer::store::get_turn(&state_dir, detach_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Completed
+                    && t.answer == "# part-1\npart-2"
+            })
+    })
+    .await;
+
+    // 2. When a viewer stream STAYS connected until completion, it receives `Reply::Answer`
+    //    directly and does NOT emit a duplicate desktop `ThreadComplete`.
+    let (connected_id, mut live_stream) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "connected_stream".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let final_text = loop {
+        match live_stream
+            .next(Some(Duration::from_secs(5)))
+            .await
+            .unwrap()
+        {
+            Reply::Chunk { .. } | Reply::Progress { .. } => {}
+            Reply::Answer { id, text, .. } => {
+                assert_eq!(id, connected_id);
+                break text;
+            }
+            other => panic!("unexpected live stream reply: {other:?}"),
+        }
+    };
+    assert_eq!(final_text, "live answer");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !h.recorder.items().iter().any(|p| matches!(
+            p,
+            Presentation::ThreadComplete { turn_id, .. } if *turn_id == connected_id
+        )),
+        "connected viewer stream must not emit duplicate desktop ThreadComplete"
+    );
+
+    // 3. Explicit Cancel (e.g. clicking the Cancel button in the viewer) still cancels the turn.
+    let (cancel_id, mut cancel_stream) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "cancel_me".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    match cancel_stream
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Chunk { id, text } => {
+            assert_eq!(id, cancel_id);
+            assert_eq!(text, "# working\n");
+        }
+        other => panic!("expected working chunk before cancel, got {other:?}"),
+    }
+    match ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(cancel_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Cancelled { id } => assert_eq!(id, Some(cancel_id)),
+        other => panic!("expected Reply::Cancelled, got {other:?}"),
+    }
+    match cancel_stream
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Failed { id, reason, .. } => {
+            assert_eq!(id, cancel_id);
+            assert_eq!(reason, FailReason::Cancelled);
+        }
+        other => panic!("expected Reply::Failed(Cancelled), got {other:?}"),
+    }
+    h.eventually("explicitly cancelled turn persisted in history.db", || {
+        hey_computer::store::get_turn(&state_dir, cancel_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Cancelled)
+    })
+    .await;
+
+    // 4. Hidden `--caller` streams have no desktop presentation and still cancel on disconnect.
+    let cancels_before = h.log_count("cancel ");
+    let (_caller_id, mut caller_stream) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "caller_hang".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: Some(hey_computer::protocol::CallerKind::Claude),
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    match caller_stream
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Chunk { text, .. } => assert_eq!(text, "caller start"),
+        other => panic!("expected caller chunk, got {other:?}"),
+    }
+    drop(caller_stream);
+    h.eventually("caller stream disconnect triggers cancel", || {
+        h.log_count("cancel ") > cancels_before
+    })
+    .await;
+
+    h.stop().await;
+}

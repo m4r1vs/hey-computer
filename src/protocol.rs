@@ -13,7 +13,10 @@
 //! - `{"type":"ask","text":"…","wait":true,"stream":true,"reply_to":7}` →
 //!   `accepted`, zero or more `progress` / `chunk` / `widget` / `status_note` /
 //!   `question` / `question_cleared` / `inbox_queued` / `reset` lines,
-//!   and a terminal `answer` or `failed` line.
+//!   and a terminal `answer` or `failed` line. For interactive (non-`caller`)
+//!   streams, closing the connection before completion detaches passively
+//!   without cancelling the turn and transitions progress/completion to normal
+//!   background desktop presentation; send `cancel` explicitly to stop it.
 //! - `{"type":"attach","conversation_id":7}` → `thread_snapshot`, followed by
 //!   live stream updates for an active or `needs_attention` conversation without
 //!   owning or cancelling it on disconnect.
@@ -394,6 +397,9 @@ pub enum Request {
         /// Stream incremental `progress`, `chunk`, `widget`, `status_note`,
         /// `question`, `question_cleared`, `inbox_queued`, and `reset` lines
         /// before the final `answer` / `failed` line (implies `wait = true`).
+        /// For non-`caller` requests, disconnecting detaches passively and
+        /// transitions completion to background desktop presentation instead of
+        /// cancelling the turn.
         #[serde(default, skip_serializing_if = "is_false")]
         stream: bool,
         /// Tag the turn with `origin = "distill"` so `hey-computer distill`
