@@ -21,7 +21,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config::{MediaDuck, Present as PresentConfig, Speak as SpeakConfig};
 use crate::ipc;
-use crate::protocol::{FailReason, WidgetSpec};
+use crate::protocol::{FailReason, QuestionKind, WidgetSpec};
 
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -33,13 +33,17 @@ const NOTIFIER_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a failure stays up.
 const FAILURE_EXPIRE_MS: u32 = 8_000;
-/// "Thinking…" is replaced by the answer; this only bounds a popup whose
-/// daemon died before it could replace it.
+/// Mid-turn status notifications are replaced on completion; this only bounds
+/// a popup whose daemon died before replacing it.
 const PROGRESS_EXPIRE_MS: u32 = 120_000;
 const CANCELLED_EXPIRE_MS: u32 = 2_000;
-/// The request echoed in the progress popup is cut here.
-const REQUEST_PREVIEW_CHARS: usize = 160;
-/// Minimum interval between live progress notification replacements.
+/// Brief dismissal toast replacing a persistent runtime question card.
+const QUESTION_DISMISS_EXPIRE_MS: u32 = 1_000;
+/// Brief toast replacing an in-flight status popup when the viewer auto-opens.
+const ANSWER_OPENED_EXPIRE_MS: u32 = 1_500;
+/// Character cap for extracted completion notification headlines.
+const THREAD_HEADLINE_MAX_CHARS: usize = 90;
+/// Minimum interval between live per-thread status notification replacements.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
 /// A viewer that exits with an error within this long is reported as
 /// failed; one that is still running then has its window up.
@@ -49,89 +53,85 @@ const DETACHED_VIEWER_GRACE: Duration = Duration::from_millis(300);
 /// How much of a failed viewer's stderr goes into the message.
 const VIEWER_STDERR_KEPT: usize = 400;
 /// Maximum concurrent waiting action-notification tasks (`notify-send -A`).
-const MAX_ACTION_WAITERS: usize = 16;
-/// How long an unclicked "Open" action waiter lives before giving up.
+const MAX_ACTION_WAITERS: usize = 32;
+/// Maximum tracked per-thread notification slots before evicting the oldest idle slot.
+const MAX_THREAD_SLOTS: usize = 64;
+/// Maximum recent terminal `turn_id`s remembered to reject zombie mid-turn updates.
+const MAX_TERMINAL_TURNS: usize = 256;
+/// How long an unclicked action waiter lives before giving up.
 const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Presentation {
-    /// An interactive request has started.
-    Progress {
-        id: u64,
-        request: String,
+    /// Immediate low-urgency mid-turn status toast on `conversation_id`'s slot.
+    ThreadStatus {
+        conversation_id: u64,
+        turn_id: u64,
         profile: Option<String>,
-        /// Optional custom progress summary overriding `"Thinking…"` / `"Thinking… (<profile>)"`.
-        thinking_label: Option<String>,
-    },
-    /// Mid-turn status and/or tool-icon update for an in-flight interactive request.
-    ProgressUpdate {
-        id: u64,
+        project_slug: Option<String>,
         status: String,
         icons: Vec<String>,
     },
-    /// Quietly dismiss any active interactive progress popup (e.g. suppressed turn).
-    DismissProgress { id: u64 },
-    Answer {
-        id: u64,
-        text: String,
-        /// Commands the agent was refused on the way.
-        denied: Vec<String>,
+    /// Persistent runtime question notification on `conversation_id`'s slot (`Yes`/`No`/`Details` or `Reply`/`Open`).
+    ThreadQuestion {
+        conversation_id: u64,
+        turn_id: u64,
         profile: Option<String>,
-        widgets: Vec<WidgetSpec>,
-        icons: Vec<String>,
+        project_slug: Option<String>,
+        question: String,
+        kind: crate::protocol::QuestionKind,
     },
-    /// A background task finished with a non-suppressed answer.
-    TaskComplete {
-        id: u64,
+    /// Dismiss/replace an active runtime question notification when answered via Viewer or CLI.
+    DismissThreadQuestion {
+        conversation_id: u64,
+    },
+    /// Completed thread turn (short notification, `<= fast_return_secs` viewer auto-open, or focus-safe completion notification).
+    ThreadComplete {
+        conversation_id: u64,
+        turn_id: u64,
         request: String,
         text: String,
         denied: Vec<String>,
         profile: Option<String>,
+        project_slug: Option<String>,
         widgets: Vec<WidgetSpec>,
         icons: Vec<String>,
+        elapsed: Duration,
+        is_voice: bool,
+        fast_return_secs: f64,
     },
-    /// Start streaming speech/earcons for a voice-originated turn.
-    /// When `force` is true (voice/wakeword turns), TTS speaks immediately even
-    /// if the runtime `speak_enabled` toggle was switched off.
-    SpeechStart { id: u64, force: bool },
-    /// Streamed text chunk for sentence-level TTS on a voice-originated turn.
-    SpeechChunk { id: u64, delta: String },
-    /// Finalize speech streaming for a completed voice-originated turn.
+    SpeechStart {
+        id: u64,
+        force: bool,
+    },
+    SpeechChunk {
+        id: u64,
+        delta: String,
+    },
     SpeechFinish {
         id: u64,
         full_text: String,
         has_widgets: bool,
     },
     Failure {
-        id: u64,
+        conversation_id: u64,
+        turn_id: u64,
         reason: FailReason,
         message: String,
         profile: Option<String>,
-        background: bool,
         icons: Vec<String>,
     },
-    /// A standalone notification (e.g. scheduled reminder, or background-delegation
-    /// notice). Replaces an active progress popup only when `replaces_id` matches
-    /// that request's id.
     Notice {
         summary: String,
         body: String,
         urgency: Urgency,
         replaces_id: Option<u64>,
     },
-    /// A persistent error notification (omits `--hint=boolean:transient:true`
-    /// and tags `--category=x-hey-computer.error`) so failures in scheduled
-    /// jobs, background tasks, or notification triage/enrichment remain visible
-    /// in the desktop notification center until dismissed.
     Error {
         summary: String,
         body: String,
         replaces_id: Option<u64>,
     },
-    /// Fallback desktop notification for a persisted notification/messenger draft
-    /// when SwayNC Hold-and-Enrich is not holding the card (e.g. messenger bridge
-    /// DM when desktop chat app is closed). Strictly read-only: offers Copy /
-    /// Edit / Dismiss actions and never auto-sends.
     DraftReady {
         id: u64,
         turn_id: Option<u64>,
@@ -972,6 +972,105 @@ pub fn headline(text: &str, max: usize) -> String {
     truncate(line, max)
 }
 
+fn atx_heading_text(line: &str) -> Option<&str> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let trimmed = line.trim();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let inner = rest.trim().trim_end_matches('#').trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Extract a crisp headline for delayed completion notifications: first ATX
+/// heading stripped of `#`, else first plain sentence/line (~90 chars), else
+/// first non-empty widget title, else compact request title.
+fn thread_complete_headline(text: &str, widgets: &[WidgetSpec], request: &str) -> String {
+    let mut fence = FenceState::default();
+    let mut in_math = false;
+    let mut first_plain: Option<String> = None;
+
+    for raw in text.lines() {
+        if fence.step(raw, in_math) {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if in_math {
+            if trimmed.contains("$$") {
+                in_math = false;
+            }
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("$$") {
+            if !after.contains("$$") {
+                in_math = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || is_horizontal_rule(trimmed) || is_table_separator_row(trimmed) {
+            continue;
+        }
+        if let Some(heading) = atx_heading_text(raw) {
+            let clean = strip_speech_markdown(heading);
+            if !clean.is_empty() {
+                return truncate(&clean, THREAD_HEADLINE_MAX_CHARS);
+            }
+        }
+        if first_plain.is_none() {
+            let mut plain = trimmed;
+            while let Some(after_gt) = plain.strip_prefix('>') {
+                plain = after_gt.trim_start();
+            }
+            if let Some(item) = strip_list_marker(plain) {
+                plain = item;
+            }
+            let candidate = if plain.starts_with('|') && plain.matches('|').count() >= 2 {
+                plain
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| strip_speech_markdown(c.trim()))
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                strip_speech_markdown(plain)
+            };
+            if !candidate.is_empty() {
+                let single_sentence = next_sentence_split(&candidate)
+                    .map(|(end, _)| candidate[..end].trim())
+                    .filter(|s| !s.is_empty() && s.chars().count() <= THREAD_HEADLINE_MAX_CHARS);
+                first_plain = Some(match single_sentence {
+                    Some(s) => s.to_string(),
+                    None => truncate(&candidate, THREAD_HEADLINE_MAX_CHARS),
+                });
+            }
+        }
+    }
+
+    if let Some(plain) = first_plain {
+        return plain;
+    }
+    if let Some(widget_title) = widgets
+        .iter()
+        .find_map(|w| (!w.title.trim().is_empty()).then(|| w.title.trim()))
+    {
+        return truncate(widget_title, THREAD_HEADLINE_MAX_CHARS);
+    }
+    let compact_req: String = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !compact_req.is_empty() {
+        return truncate(&compact_req, THREAD_HEADLINE_MAX_CHARS);
+    }
+    "Answer ready".to_string()
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -1176,9 +1275,9 @@ impl Presenter for Recorder {
 
 /// Notifications through the configured notifier, long answers through the
 /// configured viewer, and optional streaming spoken answers through
-/// [`SpeechActor`]. A queue and one task keep popups in order, which matters
-/// because each replaces the one before, while speech runs independently so
-/// notifications and TTS never block each other.
+/// [`SpeechActor`]. A queue and one task keep per-thread popups ordered on each
+/// conversation's slot while speech runs independently so notifications and TTS
+/// never block each other.
 pub struct Desktop {
     queue: Mutex<Option<mpsc::UnboundedSender<Presentation>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1190,9 +1289,25 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn spawn(config: &PresentConfig, answers_dir: PathBuf) -> Arc<Self> {
-        Self::spawn_with_options(config, answers_dir, VIEWER_GRACE, PROGRESS_UPDATE_INTERVAL)
+        Self::spawn_with_socket(config, answers_dir, None)
     }
 
+    pub fn spawn_with_socket(
+        config: &PresentConfig,
+        answers_dir: PathBuf,
+        socket: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Self::spawn_full_with_socket(
+            config,
+            answers_dir,
+            socket,
+            VIEWER_GRACE,
+            PROGRESS_UPDATE_INTERVAL,
+            ACTION_WAIT_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
     fn spawn_with_options(
         config: &PresentConfig,
         answers_dir: PathBuf,
@@ -1208,9 +1323,28 @@ impl Desktop {
         )
     }
 
+    #[cfg(test)]
     fn spawn_full(
         config: &PresentConfig,
         answers_dir: PathBuf,
+        viewer_grace: Duration,
+        progress_interval: Duration,
+        action_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::spawn_full_with_socket(
+            config,
+            answers_dir,
+            None,
+            viewer_grace,
+            progress_interval,
+            action_timeout,
+        )
+    }
+
+    fn spawn_full_with_socket(
+        config: &PresentConfig,
+        answers_dir: PathBuf,
+        socket: Option<PathBuf>,
         viewer_grace: Duration,
         progress_interval: Duration,
         action_timeout: Duration,
@@ -1227,8 +1361,11 @@ impl Desktop {
         let mut worker = Worker {
             config: config.clone(),
             answers_dir,
-            progress: None,
-            pending: None,
+            socket,
+            slots: HashMap::new(),
+            touch_seq: 0,
+            terminal_turns: VecDeque::new(),
+            terminal_turn_set: HashSet::new(),
             watchers: JoinSet::new(),
             next_waiter_seq: 0,
             action_lru: VecDeque::new(),
@@ -1239,67 +1376,18 @@ impl Desktop {
             action_timeout,
         };
         let task = tokio::spawn(async move {
-            let mut deferred: Option<Presentation> = None;
             loop {
-                let next = if let Some(item) = deferred.take() {
-                    Some(item)
-                } else {
-                    tokio::select! {
-                        biased;
-                        item = items.recv() => item,
-                        () = sleep_until_due(worker.pending_due()) => {
-                            worker.flush_pending().await;
-                            continue;
-                        }
+                let next = tokio::select! {
+                    biased;
+                    item = items.recv() => item,
+                    () = sleep_until_due(worker.next_pending_due()) => {
+                        worker.flush_pending().await;
+                        continue;
                     }
                 };
                 let Some(item) = next else {
                     break;
                 };
-
-                if let Presentation::ProgressUpdate { id, status, icons } = item {
-                    let mut latest_id = id;
-                    let mut latest_status = (!status.is_empty()).then_some(status);
-                    let mut latest_icons = icons;
-                    let mut preempted = false;
-                    loop {
-                        match items.try_recv() {
-                            Ok(Presentation::ProgressUpdate { id, status, icons }) => {
-                                if id != latest_id {
-                                    latest_id = id;
-                                    latest_status = (!status.is_empty()).then_some(status);
-                                    latest_icons = icons;
-                                } else {
-                                    // Preserve an un-flushed status string if an icon-only
-                                    // update (`status == ""`) is coalesced behind it.
-                                    if !status.is_empty() {
-                                        latest_status = Some(status);
-                                    }
-                                    latest_icons = icons;
-                                }
-                            }
-                            Ok(other) => {
-                                // A queued Answer, Failure, or newer Progress
-                                // preempts any still-queued ProgressUpdate at once.
-                                deferred = Some(other);
-                                preempted = true;
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if !preempted {
-                        worker
-                            .progress_update(
-                                latest_id,
-                                latest_status.unwrap_or_default(),
-                                latest_icons,
-                            )
-                            .await;
-                    }
-                    continue;
-                }
-
                 worker.show(item).await;
             }
             // Let any viewer started in the last VIEWER_GRACE finish its
@@ -1308,6 +1396,11 @@ impl Desktop {
             while worker.watchers.join_next().await.is_some() {}
             // Never stall daemon shutdown on unclicked action notifications.
             let _ = worker.action_cancel.send(true);
+            for (_, mut slot) in worker.slots.drain() {
+                if let Some((_, handle)) = slot.question_waiter.take() {
+                    handle.abort();
+                }
+            }
             worker.action_lru.clear();
             worker.action_waiters.abort_all();
             while worker.action_waiters.join_next().await.is_some() {}
@@ -1393,8 +1486,8 @@ impl Presenter for Desktop {
                 }
                 return;
             }
-            Presentation::Failure { id, .. } => {
-                let _ = self.stop_speech(Some(id));
+            Presentation::Failure { turn_id, .. } => {
+                let _ = self.stop_speech(Some(turn_id));
             }
             _ => {}
         }
@@ -1504,29 +1597,70 @@ impl Presenter for Desktop {
     }
 }
 
-enum ProgressSlot {
-    /// Active "Thinking…" popup belonging to `request_id`.
-    Active {
-        request_id: u64,
-        notif_id: u32,
-        /// Base notification summary without icons (e.g. `"Thinking…"` or `"Thinking… (deep)"`).
-        base_summary: String,
-        /// Tool icons currently shown in the active progress popup.
-        icons: Vec<String>,
-        /// Already truncated & Pango-escaped request preview.
-        request_body: String,
-        last_status: Option<String>,
-        last_sent: Option<Instant>,
-    },
-    /// "Request replaced" popup id kept from a `Superseded` turn; only the
-    /// next `Progress` may reuse it (never a `ProgressUpdate`).
-    Reusable(u32),
+struct PendingThreadStatus {
+    turn_id: u64,
+    profile: Option<String>,
+    project_slug: Option<String>,
+    status: Option<String>,
+    icons: Vec<String>,
+    due: Instant,
+}
+
+struct ThreadNotifSlot {
+    notif_id: Option<u32>,
+    last_sent: Option<Instant>,
+    touch_seq: u64,
+    last_summary: Option<String>,
+    last_status: Option<String>,
+    last_icons: Vec<String>,
+    pending_status: Option<PendingThreadStatus>,
+    question_waiter: Option<(u64, AbortHandle)>,
+}
+
+impl ThreadNotifSlot {
+    fn new(touch_seq: u64) -> Self {
+        Self {
+            notif_id: None,
+            last_sent: None,
+            touch_seq,
+            last_summary: None,
+            last_status: None,
+            last_icons: Vec::new(),
+            pending_status: None,
+            question_waiter: None,
+        }
+    }
 }
 
 fn with_profile(base: &str, profile: Option<&str>) -> String {
     match profile {
         Some(name) if !name.is_empty() => format!("{base} ({name})"),
         _ => base.to_string(),
+    }
+}
+
+fn thread_context_tag<'a>(
+    project_slug: Option<&'a str>,
+    profile: Option<&'a str>,
+) -> Option<&'a str> {
+    project_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != "default")
+        })
+}
+
+fn format_thread_base_summary(
+    base: &str,
+    project_slug: Option<&str>,
+    profile: Option<&str>,
+) -> String {
+    match thread_context_tag(project_slug, profile) {
+        Some(tag) => format!("{base} · {tag}"),
+        None => base.to_string(),
     }
 }
 
@@ -1566,13 +1700,6 @@ fn draft_ready_summary(
     }
 }
 
-struct PendingUpdate {
-    request_id: u64,
-    status: Option<String>,
-    icons: Vec<String>,
-    due: Instant,
-}
-
 async fn sleep_until_due(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1580,29 +1707,23 @@ async fn sleep_until_due(at: Option<Instant>) {
     }
 }
 
-fn format_progress_body(request_body: &str, status: &str) -> String {
-    let status = escape_markup(status);
-    if request_body.is_empty() {
-        format!("<b>{status}</b>")
-    } else {
-        format!("{request_body}\n<b>{status}</b>")
-    }
-}
-
 struct Worker {
     config: PresentConfig,
     answers_dir: PathBuf,
-    /// The "Thinking…" popup on screen, which the next popup replaces.
-    progress: Option<ProgressSlot>,
-    /// Throttled trailing-edge progress update waiting for its interval.
-    pending: Option<PendingUpdate>,
+    socket: Option<PathBuf>,
+    /// Per-thread notification state keyed by `conversation_id` (`<= MAX_THREAD_SLOTS`).
+    slots: HashMap<u64, ThreadNotifSlot>,
+    touch_seq: u64,
+    /// Recently completed/failed `turn_id`s so late mid-turn updates cannot resurrect.
+    terminal_turns: VecDeque<u64>,
+    terminal_turn_set: HashSet<u64>,
     /// Bounded early-exit watchers for recently launched viewers.
     watchers: JoinSet<()>,
     /// Monotonic sequence IDs for LRU eviction of `action_waiters`.
     next_waiter_seq: u64,
     /// Active action-notification waiters in oldest-to-newest order (`<= MAX_ACTION_WAITERS`).
     action_lru: VecDeque<(u64, AbortHandle)>,
-    /// Detached `notify-send -A …` waiters for short answers and background tasks.
+    /// Detached `notify-send -A …` waiters for completed turns, questions, and drafts.
     action_waiters: JoinSet<u64>,
     action_cancel: watch::Sender<bool>,
     viewer_grace: Duration,
@@ -1625,16 +1746,91 @@ impl Worker {
         }
     }
 
-    fn pending_due(&self) -> Option<Instant> {
-        self.pending.as_ref().map(|p| p.due)
+    fn next_pending_due(&self) -> Option<Instant> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.pending_status.as_ref().map(|p| p.due))
+            .min()
     }
 
-    fn take_progress_id(&mut self) -> Option<u32> {
-        match self.progress.take() {
-            Some(ProgressSlot::Active { notif_id, .. })
-            | Some(ProgressSlot::Reusable(notif_id)) => Some(notif_id),
-            None => None,
+    fn record_terminal_turn(&mut self, turn_id: u64) {
+        if turn_id == 0 || !self.terminal_turn_set.insert(turn_id) {
+            return;
         }
+        self.terminal_turns.push_back(turn_id);
+        while self.terminal_turns.len() > MAX_TERMINAL_TURNS {
+            if let Some(evicted) = self.terminal_turns.pop_front() {
+                self.terminal_turn_set.remove(&evicted);
+            }
+        }
+    }
+
+    fn is_terminal_turn(&self, turn_id: u64) -> bool {
+        turn_id != 0 && self.terminal_turn_set.contains(&turn_id)
+    }
+
+    fn ensure_slot(&mut self, conversation_id: u64) -> &mut ThreadNotifSlot {
+        self.touch_seq += 1;
+        let seq = self.touch_seq;
+        if !self.slots.contains_key(&conversation_id) && self.slots.len() >= MAX_THREAD_SLOTS {
+            self.evict_oldest_slot();
+        }
+        let slot = self
+            .slots
+            .entry(conversation_id)
+            .or_insert_with(|| ThreadNotifSlot::new(seq));
+        slot.touch_seq = seq;
+        slot
+    }
+
+    fn evict_oldest_slot(&mut self) {
+        // Evict the oldest idle slot first so active questions or pending
+        // status updates are preserved when capacity is reached.
+        let oldest_idle = self
+            .slots
+            .iter()
+            .filter(|(_, s)| {
+                s.pending_status.is_none()
+                    && s.question_waiter
+                        .as_ref()
+                        .is_none_or(|(_, h)| h.is_finished())
+            })
+            .min_by_key(|(_, s)| s.touch_seq)
+            .map(|(&id, _)| id);
+        let victim = oldest_idle.or_else(|| {
+            self.slots
+                .iter()
+                .min_by_key(|(_, s)| s.touch_seq)
+                .map(|(&id, _)| id)
+        });
+        if let Some(id) = victim
+            && let Some(mut slot) = self.slots.remove(&id)
+            && let Some((seq, handle)) = slot.question_waiter.take()
+        {
+            handle.abort();
+            self.action_lru.retain(|(s, _)| *s != seq);
+        }
+    }
+
+    fn abort_question_waiter_for(&mut self, conversation_id: u64) {
+        let taken = self
+            .slots
+            .get_mut(&conversation_id)
+            .and_then(|slot| slot.question_waiter.take());
+        if let Some((seq, handle)) = taken {
+            handle.abort();
+            self.action_lru.retain(|(s, _)| *s != seq);
+        }
+    }
+
+    fn take_slot_for_replacement(&mut self, conversation_id: u64) -> Option<u32> {
+        let mut slot = self.slots.remove(&conversation_id)?;
+        slot.pending_status = None;
+        if let Some((seq, handle)) = slot.question_waiter.take() {
+            handle.abort();
+            self.action_lru.retain(|(s, _)| *s != seq);
+        }
+        slot.notif_id
     }
 
     fn reap_action_waiters(&mut self) {
@@ -1646,7 +1842,10 @@ impl Worker {
         self.action_lru.retain(|(_, handle)| !handle.is_finished());
     }
 
-    fn spawn_action_waiter(&mut self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+    fn spawn_action_waiter(
+        &mut self,
+        fut: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> (u64, AbortHandle) {
         self.reap_action_waiters();
         while self.action_lru.len() >= MAX_ACTION_WAITERS {
             if let Some((_, oldest_handle)) = self.action_lru.pop_front() {
@@ -1664,149 +1863,103 @@ impl Worker {
             fut.await;
             seq
         });
-        self.action_lru.push_back((seq, handle));
+        self.action_lru.push_back((seq, handle.clone()));
+        (seq, handle)
     }
 
     async fn show(&mut self, item: Presentation) {
         while self.watchers.try_join_next().is_some() {}
         self.reap_action_waiters();
-        if !matches!(
-            item,
-            Presentation::TaskComplete { .. }
-                | Presentation::Notice { .. }
-                | Presentation::Error { .. }
-                | Presentation::DraftReady { .. }
-                | Presentation::Failure {
-                    background: true,
-                    ..
-                }
-        ) {
-            self.pending = None;
-        }
         match item {
-            Presentation::Progress {
-                id,
+            Presentation::ThreadStatus {
+                conversation_id,
+                turn_id,
+                profile,
+                project_slug,
+                status,
+                icons,
+            } => {
+                self.thread_status(
+                    conversation_id,
+                    turn_id,
+                    profile,
+                    project_slug,
+                    status,
+                    icons,
+                )
+                .await;
+            }
+            Presentation::ThreadQuestion {
+                conversation_id,
+                turn_id,
+                profile,
+                project_slug,
+                question,
+                kind,
+            } => {
+                self.thread_question(
+                    conversation_id,
+                    turn_id,
+                    profile.as_deref(),
+                    project_slug.as_deref(),
+                    &question,
+                    kind,
+                )
+                .await;
+            }
+            Presentation::DismissThreadQuestion { conversation_id } => {
+                self.dismiss_thread_question(conversation_id).await;
+            }
+            Presentation::ThreadComplete {
+                conversation_id,
+                turn_id,
                 request,
-                profile,
-                thinking_label,
-            } => {
-                if !self.config.progress {
-                    return;
-                }
-                let summary = thinking_label
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| with_profile("Thinking…", profile.as_deref()));
-                let request_body = escape_markup(&truncate(request.trim(), REQUEST_PREVIEW_CHARS));
-                // A superseded request's popup is reused for the next one.
-                let replaces = self.take_progress_id();
-                if let Some(notif_id) = self
-                    .notify(
-                        &summary,
-                        &request_body,
-                        Urgency::Low,
-                        PROGRESS_EXPIRE_MS,
-                        replaces,
-                    )
-                    .await
-                {
-                    self.progress = Some(ProgressSlot::Active {
-                        request_id: id,
-                        notif_id,
-                        base_summary: summary,
-                        icons: Vec::new(),
-                        request_body,
-                        last_status: None,
-                        last_sent: None,
-                    });
-                }
-            }
-            Presentation::ProgressUpdate { id, status, icons } => {
-                self.progress_update(id, status, icons).await;
-            }
-            Presentation::DismissProgress { id } => {
-                let matches = matches!(
-                    &self.progress,
-                    Some(ProgressSlot::Active { request_id, .. }) if *request_id == id
-                );
-                if matches && let Some(replaces) = self.take_progress_id() {
-                    let _ = self
-                        .notify("Done", "", Urgency::Low, 1_000, Some(replaces))
-                        .await;
-                }
-            }
-            Presentation::Answer {
-                id,
                 text,
                 denied,
                 profile,
+                project_slug,
                 widgets,
                 icons,
+                elapsed,
+                is_voice,
+                fast_return_secs,
             } => {
-                self.answer(id, &text, &denied, profile.as_deref(), &widgets, &icons)
-                    .await;
-            }
-            Presentation::TaskComplete {
-                id,
-                text,
-                denied,
-                profile,
-                widgets,
-                icons,
-                ..
-            } => {
-                self.task_complete(id, &text, &denied, profile.as_deref(), &widgets, &icons)
-                    .await;
+                self.thread_complete(
+                    conversation_id,
+                    turn_id,
+                    &request,
+                    &text,
+                    &denied,
+                    profile.as_deref(),
+                    project_slug.as_deref(),
+                    &widgets,
+                    &icons,
+                    elapsed,
+                    is_voice,
+                    fast_return_secs,
+                )
+                .await;
             }
             Presentation::SpeechStart { .. }
             | Presentation::SpeechChunk { .. }
             | Presentation::SpeechFinish { .. } => {}
             Presentation::Failure {
+                conversation_id,
+                turn_id,
                 reason,
                 message,
                 profile,
-                background: true,
                 icons,
-                ..
             } => {
-                if reason == FailReason::Cancelled {
-                    return;
-                }
-                let summary = self.with_icons(
-                    &with_profile(&format!("Task: {}", reason.headline()), profile.as_deref()),
+                self.thread_failure(
+                    conversation_id,
+                    turn_id,
+                    reason,
+                    &message,
+                    profile.as_deref(),
                     &icons,
-                );
-                self.notify_error(
-                    &summary,
-                    &escape_markup(&message),
-                    Urgency::Normal,
-                    FAILURE_EXPIRE_MS,
-                    None,
                 )
                 .await;
-            }
-            Presentation::Failure {
-                reason: reason @ (FailReason::Cancelled | FailReason::Superseded),
-                background: false,
-                ..
-            } => {
-                // Short-lived, so a popup does not linger when the newer
-                // request shows none (one asked with `wait`). A superseded
-                // request's popup id is kept for the next progress popup,
-                // which then replaces this one in place.
-                if let Some(replaces) = self.take_progress_id() {
-                    let shown = self
-                        .notify(
-                            reason.headline(),
-                            "",
-                            Urgency::Low,
-                            CANCELLED_EXPIRE_MS,
-                            Some(replaces),
-                        )
-                        .await;
-                    if reason == FailReason::Superseded {
-                        self.progress = shown.map(ProgressSlot::Reusable);
-                    }
-                }
             }
             Presentation::Notice {
                 summary,
@@ -1814,22 +1967,7 @@ impl Worker {
                 urgency,
                 replaces_id,
             } => {
-                let replaces = match (&self.progress, replaces_id) {
-                    (
-                        Some(ProgressSlot::Active {
-                            request_id,
-                            notif_id,
-                            ..
-                        }),
-                        Some(target),
-                    ) if *request_id == target => {
-                        let id = *notif_id;
-                        self.progress = None;
-                        self.pending = None;
-                        Some(id)
-                    }
-                    _ => None,
-                };
+                let replaces = replaces_id.and_then(|cid| self.take_slot_for_replacement(cid));
                 let expire = match urgency {
                     Urgency::Low => 4_000,
                     Urgency::Normal => FAILURE_EXPIRE_MS,
@@ -1842,22 +1980,7 @@ impl Worker {
                 body,
                 replaces_id,
             } => {
-                let replaces = match (&self.progress, replaces_id) {
-                    (
-                        Some(ProgressSlot::Active {
-                            request_id,
-                            notif_id,
-                            ..
-                        }),
-                        Some(target),
-                    ) if *request_id == target => {
-                        let id = *notif_id;
-                        self.progress = None;
-                        self.pending = None;
-                        Some(id)
-                    }
-                    _ => None,
-                };
+                let replaces = replaces_id.and_then(|cid| self.take_slot_for_replacement(cid));
                 self.notify_error(
                     &summary,
                     &escape_markup(&body),
@@ -1888,71 +2011,66 @@ impl Worker {
                 )
                 .await;
             }
-            Presentation::Failure {
-                reason,
-                message,
-                profile,
-                background: false,
-                icons,
-                ..
-            } => {
-                let replaces = self.take_progress_id();
-                let summary =
-                    self.with_icons(&with_profile(reason.headline(), profile.as_deref()), &icons);
-                self.notify_error(
-                    &summary,
-                    &escape_markup(&message),
-                    Urgency::Normal,
-                    FAILURE_EXPIRE_MS,
-                    replaces,
-                )
-                .await;
-            }
         }
     }
 
-    async fn progress_update(&mut self, id: u64, status: String, icons: Vec<String>) {
-        if !self.config.progress || (status.is_empty() && icons.is_empty()) {
+    async fn thread_status(
+        &mut self,
+        conversation_id: u64,
+        turn_id: u64,
+        profile: Option<String>,
+        project_slug: Option<String>,
+        status: String,
+        icons: Vec<String>,
+    ) {
+        if !self.config.progress
+            || !self.config.notifications
+            || self.config.notifier.is_empty()
+            || self.is_terminal_turn(turn_id)
+        {
             return;
         }
-        let new_status = (!status.is_empty()).then_some(status);
-        let merged_status = new_status.or_else(|| {
-            self.pending
-                .as_ref()
-                .filter(|p| p.request_id == id)
-                .and_then(|p| p.status.clone())
-        });
-        let effective_icons = if self.config.tool_icons.enabled {
+        let tool_icons_enabled = self.config.tool_icons.enabled;
+        let effective_icons = if tool_icons_enabled {
             icons
         } else {
             Vec::new()
         };
-        let Some(ProgressSlot::Active {
-            request_id,
-            icons: current_icons,
-            last_status,
-            last_sent,
-            ..
-        }) = &self.progress
-        else {
-            return;
-        };
-        if *request_id != id {
+        let new_status = (!status.trim().is_empty()).then_some(status);
+        if new_status.is_none() && effective_icons.is_empty() {
             return;
         }
+
+        let base_summary =
+            format_thread_base_summary("Ask Computer", project_slug.as_deref(), profile.as_deref());
+        let candidate_summary = self.with_icons(&base_summary, &effective_icons);
+        let progress_interval = self.progress_interval;
+
+        let slot = self.ensure_slot(conversation_id);
+        let merged_status =
+            new_status.or_else(|| slot.pending_status.as_ref().and_then(|p| p.status.clone()));
         let status_changed = merged_status
             .as_deref()
-            .is_some_and(|s| last_status.as_deref() != Some(s));
-        let icons_changed = self.config.tool_icons.enabled && effective_icons != *current_icons;
-        if !status_changed && !icons_changed {
-            self.pending = None;
+            .is_some_and(|s| slot.last_status.as_deref() != Some(s));
+        let icons_changed = tool_icons_enabled && effective_icons != slot.last_icons;
+        let summary_changed = slot.last_summary.as_deref() != Some(candidate_summary.as_str());
+        if !status_changed && !icons_changed && !summary_changed {
+            slot.pending_status = None;
             return;
         }
-        if let Some(last) = *last_sent {
-            let due = last + self.progress_interval;
+        // If we already sent a status popup for this thread and the notifier gave
+        // no `--print-id`, avoid spamming duplicate un-replaceable popups.
+        if slot.last_sent.is_some() && slot.notif_id.is_none() {
+            slot.pending_status = None;
+            return;
+        }
+        if let Some(last) = slot.last_sent {
+            let due = last + progress_interval;
             if Instant::now() < due {
-                self.pending = Some(PendingUpdate {
-                    request_id: id,
+                slot.pending_status = Some(PendingThreadStatus {
+                    turn_id,
+                    profile,
+                    project_slug,
                     status: merged_status,
                     icons: effective_icons,
                     due,
@@ -1960,111 +2078,317 @@ impl Worker {
                 return;
             }
         }
-        self.pending = None;
-        self.send_progress_update(id, merged_status, effective_icons)
-            .await;
+        slot.pending_status = None;
+        self.send_thread_status(
+            conversation_id,
+            turn_id,
+            profile.as_deref(),
+            project_slug.as_deref(),
+            merged_status,
+            effective_icons,
+        )
+        .await;
     }
 
     async fn flush_pending(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        let matches_active = matches!(
-            &self.progress,
-            Some(ProgressSlot::Active {
-                request_id,
-                icons,
-                last_status,
-                ..
-            }) if *request_id == pending.request_id
-                && (pending
-                    .status
-                    .as_deref()
-                    .is_some_and(|s| last_status.as_deref() != Some(s))
-                    || (self.config.tool_icons.enabled && pending.icons != *icons))
-        );
-        if matches_active {
-            self.send_progress_update(pending.request_id, pending.status, pending.icons)
-                .await;
+        let now = Instant::now();
+        let due_convs: Vec<u64> = self
+            .slots
+            .iter()
+            .filter_map(|(&conv_id, slot)| {
+                slot.pending_status
+                    .as_ref()
+                    .filter(|p| p.due <= now)
+                    .map(|_| conv_id)
+            })
+            .collect();
+        for conv_id in due_convs {
+            let Some(pending) = self
+                .slots
+                .get_mut(&conv_id)
+                .and_then(|slot| slot.pending_status.take())
+            else {
+                continue;
+            };
+            if self.is_terminal_turn(pending.turn_id) {
+                continue;
+            }
+            self.send_thread_status(
+                conv_id,
+                pending.turn_id,
+                pending.profile.as_deref(),
+                pending.project_slug.as_deref(),
+                pending.status,
+                pending.icons,
+            )
+            .await;
         }
     }
 
-    async fn send_progress_update(&mut self, id: u64, status: Option<String>, icons: Vec<String>) {
-        let Some(ProgressSlot::Active {
-            request_id,
-            notif_id,
-            base_summary,
-            request_body,
-            last_status,
-            ..
-        }) = &self.progress
-        else {
-            return;
-        };
-        if *request_id != id {
+    async fn send_thread_status(
+        &mut self,
+        conversation_id: u64,
+        turn_id: u64,
+        profile: Option<&str>,
+        project_slug: Option<&str>,
+        status: Option<String>,
+        icons: Vec<String>,
+    ) {
+        if self.is_terminal_turn(turn_id) {
             return;
         }
-        let replaces = *notif_id;
-        let summary = self.with_icons(base_summary, &icons);
-        let effective_status = status.as_deref().or(last_status.as_deref());
-        let body = match effective_status {
-            Some(s) => format_progress_body(request_body, s),
-            None => request_body.clone(),
+        let Some(slot) = self.slots.get(&conversation_id) else {
+            return;
         };
+        let replaces = slot.notif_id;
+        let effective_status = status.as_deref().or(slot.last_status.as_deref());
+        let body = effective_status.map(to_markup).unwrap_or_default();
+        let summary = self.with_icons(
+            &format_thread_base_summary("Ask Computer", project_slug, profile),
+            &icons,
+        );
         let shown = self
-            .notify(
-                &summary,
-                &body,
-                Urgency::Low,
-                PROGRESS_EXPIRE_MS,
-                Some(replaces),
-            )
+            .notify(&summary, &body, Urgency::Low, PROGRESS_EXPIRE_MS, replaces)
             .await;
         let now = Instant::now();
-        if let Some(ProgressSlot::Active {
-            request_id,
-            notif_id,
-            icons: slot_icons,
-            last_status,
-            last_sent,
-            ..
-        }) = &mut self.progress
-            && *request_id == id
-        {
-            *last_sent = Some(now);
+        if let Some(slot) = self.slots.get_mut(&conversation_id) {
+            slot.last_sent = Some(now);
             if let Some(new_id) = shown {
-                *notif_id = new_id;
+                slot.notif_id = Some(new_id);
+            }
+            if shown.is_some() || replaces.is_none() {
+                slot.last_summary = Some(summary);
                 if let Some(s) = status {
-                    *last_status = Some(s);
+                    slot.last_status = Some(s);
                 }
-                *slot_icons = icons;
+                slot.last_icons = icons;
             }
         }
     }
 
-    async fn answer(
+    async fn thread_question(
         &mut self,
-        id: u64,
+        conversation_id: u64,
+        turn_id: u64,
+        _profile: Option<&str>,
+        project_slug: Option<&str>,
+        question: &str,
+        kind: QuestionKind,
+    ) {
+        if self.is_terminal_turn(turn_id) {
+            return;
+        }
+        {
+            let slot = self.ensure_slot(conversation_id);
+            slot.pending_status = None;
+        }
+        self.abort_question_waiter_for(conversation_id);
+
+        if !self.config.notifications || self.config.notifier.is_empty() {
+            return;
+        }
+
+        let summary =
+            format_thread_base_summary("Ask Computer · Needs your reply", project_slug, None);
+        let body = to_markup(question);
+        let replaces = self.slots.get(&conversation_id).and_then(|s| s.notif_id);
+
+        let actions: Vec<(&'static str, &'static str)> = match kind {
+            QuestionKind::YesNo => vec![("yes", "Yes"), ("no", "No"), ("details", "Details")],
+            QuestionKind::Open => {
+                let mut acts = Vec::with_capacity(2);
+                if !self.config.reply_command.is_empty() || !self.config.viewer.is_empty() {
+                    acts.push(("reply", "Reply"));
+                }
+                if !self.config.viewer.is_empty() {
+                    acts.push(("open", "Open"));
+                }
+                acts
+            }
+        };
+
+        if actions.is_empty() {
+            let shown = notify_with_options(
+                &self.config,
+                &summary,
+                &body,
+                Urgency::Normal,
+                0,
+                replaces,
+                NotifyPersistence::Persistent,
+            )
+            .await;
+            if let Some(slot) = self.slots.get_mut(&conversation_id) {
+                slot.last_sent = Some(Instant::now());
+                if let Some(nid) = shown {
+                    slot.notif_id = Some(nid);
+                }
+            }
+            return;
+        }
+
+        let cancel_rx = self.action_cancel.subscribe();
+        let config = self.config.clone();
+        let answers_dir = self.answers_dir.clone();
+        let socket = self.socket.clone();
+        let question_owned = question.to_string();
+        let viewer_grace = self.viewer_grace;
+        let action_timeout = self.action_timeout;
+
+        let Some((notif_id, wait_fut)) = start_action_notification(
+            config,
+            summary,
+            body,
+            replaces,
+            actions,
+            true,
+            action_timeout,
+            cancel_rx,
+            move |chosen, cfg| {
+                let answers_dir = answers_dir.clone();
+                let socket = socket.clone();
+                let question_owned = question_owned.clone();
+                async move {
+                    dispatch_question_action(
+                        &chosen,
+                        &cfg,
+                        &answers_dir,
+                        socket.as_deref(),
+                        conversation_id,
+                        turn_id,
+                        &question_owned,
+                        viewer_grace,
+                    )
+                    .await;
+                }
+            },
+        )
+        .await
+        else {
+            return;
+        };
+
+        let (seq, handle) = self.spawn_action_waiter(wait_fut);
+        if let Some(slot) = self.slots.get_mut(&conversation_id) {
+            slot.last_sent = Some(Instant::now());
+            if let Some(nid) = notif_id {
+                slot.notif_id = Some(nid);
+            }
+            slot.question_waiter = Some((seq, handle));
+        } else {
+            handle.abort();
+            self.action_lru.retain(|(s, _)| *s != seq);
+        }
+    }
+
+    async fn dismiss_thread_question(&mut self, conversation_id: u64) {
+        self.abort_question_waiter_for(conversation_id);
+        let Some(nid) = self.slots.get(&conversation_id).and_then(|s| s.notif_id) else {
+            return;
+        };
+        if !self.config.notifications || self.config.notifier.is_empty() {
+            return;
+        }
+        let shown = notify_with_options(
+            &self.config,
+            "Ask Computer",
+            "Reply received",
+            Urgency::Low,
+            QUESTION_DISMISS_EXPIRE_MS,
+            Some(nid),
+            NotifyPersistence::ForceTransient,
+        )
+        .await;
+        if let Some(slot) = self.slots.get_mut(&conversation_id) {
+            if let Some(new_id) = shown {
+                slot.notif_id = Some(new_id);
+            }
+            slot.last_sent = None;
+            slot.last_summary = None;
+            slot.last_status = None;
+            slot.last_icons.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn thread_complete(
+        &mut self,
+        conversation_id: u64,
+        turn_id: u64,
+        request: &str,
         text: &str,
         denied: &[String],
         profile: Option<&str>,
+        project_slug: Option<&str>,
         widgets: &[WidgetSpec],
         icons: &[String],
+        elapsed: Duration,
+        is_voice: bool,
+        fast_return_secs: f64,
     ) {
-        let replaces = self.take_progress_id();
+        self.record_terminal_turn(turn_id);
+        let replaces = self.take_slot_for_replacement(conversation_id);
+
+        let document = format_document(text, denied);
+        let prewritten_file = if !self.config.viewer.is_empty() {
+            match write_answer(
+                &self.answers_dir,
+                turn_id,
+                &document,
+                self.config.keep_answers,
+            ) {
+                Ok(file) => Some(file),
+                Err(e) => {
+                    tracing::warn!("cannot write the answer file: {e:#}");
+                    if (is_voice && !widgets.is_empty())
+                        || (!is_voice
+                            && fast_return_secs > 0.0
+                            && elapsed.as_secs_f64() <= fast_return_secs)
+                    {
+                        self.notify_error(
+                            "Cannot show the answer",
+                            &escape_markup(&format!("{e:#}")),
+                            Urgency::Normal,
+                            FAILURE_EXPIRE_MS,
+                            replaces,
+                        )
+                        .await;
+                        return;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let refused = if denied.is_empty() {
             String::new()
         } else {
             format!("Refused: {}", denied.join(", "))
         };
+        let combined_for_size = if refused.is_empty() {
+            text.trim().to_string()
+        } else if text.trim().is_empty() {
+            refused.clone()
+        } else {
+            format!("{}\n\n{refused}", text.trim())
+        };
+        let short_plain =
+            widgets.is_empty() && is_short(&combined_for_size, Limits::from(&self.config));
 
-        if widgets.is_empty() && is_short(text, Limits::from(&self.config)) {
+        if short_plain {
             let mut body = to_markup(text);
             if !refused.is_empty() {
-                body.push_str("\n\n");
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
                 body.push_str(&escape_markup(&refused));
             }
-            let summary = self.with_icons(&with_profile("Answer", profile), icons);
+            let summary = self.with_icons(
+                &format_thread_base_summary("Ask Computer", project_slug, profile),
+                icons,
+            );
             let actions = short_answer_actions(&self.config);
             if actions.is_empty() {
                 self.notify(&summary, &body, Urgency::Normal, 0, replaces)
@@ -2075,19 +2399,42 @@ impl Worker {
                 return;
             }
             let cancel_rx = self.action_cancel.subscribe();
-            if let Some(wait_fut) = start_foreground_action_notification(
+            let answers_dir = self.answers_dir.clone();
+            let socket = self.socket.clone();
+            let text_owned = text.to_string();
+            let denied_owned = denied.to_vec();
+            let viewer_grace = self.viewer_grace;
+            if let Some((_, wait_fut)) = start_action_notification(
                 self.config.clone(),
-                self.answers_dir.clone(),
-                id,
                 summary,
                 body,
                 replaces,
                 actions,
-                text.to_string(),
-                denied.to_vec(),
-                self.viewer_grace,
+                false,
                 self.action_timeout,
                 cancel_rx,
+                move |chosen, cfg| {
+                    let answers_dir = answers_dir.clone();
+                    let socket = socket.clone();
+                    let prewritten_file = prewritten_file.clone();
+                    let text_owned = text_owned.clone();
+                    let denied_owned = denied_owned.clone();
+                    async move {
+                        dispatch_complete_action(
+                            &chosen,
+                            &cfg,
+                            &answers_dir,
+                            socket.as_deref(),
+                            conversation_id,
+                            turn_id,
+                            prewritten_file.as_deref(),
+                            &text_owned,
+                            &denied_owned,
+                            viewer_grace,
+                        )
+                        .await;
+                    }
+                },
             )
             .await
             {
@@ -2096,119 +2443,159 @@ impl Worker {
             return;
         }
 
-        let document = format_document(text, denied);
-        let file = match write_answer(&self.answers_dir, id, &document, self.config.keep_answers) {
-            Ok(file) => file,
-            Err(e) => {
-                tracing::warn!("cannot write the answer file: {e:#}");
-                self.notify_error(
-                    "Cannot show the answer",
-                    &escape_markup(&format!("{e:#}")),
-                    Urgency::Normal,
-                    FAILURE_EXPIRE_MS,
-                    replaces,
-                )
-                .await;
-                return;
-            }
-        };
-        tracing::info!(
-            "answer {id}: {} bytes, opened from {}",
-            document.len(),
-            file.display()
-        );
+        // Case B: voice turn with widgets -> auto-open viewer when configured.
+        // Case C: non-voice rich/long/widget answer within fast-return window -> auto-open viewer.
+        let auto_open = !self.config.viewer.is_empty()
+            && ((is_voice && !widgets.is_empty())
+                || (!is_voice
+                    && fast_return_secs > 0.0
+                    && elapsed.as_secs_f64() <= fast_return_secs));
 
-        let answer_head = answer_headline(text, widgets);
-        if self.config.viewer.is_empty() {
-            let body = format!("{answer_head}\n{}", file.display());
-            let summary = self.with_icons(&with_profile("Answer saved", profile), icons);
-            self.notify(
-                &summary,
-                &escape_markup(&body),
-                Urgency::Normal,
-                0,
-                replaces,
-            )
-            .await;
+        if auto_open && let Some(file) = prewritten_file {
+            tracing::info!(
+                "answer turn {turn_id} (conv {conversation_id}): {} bytes, opened from {}",
+                document.len(),
+                file.display()
+            );
+            let viewer = match spawn_viewer_with_socket(
+                &self.config.viewer,
+                &file,
+                turn_id,
+                &[],
+                self.socket.as_deref(),
+            ) {
+                Ok(viewer) => viewer,
+                Err(e) => {
+                    report_viewer_failure(&self.config, &file, &format!("{e:#}"), replaces).await;
+                    return;
+                }
+            };
+            let opened_id = if let Some(nid) = replaces {
+                let head = thread_complete_headline(text, widgets, request);
+                let summary = self.with_icons(
+                    &format_thread_base_summary("Answer opened", project_slug, profile),
+                    icons,
+                );
+                self.notify(
+                    &summary,
+                    &escape_markup(&head),
+                    Urgency::Low,
+                    ANSWER_OPENED_EXPIRE_MS,
+                    Some(nid),
+                )
+                .await
+                .or(Some(nid))
+            } else {
+                None
+            };
+            let config = self.config.clone();
+            let grace = self.viewer_grace;
+            self.watchers
+                .spawn(watch_viewer(config, viewer, file, opened_id, grace));
             return;
         }
 
-        let viewer = match spawn_viewer(&self.config.viewer, &file, id, &[]) {
-            Ok(viewer) => viewer,
-            Err(e) => {
-                report_viewer_failure(&self.config, &file, &format!("{e:#}"), replaces).await;
-                return;
-            }
-        };
-        let summary = self.with_icons(&with_profile("Answer opened", profile), icons);
-        let opened_id = self
-            .notify(
-                &summary,
-                &escape_markup(&answer_head),
-                Urgency::Low,
-                0,
-                replaces,
-            )
-            .await;
-        // Watch for an early exit in the background so "Thinking…" is replaced
-        // at once and the worker is not blocked on a viewer that stays running.
-        let config = self.config.clone();
-        let grace = self.viewer_grace;
-        self.watchers
-            .spawn(watch_viewer(config, viewer, file, opened_id, grace));
-    }
-
-    async fn task_complete(
-        &mut self,
-        id: u64,
-        text: &str,
-        denied: &[String],
-        profile: Option<&str>,
-        widgets: &[WidgetSpec],
-        icons: &[String],
-    ) {
+        // Case D: delayed rich/long/widget completion, long plain voice answer without
+        // widgets, or empty viewer -> focus-safe completion notification.
         if !self.config.notifications || self.config.notifier.is_empty() {
             return;
         }
-        let summary = self.with_icons(&with_profile("Task complete", profile), icons);
-        let refused = if denied.is_empty() {
-            String::new()
-        } else {
-            format!("Refused: {}", denied.join(", "))
-        };
-        let mut body = if widgets.is_empty() && is_short(text, Limits::from(&self.config)) {
-            to_markup(text)
-        } else {
-            let head = answer_headline(text, widgets);
-            escape_markup(&format!("#{id} · {head}"))
-        };
+        let summary = self.with_icons(
+            &format_thread_base_summary("Ask Computer", project_slug, profile),
+            icons,
+        );
+        let head = thread_complete_headline(text, widgets, request);
+        let mut body = escape_markup(&format!("#{conversation_id} · {head}"));
         if !refused.is_empty() {
             body.push_str("\n\n");
             body.push_str(&escape_markup(&refused));
         }
 
-        if self.config.viewer.is_empty() {
-            self.notify(&summary, &body, Urgency::Normal, 0, None).await;
+        let actions = delayed_complete_actions(&self.config);
+        if actions.is_empty() {
+            self.notify(&summary, &body, Urgency::Normal, 0, replaces)
+                .await;
             return;
         }
 
         let cancel_rx = self.action_cancel.subscribe();
-        if let Some(wait_fut) = start_background_action_notification(
+        let answers_dir = self.answers_dir.clone();
+        let socket = self.socket.clone();
+        let text_owned = text.to_string();
+        let denied_owned = denied.to_vec();
+        let viewer_grace = self.viewer_grace;
+        if let Some((_, wait_fut)) = start_action_notification(
             self.config.clone(),
-            self.answers_dir.clone(),
-            id,
-            &summary,
-            &body,
-            None,
-            &[("open", "Open")],
-            text.to_string(),
-            denied.to_vec(),
-            self.viewer_grace,
+            summary,
+            body,
+            replaces,
+            actions,
+            false,
             self.action_timeout,
             cancel_rx,
-        ) {
+            move |chosen, cfg| {
+                let answers_dir = answers_dir.clone();
+                let socket = socket.clone();
+                let prewritten_file = prewritten_file.clone();
+                let text_owned = text_owned.clone();
+                let denied_owned = denied_owned.clone();
+                async move {
+                    dispatch_complete_action(
+                        &chosen,
+                        &cfg,
+                        &answers_dir,
+                        socket.as_deref(),
+                        conversation_id,
+                        turn_id,
+                        prewritten_file.as_deref(),
+                        &text_owned,
+                        &denied_owned,
+                        viewer_grace,
+                    )
+                    .await;
+                }
+            },
+        )
+        .await
+        {
             self.spawn_action_waiter(wait_fut);
         }
+    }
+
+    async fn thread_failure(
+        &mut self,
+        conversation_id: u64,
+        turn_id: u64,
+        reason: FailReason,
+        message: &str,
+        profile: Option<&str>,
+        icons: &[String],
+    ) {
+        self.record_terminal_turn(turn_id);
+        let replaces = self.take_slot_for_replacement(conversation_id);
+        if reason == FailReason::Cancelled {
+            if let Some(replaces) = replaces {
+                let _ = self
+                    .notify(
+                        reason.headline(),
+                        "",
+                        Urgency::Low,
+                        CANCELLED_EXPIRE_MS,
+                        Some(replaces),
+                    )
+                    .await;
+            }
+            return;
+        }
+        let summary = self.with_icons(&with_profile(reason.headline(), profile), icons);
+        self.notify_error(
+            &summary,
+            &escape_markup(message),
+            Urgency::Normal,
+            FAILURE_EXPIRE_MS,
+            replaces,
+        )
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2252,10 +2639,12 @@ impl Worker {
 
         let mut cancel_rx = self.action_cancel.subscribe();
         let config = self.config.clone();
+        let socket = self.socket.clone();
         let action_timeout = self.action_timeout;
         let token_owned = token.to_string();
         let draft_owned = draft.to_string();
-        let command = build_action_notifier_command(&config, &summary, &body, None, &actions);
+        let command =
+            build_action_notifier_command(&config, &summary, &body, None, &actions, false);
         let Some((guard, stdout)) = ActionChildGuard::spawn(command, &config.notifier[0]) else {
             return;
         };
@@ -2288,7 +2677,7 @@ impl Worker {
                 "dismiss" => crate::protocol::DraftAction::Dismiss,
                 _ => return,
             };
-            if let Ok(sock) = ipc::socket_path(None)
+            if let Some(sock) = socket.clone().or_else(|| ipc::socket_path(None).ok())
                 && ipc::request(
                     &sock,
                     &crate::protocol::Request::DraftResume {
@@ -2301,7 +2690,7 @@ impl Worker {
             {
                 return;
             }
-            // Fallback when socket path isn't the default (e.g. custom --socket):
+            // Fallback when socket path isn't reachable:
             match draft_action {
                 crate::protocol::DraftAction::Copy | crate::protocol::DraftAction::Paste => {
                     let _ = copy_to_clipboard(&config, &draft_owned).await;
@@ -2310,7 +2699,13 @@ impl Worker {
                     if !draft_owned.is_empty() {
                         let _ = copy_to_clipboard(&config, &draft_owned).await;
                     }
-                    let _ = open_draft_editor(&config, turn_id, &draft_owned).await;
+                    let _ = open_draft_editor_with_socket(
+                        &config,
+                        turn_id,
+                        &draft_owned,
+                        socket.as_deref(),
+                    )
+                    .await;
                 }
                 crate::protocol::DraftAction::Dismiss => {}
             }
@@ -2352,6 +2747,14 @@ fn is_notify_send(program: &str) -> bool {
 /// Notification category attached to persistent `hey-computer` error alerts.
 pub const ERROR_NOTIFICATION_CATEGORY: &str = "x-hey-computer.error";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyPersistence {
+    ConfigTransient,
+    ForceTransient,
+    Persistent,
+    PersistentError,
+}
+
 /// Run the notifier once. `body` is Pango markup and must be escaped.
 /// Returns the notification's id, so a later one can replace it.
 pub async fn notify(
@@ -2362,7 +2765,16 @@ pub async fn notify(
     expire_ms: u32,
     replaces: Option<u32>,
 ) -> Option<u32> {
-    notify_with_options(config, summary, body, urgency, expire_ms, replaces, false).await
+    notify_with_options(
+        config,
+        summary,
+        body,
+        urgency,
+        expire_ms,
+        replaces,
+        NotifyPersistence::ConfigTransient,
+    )
+    .await
 }
 
 /// Run the notifier for an error alert that persists in the desktop
@@ -2376,7 +2788,16 @@ pub async fn notify_error(
     expire_ms: u32,
     replaces: Option<u32>,
 ) -> Option<u32> {
-    notify_with_options(config, summary, body, urgency, expire_ms, replaces, true).await
+    notify_with_options(
+        config,
+        summary,
+        body,
+        urgency,
+        expire_ms,
+        replaces,
+        NotifyPersistence::PersistentError,
+    )
+    .await
 }
 
 async fn notify_with_options(
@@ -2386,7 +2807,7 @@ async fn notify_with_options(
     urgency: Urgency,
     expire_ms: u32,
     replaces: Option<u32>,
-    persist_error: bool,
+    persistence: NotifyPersistence,
 ) -> Option<u32> {
     {
         if !config.notifications || config.notifier.is_empty() {
@@ -2404,10 +2825,19 @@ async fn notify_with_options(
                 .arg("--print-id");
             if is_notify_send(&config.notifier[0]) {
                 command.arg("--hint=boolean:x-hey-computer:true");
-                if persist_error {
-                    command.arg(format!("--category={ERROR_NOTIFICATION_CATEGORY}"));
-                } else if config.transient {
-                    command.arg("--hint=boolean:transient:true");
+                match persistence {
+                    NotifyPersistence::PersistentError => {
+                        command.arg(format!("--category={ERROR_NOTIFICATION_CATEGORY}"));
+                    }
+                    NotifyPersistence::Persistent => {}
+                    NotifyPersistence::ForceTransient => {
+                        command.arg("--hint=boolean:transient:true");
+                    }
+                    NotifyPersistence::ConfigTransient => {
+                        if config.transient {
+                            command.arg("--hint=boolean:transient:true");
+                        }
+                    }
                 }
             }
             if expire_ms > 0 {
@@ -2460,28 +2890,30 @@ async fn notify_with_options(
     }
 }
 
-fn answer_headline(text: &str, widgets: &[WidgetSpec]) -> String {
-    let head = headline(text, 120);
-    if !head.is_empty() {
-        head
-    } else {
-        widgets
-            .first()
-            .map(|w| truncate(w.title.trim(), 120))
-            .unwrap_or_default()
-    }
-}
-
 fn short_answer_actions(config: &PresentConfig) -> Vec<(&'static str, &'static str)> {
     let mut actions = Vec::with_capacity(3);
+    if !config.reply_command.is_empty() || !config.viewer.is_empty() {
+        actions.push(("reply", "Reply"));
+    }
     if !config.clipboard.is_empty() {
         actions.push(("copy", "Copy"));
+    }
+    if !config.viewer.is_empty() {
+        actions.push(("open", "Open"));
+    }
+    actions
+}
+
+fn delayed_complete_actions(config: &PresentConfig) -> Vec<(&'static str, &'static str)> {
+    let mut actions = Vec::with_capacity(3);
+    if !config.viewer.is_empty() {
+        actions.push(("open", "Open"));
     }
     if !config.reply_command.is_empty() || !config.viewer.is_empty() {
         actions.push(("reply", "Reply"));
     }
-    if !config.viewer.is_empty() {
-        actions.push(("open", "Open"));
+    if !config.clipboard.is_empty() {
+        actions.push(("copy", "Copy"));
     }
     actions
 }
@@ -2559,6 +2991,7 @@ fn build_action_notifier_command(
     body: &str,
     replaces: Option<u32>,
     actions: &[(&str, &str)],
+    persistent: bool,
 ) -> Command {
     let mut command = Command::new(&config.notifier[0]);
     command
@@ -2568,7 +3001,7 @@ fn build_action_notifier_command(
         .arg("--print-id");
     if is_notify_send(&config.notifier[0]) {
         command.arg("--hint=boolean:x-hey-computer:true");
-        if config.transient {
+        if !persistent && config.transient {
             command.arg("--hint=boolean:transient:true");
         }
     }
@@ -2582,26 +3015,30 @@ fn build_action_notifier_command(
     command
 }
 
-/// Show a short foreground answer notification with actions (`Copy` / `Reply` /
-/// `Open`), reading line 1 (`--print-id`) within [`NOTIFIER_TIMEOUT`] so
-/// `"Thinking…"` is replaced immediately in place, and returning a background
-/// waiter future for line 2 (the clicked action, if any).
+/// Spawn an interactive `notify-send -A …` notification, read line 1 (`--print-id`)
+/// up to [`NOTIFIER_TIMEOUT`] so `slot.notif_id` updates at once, and return
+/// `(notif_id, waiter_future)` for line 2 (the selected action).
 #[allow(clippy::too_many_arguments)]
-async fn start_foreground_action_notification(
+async fn start_action_notification<F, Fut>(
     config: PresentConfig,
-    answers_dir: PathBuf,
-    id: u64,
     summary: String,
     body: String,
     replaces: Option<u32>,
     actions: Vec<(&'static str, &'static str)>,
-    text: String,
-    denied: Vec<String>,
-    viewer_grace: Duration,
+    persistent: bool,
     action_timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-    let command = build_action_notifier_command(&config, &summary, &body, replaces, &actions);
+    on_action: F,
+) -> Option<(
+    Option<u32>,
+    impl std::future::Future<Output = ()> + Send + 'static,
+)>
+where
+    F: FnOnce(String, PresentConfig) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let command =
+        build_action_notifier_command(&config, &summary, &body, replaces, &actions, persistent);
     let (guard, stdout) = ActionChildGuard::spawn(command, &config.notifier[0])?;
     let mut lines = BufReader::new(stdout).lines();
 
@@ -2620,102 +3057,195 @@ async fn start_foreground_action_notification(
         _ = cancel_rx.changed() => return None,
     };
 
-    if first_line.is_none() {
-        // Notifier exited immediately without printing an ID.
+    let Some(first) = first_line else {
         guard.finish_cleanly().await;
         return None;
-    }
+    };
 
-    Some(async move {
-        let second_line = tokio::select! {
-            res = lines.next_line() => match res {
-                Ok(Some(line)) => line,
-                Ok(None) | Err(_) => {
-                    guard.finish_cleanly().await;
-                    return;
+    let first_trimmed = first.trim();
+    let notif_id = first_trimmed.parse::<u32>().ok();
+    let preselected = if notif_id.is_none() && actions.iter().any(|(k, _)| *k == first_trimmed) {
+        Some(first_trimmed.to_string())
+    } else {
+        None
+    };
+
+    let wait_fut = async move {
+        let chosen = if let Some(action) = preselected {
+            guard.finish_cleanly().await;
+            Some(action)
+        } else {
+            let deadline = tokio::time::Instant::now() + action_timeout;
+            let mut found = None;
+            loop {
+                let next = tokio::select! {
+                    res = lines.next_line() => match res {
+                        Ok(Some(line)) => line,
+                        Ok(None) | Err(_) => break,
+                    },
+                    () = tokio::time::sleep_until(deadline) => return,
+                    _ = cancel_rx.changed() => return,
+                };
+                let trimmed = next.trim();
+                if actions.iter().any(|(k, _)| *k == trimmed) {
+                    found = Some(trimmed.to_string());
+                    break;
                 }
-            },
-            () = tokio::time::sleep(action_timeout) => return,
-            _ = cancel_rx.changed() => return,
-        };
-        guard.finish_cleanly().await;
-        dispatch_notification_action(
-            second_line.trim(),
-            &config,
-            &answers_dir,
-            id,
-            &text,
-            &denied,
-            viewer_grace,
-        )
-        .await;
-    })
-}
-
-/// Spawn an action notification child synchronously (so queue order is preserved)
-/// and return a background waiter future without blocking `Worker` on stdout.
-#[allow(clippy::too_many_arguments)]
-fn start_background_action_notification(
-    config: PresentConfig,
-    answers_dir: PathBuf,
-    id: u64,
-    summary: &str,
-    body: &str,
-    replaces: Option<u32>,
-    actions: &[(&str, &str)],
-    text: String,
-    denied: Vec<String>,
-    viewer_grace: Duration,
-    action_timeout: Duration,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-    let command = build_action_notifier_command(&config, summary, body, replaces, actions);
-    let (guard, stdout) = ActionChildGuard::spawn(command, &config.notifier[0])?;
-    Some(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        let deadline = tokio::time::Instant::now() + action_timeout;
-
-        // Real `notify-send --print-id -A …` prints the numeric notification ID on
-        // line 1 and the selected action key on line 2; simple mock scripts may
-        // print the action key directly on line 1.
-        let mut chosen: Option<String> = None;
-        for _ in 0..2 {
-            let next = tokio::select! {
-                res = lines.next_line() => match res {
-                    Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => break,
-                },
-                () = tokio::time::sleep_until(deadline) => return,
-                _ = cancel_rx.changed() => return,
-            };
-            let trimmed = next.trim();
-            if matches!(trimmed, "copy" | "reply" | "open") {
-                chosen = Some(trimmed.to_string());
-                break;
             }
-        }
-
-        guard.finish_cleanly().await;
+            guard.finish_cleanly().await;
+            found
+        };
         if let Some(action) = chosen {
-            dispatch_notification_action(
-                &action,
-                &config,
-                &answers_dir,
-                id,
-                &text,
-                &denied,
-                viewer_grace,
-            )
-            .await;
+            on_action(action, config).await;
         }
-    })
+    };
+
+    Some((notif_id, wait_fut))
 }
 
-async fn dispatch_notification_action(
+fn spawn_reply_command(
+    config: &PresentConfig,
+    conversation_id: u64,
+    prompt_prefix: Option<&str>,
+    socket: Option<&Path>,
+) {
+    if config.reply_command.is_empty() {
+        return;
+    }
+    let id_str = conversation_id.to_string();
+    let program = config.reply_command[0].replace("{id}", &id_str);
+    let args: Vec<String> = config.reply_command[1..]
+        .iter()
+        .map(|a| a.replace("{id}", &id_str))
+        .collect();
+    let log_dir = ipc::runtime_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let stderr = unlinked_log_file(&log_dir, "reply-stderr")
+        .map(|(_, stdio)| stdio)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
+        .env_remove("HEY_COMPUTER_AGENT_TURN")
+        .env_remove("HEY_COMPUTER_INTERRUPT")
+        .env("HEY_COMPUTER_REPLY_TO", &id_str);
+    if let Some(prefix) = prompt_prefix {
+        cmd.env("HEY_COMPUTER_PROMPT_PREFIX", prefix);
+    } else {
+        cmd.env_remove("HEY_COMPUTER_PROMPT_PREFIX");
+    }
+    if let Some(sock) = socket {
+        cmd.env("HEY_COMPUTER_SOCKET", sock);
+    }
+    match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .process_group(0)
+        .spawn()
+    {
+        Ok(mut child) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+        Err(e) => {
+            tracing::warn!("cannot start reply_command {program}: {e}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_question_action(
     action: &str,
     config: &PresentConfig,
     answers_dir: &Path,
-    id: u64,
+    socket: Option<&Path>,
+    conversation_id: u64,
+    turn_id: u64,
+    question: &str,
+    _viewer_grace: Duration,
+) {
+    match action {
+        "yes" | "no" => {
+            let answer = if action == "yes" { "Yes" } else { "No" };
+            let target_sock = socket
+                .map(Path::to_path_buf)
+                .or_else(|| ipc::socket_path(None).ok());
+            if let Some(sock) = target_sock {
+                if let Err(e) = ipc::request(
+                    &sock,
+                    &crate::protocol::Request::AnswerQuestion {
+                        conversation_id,
+                        answer: answer.to_string(),
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(
+                        "sending {answer} answer for conversation {conversation_id} failed: {e:#}"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    "cannot resolve daemon socket for conversation {conversation_id} question answer"
+                );
+            }
+        }
+        "details" => {
+            if !config.reply_command.is_empty() {
+                let prefix = format!("Details for #{conversation_id}...");
+                spawn_reply_command(config, conversation_id, Some(&prefix), socket);
+            } else if !config.viewer.is_empty() {
+                open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
+            }
+        }
+        "reply" => {
+            if !config.reply_command.is_empty() {
+                spawn_reply_command(config, conversation_id, None, socket);
+            } else if !config.viewer.is_empty() {
+                open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
+            }
+        }
+        "open" if !config.viewer.is_empty() => {
+            open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
+        }
+        _ => {}
+    }
+}
+
+async fn open_question_in_viewer(
+    config: &PresentConfig,
+    answers_dir: &Path,
+    socket: Option<&Path>,
+    turn_id: u64,
+    question: &str,
+) {
+    let viewer_args = [
+        std::ffi::OsString::from("--turn-id"),
+        std::ffi::OsString::from(turn_id.to_string()),
+        std::ffi::OsString::from("--focus-composer"),
+    ];
+    if let Err(e) = open_viewer_detached_with(
+        config,
+        &viewer_args,
+        Some((turn_id, question, &[])),
+        Some(answers_dir),
+        socket,
+    )
+    .await
+    {
+        tracing::warn!("cannot launch viewer for turn {turn_id}: {e:#}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_complete_action(
+    action: &str,
+    config: &PresentConfig,
+    answers_dir: &Path,
+    socket: Option<&Path>,
+    conversation_id: u64,
+    turn_id: u64,
+    prewritten_file: Option<&Path>,
     text: &str,
     denied: &[String],
     viewer_grace: Duration,
@@ -2726,33 +3256,7 @@ async fn dispatch_notification_action(
         }
         "reply" => {
             if !config.reply_command.is_empty() {
-                let id_str = id.to_string();
-                let program = config.reply_command[0].replace("{id}", &id_str);
-                let args: Vec<String> = config.reply_command[1..]
-                    .iter()
-                    .map(|a| a.replace("{id}", &id_str))
-                    .collect();
-                let log_dir = ipc::runtime_dir().unwrap_or_else(|_| std::env::temp_dir());
-                let stderr = unlinked_log_file(&log_dir, "reply-stderr")
-                    .map(|(_, stdio)| stdio)
-                    .unwrap_or_else(|_| Stdio::null());
-                match Command::new(&program)
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(stderr)
-                    .process_group(0)
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        tokio::spawn(async move {
-                            let _ = child.wait().await;
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("cannot start reply_command {program}: {e}");
-                    }
-                }
+                spawn_reply_command(config, conversation_id, None, socket);
             } else if !config.viewer.is_empty() {
                 let is_hc_viewer = config
                     .viewer
@@ -2769,35 +3273,65 @@ async fn dispatch_notification_action(
                     } else {
                         &[]
                     };
-                open_disarmed_in_viewer(config, answers_dir, id, text, denied, extra, viewer_grace)
-                    .await;
+                open_disarmed_in_viewer(
+                    config,
+                    answers_dir,
+                    socket,
+                    turn_id,
+                    prewritten_file,
+                    text,
+                    denied,
+                    extra,
+                    viewer_grace,
+                )
+                .await;
             }
         }
         "open" if !config.viewer.is_empty() => {
-            open_disarmed_in_viewer(config, answers_dir, id, text, denied, &[], viewer_grace).await;
+            open_disarmed_in_viewer(
+                config,
+                answers_dir,
+                socket,
+                turn_id,
+                prewritten_file,
+                text,
+                denied,
+                &[],
+                viewer_grace,
+            )
+            .await;
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_disarmed_in_viewer(
     config: &PresentConfig,
     answers_dir: &Path,
-    id: u64,
+    socket: Option<&Path>,
+    turn_id: u64,
+    prewritten_file: Option<&Path>,
     text: &str,
     denied: &[String],
     extra_args: &[&str],
     viewer_grace: Duration,
 ) {
-    let document = format_document(text, denied);
-    let file = match write_answer(answers_dir, id, &document, config.keep_answers) {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::warn!("cannot write answer file: {e:#}");
-            return;
+    let file = match prewritten_file.filter(|p| p.exists()) {
+        Some(existing) => existing.to_path_buf(),
+        None => {
+            let document = format_document(text, denied);
+            match write_answer(answers_dir, turn_id, &document, config.keep_answers) {
+                Ok(file) => file,
+                Err(e) => {
+                    tracing::warn!("cannot write answer file: {e:#}");
+                    return;
+                }
+            }
         }
     };
-    let viewer = match spawn_viewer(&config.viewer, &file, id, extra_args) {
+    let viewer = match spawn_viewer_with_socket(&config.viewer, &file, turn_id, extra_args, socket)
+    {
         Ok(viewer) => viewer,
         Err(e) => {
             report_viewer_failure(config, &file, &format!("{e:#}"), None).await;
@@ -2932,6 +3466,16 @@ fn spawn_viewer(
     id: u64,
     extra_args: &[&str],
 ) -> anyhow::Result<SpawnedViewer> {
+    spawn_viewer_with_socket(argv, file, id, extra_args, None)
+}
+
+fn spawn_viewer_with_socket(
+    argv: &[String],
+    file: &Path,
+    id: u64,
+    extra_args: &[&str],
+    socket: Option<&Path>,
+) -> anyhow::Result<SpawnedViewer> {
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
     let (log, stderr) = unlinked_log_file(dir, "viewer-stderr")?;
 
@@ -2950,9 +3494,12 @@ fn spawn_viewer(
     let program = argv[0]
         .replace("{file}", &file_str)
         .replace("{id}", &id_str);
-    let child = Command::new(&program)
-        .args(&args)
-        .env_remove("HEY_COMPUTER_AGENT_TURN")
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).env_remove("HEY_COMPUTER_AGENT_TURN");
+    if let Some(sock) = socket {
+        cmd.env("HEY_COMPUTER_SOCKET", sock);
+    }
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
@@ -3056,6 +3603,16 @@ pub async fn open_viewer_detached(
     viewer_args: &[std::ffi::OsString],
     fallback_turn: Option<(u64, &str, &[String])>,
 ) -> anyhow::Result<()> {
+    open_viewer_detached_with(config, viewer_args, fallback_turn, None, None).await
+}
+
+async fn open_viewer_detached_with(
+    config: &PresentConfig,
+    viewer_args: &[std::ffi::OsString],
+    fallback_turn: Option<(u64, &str, &[String])>,
+    answers_dir_override: Option<&Path>,
+    socket: Option<&Path>,
+) -> anyhow::Result<()> {
     let log_dir = ipc::runtime_dir().unwrap_or_else(|_| std::env::temp_dir());
     let (mut log, stderr) = unlinked_log_file(&log_dir, "viewer-detached-stderr")?;
 
@@ -3063,12 +3620,20 @@ pub async fn open_viewer_detached(
         .viewer
         .is_empty()
     {
-        if let Some(hc_idx) = config.viewer.iter().position(|arg| {
-            Path::new(arg)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "hey-computer-viewer")
-        }) {
+        // Only treat `hey-computer-viewer` as a direct executable (or systemd-run target)
+        // when it is not merely an `argv[0]` tag after `sh -c`.
+        let is_shell_c = config.viewer.get(1).is_some_and(|s| s == "-c");
+        if let Some(hc_idx) = (!is_shell_c)
+            .then(|| {
+                config.viewer.iter().position(|arg| {
+                    Path::new(arg)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "hey-computer-viewer")
+                })
+            })
+            .flatten()
+        {
             let program = std::ffi::OsString::from(&config.viewer[0]);
             let mut args: Vec<std::ffi::OsString> = config.viewer[1..=hc_idx]
                 .iter()
@@ -3079,7 +3644,9 @@ pub async fn open_viewer_detached(
         } else {
             // Custom external viewer or test recording script in `present.viewer`.
             let (file_str, id_str) = if let Some((id, text, denied)) = fallback_turn {
-                let answers_dir = log_dir.join("hey-computer");
+                let answers_dir = answers_dir_override
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| log_dir.join("hey-computer"));
                 let document = format_document(text, denied);
                 let file = write_answer(&answers_dir, id, &document, config.keep_answers)?;
                 (file.to_string_lossy().into_owned(), id.to_string())
@@ -3117,8 +3684,25 @@ pub async fn open_viewer_detached(
             }
             if fallback_turn.is_none() || (!had_file_placeholder && !had_id_placeholder) {
                 args.extend(viewer_args.iter().cloned());
-            } else if !had_file_placeholder && !file_str.is_empty() {
-                args.push(std::ffi::OsString::from(file_str));
+            } else {
+                if !had_file_placeholder && !file_str.is_empty() {
+                    args.push(std::ffi::OsString::from(file_str));
+                }
+                if !had_id_placeholder
+                    && !id_str.is_empty()
+                    && viewer_args.iter().any(|a| a == "--turn-id")
+                    && !args
+                        .iter()
+                        .any(|a| a.to_string_lossy().contains("--turn-id"))
+                {
+                    args.push(std::ffi::OsString::from("--turn-id"));
+                    args.push(std::ffi::OsString::from(id_str));
+                }
+                if viewer_args.iter().any(|a| a == "--focus-composer")
+                    && !args.iter().any(|a| a == "--focus-composer")
+                {
+                    args.push(std::ffi::OsString::from("--focus-composer"));
+                }
             }
             (program, args)
         }
@@ -3132,9 +3716,12 @@ pub async fn open_viewer_detached(
     };
 
     let program_display = program.to_string_lossy().into_owned();
-    let mut child = Command::new(&program)
-        .args(&args)
-        .env_remove("HEY_COMPUTER_AGENT_TURN")
+    let mut cmd = Command::new(&program);
+    cmd.args(&args).env_remove("HEY_COMPUTER_AGENT_TURN");
+    if let Some(sock) = socket {
+        cmd.env("HEY_COMPUTER_SOCKET", sock);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
@@ -3171,6 +3758,15 @@ pub async fn open_draft_editor(
     turn_id: Option<u64>,
     draft_text: &str,
 ) -> anyhow::Result<()> {
+    open_draft_editor_with_socket(config, turn_id, draft_text, None).await
+}
+
+async fn open_draft_editor_with_socket(
+    config: &PresentConfig,
+    turn_id: Option<u64>,
+    draft_text: &str,
+    socket: Option<&Path>,
+) -> anyhow::Result<()> {
     let mut viewer_args: Vec<std::ffi::OsString> = Vec::new();
     let fallback = if let Some(id) = turn_id {
         viewer_args.push(std::ffi::OsString::from("--turn-id"));
@@ -3181,7 +3777,7 @@ pub async fn open_draft_editor(
         viewer_args.push(std::ffi::OsString::from("--focus-composer"));
         None
     };
-    open_viewer_detached(config, &viewer_args, fallback).await
+    open_viewer_detached_with(config, &viewer_args, fallback, None, socket).await
 }
 
 /// Open turn `id`'s answer in the configured viewer using `$XDG_RUNTIME_DIR/hey-computer`
@@ -5286,20 +5882,36 @@ mod tests {
 
     /// Show one long answer through `Desktop` with `viewer`, a notifier that
     /// records its calls, and return the recorded calls.
-    async fn show_long_answer(name: &str, viewer: &[&str]) -> String {
+    async fn show_long_answer(name: &str, viewer: &[&str], with_prior_status: bool) -> String {
         let dir = std::env::temp_dir().join(format!("hc-viewer-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let calls = dir.join("notify.log");
         let config = recording_config(&calls, viewer);
         let desktop = Desktop::spawn(&config, dir.join("answers"));
-        desktop.present(Presentation::Answer {
-            id: 1,
+        if with_prior_status {
+            desktop.present(Presentation::ThreadStatus {
+                conversation_id: 1,
+                turn_id: 1,
+                profile: None,
+                project_slug: None,
+                status: "Working…".to_string(),
+                icons: vec![],
+            });
+        }
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "explain".to_string(),
             text: "# Heading\n\nbody".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -5310,17 +5922,35 @@ mod tests {
     #[tokio::test]
     async fn a_viewer_that_fails_at_once_is_reported_with_what_it_said() {
         let calls = show_long_answer(
-            "fails",
+            "fails-with-slot",
             &["/bin/sh", "-c", "echo 'no display here' >&2; exit 3", "sh"],
+            true,
         )
         .await;
         let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines.len(), 3, "{calls}");
-        assert!(lines[0].contains("Answer opened"), "{calls}");
-        assert!(lines[1].contains("Cannot open the viewer"), "{calls}");
+        assert_eq!(lines.len(), 4, "{calls}");
+        assert!(lines[0].contains("Ask Computer"), "{calls}");
+        assert!(lines[1].contains("Answer opened"), "{calls}");
         assert!(lines[1].contains("--replace-id=7"), "{calls}");
-        assert!(lines[1].contains("no display here"), "{calls}");
-        assert!(lines[2].ends_with(".md"), "{calls}");
+        assert!(lines[2].contains("Cannot open the viewer"), "{calls}");
+        assert!(lines[2].contains("--replace-id=7"), "{calls}");
+        assert!(lines[2].contains("no display here"), "{calls}");
+        assert!(lines[3].ends_with(".md"), "{calls}");
+
+        // Without prior slot popup, no unnecessary "Answer opened" toast is shown,
+        // yet an immediate viewer crash is still reported persistently.
+        let calls_no_slot = show_long_answer(
+            "fails-no-slot",
+            &["/bin/sh", "-c", "echo 'no display here' >&2; exit 3", "sh"],
+            false,
+        )
+        .await;
+        assert!(!calls_no_slot.contains("Answer opened"), "{calls_no_slot}");
+        assert!(
+            calls_no_slot.contains("Cannot open the viewer"),
+            "{calls_no_slot}"
+        );
+        assert!(calls_no_slot.contains("no display here"), "{calls_no_slot}");
     }
 
     #[tokio::test]
@@ -5331,19 +5961,27 @@ mod tests {
         let calls = dir.join("notify.log");
         let config = recording_config(&calls, &["/nonexistent/hey-computer-viewer"]);
         let desktop = Desktop::spawn(&config, dir.join("answers"));
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "explain".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "explain".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "explain".to_string(),
             text: "# Heading\n\nbody".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -5351,7 +5989,7 @@ mod tests {
 
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 3, "{recorded}");
-        assert!(lines[0].contains("Thinking…"), "{recorded}");
+        assert!(lines[0].contains("Ask Computer"), "{recorded}");
         assert!(lines[1].contains("Cannot open the viewer"), "{recorded}");
         assert!(lines[1].contains("--replace-id=7"), "{recorded}");
         assert!(lines[2].ends_with(".md"), "{recorded}");
@@ -5367,25 +6005,35 @@ mod tests {
         let config = recording_config(&calls, &["/bin/sh", "-c", "sleep 3", "sh"]);
         let started = Instant::now();
         let desktop = Desktop::spawn(&config, dir.join("answers"));
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "first".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "first".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "first".to_string(),
             text: "# Heading\n\nbody".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
-        desktop.present(Presentation::Progress {
-            id: 2,
-            request: "second".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 2,
+            turn_id: 2,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "second".to_string(),
+            icons: vec![],
         });
 
         // "Answer opened" and the next popup must arrive without waiting for
@@ -5405,10 +6053,11 @@ mod tests {
         );
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 3, "{recorded}");
-        assert!(lines[0].contains("Thinking…"), "{recorded}");
+        assert!(lines[0].contains("Ask Computer"), "{recorded}");
         assert!(lines[1].contains("Answer opened"), "{recorded}");
+        assert!(lines[1].contains("--expire-time=1500"), "{recorded}");
         assert!(lines[1].contains("--replace-id=7"), "{recorded}");
-        assert!(lines[2].contains("Thinking…"), "{recorded}");
+        assert!(lines[2].contains("Ask Computer"), "{recorded}");
         assert!(!lines[2].contains("--replace-id="), "{recorded}");
 
         desktop.finish().await;
@@ -5417,7 +6066,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!recorded.contains("Cannot open the viewer"), "{recorded}");
 
-        let calls = show_long_answer("quick", &["/bin/sh", "-c", "exit 0", "sh"]).await;
+        let calls = show_long_answer("quick", &["/bin/sh", "-c", "exit 0", "sh"], true).await;
         assert!(calls.contains("Answer opened"), "{calls}");
         assert!(!calls.contains("Cannot open the viewer"), "{calls}");
     }
@@ -5438,13 +6087,27 @@ mod tests {
             Duration::from_millis(150),
             PROGRESS_UPDATE_INTERVAL,
         );
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
+            status: "running".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "q".to_string(),
             text: "# Heading\n\nbody".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.finish().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5648,7 +6311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn progress_updates_replace_in_place_and_escape_markup() {
+    async fn thread_status_updates_replace_in_place_and_escape_markup() {
         let dir = std::env::temp_dir().join(format!("hc-prog-basic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5660,18 +6323,33 @@ mod tests {
             VIEWER_GRACE,
             Duration::from_millis(120),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "check <lights>".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
             profile: Some("deep".to_string()),
-            thinking_label: Some("Pondering Hard…".to_string()),
+            project_slug: Some("meetovo".to_string()),
+            status: "Starting…".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        // Wait for first status to be sent so the second queues or flushes after interval.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("Starting…")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
+            profile: Some("deep".to_string()),
+            project_slug: Some("meetovo".to_string()),
             status: "Check <a&b>".to_string(),
             icons: vec![],
         });
-        // Let the immediate update run before sending Answer.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if std::fs::read_to_string(&calls)
@@ -5682,12 +6360,27 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 10,
+            request: "check <lights>".to_string(),
             text: "Done.".to_string(),
             denied: vec![],
             profile: Some("deep".to_string()),
+            project_slug: Some("meetovo".to_string()),
             widgets: vec![],
+            icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
+        });
+        // Profile-only tag when project_slug is None.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 2,
+            turn_id: 20,
+            profile: Some("deep".to_string()),
+            project_slug: None,
+            status: "Inspecting…".to_string(),
             icons: vec![],
         });
         desktop.finish().await;
@@ -5695,18 +6388,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(recorded.contains("--urgency=low"), "{recorded}");
+        assert!(recorded.contains("--expire-time=120000"), "{recorded}");
         assert!(recorded.contains("--replace-id=7"), "{recorded}");
-        assert!(recorded.contains("Pondering Hard…"), "{recorded}");
-        assert!(!recorded.contains("Thinking… (deep)"), "{recorded}");
+        assert!(recorded.contains("Ask Computer · meetovo"), "{recorded}");
+        assert!(recorded.contains("Check &lt;a&amp;b&gt;"), "{recorded}");
         assert!(
-            recorded.contains("check &lt;lights&gt;\n<b>Check &lt;a&amp;b&gt;</b>"),
+            recorded.contains("Ask Computer · meetovo Done."),
             "{recorded}"
         );
-        assert!(recorded.contains("Answer (deep) Done."), "{recorded}");
+        assert!(
+            recorded.contains("Ask Computer · deep Inspecting…"),
+            "{recorded}"
+        );
     }
 
     #[tokio::test]
-    async fn progress_updates_are_throttled_and_coalesced() {
+    async fn thread_status_updates_are_throttled_and_coalesced_per_thread() {
         let dir = std::env::temp_dir().join(format!("hc-prog-throttle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5716,16 +6413,13 @@ mod tests {
             &config,
             dir.join("answers"),
             VIEWER_GRACE,
-            Duration::from_millis(150),
+            Duration::from_millis(180),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "work".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
-        });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+            project_slug: None,
             status: "step 1".to_string(),
             icons: vec![],
         });
@@ -5740,22 +6434,57 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Burst within the throttle window: only the last status should flush.
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        // Burst within thread 1's throttle window: only step 4 should flush;
+        // meanwhile thread 2's first update must send immediately without waiting!
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "step 2".to_string(),
             icons: vec![],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 2,
+            turn_id: 2,
+            profile: None,
+            project_slug: Some("other".to_string()),
+            status: "thread 2 immediate".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "step 3".to_string(),
             icons: vec![],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "step 4".to_string(),
             icons: vec![],
         });
+        // Thread 2 should appear well before thread 1's 180ms throttle expires.
+        let t2_deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < t2_deadline {
+            if std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("thread 2 immediate")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("thread 2 immediate"),
+            "thread 2 must not be blocked by thread 1's throttle window"
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if std::fs::read_to_string(&calls)
@@ -5770,14 +6499,14 @@ mod tests {
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert!(recorded.contains("<b>step 1</b>"), "{recorded}");
+        assert!(recorded.contains("step 1"), "{recorded}");
         assert!(!recorded.contains("step 2"), "{recorded}");
         assert!(!recorded.contains("step 3"), "{recorded}");
-        assert!(recorded.contains("<b>step 4</b>"), "{recorded}");
+        assert!(recorded.contains("step 4"), "{recorded}");
     }
 
     #[tokio::test]
-    async fn progress_updates_never_overwrite_terminal_or_resurrect() {
+    async fn thread_status_never_overwrites_terminal_or_resurrects() {
         let dir = std::env::temp_dir().join(format!("hc-prog-safe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5789,14 +6518,11 @@ mod tests {
             VIEWER_GRACE,
             Duration::from_millis(200),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "first".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
-        });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+            project_slug: None,
             status: "step 1".to_string(),
             icons: vec![],
         });
@@ -5810,43 +6536,69 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Schedule a throttled update, then preempt with Answer and a late update.
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        // Schedule a throttled update, then preempt with ThreadComplete and a late zombie update.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "should be dropped".to_string(),
             icons: vec![],
         });
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "first".to_string(),
             text: "Finished.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "late zombie".to_string(),
             icons: vec![],
         });
-        // Superseded keeps Reusable(id), which must NOT accept ProgressUpdate.
-        desktop.present(Presentation::Progress {
-            id: 2,
-            request: "second".to_string(),
+        // Cancelled turn must also reject subsequent updates for the same turn_id.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 2,
+            turn_id: 2,
             profile: None,
-            thinking_label: None,
-        });
-        desktop.present(Presentation::Failure {
-            id: 2,
-            reason: FailReason::Superseded,
-            message: "replaced".to_string(),
-            profile: None,
-            background: false,
+            project_slug: None,
+            status: "working".to_string(),
             icons: vec![],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 2,
-            status: "after superseded".to_string(),
+        desktop.present(Presentation::Failure {
+            conversation_id: 2,
+            turn_id: 2,
+            reason: FailReason::Cancelled,
+            message: "cancelled".to_string(),
+            profile: None,
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 2,
+            turn_id: 2,
+            profile: None,
+            project_slug: None,
+            status: "after cancelled".to_string(),
+            icons: vec![],
+        });
+        // A follow-up turn (turn_id = 3) on conversation 1 starts fresh cleanly.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 3,
+            profile: None,
+            project_slug: None,
+            status: "follow-up step".to_string(),
             icons: vec![],
         });
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -5855,14 +6607,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(recorded.contains("Finished."), "{recorded}");
+        assert!(recorded.contains("follow-up step"), "{recorded}");
         assert!(!recorded.contains("should be dropped"), "{recorded}");
         assert!(!recorded.contains("late zombie"), "{recorded}");
-        assert!(!recorded.contains("after superseded"), "{recorded}");
+        assert!(!recorded.contains("after cancelled"), "{recorded}");
     }
 
     #[tokio::test]
-    async fn progress_updates_respect_missing_print_id_and_transient_errors() {
-        // Without --print-id output, progress updates must not spam new popups.
+    async fn thread_status_respects_missing_print_id_and_transient_errors() {
+        // Without --print-id output, subsequent status updates must not spam new popups.
         let dir = std::env::temp_dir().join(format!("hc-prog-noid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5882,32 +6635,43 @@ mod tests {
             VIEWER_GRACE,
             Duration::from_millis(50),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "hi".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "Starting…".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "Reading file…".to_string(),
             icons: vec![],
         });
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "hi".to_string(),
             text: "ok".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(!recorded.contains("Reading file…"), "{recorded}");
-        assert!(recorded.contains("Thinking…"), "{recorded}");
-        assert!(recorded.contains("Answer ok"), "{recorded}");
+        assert!(recorded.contains("Starting…"), "{recorded}");
+        assert!(recorded.contains("Ask Computer ok"), "{recorded}");
 
-        // A transient notifier failure on ProgressUpdate must keep notif_id for Answer.
+        // A transient notifier failure on status update must keep notif_id for ThreadComplete.
         let calls2 = dir.join("notify2.log");
         let count_file = dir.join("count");
         let config2 = PresentConfig {
@@ -5930,14 +6694,29 @@ mod tests {
             VIEWER_GRACE,
             Duration::from_millis(50),
         );
-        desktop2.present(Presentation::Progress {
-            id: 1,
-            request: "hi".to_string(),
+        desktop2.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "hi".to_string(),
+            icons: vec![],
         });
-        desktop2.present(Presentation::ProgressUpdate {
-            id: 1,
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&calls2)
+                .unwrap_or_default()
+                .contains("hi")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        desktop2.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 1,
+            profile: None,
+            project_slug: None,
             status: "Running curl…".to_string(),
             icons: vec![],
         });
@@ -5951,19 +6730,25 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        desktop2.present(Presentation::Answer {
-            id: 1,
+        desktop2.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "hi".to_string(),
             text: "ok".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop2.finish().await;
         let recorded2 = std::fs::read_to_string(&calls2).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
         let last = recorded2.lines().last().unwrap_or("");
-        assert!(last.contains("Answer ok"), "{recorded2}");
+        assert!(last.contains("Ask Computer ok"), "{recorded2}");
         assert!(last.contains("--replace-id=7"), "{recorded2}");
     }
 
@@ -6093,7 +6878,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_complete_action_opens_viewer_without_blocking_interactive_popups() {
+    async fn delayed_thread_complete_opens_viewer_on_action_without_blocking() {
         let dir = std::env::temp_dir().join(format!("hc-task-action-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6101,7 +6886,7 @@ mod tests {
         let opened = dir.join("opened.md");
 
         let notifier_script = format!(
-            "echo \"$*\" >> '{}'; case \"$*\" in *--action=open=Open*) sleep 0.25; echo open ;; *) echo 7 ;; esac",
+            "echo \"$*\" >> '{}'; echo 7; case \"$*\" in *--action=open=Open*Report*) sleep 0.15; echo open ;; esac",
             calls.display()
         );
         let viewer_cmd = format!("cp \"$1\" '{}'", opened.display());
@@ -6129,28 +6914,43 @@ mod tests {
             PROGRESS_UPDATE_INTERVAL,
             Duration::from_secs(5),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "foreground".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "foreground".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::TaskComplete {
-            id: 2,
+        // Delayed rich completion (`elapsed > fast_return_secs`): does NOT auto-open viewer,
+        // sends Case D notification with `open, reply, copy`.
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 2,
+            turn_id: 20,
             request: "bg job".to_string(),
             text: "# Report\n\n<script>x</script>".to_string(),
             denied: vec![],
             profile: Some("deep".to_string()),
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(20),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 10,
+            request: "fg".to_string(),
             text: "Quick reply.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6166,7 +6966,7 @@ mod tests {
         assert!(content.contains("&lt;script>x&lt;/script>"), "{content}");
 
         // finish() must abort a hanging unclicked action waiter right away.
-        let hanging_script = "case \"$*\" in *--action=open=Open*) sleep 30 ;; *) echo 7 ;; esac";
+        let hanging_script = "echo 9; case \"$*\" in *--action=open=Open*) exec sleep 30 ;; esac";
         let config2 = PresentConfig {
             notifier: vec![
                 "/bin/sh".to_string(),
@@ -6184,14 +6984,19 @@ mod tests {
             PROGRESS_UPDATE_INTERVAL,
             Duration::from_secs(30),
         );
-        desktop2.present(Presentation::TaskComplete {
-            id: 3,
+        desktop2.present(Presentation::ThreadComplete {
+            conversation_id: 3,
+            turn_id: 30,
             request: "unclicked".to_string(),
-            text: "Short answer".to_string(),
+            text: "# Unclicked".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(20),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         let t0 = Instant::now();
         desktop2.finish().await;
@@ -6203,10 +7008,16 @@ mod tests {
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(recorded.contains("--action=open=Open"), "{recorded}");
-        assert!(recorded.contains("Task complete (deep)"), "{recorded}");
         assert!(
-            recorded.contains("--replace-id=7 -- Answer Quick reply."),
+            recorded.contains("--action=open=Open --action=reply=Reply --action=copy=Copy"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("Ask Computer · deep #2 · Report"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("--replace-id=7 -- Ask Computer Quick reply."),
             "{recorded}"
         );
     }
@@ -6239,12 +7050,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn short_answer_replaces_thinking_and_handles_copy_reply_and_open_actions() {
+    async fn short_thread_complete_replaces_status_and_handles_reply_copy_open_actions() {
         let dir = std::env::temp_dir().join(format!("hc-short-actions-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Copy action on short answer (also verifies --replace-id=7 and action flags).
+        // 1. Copy action on short ThreadComplete (verifies --replace-id=7 and `reply, copy, open` order).
         let calls = dir.join("notify-copy.log");
         let copied = dir.join("copied.txt");
         let action_file = dir.join("action.txt");
@@ -6272,7 +7083,10 @@ mod tests {
             reply_command: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                format!("printf '%s' \"$1\" > '{}'", reply_out.display()),
+                format!(
+                    "printf '%s|%s|%s' \"$1\" \"$HEY_COMPUTER_REPLY_TO\" \"${{HEY_COMPUTER_AGENT_TURN:-unset}}\" > '{}'",
+                    reply_out.display()
+                ),
                 "sh".to_string(),
                 "--reply-to={id}".to_string(),
             ],
@@ -6292,26 +7106,35 @@ mod tests {
             ..PresentConfig::default()
         };
 
+        let answers_dir = dir.join("answers");
         let desktop = Desktop::spawn_full(
             &config,
-            dir.join("answers"),
+            answers_dir.clone(),
             Duration::from_millis(100),
             PROGRESS_UPDATE_INTERVAL,
             Duration::from_secs(5),
         );
-        desktop.present(Presentation::Progress {
-            id: 42,
-            request: "ask".to_string(),
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 42,
+            turn_id: 420,
             profile: None,
-            thinking_label: None,
+            project_slug: None,
+            status: "Working…".to_string(),
+            icons: vec![],
         });
-        desktop.present(Presentation::Answer {
-            id: 42,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 42,
+            turn_id: 420,
+            request: "ask".to_string(),
             text: "Short <raw> reply.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6326,24 +7149,42 @@ mod tests {
             std::fs::read_to_string(&copied).unwrap(),
             "Short <raw> reply."
         );
-        let log = std::fs::read_to_string(&calls).unwrap();
-        assert!(log.contains("--action=copy=Copy"), "{log}");
-        assert!(log.contains("--action=reply=Reply"), "{log}");
-        assert!(log.contains("--action=open=Open"), "{log}");
+        // Short answer still pre-writes disarmed markdown file for turn_id=420!
         assert!(
-            log.contains("--replace-id=7 -- Answer Short &lt;raw&gt; reply."),
+            std::fs::read_dir(&answers_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with("-420.md")),
+            "short ThreadComplete must pre-write markdown file for turn_id"
+        );
+        // Viewer must NEVER auto-open for short plain answers.
+        assert!(!viewer_out.exists());
+
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert!(
+            log.contains("--action=reply=Reply --action=copy=Copy --action=open=Open"),
+            "{log}"
+        );
+        assert!(
+            log.contains("--replace-id=7 -- Ask Computer Short &lt;raw&gt; reply."),
             "{log}"
         );
 
-        // 2. Reply action with explicit `reply_command` expands `{id}`.
+        // 2. Reply action with explicit `reply_command` expands `{id}` to conversation_id & sets HEY_COMPUTER_REPLY_TO.
         std::fs::write(&action_file, "reply").unwrap();
-        desktop.present(Presentation::Answer {
-            id: 43,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 43,
+            turn_id: 430,
+            request: "q".to_string(),
             text: "Reply target.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -6355,11 +7196,11 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(&reply_out).unwrap(),
-            "--reply-to=43"
+            "--reply-to=43|43|unset"
         );
         desktop.finish().await;
 
-        // 3. Reply fallback (empty `reply_command`) opens `hey-computer-viewer` with `--focus-composer` & `{id}`.
+        // 3. Reply fallback (empty `reply_command`) opens `hey-computer-viewer` with `--focus-composer` & `turn_id`.
         let mut fallback_cfg = config.clone();
         fallback_cfg.reply_command.clear();
         let desktop_fb = Desktop::spawn_full(
@@ -6370,13 +7211,19 @@ mod tests {
             Duration::from_secs(5),
         );
         std::fs::write(&action_file, "reply").unwrap();
-        desktop_fb.present(Presentation::Answer {
-            id: 44,
+        desktop_fb.present(Presentation::ThreadComplete {
+            conversation_id: 44,
+            turn_id: 440,
+            request: "q".to_string(),
             text: "Compose <here>.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -6387,20 +7234,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         let fb_out = std::fs::read_to_string(&viewer_out).unwrap();
-        assert!(fb_out.contains("--turn-id=44|"), "{fb_out}");
+        assert!(fb_out.contains("--turn-id=440|"), "{fb_out}");
         assert!(fb_out.contains("|--focus-composer|"), "{fb_out}");
         assert!(fb_out.contains("Compose &lt;here>."), "{fb_out}");
 
         // 4. Open action writes disarmed Markdown and opens viewer without `--focus-composer`.
         let _ = std::fs::remove_file(&viewer_out);
         std::fs::write(&action_file, "open").unwrap();
-        desktop_fb.present(Presentation::Answer {
-            id: 45,
+        desktop_fb.present(Presentation::ThreadComplete {
+            conversation_id: 45,
+            turn_id: 450,
+            request: "q".to_string(),
             text: "Open <safe>.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -6411,7 +7264,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         let open_out = std::fs::read_to_string(&viewer_out).unwrap();
-        assert!(open_out.contains("--turn-id=45|"), "{open_out}");
+        assert!(open_out.contains("--turn-id=450|"), "{open_out}");
         assert!(!open_out.contains("--focus-composer"), "{open_out}");
         assert!(open_out.contains("Open &lt;safe>."), "{open_out}");
 
@@ -6430,12 +7283,12 @@ mod tests {
         std::fs::create_dir_all(&pids_dir).unwrap();
         let opened_id = dir.join("opened-id.txt");
 
-        // Notifications 1..=16 print their ID and sleep waiting for a click;
-        // notification 17 prints its ID, sleeps briefly, and outputs `open`.
+        // Notifications 1..=32 print their ID and sleep waiting for a click;
+        // notification 33 prints its ID, sleeps briefly, and outputs `open`.
         let notifier_script = format!(
             "n=$(cat '{seq}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{seq}'; \
              echo $$ > '{pids}'/$n; echo $n; \
-             if [ \"$n\" -eq 17 ]; then sleep 0.15; echo open; else exec sleep 30; fi",
+             if [ \"$n\" -eq 33 ]; then sleep 0.15; echo open; else exec sleep 30; fi",
             seq = seq_file.display(),
             pids = pids_dir.display(),
         );
@@ -6467,18 +7320,24 @@ mod tests {
             Duration::from_secs(30),
         );
 
-        for id in 1..=17u64 {
-            desktop.present(Presentation::Answer {
-                id,
+        for id in 1..=33u64 {
+            desktop.present(Presentation::ThreadComplete {
+                conversation_id: id,
+                turn_id: id,
+                request: "q".to_string(),
                 text: format!("Short #{id}"),
                 denied: vec![],
                 profile: None,
+                project_slug: None,
                 widgets: vec![],
                 icons: vec![],
+                elapsed: Duration::from_secs(1),
+                is_voice: false,
+                fast_return_secs: 8.0,
             });
         }
 
-        // Wait until #17's `open` action fires and launches the viewer with `{id} == 17`.
+        // Wait until #33's `open` action fires and launches the viewer with `{id} == 33`.
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline
             && std::fs::read_to_string(&opened_id)
@@ -6489,8 +7348,8 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(&opened_id).unwrap_or_default(),
-            "17",
-            "17th notification must stay active and open #17 (evicting #1 instead)"
+            "33",
+            "33rd notification must stay active and open #33 (evicting #1 instead)"
         );
 
         let pid1: i32 = std::fs::read_to_string(pids_dir.join("1"))
@@ -6512,7 +7371,7 @@ mod tests {
         assert_ne!(
             unsafe { libc::kill(pid1, 0) },
             0,
-            "oldest waiter #1 (pid {pid1}) must be killed on 17th arrival"
+            "oldest waiter #1 (pid {pid1}) must be killed on 33rd arrival"
         );
         assert_eq!(
             unsafe { libc::kill(pid2, 0) },
@@ -6525,7 +7384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answers_and_tasks_with_widgets_always_route_to_viewer_and_expand_id() {
+    async fn fast_return_gate_and_widget_routing_respect_elapsed_and_voice() {
         let dir = std::env::temp_dir().join(format!("hc-widgets-route-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6542,7 +7401,10 @@ mod tests {
             viewer: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                format!("printf '%s|%s' \"$1\" \"$2\" > '{}'", viewer_args.display()),
+                format!(
+                    "printf '%s|%s\\n' \"$1\" \"$2\" >> '{}'",
+                    viewer_args.display()
+                ),
                 "sh".to_string(),
                 "--turn-id={id}".to_string(),
                 "{file}".to_string(),
@@ -6564,52 +7426,130 @@ mod tests {
             PROGRESS_UPDATE_INTERVAL,
             Duration::from_secs(5),
         );
-        // Short text ("Sunny.") + non-empty widgets must bypass short notification and open viewer!
-        desktop.present(Presentation::Answer {
-            id: 91,
-            text: "Sunny.".to_string(),
-            denied: vec![],
-            profile: None,
-            widgets: vec![widget.clone()],
-            icons: vec![],
-        });
-        // TaskComplete with short text + widget uses `#id · headline` and offers `Open`.
-        desktop.present(Presentation::TaskComplete {
-            id: 92,
+        // 1. Case C: Non-voice widget answer within fast_return_secs (3s <= 8s) auto-opens viewer
+        //    with NO unnecessary "Answer opened" toast (because no status toast existed).
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 9,
+            turn_id: 91,
             request: "agenda".to_string(),
             text: "Sunny.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
+            widgets: vec![widget.clone()],
+            icons: vec![],
+            elapsed: Duration::from_secs(3),
+            is_voice: false,
+            fast_return_secs: 8.0,
+        });
+        // 2. Case D: Non-voice rich/widget answer outside fast_return_secs (9s > 8s) does NOT
+        //    steal focus; emits `#conv · headline` and `open, reply, copy`.
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 10,
+            turn_id: 92,
+            request: "agenda".to_string(),
+            text: "Intro prose.\n\n## Weekly Review\nMore details.".to_string(),
+            denied: vec![],
+            profile: None,
+            project_slug: Some("work".to_string()),
+            widgets: vec![widget.clone()],
+            icons: vec![],
+            elapsed: Duration::from_secs(9),
+            is_voice: false,
+            fast_return_secs: 8.0,
+        });
+        // 3. Case B: Voice turn with widgets auto-opens viewer even when elapsed > fast_return_secs!
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 11,
+            turn_id: 93,
+            request: "voice agenda".to_string(),
+            text: "Here is your plan.".to_string(),
+            denied: vec![],
+            profile: None,
+            project_slug: None,
             widgets: vec![widget],
             icons: vec![],
+            elapsed: Duration::from_secs(25),
+            is_voice: true,
+            fast_return_secs: 8.0,
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if std::fs::read_to_string(&calls)
-                .unwrap_or_default()
-                .contains("Task complete #92")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // 4. Case D: Voice long plain answer WITHOUT widgets does NOT auto-open viewer!
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 12,
+            turn_id: 94,
+            request: "explain ownership".to_string(),
+            text: "word ".repeat(60),
+            denied: vec![],
+            profile: None,
+            project_slug: None,
+            widgets: vec![],
+            icons: vec![],
+            elapsed: Duration::from_secs(2),
+            is_voice: true,
+            fast_return_secs: 8.0,
+        });
+        // 5. Case D: fast_return_secs == 0.0 disables auto-open for non-voice rich turns.
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 13,
+            turn_id: 95,
+            request: "quick markdown".to_string(),
+            text: "# Disabled Gate\nbody".to_string(),
+            denied: vec![],
+            profile: None,
+            project_slug: None,
+            widgets: vec![],
+            icons: vec![],
+            elapsed: Duration::from_millis(100),
+            is_voice: false,
+            fast_return_secs: 0.0,
+        });
         desktop.finish().await;
 
         let args_recorded = std::fs::read_to_string(&viewer_args).unwrap();
+        let viewer_lines: Vec<&str> = args_recorded.lines().collect();
+        assert_eq!(viewer_lines.len(), 2, "{args_recorded}");
         assert!(
-            args_recorded.starts_with("--turn-id=91|"),
+            viewer_lines[0].starts_with("--turn-id=91|"),
             "{args_recorded}"
         );
-        assert!(args_recorded.ends_with("-91.md"), "{args_recorded}");
+        assert!(viewer_lines[0].ends_with("-91.md"), "{args_recorded}");
+        assert!(
+            viewer_lines[1].starts_with("--turn-id=93|"),
+            "{args_recorded}"
+        );
+        assert!(viewer_lines[1].ends_with("-93.md"), "{args_recorded}");
 
         let notified = std::fs::read_to_string(&calls).unwrap();
-        assert!(notified.contains("Answer opened Sunny."), "{notified}");
+        assert!(!notified.contains("Answer opened"), "{notified}");
         assert!(
-            notified.contains("--action=open=Open -- Task complete #92 · Sunny."),
+            notified.contains(
+                "--action=open=Open --action=reply=Reply --action=copy=Copy -- Ask Computer · work #10 · Weekly Review"
+            ),
             "{notified}"
         );
+        assert!(notified.contains("#12 · word "), "{notified}");
+        assert!(notified.contains("#13 · Disabled Gate"), "{notified}");
 
-        // Also test `open_answer` with id=0 vs id=55 for `{id}` expansion.
+        // Also verify headline fallbacks: widget title and compact request title.
+        assert_eq!(
+            thread_complete_headline(
+                "",
+                &[WidgetSpec {
+                    id: "w".into(),
+                    kind: "k".into(),
+                    title: "Calendar Card".into(),
+                    data: serde_json::json!({}),
+                }],
+                "fallback req"
+            ),
+            "Calendar Card"
+        );
+        assert_eq!(
+            thread_complete_headline("", &[], "  check   prod \n cluster "),
+            "check prod cluster"
+        );
+
+        // Also test `open_answer` with id=0 for `{id}` expansion.
         open_answer_with_grace(
             &config,
             &dir.join("answers"),
@@ -6620,8 +7560,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let zero_args = std::fs::read_to_string(&viewer_args).unwrap();
-        assert!(zero_args.starts_with("--turn-id=0|"), "{zero_args}");
+        let after_zero = std::fs::read_to_string(&viewer_args).unwrap();
+        assert!(after_zero.contains("--turn-id=0|"), "{after_zero}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -7239,7 +8179,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
     }
 
     #[tokio::test]
-    async fn tool_icons_render_on_progress_answer_task_failure_and_preserve_coalesced_status() {
+    async fn tool_icons_render_on_thread_status_complete_failure_and_preserve_coalesced_status() {
         let dir = std::env::temp_dir().join(format!("hc-tool-icons-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7255,16 +8195,13 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             VIEWER_GRACE,
             Duration::from_millis(120),
         );
-        desktop.present(Presentation::Progress {
-            id: 1,
-            request: "check sprint".to_string(),
-            profile: Some("deep".to_string()),
-            thinking_label: Some("Pondering Hard…".to_string()),
-        });
         // First status + icon flushes immediately; second status + icon-only update
         // coalesce inside the throttle window without dropping the status text.
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
+            profile: Some("deep".to_string()),
+            project_slug: Some("alpha".to_string()),
             status: "slack: list".to_string(),
             icons: vec!["\u{e8a4}".to_string()],
         });
@@ -7278,13 +8215,19 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
+            profile: Some("deep".to_string()),
+            project_slug: Some("alpha".to_string()),
             status: "linear: issues".to_string(),
             icons: vec!["\u{e8a4}".to_string()],
         });
-        desktop.present(Presentation::ProgressUpdate {
-            id: 1,
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 1,
+            turn_id: 10,
+            profile: Some("deep".to_string()),
+            project_slug: Some("alpha".to_string()),
             status: String::new(),
             icons: vec!["\u{e8a4}".to_string(), "\u{f145}".to_string()],
         });
@@ -7298,33 +8241,44 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 10,
+            request: "check sprint".to_string(),
             text: "Done.".to_string(),
             denied: vec![],
             profile: Some("deep".to_string()),
+            project_slug: Some("alpha".to_string()),
             widgets: vec![],
             icons: vec![
                 "\u{e8a4}".to_string(),
                 "\u{f145}".to_string(),
                 "\u{e7eb}".to_string(),
             ],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
-        desktop.present(Presentation::TaskComplete {
-            id: 2,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 2,
+            turn_id: 20,
             request: "brief".to_string(),
             text: "Ready.".to_string(),
             denied: vec![],
             profile: Some("deep".to_string()),
+            project_slug: None,
             widgets: vec![],
             icons: vec!["\u{f455}".to_string(), "\u{f42f}".to_string()],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.present(Presentation::Failure {
-            id: 3,
+            conversation_id: 3,
+            turn_id: 30,
             reason: FailReason::Timeout,
             message: "timed out".to_string(),
             profile: Some("deep".to_string()),
-            background: false,
             icons: vec!["\u{e8a4}".to_string()],
         });
         desktop.finish().await;
@@ -7333,16 +8287,15 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
-            recorded
-                .contains("Pondering Hard…  \u{e8a4} \u{f145} check sprint\n<b>linear: issues</b>"),
+            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} linear: issues"),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Answer (deep)  \u{e8a4} \u{f145} … Done."),
+            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} … Done."),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Task complete (deep)  \u{f455} \u{f42f} Ready."),
+            recorded.contains("Ask Computer · deep  \u{f455} \u{f42f} Ready."),
             "{recorded}"
         );
         assert!(
@@ -7378,13 +8331,19 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
 
         // Action notifier path also passes the hint when basename is `notify-send`.
         let desktop = Desktop::spawn(&config, dir.join("answers"));
-        desktop.present(Presentation::Answer {
-            id: 1,
+        desktop.present(Presentation::ThreadComplete {
+            conversation_id: 1,
+            turn_id: 1,
+            request: "hi".to_string(),
             text: "Short.".to_string(),
             denied: vec![],
             profile: None,
+            project_slug: None,
             widgets: vec![],
             icons: vec![],
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 8.0,
         });
         desktop.finish().await;
 
@@ -7503,23 +8462,23 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         };
         let desktop = Desktop::spawn(&config, dir.join("answers"));
         desktop.present(Presentation::Failure {
-            id: 1,
+            conversation_id: 1,
+            turn_id: 1,
             reason: FailReason::Timeout,
             message: "Timed out after 120 s".to_string(),
             profile: Some("deep".to_string()),
-            background: false,
             icons: vec![],
         });
         desktop.present(Presentation::Failure {
-            id: 2,
+            conversation_id: 2,
+            turn_id: 2,
             reason: FailReason::Denied,
             message: "Denied tool in background".to_string(),
             profile: Some("notify-enrich".to_string()),
-            background: true,
             icons: vec![],
         });
         desktop.present(Presentation::Error {
-            summary: "WhatsApp enrichment failed (Alex)".to_string(),
+            summary: "Notification enrichment failed".to_string(),
             body: "#111 · Denied: attempted shell call".to_string(),
             replaces_id: None,
         });
@@ -7543,6 +8502,526 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             );
         }
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_question_yes_no_details_sends_answer_and_sets_reply_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hc-q-yesno-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sock = dir.join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let received_requests: Arc<Mutex<Vec<crate::protocol::Request>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let received_clone = Arc::clone(&received_requests);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0
+                    && let Ok(req) = serde_json::from_str::<crate::protocol::Request>(&line)
+                {
+                    received_clone.lock().unwrap().push(req);
+                }
+                let mut reply = crate::protocol::encode(&crate::protocol::Reply::Ok {
+                    message: "answered".to_string(),
+                });
+                reply.push('\n');
+                let _ = write.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let calls = dir.join("notify.log");
+        let action_file = dir.join("action.txt");
+        let reply_env_out = dir.join("reply-env.txt");
+        let viewer_out = dir.join("viewer-out.txt");
+        let fake_notify_send = dir.join("notify-send");
+        std::fs::write(
+            &fake_notify_send,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *--action=yes=Yes*) echo 101; sleep 0.04; cat '{}' ;;\n  *) echo 101 ;;\nesac\n",
+                calls.display(),
+                action_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_notify_send, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let mut config = PresentConfig {
+            notifier: vec![fake_notify_send.to_string_lossy().into_owned()],
+            transient: true,
+            reply_command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s|%s|%s|%s' \"$1\" \"$HEY_COMPUTER_REPLY_TO\" \"$HEY_COMPUTER_PROMPT_PREFIX\" \"${{HEY_COMPUTER_AGENT_TURN:-unset}}\" > '{}.tmp' && mv '{}.tmp' '{}'",
+                    reply_env_out.display(),
+                    reply_env_out.display(),
+                    reply_env_out.display()
+                ),
+                "sh".to_string(),
+                "--conv={id}".to_string(),
+            ],
+            viewer: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s' \"$*\" > '{}.tmp' && mv '{}.tmp' '{}'",
+                    viewer_out.display(),
+                    viewer_out.display(),
+                    viewer_out.display()
+                ),
+                "sh".to_string(),
+                "--turn-id".to_string(),
+                "{id}".to_string(),
+                "{file}".to_string(),
+            ],
+            ..PresentConfig::default()
+        };
+
+        let desktop = Desktop::spawn_with_socket(&config, dir.join("answers"), Some(sock.clone()));
+
+        // 1. ThreadStatus sets slot notif_id=101; ThreadQuestion replaces 101 with persistent card and clicks "yes".
+        std::fs::write(&action_file, "yes").unwrap();
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 10,
+            turn_id: 100,
+            profile: None,
+            project_slug: Some("proj-x".to_string()),
+            status: "Checking…".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadQuestion {
+            conversation_id: 10,
+            turn_id: 100,
+            profile: None,
+            project_slug: Some("proj-x".to_string()),
+            question: "Deploy <prod>?".to_string(),
+            kind: QuestionKind::YesNo,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received_requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 2. Second YesNo question clicks "no".
+        std::fs::write(&action_file, "no").unwrap();
+        desktop.present(Presentation::ThreadQuestion {
+            conversation_id: 11,
+            turn_id: 110,
+            profile: None,
+            project_slug: None,
+            question: "Retry?".to_string(),
+            kind: QuestionKind::YesNo,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && received_requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3. Third YesNo question clicks "details" -> sets HEY_COMPUTER_REPLY_TO and HEY_COMPUTER_PROMPT_PREFIX!
+        std::fs::write(&action_file, "details").unwrap();
+        desktop.present(Presentation::ThreadQuestion {
+            conversation_id: 12,
+            turn_id: 120,
+            profile: None,
+            project_slug: None,
+            question: "Which region?".to_string(),
+            kind: QuestionKind::YesNo,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && std::fs::read_to_string(&reply_env_out)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        desktop.finish().await;
+        server.abort();
+
+        let reqs = received_requests.lock().unwrap().clone();
+        assert_eq!(
+            reqs,
+            vec![
+                crate::protocol::Request::AnswerQuestion {
+                    conversation_id: 10,
+                    answer: "Yes".to_string(),
+                },
+                crate::protocol::Request::AnswerQuestion {
+                    conversation_id: 11,
+                    answer: "No".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&reply_env_out).unwrap(),
+            "--conv=12|12|Details for #12...|unset"
+        );
+
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        let q_line = recorded
+            .lines()
+            .find(|l| l.contains("Needs your reply · proj-x"))
+            .expect("question notification missing");
+        assert!(q_line.contains("--urgency=normal"), "{q_line}");
+        assert!(q_line.contains("--replace-id=101"), "{q_line}");
+        assert!(!q_line.contains("--expire-time="), "{q_line}");
+        assert!(
+            !q_line.contains("--hint=boolean:transient:true"),
+            "question must persist: {q_line}"
+        );
+        assert!(
+            q_line.contains("--action=yes=Yes --action=no=No --action=details=Details"),
+            "{q_line}"
+        );
+        assert!(q_line.contains("Deploy &lt;prod&gt;?"), "{q_line}");
+
+        // 4. Empty `reply_command` + "details" falls back to viewer `--turn-id <turn_id> --focus-composer`.
+        config.reply_command.clear();
+        std::fs::write(&action_file, "details").unwrap();
+        let desktop_fb = Desktop::spawn_with_socket(&config, dir.join("answers-fb"), Some(sock));
+        desktop_fb.present(Presentation::ThreadQuestion {
+            conversation_id: 13,
+            turn_id: 130,
+            profile: None,
+            project_slug: None,
+            question: "Pick target".to_string(),
+            kind: QuestionKind::YesNo,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && std::fs::read_to_string(&viewer_out)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        desktop_fb.finish().await;
+        let v_args = std::fs::read_to_string(&viewer_out).unwrap();
+        assert!(v_args.contains("--turn-id 130"), "{v_args}");
+        assert!(v_args.contains("--focus-composer"), "{v_args}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_question_open_and_dismiss_aborts_waiter_and_replaces_persistent_card() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hc-q-dismiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let calls = dir.join("notify.log");
+        let pid_file = dir.join("waiter.pid");
+        let fake_notify_send = dir.join("notify-send");
+        std::fs::write(
+            &fake_notify_send,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *--action=reply=Reply*) echo $$ > '{}'; echo 303; exec sleep 30 ;;\n  *) echo 304 ;;\nesac\n",
+                calls.display(),
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_notify_send, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let config = PresentConfig {
+            notifier: vec![fake_notify_send.to_string_lossy().into_owned()],
+            transient: true,
+            viewer: vec!["/bin/true".to_string()],
+            ..PresentConfig::default()
+        };
+        let desktop = Desktop::spawn(&config, dir.join("answers"));
+        desktop.present(Presentation::ThreadQuestion {
+            conversation_id: 55,
+            turn_id: 550,
+            profile: None,
+            project_slug: None,
+            question: "What should I name the note?".to_string(),
+            kind: QuestionKind::Open,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let waiter_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        desktop.present(Presentation::DismissThreadQuestion {
+            conversation_id: 55,
+        });
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reap_deadline && unsafe { libc::kill(waiter_pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_ne!(
+            unsafe { libc::kill(waiter_pid, 0) },
+            0,
+            "DismissThreadQuestion must abort hanging question waiter (pid {waiter_pid})"
+        );
+        desktop.finish().await;
+
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 2, "{recorded}");
+        assert!(
+            lines[0].contains("--action=reply=Reply --action=open=Open"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("--hint=boolean:transient:true"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains("--urgency=low"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("--hint=boolean:transient:true"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("--expire-time=1000"), "{}", lines[1]);
+        assert!(lines[1].contains("--replace-id=303"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("-- Ask Computer Reply received"),
+            "{}",
+            lines[1]
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_threads_keep_independent_slots_and_evict_above_limit() {
+        let dir = std::env::temp_dir().join(format!("hc-slots-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let calls = dir.join("notify.log");
+        let seq_file = dir.join("seq");
+        let notifier_script = format!(
+            "n=$(cat '{seq}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{seq}'; \
+             echo \"$*\" >> '{calls}'; echo $((100 + n))",
+            seq = seq_file.display(),
+            calls = calls.display(),
+        );
+        let mut config = recording_config(&calls, &[]);
+        config.notifier = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            notifier_script,
+            "sh".to_string(),
+        ];
+        config.clipboard.clear();
+
+        let desktop = Desktop::spawn_with_options(
+            &config,
+            dir.join("answers"),
+            VIEWER_GRACE,
+            Duration::from_millis(10),
+        );
+
+        // Two concurrent threads receive independent notif_ids (101 and 102).
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 10,
+            turn_id: 100,
+            profile: None,
+            project_slug: Some("alpha".to_string()),
+            status: "A1".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 20,
+            turn_id: 200,
+            profile: None,
+            project_slug: Some("beta".to_string()),
+            status: "B1".to_string(),
+            icons: vec![],
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("beta B1")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Replacing thread 10 with Notice must replace 101 and leave thread 20 (102) untouched!
+        desktop.present(Presentation::Notice {
+            summary: "Notice A".to_string(),
+            body: "Done A".to_string(),
+            urgency: Urgency::Low,
+            replaces_id: Some(10),
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 20,
+            turn_id: 200,
+            profile: None,
+            project_slug: Some("beta".to_string()),
+            status: "B2".to_string(),
+            icons: vec![],
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("beta B2")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Verify slot capacity bounding (`MAX_THREAD_SLOTS = 64`): inserting 70 idle threads
+        // keeps thread 20 intact when touched recently and evicts oldest idle slots (`1000`).
+        for cid in 1000..1070u64 {
+            desktop.present(Presentation::ThreadStatus {
+                conversation_id: cid,
+                turn_id: cid,
+                profile: None,
+                project_slug: None,
+                status: format!("s-{cid}"),
+                icons: vec![],
+            });
+        }
+        // Thread 1000 should have been evicted, so a Notice with replaces_id=1000 has NO --replace-id!
+        desktop.present(Presentation::Notice {
+            summary: "Evicted check".to_string(),
+            body: "no replace".to_string(),
+            urgency: Urgency::Low,
+            replaces_id: Some(1000),
+        });
+        desktop.finish().await;
+
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(
+            lines[0].contains("alpha A1") && !lines[0].contains("--replace-id="),
+            "{recorded}"
+        );
+        assert!(
+            lines[1].contains("beta B1") && !lines[1].contains("--replace-id="),
+            "{recorded}"
+        );
+        assert!(
+            lines[2].contains("--replace-id=101 -- Notice A Done A"),
+            "{recorded}"
+        );
+        assert!(
+            lines[3].contains("--replace-id=102 -- Ask Computer · beta B2"),
+            "{recorded}"
+        );
+        let last = lines.last().unwrap();
+        assert!(last.contains("Evicted check"), "{recorded}");
+        assert!(!last.contains("--replace-id="), "{recorded}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failure_and_stop_speech_barge_in_silence_turn_and_read_aloud() {
+        let dir = std::env::temp_dir().join(format!("hc-barge-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tts_pid = dir.join("tts.pid");
+        let mut cfg = PresentConfig {
+            notifications: false,
+            ..PresentConfig::default()
+        };
+        cfg.speak = SpeakConfig {
+            enabled: true,
+            voice_only: true,
+            command_en: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!("echo $$ > '{}'; exec sleep 10", tts_pid.display()),
+                "sh".to_string(),
+            ],
+            media_duck: MediaDuck::None,
+            ..SpeakConfig::default()
+        };
+
+        let desktop = Desktop::spawn(&cfg, dir.join("answers"));
+
+        // 1. Presentation::Failure { turn_id, .. } stops matching turn speech immediately.
+        desktop.present(Presentation::SpeechStart {
+            id: 50,
+            force: false,
+        });
+        desktop.present(Presentation::SpeechChunk {
+            id: 50,
+            delta: "Long spoken answer. ".to_string(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !tts_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(desktop.active_speech_turn_id(), Some(50));
+        // Failure for a different turn_id must NOT stop turn 50.
+        desktop.present(Presentation::Failure {
+            conversation_id: 9,
+            turn_id: 99,
+            reason: FailReason::Timeout,
+            message: "other".to_string(),
+            profile: None,
+            icons: vec![],
+        });
+        assert_eq!(desktop.active_speech_turn_id(), Some(50));
+        // Failure for turn 50 silences it immediately.
+        desktop.present(Presentation::Failure {
+            conversation_id: 5,
+            turn_id: 50,
+            reason: FailReason::Cancelled,
+            message: "cancelled".to_string(),
+            profile: None,
+            icons: vec![],
+        });
+        assert_eq!(desktop.active_speech_turn_id(), None);
+        assert_eq!(desktop.speak_status(), (true, false));
+
+        // 2. stop_speech(None) also silences an active `read_aloud` and resolves `done_rx`.
+        let _ = std::fs::remove_file(&tts_pid);
+        let (ra_id, done_rx) = desktop
+            .read_aloud("First read aloud sentence. Second sentence.".to_string())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !tts_pid.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(desktop.active_speech_turn_id(), Some(ra_id));
+        let ra_pid: i32 = std::fs::read_to_string(&tts_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(desktop.stop_speech(None), Some(ra_id));
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("stop_speech(None) must resolve read_aloud done_rx promptly")
+            .unwrap();
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reap_deadline && unsafe { libc::kill(ra_pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_ne!(unsafe { libc::kill(ra_pid, 0) }, 0);
+
+        desktop.finish().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

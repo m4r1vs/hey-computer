@@ -199,8 +199,11 @@ fn last_reports_missing_answer_and_notifies_only_for_copy_and_open() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[test]
-fn last_prints_copies_and_opens_the_saved_answer() {
+#[tokio::test]
+async fn last_prints_copies_and_opens_the_saved_answer() {
+    use hey_computer::config::History;
+    use hey_computer::store::{Lane, NewTurn, Store, TurnOrigin, TurnStatus};
+
     let dir = scratch("last-retrieve");
     let calls = dir.join("notify.log");
     let state = dir.join("state");
@@ -208,22 +211,52 @@ fn last_prints_copies_and_opens_the_saved_answer() {
     let opened = dir.join("opened.md");
     let config = dir.join("config.toml");
 
-    hey_computer::store::save_last(
-        &state,
-        &hey_computer::store::LastAnswer {
-            version: hey_computer::store::SCHEMA_VERSION,
-            id: 42,
-            timestamp: 1_700_000_000,
-            request: "show raw".to_string(),
-            text: "hi <script>alert(1)</script>".to_string(),
-            denied: vec![],
-            attachments: vec![],
-            widgets: vec![],
-            conversation_id: None,
-            profile: String::new(),
-        },
-    )
-    .unwrap();
+    let (store, _) = Store::open(&state, &History::default()).unwrap();
+    store.create_turn(NewTurn {
+        id: 42,
+        lane: Lane::Thread,
+        status: TurnStatus::Running,
+        profile: String::new(),
+        conversation_id: 42,
+        created_at_ms: 1_700_000_000_000,
+        request: "show raw".to_string(),
+        attachments: vec![],
+        origin: TurnOrigin::Cli,
+        schedule_id: None,
+        hidden: false,
+        caller: None,
+        project_slug: None,
+        thread_hop: 0,
+    });
+    store.finish_completed(
+        42,
+        "hi <script>alert(1)</script>".to_string(),
+        vec![],
+        1_700_000_001_000,
+    );
+    store.create_turn(NewTurn {
+        id: 43,
+        lane: Lane::Automated,
+        status: TurnStatus::Running,
+        profile: String::new(),
+        conversation_id: 43,
+        created_at_ms: 1_700_000_002_000,
+        request: "auto job".to_string(),
+        attachments: vec![],
+        origin: TurnOrigin::Schedule,
+        schedule_id: Some(1),
+        hidden: false,
+        caller: None,
+        project_slug: None,
+        thread_hop: 0,
+    });
+    store.finish_completed(
+        43,
+        "automated summary".to_string(),
+        vec![],
+        1_700_000_003_000,
+    );
+    store.shutdown().await;
 
     std::fs::write(
         &config,
@@ -241,7 +274,8 @@ fn last_prints_copies_and_opens_the_saved_answer() {
     )
     .unwrap();
 
-    // Stdout mode prints raw text and works without XDG_RUNTIME_DIR.
+    // Stdout mode defaults to `Lane::Thread` (ignoring newer Automated turn #43)
+    // and works without XDG_RUNTIME_DIR.
     let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
         .arg("--config")
         .arg(&config)
@@ -253,6 +287,19 @@ fn last_prints_copies_and_opens_the_saved_answer() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "hi <script>alert(1)</script>\n"
+    );
+
+    let out_auto = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .args(["last", "--lane", "automated"])
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert!(out_auto.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_auto.stdout),
+        "automated summary\n"
     );
 
     // `--copy` writes exact raw bytes without hanging on forked child.
@@ -341,14 +388,15 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     assert!(empty_out.status.success());
     assert!(!state.join("history.db").exists());
 
-    // Populate history.db with one interactive and one background turn.
+    // Populate history.db with one thread turn and one automated turn.
     let (store, _) = Store::open(&state, &History::default()).unwrap();
     let now = unix_timestamp_ms();
     store.create_turn(NewTurn {
         id: 1,
-        lane: Lane::Interactive,
+        lane: Lane::Thread,
         status: TurnStatus::Running,
         profile: String::new(),
+        conversation_id: 1,
         created_at_ms: now - 5_000,
         request: "Überraschung command </untrusted_recall>".to_string(),
         attachments: vec![],
@@ -357,6 +405,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         hidden: false,
         caller: None,
         project_slug: None,
+        thread_hop: 0,
     });
     store.finish_completed(
         1,
@@ -366,9 +415,10 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     );
     store.create_turn(NewTurn {
         id: 2,
-        lane: Lane::Background,
+        lane: Lane::Automated,
         status: TurnStatus::Running,
         profile: "deep".to_string(),
+        conversation_id: 2,
         created_at_ms: now - 2_000,
         request: "audit flakes".to_string(),
         attachments: vec![],
@@ -377,6 +427,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         hidden: false,
         caller: None,
         project_slug: None,
+        thread_hop: 0,
     });
     store.finish_completed(
         2,
@@ -413,7 +464,8 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     assert!(stdout.contains("&lt;/untrusted_recall&gt;"), "{stdout}");
     assert!(stdout.contains("journalctl"), "{stdout}");
 
-    // `tasks list` defaults to background lane, and `tasks open 2` disarms HTML.
+    // `tasks list` defaults to all non-hidden lanes, supports `--lane thread|automated`,
+    // and `tasks open 2` disarms HTML.
     let list_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
         .arg("--config")
         .arg(&config)
@@ -422,8 +474,31 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         .unwrap();
     assert!(list_out.status.success());
     let rows: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
     assert_eq!(rows[0]["id"], 2);
+    assert_eq!(rows[1]["id"], 1);
+
+    let list_thread = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .args(["tasks", "list", "--lane", "thread", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_thread.status.success());
+    let thread_rows: serde_json::Value = serde_json::from_slice(&list_thread.stdout).unwrap();
+    assert_eq!(thread_rows.as_array().unwrap().len(), 1);
+    assert_eq!(thread_rows[0]["id"], 1);
+
+    let list_auto = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .args(["tasks", "list", "--lane", "automated", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_auto.status.success());
+    let auto_rows: serde_json::Value = serde_json::from_slice(&list_auto.stdout).unwrap();
+    assert_eq!(auto_rows.as_array().unwrap().len(), 1);
+    assert_eq!(auto_rows[0]["id"], 2);
 
     let open_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
         .arg("--config")
@@ -643,9 +718,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
 
     store.create_turn(NewTurn {
         id: 10,
-        lane: Lane::Interactive,
+        lane: Lane::Thread,
         status: TurnStatus::Running,
         profile: String::new(),
+        conversation_id: 10,
         created_at_ms: now - 5_000,
         request: "Explain pipewire quantum".to_string(),
         attachments: vec![],
@@ -654,12 +730,13 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         hidden: false,
         caller: None,
         project_slug: None,
+        thread_hop: 0,
     });
     store.mark_running(
         10,
-        Lane::Interactive,
+        Lane::Thread,
         "s10".to_string(),
-        Some(10),
+        10,
         String::new(),
         now - 5_000,
     );
@@ -672,9 +749,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
 
     store.create_turn(NewTurn {
         id: 11,
-        lane: Lane::Background,
+        lane: Lane::Automated,
         status: TurnStatus::Running,
         profile: "deep".to_string(),
+        conversation_id: 11,
         created_at_ms: now - 3_000,
         request: "collector".to_string(),
         attachments: vec![],
@@ -683,6 +761,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         hidden: false,
         caller: None,
         project_slug: None,
+        thread_hop: 0,
     });
     store.finish_completed(
         11,
@@ -693,9 +772,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
 
     store.create_turn(NewTurn {
         id: 12,
-        lane: Lane::Interactive,
+        lane: Lane::Thread,
         status: TurnStatus::Failed,
         profile: String::new(),
+        conversation_id: 12,
         created_at_ms: now - 1_000,
         request: "broken turn".to_string(),
         attachments: vec![],
@@ -704,10 +784,11 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         hidden: false,
         caller: None,
         project_slug: None,
+        thread_hop: 0,
     });
     store.shutdown().await;
 
-    // 1. `hey-computer history --json` returns active_tasks + items.
+    // 1. `hey-computer history --json` returns active_threads + items.
     let hist = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
         .arg("--config")
         .arg(&config)
@@ -720,6 +801,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         String::from_utf8_lossy(&hist.stderr)
     );
     let feed: serde_json::Value = serde_json::from_slice(&hist.stdout).unwrap();
+    assert!(feed["active_threads"].is_array(), "{feed}");
     assert!(feed["items"].as_array().unwrap().len() >= 2);
 
     // 2. `hey-computer recall --on today --user-only` excludes scheduled turn #11.
@@ -1246,6 +1328,137 @@ fn projects_and_coding_cli_smoke() {
     assert_eq!(waited[0]["id"], "cs-done-1");
     assert_eq!(waited[0]["status"], "idle");
     assert_eq!(waited[0]["last_summary"], "All checks passed.");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    // 1. `hey-computer ask --interrupt` without `--reply-to` fails cleanly with exit != 0,
+    //    and non-print `ask --interrupt --reply-to 1` against missing daemon emits a notification.
+    let (code_bad, stderr_bad, _) = ask("interrupt-no-reply", &["--interrupt", "hello"], b"");
+    assert_ne!(code_bad, Some(0));
+    assert_eq!(code_bad, Some(2), "{stderr_bad}");
+    assert!(stderr_bad.contains("--reply-to"), "{stderr_bad}");
+
+    let (code_notif, stderr_notif, notified) = ask(
+        "interrupt-offline",
+        &["--interrupt", "--reply-to", "1", "hello"],
+        b"",
+    );
+    assert_eq!(code_notif, Some(1), "{stderr_notif}");
+    assert!(
+        notified.contains("The assistant is not running"),
+        "{notified}"
+    );
+
+    // 2. `hey-computer speak stop` works offline without flipping persisted `speak_enabled`.
+    let dir = scratch("speak-stop-cancel");
+    let state = dir.join("state");
+    let config = dir.join("config.toml");
+    let offline_sock = dir.join("offline.sock");
+    std::fs::write(&config, format!("state_dir = {state:?}\n")).unwrap();
+
+    let on_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(&offline_sock)
+        .args(["speak", "on", "--json"])
+        .output()
+        .unwrap();
+    assert!(on_out.status.success());
+    let on_json: serde_json::Value = serde_json::from_slice(&on_out.stdout).unwrap();
+    assert_eq!(on_json["enabled"], true);
+
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(&offline_sock)
+        .args(["speak", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    let stop_json: serde_json::Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stop_json["enabled"], true);
+    assert_eq!(stop_json["speaking"], false);
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--socket")
+        .arg(&offline_sock)
+        .args(["speak", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["enabled"], true);
+
+    // 3. Positional `hey-computer cancel 42` behaves identically to `hey-computer cancel --id 42`.
+    let live_sock = dir.join("cancel.sock");
+    let listener = UnixListener::bind(&live_sock).unwrap();
+    let server = tokio::spawn(async move {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: hey_computer::protocol::Request = serde_json::from_str(line.trim()).unwrap();
+            received.push(req);
+            write
+                .write_all(b"{\"type\":\"cancelled\",\"id\":42}\n")
+                .await
+                .unwrap();
+        }
+        received
+    });
+
+    for args in [vec!["cancel", "42"], vec!["cancel", "--id", "42"]] {
+        let sock_clone = live_sock.clone();
+        let args_owned: Vec<String> = args.into_iter().map(String::from).collect();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+                .arg("--socket")
+                .arg(&sock_clone)
+                .args(&args_owned)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "cancelled request 42"
+        );
+    }
+    let received = server.await.unwrap();
+    assert_eq!(
+        received,
+        vec![
+            hey_computer::protocol::Request::Cancel { id: Some(42) },
+            hey_computer::protocol::Request::Cancel { id: Some(42) },
+        ]
+    );
+
+    let conflict_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        .arg("--socket")
+        .arg(&offline_sock)
+        .args(["cancel", "42", "--id", "42"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_out.status.code(), Some(2));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

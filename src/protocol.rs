@@ -11,9 +11,16 @@
 //!   only the writing side (as `socat` and `nc -N` do at the end of input):
 //!   a waiting client keeps its side open until the answer arrives.
 //! - `{"type":"ask","text":"…","wait":true,"stream":true,"reply_to":7}` →
-//!   `accepted`, zero or more `progress` / `chunk` / `widget` / `reset` lines,
+//!   `accepted`, zero or more `progress` / `chunk` / `widget` / `status_note` /
+//!   `question` / `question_cleared` / `inbox_queued` / `reset` lines,
 //!   and a terminal `answer` or `failed` line.
-//! - `"new": true` on an ask starts a fresh conversation.
+//! - `{"type":"attach","conversation_id":7}` → `thread_snapshot`, followed by
+//!   live stream updates for an active or `needs_attention` conversation without
+//!   owning or cancelling it on disconnect.
+//! - `{"type":"answer_question","conversation_id":7,"answer":"yes"}` →
+//!   `ok` (answers an active `needs_attention` runtime question).
+//! - `"new": true` on an ask forces a fresh conversation and opts out of
+//!   automatic `attach_to_thread`.
 //! - `"automated": true` on an ask (or delegate) marks work no person started
 //!   just now (scheduled jobs, collector scripts, an automated agent's own
 //!   `hey-computer ask`). It runs on the API-key agent (`[automation]`), never on
@@ -138,7 +145,129 @@ pub enum SpeakAction {
     On,
     Off,
     Toggle,
+    Stop,
     Status,
+}
+
+/// Kind of runtime clarification question emitted by a thread (`mcp-threads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionKind {
+    YesNo,
+    Open,
+}
+
+impl QuestionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::YesNo => "yes_no",
+            Self::Open => "open",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "yes_no" => Some(Self::YesNo),
+            "open" => Some(Self::Open),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for QuestionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Notification mode for `mcp-threads` `notify_user`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyKind {
+    Status,
+    Question,
+}
+
+/// Classification for a thread's persisted status log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusNoteKind {
+    Status,
+    Narration,
+    Question,
+}
+
+/// One milestone, tool narration, or resolved question in a thread's status log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusNote {
+    pub at_ms: i64,
+    pub kind: StatusNoteKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// Unanswered runtime clarification question pausing a `needs_attention` thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub question: String,
+    pub kind: QuestionKind,
+    pub asked_at_ms: i64,
+}
+
+/// Queued follow-up or peer-thread message waiting in a thread's runtime inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub at_ms: i64,
+    /// Sender label (e.g. `"user"` or `"thread:#42"`).
+    pub from: String,
+    pub text: String,
+}
+
+/// Live execution state of an active or queued user thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRunState {
+    NeedsAttention,
+    Running,
+    Queued,
+}
+
+/// Summary of an active or queued thread returned by `status` and `thread_list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveThreadSummary {
+    pub conversation_id: u64,
+    pub turn_id: u64,
+    pub status: ThreadRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
+    pub elapsed_secs: f64,
+    #[serde(default)]
+    pub queued_followups: usize,
+}
+
+/// Summary of a recently completed visible human thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentThreadSummary {
+    pub conversation_id: u64,
+    pub latest_turn_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+    pub title: String,
+    pub answer_preview: String,
+    pub finished_at_ms: i64,
+    #[serde(default)]
+    pub warm: bool,
+    pub turn_count: usize,
 }
 
 /// Action applied when resuming a persisted notification draft checkpoint.
@@ -235,15 +364,12 @@ pub enum Request {
         /// daemon present it.
         #[serde(default)]
         wait: bool,
-        /// Start a new conversation even inside the follow-up window.
+        /// Start a fresh conversation and opt out of automatic `attach_to_thread`.
         #[serde(default)]
         new: bool,
         /// Optional named profile from `[profiles.<name>]` (or `"default"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
-        /// Run in the background lane (not superseded by newer interactive asks).
-        #[serde(default, skip_serializing_if = "is_false")]
-        background: bool,
         /// Suppress presentation/stdout when the trimmed answer equals this token.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suppress_token: Option<String>,
@@ -258,7 +384,15 @@ pub enum Request {
         /// `history.db` when closed).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<u64>,
-        /// Stream incremental `progress`, `chunk`, `widget`, and `reset` lines
+        /// When `reply_to` targets a running thread, cancel the in-flight prompt
+        /// via `session/cancel` and redirect immediately instead of queueing next.
+        #[serde(default, skip_serializing_if = "is_false")]
+        interrupt: bool,
+        /// Cross-thread wakeup hop depth (capped at `<= 1`).
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        thread_hop: u8,
+        /// Stream incremental `progress`, `chunk`, `widget`, `status_note`,
+        /// `question`, `question_cleared`, `inbox_queued`, and `reset` lines
         /// before the final `answer` / `failed` line (implies `wait = true`).
         #[serde(default, skip_serializing_if = "is_false")]
         stream: bool,
@@ -266,8 +400,8 @@ pub enum Request {
         /// never re-distills its own review runs.
         #[serde(default, skip_serializing_if = "is_false")]
         distill: bool,
-        /// Optional parent schedule ID linking a CLI-triggered background turn
-        /// (such as `hey-computer distill -b` run from a collector script) to
+        /// Optional parent schedule ID linking a CLI-triggered scheduled turn
+        /// (such as `hey-computer distill` run from a collector script) to
         /// its originating row in `schedules`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule_id: Option<u64>,
@@ -293,9 +427,72 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orchestrated_session_id: Option<String>,
     },
+    /// Attach a live streaming client (such as `hey-computer-viewer`) to an
+    /// active or `needs_attention` conversation without owning/cancelling it
+    /// on disconnect.
+    Attach {
+        conversation_id: u64,
+    },
+    /// Answer an active `needs_attention` runtime question (used by SwayNC
+    /// `Yes`/`No` action buttons and Viewer inline buttons).
+    AnswerQuestion {
+        conversation_id: u64,
+        answer: String,
+    },
+    /// Internal `mcp-threads` notification or blocking runtime question.
+    ThreadNotify {
+        kind: NotifyKind,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question_kind: Option<QuestionKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` active/recent thread listing.
+    ThreadList {
+        #[serde(default)]
+        include_recent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` transcript read for a thread.
+    ThreadRead {
+        conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` request to rehome the calling turn onto an
+    /// existing conversation.
+    ThreadAttach {
+        target_conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` peer message delivery (or idle thread wakeup).
+    ThreadSendMessage {
+        target_conversation_id: u64,
+        message: String,
+        #[serde(default)]
+        wake_if_idle: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` inbox drain for the calling thread.
+    ThreadCheckInbox {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-threads` thread cancellation request.
+    ThreadCancel {
+        target_conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
     Cancel {
-        /// When omitted, cancels the active interactive request (or ongoing TTS
-        /// speech); when set, cancels the matching request/task id.
+        /// When omitted, cancels the active thread (or ongoing TTS speech);
+        /// when set, cancels the matching turn or conversation id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
     },
@@ -467,6 +664,79 @@ pub enum Reply {
         /// Project slug associated with this turn, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_slug: Option<String>,
+        /// Status notes, tool narrations, and resolved runtime questions emitted during this turn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_notes: Vec<StatusNote>,
+    },
+    /// Initial state snapshot sent on `Attach` before streaming live updates.
+    ThreadSnapshot {
+        conversation_id: u64,
+        turn_id: u64,
+        status: ThreadRunState,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+        text_so_far: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        status_notes: Vec<StatusNote>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        widgets: Vec<WidgetSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_question: Option<PendingQuestion>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued_messages: Vec<InboxMessage>,
+    },
+    /// Streamed milestone or tool-narration entry appended to a turn's status log.
+    StatusNote {
+        id: u64,
+        note: StatusNote,
+    },
+    /// Streamed notification that a thread is now paused on a runtime question.
+    Question {
+        id: u64,
+        conversation_id: u64,
+        question: PendingQuestion,
+    },
+    /// Streamed notification that a thread's runtime question was answered.
+    QuestionCleared {
+        id: u64,
+        conversation_id: u64,
+        answer: String,
+    },
+    /// Streamed notification that a message was queued into a thread's inbox.
+    InboxQueued {
+        conversation_id: u64,
+        message: InboxMessage,
+    },
+    /// Reply to `ThreadNotify` when `kind == Question` and the user answers.
+    QuestionAnswered {
+        answer: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inbox: Vec<InboxMessage>,
+    },
+    /// Reply to `ThreadNotify` when `kind == Status`.
+    ThreadNotifyAck {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inbox: Vec<InboxMessage>,
+    },
+    /// Reply to `ThreadList`.
+    ThreadList {
+        active: Vec<ActiveThreadSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent: Vec<RecentThreadSummary>,
+    },
+    /// Reply to `ThreadRead`.
+    ThreadTranscript {
+        conversation_id: u64,
+        content: String,
+    },
+    /// Reply to `ThreadCheckInbox`.
+    ThreadInbox {
+        messages: Vec<InboxMessage>,
     },
     Failed {
         id: u64,
@@ -540,8 +810,6 @@ pub enum Reply {
 pub enum FailReason {
     /// `cancel`, or the waiting client went away.
     Cancelled,
-    /// A newer request replaced it.
-    Superseded,
     /// The agent went quiet for longer than the inactivity timeout, or
     /// exceeded the turn wall-clock limit.
     Timeout,
@@ -567,7 +835,6 @@ impl FailReason {
     pub fn headline(self) -> &'static str {
         match self {
             Self::Cancelled => "Request cancelled",
-            Self::Superseded => "Request replaced",
             Self::Timeout => "Request timed out",
             Self::LimitReached => "Limit reached",
             Self::AgentDown => "The assistant is not running",
@@ -582,32 +849,23 @@ impl FailReason {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
-    /// `down`, `starting` or `ready`.
+    /// `down`, `locked`, `starting` or `ready`.
     pub agent: AgentState,
     /// State of the separate API-key agent for automated work, when one is
     /// configured (`[automation]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automated_agent: Option<AgentState>,
-    /// The request being worked on.
-    pub running: Option<u64>,
-    /// Seconds it has been running.
-    pub running_secs: Option<f64>,
-    /// Profile of the currently running request, if non-default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_profile: Option<String>,
-    /// Seconds a follow-up may still continue the current conversation.
-    pub follow_up_secs: Option<f64>,
+    /// Active or queued user threads currently managed by the conductor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_threads: Vec<ActiveThreadSummary>,
+    /// Number of user threads waiting in the FIFO queue.
+    #[serde(default)]
+    pub queued_threads: usize,
+    /// Number of active threads paused waiting for a user reply.
+    #[serde(default)]
+    pub needs_attention_count: usize,
     /// Requests answered or failed since the daemon started.
     pub handled: u64,
-    /// Background tasks currently executing.
-    #[serde(default)]
-    pub background_running: usize,
-    /// Background tasks waiting in the FIFO queue.
-    #[serde(default)]
-    pub background_queued: usize,
-    /// Sorted IDs of background tasks currently executing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bg_running_ids: Vec<u64>,
     /// Whether spoken voice answers (`present.speak`) are currently enabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub speak: bool,
@@ -647,25 +905,22 @@ impl std::fmt::Display for AgentState {
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "agent {}", self.agent)?;
-        match (self.running, self.running_secs) {
-            (Some(id), Some(secs)) => {
-                if let Some(profile) = &self.running_profile {
-                    write!(f, ", request {id} ({profile}) running for {secs:.1} s")?;
-                } else {
-                    write!(f, ", request {id} running for {secs:.1} s")?;
-                }
+        if self.active_threads.is_empty() {
+            f.write_str(", idle")?;
+        } else {
+            let active_count = self.active_threads.len();
+            if self.needs_attention_count > 0 {
+                write!(
+                    f,
+                    ", {active_count} active ({} needs reply)",
+                    self.needs_attention_count
+                )?;
+            } else {
+                write!(f, ", {active_count} active")?;
             }
-            (Some(id), None) => write!(f, ", request {id} waiting")?,
-            _ => f.write_str(", idle")?,
         }
-        if let Some(secs) = self.follow_up_secs {
-            write!(f, ", follow-ups for {secs:.0} s")?;
-        }
-        if self.background_running > 0 {
-            write!(f, ", {} background running", self.background_running)?;
-        }
-        if self.background_queued > 0 {
-            write!(f, ", {} queued", self.background_queued)?;
+        if self.queued_threads > 0 {
+            write!(f, ", {} queued", self.queued_threads)?;
         }
         if self.speaking {
             f.write_str(", speaking")?;
@@ -701,11 +956,12 @@ mod tests {
                 wait: false,
                 new: false,
                 profile: None,
-                background: false,
                 suppress_token: None,
                 attachments: vec![],
                 source: InputSource::Cli,
                 reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
                 stream: false,
                 distill: false,
                 schedule_id: None,
@@ -732,7 +988,6 @@ mod tests {
                 wait: true,
                 new: true,
                 profile: Some("deep".to_string()),
-                background: true,
                 suppress_token: Some("HEARTBEAT_OK".to_string()),
                 attachments: vec![Attachment {
                     kind: AttachmentKind::Image,
@@ -740,6 +995,8 @@ mod tests {
                 }],
                 source: InputSource::Voice,
                 reply_to: Some(42),
+                interrupt: true,
+                thread_hop: 1,
                 stream: true,
                 distill: false,
                 schedule_id: Some(7),
@@ -750,11 +1007,57 @@ mod tests {
                 depth: 1,
                 orchestrated_session_id: Some("hc-sess-1".to_string()),
             },
+            Request::Attach { conversation_id: 7 },
+            Request::AnswerQuestion {
+                conversation_id: 7,
+                answer: "Yes, deploy it".to_string(),
+            },
+            Request::ThreadNotify {
+                kind: NotifyKind::Question,
+                message: "Proceed with cleanup?".to_string(),
+                question_kind: Some(QuestionKind::YesNo),
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadNotify {
+                kind: NotifyKind::Status,
+                message: "Scanning repository".to_string(),
+                question_kind: None,
+                caller_turn_id: None,
+            },
+            Request::ThreadList {
+                include_recent: true,
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadRead {
+                conversation_id: 7,
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadAttach {
+                target_conversation_id: 7,
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadSendMessage {
+                target_conversation_id: 7,
+                message: "Build succeeded".to_string(),
+                wake_if_idle: true,
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadCheckInbox {
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadCancel {
+                target_conversation_id: 7,
+                reason: Some("no longer needed".to_string()),
+                caller_turn_id: Some(42),
+            },
             Request::Cancel { id: None },
             Request::Cancel { id: Some(9) },
             Request::Status,
             Request::Speak {
                 action: SpeakAction::Toggle,
+            },
+            Request::Speak {
+                action: SpeakAction::Stop,
             },
             Request::ReadAloud {
                 text: "# Morning Brief\n\nClear skies today.".to_string(),
@@ -849,6 +1152,17 @@ mod tests {
         assert_eq!(CallerKind::parse("claude"), Some(CallerKind::Claude));
         assert_eq!(CallerKind::parse("agy"), Some(CallerKind::Agy));
         assert_eq!(CallerKind::parse("other"), None);
+        assert_eq!(QuestionKind::YesNo.as_str(), "yes_no");
+        assert_eq!(QuestionKind::Open.to_string(), "open");
+        assert_eq!(QuestionKind::parse("yes_no"), Some(QuestionKind::YesNo));
+        assert_eq!(QuestionKind::parse("open"), Some(QuestionKind::Open));
+        assert_eq!(QuestionKind::parse("other"), None);
+        assert_eq!(
+            encode(&Request::Speak {
+                action: SpeakAction::Stop
+            }),
+            r#"{"type":"speak","action":"stop"}"#
+        );
         assert_eq!(
             encode(&Request::ProjectsReload),
             r#"{"type":"projects_reload"}"#
@@ -865,6 +1179,46 @@ mod tests {
 
     #[test]
     fn replies_round_trip() {
+        let sample_note = StatusNote {
+            at_ms: 1_700_000_000_000,
+            kind: StatusNoteKind::Question,
+            text: "Deploy now?".to_string(),
+            answer: Some("Yes".to_string()),
+        };
+        let sample_question = PendingQuestion {
+            question: "Deploy now?".to_string(),
+            kind: QuestionKind::YesNo,
+            asked_at_ms: 1_700_000_000_100,
+        };
+        let sample_inbox = InboxMessage {
+            at_ms: 1_700_000_000_200,
+            from: "thread:#42".to_string(),
+            text: "Tests finished".to_string(),
+        };
+        let sample_active = ActiveThreadSummary {
+            conversation_id: 7,
+            turn_id: 14,
+            status: ThreadRunState::NeedsAttention,
+            profile: Some("deep".to_string()),
+            project_slug: Some("meetovo-mcp".to_string()),
+            title: "Deploy release".to_string(),
+            latest_status: Some("Waiting on approval".to_string()),
+            pending_question: Some(sample_question.clone()),
+            elapsed_secs: 12.5,
+            queued_followups: 1,
+        };
+        let sample_recent = RecentThreadSummary {
+            conversation_id: 3,
+            latest_turn_id: 9,
+            profile: None,
+            project_slug: None,
+            title: "Check calendar".to_string(),
+            answer_preview: "Two meetings today.".to_string(),
+            finished_at_ms: 1_700_000_000_300,
+            warm: true,
+            turn_count: 2,
+        };
+
         for reply in [
             Reply::Accepted { id: 3 },
             Reply::Chunk {
@@ -895,6 +1249,7 @@ mod tests {
                 profile: None,
                 tool_icons: vec![],
                 project_slug: None,
+                status_notes: vec![],
             },
             Reply::Answer {
                 id: 4,
@@ -906,6 +1261,57 @@ mod tests {
                 profile: Some("deep".to_string()),
                 tool_icons: vec!["\u{e8a4}".to_string()],
                 project_slug: Some("meetovo-mcp".to_string()),
+                status_notes: vec![sample_note.clone()],
+            },
+            Reply::ThreadSnapshot {
+                conversation_id: 7,
+                turn_id: 14,
+                status: ThreadRunState::NeedsAttention,
+                request: "Deploy release".to_string(),
+                profile: Some("deep".to_string()),
+                project_slug: Some("meetovo-mcp".to_string()),
+                text_so_far: "Checking tests...".to_string(),
+                progress: Some("Waiting on confirmation".to_string()),
+                status_notes: vec![sample_note.clone()],
+                widgets: vec![],
+                pending_question: Some(sample_question.clone()),
+                queued_messages: vec![sample_inbox.clone()],
+            },
+            Reply::StatusNote {
+                id: 14,
+                note: sample_note,
+            },
+            Reply::Question {
+                id: 14,
+                conversation_id: 7,
+                question: sample_question,
+            },
+            Reply::QuestionCleared {
+                id: 14,
+                conversation_id: 7,
+                answer: "Yes".to_string(),
+            },
+            Reply::InboxQueued {
+                conversation_id: 7,
+                message: sample_inbox.clone(),
+            },
+            Reply::QuestionAnswered {
+                answer: "Yes".to_string(),
+                inbox: vec![sample_inbox.clone()],
+            },
+            Reply::ThreadNotifyAck {
+                inbox: vec![sample_inbox.clone()],
+            },
+            Reply::ThreadList {
+                active: vec![sample_active.clone()],
+                recent: vec![sample_recent],
+            },
+            Reply::ThreadTranscript {
+                conversation_id: 7,
+                content: "[#7] Q: Deploy?\nA: Done.".to_string(),
+            },
+            Reply::ThreadInbox {
+                messages: vec![sample_inbox],
             },
             Reply::Failed {
                 id: 5,
@@ -921,14 +1327,10 @@ mod tests {
             Reply::Status(Status {
                 agent: AgentState::Ready,
                 automated_agent: None,
-                running: Some(2),
-                running_secs: Some(1.5),
-                running_profile: Some("deep".to_string()),
-                follow_up_secs: None,
-                handled: 1,
-                background_running: 1,
-                background_queued: 2,
-                bg_running_ids: vec![7],
+                active_threads: vec![sample_active],
+                queued_threads: 1,
+                needs_attention_count: 1,
+                handled: 14,
                 speak: true,
                 speaking: false,
                 speaking_turn_id: Some(7),
@@ -1090,20 +1492,70 @@ mod tests {
             }
         );
 
-        // Backwards-compatible Status deserialization without bg_running_ids / speaking_turn_id.
-        let legacy_status = r#"{"type":"status","agent":"ready","running":null,"running_secs":null,"follow_up_secs":null,"handled":3,"background_running":0,"background_queued":0}"#;
-        match serde_json::from_str::<Reply>(legacy_status).unwrap() {
-            Reply::Status(st) => {
-                assert!(st.bg_running_ids.is_empty());
-                assert_eq!(st.speaking_turn_id, None);
-            }
-            other => panic!("expected Status, got {other:?}"),
-        }
+        let idle_status = Status {
+            agent: AgentState::Ready,
+            automated_agent: None,
+            active_threads: vec![],
+            queued_threads: 0,
+            needs_attention_count: 0,
+            handled: 3,
+            speak: false,
+            speaking: false,
+            speaking_turn_id: None,
+            running_schedules: vec![],
+        };
+        assert_eq!(idle_status.to_string(), "agent ready, idle, 3 handled");
+
+        let busy_status = Status {
+            agent: AgentState::Ready,
+            automated_agent: Some(AgentState::Ready),
+            active_threads: vec![
+                ActiveThreadSummary {
+                    conversation_id: 1,
+                    turn_id: 1,
+                    status: ThreadRunState::NeedsAttention,
+                    profile: None,
+                    project_slug: None,
+                    title: "One".to_string(),
+                    latest_status: None,
+                    pending_question: None,
+                    elapsed_secs: 4.0,
+                    queued_followups: 0,
+                },
+                ActiveThreadSummary {
+                    conversation_id: 2,
+                    turn_id: 2,
+                    status: ThreadRunState::Running,
+                    profile: None,
+                    project_slug: None,
+                    title: "Two".to_string(),
+                    latest_status: None,
+                    pending_question: None,
+                    elapsed_secs: 1.0,
+                    queued_followups: 0,
+                },
+            ],
+            queued_threads: 1,
+            needs_attention_count: 1,
+            handled: 14,
+            speak: true,
+            speaking: false,
+            speaking_turn_id: None,
+            running_schedules: vec![],
+        };
+        assert_eq!(
+            busy_status.to_string(),
+            "agent ready, 2 active (1 needs reply), 1 queued, speak on, 14 handled"
+        );
     }
 
     #[test]
     fn unknown_fields_and_types_are_refused() {
         assert!(serde_json::from_str::<Request>(r#"{"type":"ask","txt":"hi"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"ask","text":"hi","background":true}"#)
+                .is_err()
+        );
         assert!(serde_json::from_str::<Request>(r#"{"type":"reboot"}"#).is_err());
         assert!(serde_json::from_str::<Request>("ask hi").is_err());
     }

@@ -934,6 +934,16 @@
     cfg.messengerBridge.extraBindReadOnlyPaths
     ++ lib.optional (cfg.messengerBridge.signalDesktopDir != null) cfg.messengerBridge.signalDesktopDir;
 
+  threadsConfigured =
+    cfg.threads.maxConcurrent
+    != null
+    || cfg.threads.maxQueued != null
+    || cfg.threads.warmSessions != null
+    || cfg.threads.warmTtlSecs != null
+    || cfg.threads.fastReturnSecs != null
+    || cfg.threads.questionTimeoutSecs != null
+    || cfg.threads.narrationMaxChars != null;
+
   subagentsConfigured =
     cfg.subagents.enable
     != null
@@ -989,7 +999,10 @@ in {
             max_turn_secs = 300;
             max_tool_calls = 20;
           };
-          conversation.follow_up_secs = 120;
+          threads = {
+            max_concurrent = 4;
+            warm_ttl_secs = 1800;
+          };
           permissions.deny = ["sudo" "su" "doas" "pkexec" "run0" "shutdown"];
           instructions.extra = "Prefer metric units. Answer in kilometres and degrees Celsius.";
           context = {
@@ -1309,6 +1322,50 @@ in {
           `<untrusted_desktop_context>` (`settings.context.browser`). Defaults
           to {option}`browser.enable`.
         '';
+      };
+    };
+
+    threads = {
+      maxConcurrent = mkOption {
+        type = types.nullOr (types.ints.between 1 8);
+        default = null;
+        description = "Maximum concurrent user threads executing simultaneously (`settings.threads.max_concurrent`, 1..=8, default `4`).";
+      };
+
+      maxQueued = mkOption {
+        type = types.nullOr (types.ints.between 1 256);
+        default = null;
+        description = "Maximum user threads waiting in the FIFO queue (`settings.threads.max_queued`, 1..=256, default `32`).";
+      };
+
+      warmSessions = mkOption {
+        type = types.nullOr (types.ints.between 0 32);
+        default = null;
+        description = "Maximum idle ACP sessions retained in the LRU warm pool (`settings.threads.warm_sessions`, 0..=32, default `8`).";
+      };
+
+      warmTtlSecs = mkOption {
+        type = types.nullOr types.number;
+        default = null;
+        description = "Idle TTL in seconds for warm ACP sessions (`settings.threads.warm_ttl_secs`, `0` closes immediately, default `1800`).";
+      };
+
+      fastReturnSecs = mkOption {
+        type = types.nullOr types.number;
+        default = null;
+        description = "Window in seconds within which rich/widget answers auto-open `hey-computer-viewer` (`settings.threads.fast_return_secs`, 0..=60, default `8`).";
+      };
+
+      questionTimeoutSecs = mkOption {
+        type = types.nullOr types.number;
+        default = null;
+        description = "Timeout in seconds for an unanswered `needs_attention` runtime question (`settings.threads.question_timeout_secs`, `0` disables timeout, default `3600`).";
+      };
+
+      narrationMaxChars = mkOption {
+        type = types.nullOr (types.ints.between 0 1000);
+        default = null;
+        description = "Maximum plain-text characters for tool-call live status narration (`settings.threads.narration_max_chars`, 0..=1000, default `240`).";
       };
     };
 
@@ -1888,12 +1945,6 @@ in {
           description = "Accept verified phone self-chat requests (`settings.messenger.self_chat_enabled`).";
         };
 
-        lane = mkOption {
-          type = types.enum ["background" "interactive"];
-          default = "background";
-          description = "Lane for verified phone self-chat requests (`settings.messenger.self_chat_lane`).";
-        };
-
         profile = mkOption {
           type = types.nullOr types.str;
           default = null;
@@ -2147,11 +2198,19 @@ in {
         prefer_over_notifications = mkDefault cfg.messengerBridge.preferOverNotifications;
         draft_profile = mkIf (cfg.messengerBridge.draftProfile != null) (mkDefault cfg.messengerBridge.draftProfile);
         self_chat_enabled = mkDefault cfg.messengerBridge.selfChat.enable;
-        self_chat_lane = mkDefault cfg.messengerBridge.selfChat.lane;
         self_chat_profile = mkIf (cfg.messengerBridge.selfChat.profile != null) (mkDefault cfg.messengerBridge.selfChat.profile);
         cooldown_secs = mkDefault cfg.messengerBridge.cooldownSecs;
         quiet_start = mkIf (cfg.messengerBridge.quietStart != "") (mkDefault cfg.messengerBridge.quietStart);
         quiet_end = mkIf (cfg.messengerBridge.quietEnd != "") (mkDefault cfg.messengerBridge.quietEnd);
+      };
+      threads = mkIf threadsConfigured {
+        max_concurrent = mkIf (cfg.threads.maxConcurrent != null) (mkDefault cfg.threads.maxConcurrent);
+        max_queued = mkIf (cfg.threads.maxQueued != null) (mkDefault cfg.threads.maxQueued);
+        warm_sessions = mkIf (cfg.threads.warmSessions != null) (mkDefault cfg.threads.warmSessions);
+        warm_ttl_secs = mkIf (cfg.threads.warmTtlSecs != null) (mkDefault cfg.threads.warmTtlSecs);
+        fast_return_secs = mkIf (cfg.threads.fastReturnSecs != null) (mkDefault cfg.threads.fastReturnSecs);
+        question_timeout_secs = mkIf (cfg.threads.questionTimeoutSecs != null) (mkDefault cfg.threads.questionTimeoutSecs);
+        narration_max_chars = mkIf (cfg.threads.narrationMaxChars != null) (mkDefault cfg.threads.narrationMaxChars);
       };
       subagents = mkIf subagentsConfigured {
         enabled = mkIf (cfg.subagents.enable != null) (mkDefault cfg.subagents.enable);

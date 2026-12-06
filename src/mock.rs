@@ -39,7 +39,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::lines::{self, Line};
@@ -71,6 +71,8 @@ pub struct Script {
 pub struct TurnScript {
     #[serde(rename = "match")]
     pub pattern: String,
+    #[serde(default)]
+    pub match_raw: bool,
     pub steps: Vec<Step>,
 }
 
@@ -130,6 +132,19 @@ pub enum Step {
     WaitFor(String),
     /// Release any turn waiting on `WaitFor(name)` (latched).
     Signal(String),
+    /// Clear barrier `name` so subsequent turns can reuse it across phases.
+    ResetBarrier(String),
+    /// Execute a real `hey-computer mcp-threads` tool call over stdio JSON-RPC,
+    /// exercising `call_mcp_tool` permission + `inflight_threads_calls` lifecycle.
+    McpThreads {
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        echo_result: bool,
+        #[serde(default)]
+        continue_on_deny: bool,
+    },
     /// Exit at once with this status, mid-turn.
     Exit(i32),
     /// Write this line as it is (not JSON, for example).
@@ -182,6 +197,8 @@ struct State {
 pub struct Identity {
     /// `--gemini-dir`, relative to `HEY_COMPUTER_STATE_DIR` when inside it.
     pub dir: String,
+    /// Raw `--gemini-dir` path (used to locate `<gemini_dir>/config/mcp_config.json`).
+    pub gemini_dir: Option<PathBuf>,
     pub key: bool,
     pub base_url: bool,
     /// Whether `--cloud_code_endpoint` was given.
@@ -206,6 +223,7 @@ impl Identity {
         let present = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
         Self {
             dir,
+            gemini_dir: gemini_dir.map(Path::to_path_buf),
             key: present("GEMINI_API_KEY"),
             base_url: present("GOOGLE_GEMINI_BASE_URL"),
             guard: cloud_code_endpoint.is_some(),
@@ -440,6 +458,11 @@ impl Mock {
                     .unwrap_or("");
                 let key = params.get("configId").and_then(Value::as_str).unwrap_or("");
                 let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+                let exists = self.state.lock().unwrap().sessions.contains_key(session);
+                if !exists {
+                    self.error(id, -32602, "unknown session");
+                    return;
+                }
                 if self.script.empty_initial_models && key == "model" {
                     self.log
                         .line(&format!("set-rejected {key}={value} ({session})"));
@@ -472,6 +495,12 @@ impl Mock {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.sessions.remove(session);
+                    state.session_config.remove(session);
+                    state.cancels.remove(session);
+                }
                 self.log.line(&format!("close {session}"));
                 self.respond(id, json!({}));
             }
@@ -532,11 +561,12 @@ impl Mock {
         let cancel = Arc::new(Notify::new());
         let turn = {
             let mut state = self.state.lock().unwrap();
-            state.cancels.insert(session.clone(), Arc::clone(&cancel));
             match state.sessions.get_mut(&session) {
                 Some(turns) => {
                     *turns += 1;
-                    *turns
+                    let turn = *turns;
+                    state.cancels.insert(session.clone(), Arc::clone(&cancel));
+                    turn
                 }
                 None => {
                     drop(state);
@@ -545,22 +575,32 @@ impl Mock {
                 }
             }
         };
-        // Strip the daemon's trusted `[Turn metadata: ...]` header line when
-        // logging and matching turn scripts so patterns like `"turn"` and log
-        // checks like `prompt mock-1 slow` match the prompt body, while
-        // `Step::Echo` still emits the full raw prompt sent over ACP.
+        let (meta_cid, meta_tid) = parse_turn_metadata(&text);
+        // Strip `[Turn metadata: ...]` and injected `<untrusted_threads_context>`
+        // / `<untrusted_conversation_history>` blocks when logging and running
+        // standard pattern matching so prior turns quoted in context cannot
+        // hijack new turns or break `prompt mock-N <request>` log assertions.
+        // Rules with `match_raw: true` still match against `body` directly, and
+        // `Step::Echo` still emits the complete raw prompt sent over ACP.
         let body = text
             .strip_prefix("[Turn metadata: ")
             .and_then(|rest| rest.split_once("]\n\n").map(|(_, b)| b))
             .unwrap_or(&text);
+        let cleaned = strip_injected_thread_context(body);
         self.log
-            .line(&format!("prompt {session} {body}{attach_tag}"));
+            .line(&format!("prompt {session} {cleaned}{attach_tag}"));
 
         let steps = self
             .script
             .turns
             .iter()
-            .find(|t| body.contains(&t.pattern))
+            .find(|t| {
+                if t.match_raw {
+                    body.contains(&t.pattern)
+                } else {
+                    cleaned.contains(&t.pattern)
+                }
+            })
             .map(|t| t.steps.clone())
             .unwrap_or_else(|| self.script.default.clone());
 
@@ -642,6 +682,123 @@ impl Mock {
                         () = cancel.notified() => return cancelled(),
                     }
                 },
+                Step::ResetBarrier(name) => {
+                    self.state.lock().unwrap().barriers.remove(&name);
+                }
+                Step::McpThreads {
+                    tool,
+                    arguments,
+                    echo_result,
+                    continue_on_deny,
+                } => {
+                    let base_args = if arguments.is_null() {
+                        json!({})
+                    } else {
+                        arguments
+                    };
+                    let resolved_args = resolve_placeholders(base_args, meta_cid, meta_tid);
+                    let req_num = self.next_request.fetch_add(1, Ordering::Relaxed);
+                    let call = format!("call_{req_num}");
+                    let request = req_num.to_string();
+                    let input = json!({
+                        "ServerName": "threads",
+                        "ToolName": tool,
+                        "Arguments": resolved_args,
+                    });
+                    let tool_call = json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": call,
+                        "name": "call_mcp_tool",
+                        "args": input,
+                        "status": "in_progress",
+                        "kind": "other",
+                        "title": format!("MCP Tool {tool}"),
+                        "rawInput": input,
+                    });
+                    self.update(&session, tool_call.clone());
+                    let (tx, rx) = oneshot::channel();
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .waiting
+                        .insert(request.clone(), tx);
+                    self.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": request,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": session,
+                            "toolCall": tool_call,
+                            "options": [
+                                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                            ],
+                        },
+                    }));
+                    let answer = tokio::select! {
+                        answer = rx => answer.unwrap_or(Value::Null),
+                        () = cancel.notified() => {
+                            self.state.lock().unwrap().waiting.remove(&request);
+                            self.update(
+                                &session,
+                                json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "cancelled"}),
+                            );
+                            return cancelled();
+                        }
+                    };
+                    let choice = match answer.pointer("/outcome/optionId").and_then(Value::as_str) {
+                        Some("allow") => "allow_once",
+                        Some("deny") => "reject_once",
+                        _ => "cancelled",
+                    };
+                    self.log.line(&format!("permission {choice} {tool}"));
+                    if choice != "allow_once" {
+                        self.update(
+                            &session,
+                            json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "failed"}),
+                        );
+                        if !continue_on_deny {
+                            self.respond(&id, json!({"stopReason": "end_turn"}));
+                            return;
+                        }
+                        continue;
+                    }
+
+                    let mcp_result = self
+                        .run_mcp_threads_stdio(&tool, &resolved_args, &cancel)
+                        .await;
+                    match mcp_result {
+                        McpExecOutcome::Cancelled => {
+                            self.update(
+                                &session,
+                                json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "cancelled"}),
+                            );
+                            return cancelled();
+                        }
+                        McpExecOutcome::Completed { text, is_error } => {
+                            self.log.line(&format!(
+                                "mcp_threads {tool} {}",
+                                if is_error { "err" } else { "ok" }
+                            ));
+                            self.update(
+                                &session,
+                                json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "completed"}),
+                            );
+                            if echo_result && !text.is_empty() {
+                                self.chunk(&session, &text);
+                            }
+                        }
+                        McpExecOutcome::TransportError(err) => {
+                            self.log.line(&format!("mcp_threads {tool} failed: {err}"));
+                            self.update(
+                                &session,
+                                json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "failed"}),
+                            );
+                            self.error(&id, -32000, &err);
+                            return;
+                        }
+                    }
+                }
                 Step::SleepMs(ms) => {
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_millis(ms)) => {}
@@ -664,7 +821,10 @@ impl Mock {
                     initial_status,
                     continue_on_deny,
                 } => {
-                    let call = format!("call_{}", self.next_request.load(Ordering::Relaxed));
+                    // Derive toolCallId and JSON-RPC id from a single atomic increment so
+                    // concurrent sessions cannot collide on toolCallId.
+                    let req_num = self.next_request.fetch_add(1, Ordering::Relaxed);
+                    let call = format!("call_{req_num}");
                     let (tool_name, title, mut input) = if let Some(server) = server {
                         let args_obj = arguments.unwrap_or_else(|| json!({}));
                         (
@@ -695,10 +855,7 @@ impl Mock {
                         "rawInput": input,
                     });
                     self.update(&session, tool.clone());
-                    let request = self
-                        .next_request
-                        .fetch_add(1, Ordering::Relaxed)
-                        .to_string();
+                    let request = req_num.to_string();
                     let (tx, rx) = oneshot::channel();
                     self.state
                         .lock()
@@ -720,7 +877,10 @@ impl Mock {
                     }));
                     let answer = tokio::select! {
                         answer = rx => answer.unwrap_or(Value::Null),
-                        () = cancel.notified() => return cancelled(),
+                        () = cancel.notified() => {
+                            self.state.lock().unwrap().waiting.remove(&request);
+                            return cancelled();
+                        }
                     };
                     let choice = match answer.pointer("/outcome/optionId").and_then(Value::as_str) {
                         Some("allow") => "allow_once",
@@ -801,5 +961,256 @@ impl Mock {
             session,
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
         );
+    }
+
+    async fn run_mcp_threads_stdio(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        cancel: &Notify,
+    ) -> McpExecOutcome {
+        let mcp_cfg = self
+            .identity
+            .gemini_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HEY_COMPUTER_STATE_DIR").map(|s| PathBuf::from(s).join("agy"))
+            })
+            .and_then(|dir| {
+                std::fs::read_to_string(dir.join("config/mcp_config.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            });
+        let mcp_socket = mcp_cfg.as_ref().and_then(|cfg| {
+            cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_SOCKET")
+                .or_else(|| cfg.pointer("/mcpServers/subagents/env/HEY_COMPUTER_SOCKET"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+        let mcp_actor = mcp_cfg.as_ref().and_then(|cfg| {
+            cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_ACTOR")
+                .or_else(|| cfg.pointer("/mcpServers/subagents/env/HEY_COMPUTER_ACTOR"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                return McpExecOutcome::TransportError(format!("resolving current_exe: {e}"));
+            }
+        };
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("mcp-threads")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(sock) = mcp_socket {
+            cmd.env("HEY_COMPUTER_SOCKET", sock);
+        }
+        if let Some(actor) = mcp_actor {
+            cmd.env(crate::protocol::ACTOR_ENV, actor);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return McpExecOutcome::TransportError(format!("spawning mcp-threads: {e}"));
+            }
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            return McpExecOutcome::TransportError("missing child stdin".to_string());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return McpExecOutcome::TransportError("missing child stdout".to_string());
+        };
+
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        });
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": arguments,
+            },
+        });
+        let payload = format!("{init_req}\n{call_req}\n");
+        if let Err(e) = stdin.write_all(payload.as_bytes()).await {
+            return McpExecOutcome::TransportError(format!("writing to mcp-threads: {e}"));
+        }
+        if let Err(e) = stdin.flush().await {
+            return McpExecOutcome::TransportError(format!("flushing mcp-threads stdin: {e}"));
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let outcome = loop {
+            line.clear();
+            let read_res = tokio::select! {
+                res = reader.read_line(&mut line) => res,
+                () = cancel.notified() => {
+                    drop(stdin);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return McpExecOutcome::Cancelled;
+                }
+            };
+            match read_res {
+                Ok(0) => {
+                    break McpExecOutcome::TransportError(
+                        "mcp-threads closed stdout before answering".to_string(),
+                    );
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if msg.get("id") != Some(&json!(2)) {
+                        continue;
+                    }
+                    if let Some(err) = msg.get("error") {
+                        let text = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp-threads JSON-RPC error")
+                            .to_string();
+                        break McpExecOutcome::Completed {
+                            text,
+                            is_error: true,
+                        };
+                    }
+                    let is_error = msg
+                        .pointer("/result/isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let text = msg
+                        .pointer("/result/content/0/text")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            msg.get("result")
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                                .to_string()
+                        });
+                    break McpExecOutcome::Completed { text, is_error };
+                }
+                Err(e) => {
+                    break McpExecOutcome::TransportError(format!(
+                        "reading mcp-threads stdout: {e}"
+                    ));
+                }
+            }
+        };
+        drop(stdin);
+        let _ = child.wait().await;
+        outcome
+    }
+}
+
+enum McpExecOutcome {
+    Completed { text: String, is_error: bool },
+    Cancelled,
+    TransportError(String),
+}
+
+fn parse_turn_metadata(raw: &str) -> (Option<u64>, Option<u64>) {
+    let Some(rest) = raw.strip_prefix("[Turn metadata: ") else {
+        return (None, None);
+    };
+    let Some((meta, _)) = rest.split_once(']') else {
+        return (None, None);
+    };
+    let mut cid = None;
+    let mut tid = None;
+    for part in meta.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("conversation_id=") {
+            cid = v.trim().parse().ok();
+        } else if let Some(v) = part.strip_prefix("turn_id=") {
+            tid = v.trim().parse().ok();
+        }
+    }
+    (cid, tid)
+}
+
+fn strip_injected_thread_context(body: &str) -> String {
+    let mut out = body.to_string();
+    for tag in [
+        "untrusted_threads_context",
+        "untrusted_conversation_history",
+    ] {
+        out = strip_xml_tag_block(out, tag);
+    }
+    out.trim().to_string()
+}
+
+fn strip_xml_tag_block(mut s: String, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    while let Some(start) = s.find(&open) {
+        let Some(rel_end) = s[start..].find(&close) else {
+            break;
+        };
+        let mut end = start + rel_end + close.len();
+        if s[end..].starts_with("\n\n") {
+            end += 2;
+        } else if s[end..].starts_with('\n') {
+            end += 1;
+        }
+        s.replace_range(start..end, "");
+    }
+    while s.contains("\n\n\n") {
+        s = s.replace("\n\n\n", "\n\n");
+    }
+    s
+}
+
+fn resolve_placeholders(val: Value, cid: Option<u64>, tid: Option<u64>) -> Value {
+    match val {
+        Value::String(s) => {
+            if s == "$TURN_ID" {
+                if let Some(t) = tid {
+                    return json!(t);
+                }
+                Value::String(s)
+            } else if s == "$CONVERSATION_ID" {
+                if let Some(c) = cid {
+                    return json!(c);
+                }
+                Value::String(s)
+            } else {
+                let mut out = s;
+                if let Some(c) = cid {
+                    out = out.replace("$CONVERSATION_ID", &c.to_string());
+                }
+                if let Some(t) = tid {
+                    out = out.replace("$TURN_ID", &t.to_string());
+                }
+                Value::String(out)
+            }
+        }
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| resolve_placeholders(v, cid, tid))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, resolve_placeholders(v, cid, tid)))
+                .collect(),
+        ),
+        other => other,
     }
 }

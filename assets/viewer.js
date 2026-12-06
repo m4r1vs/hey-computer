@@ -280,6 +280,31 @@
     return hostPost({ type: "open_history_turn", turnId: turnId });
   }
 
+  function hostCancelThread(conversationId) {
+    return hostPost({
+      type: "cancel_thread",
+      conversationId: conversationId,
+      conversation_id: conversationId
+    });
+  }
+
+  function hostAnswerQuestion(conversationId, answer) {
+    return hostPost({
+      type: "answer_question",
+      conversationId: conversationId,
+      conversation_id: conversationId,
+      answer: String(answer || "")
+    });
+  }
+
+  function hostQueuePrompt(payload) {
+    return hostPost({ type: "queue_prompt", ...payload });
+  }
+
+  function hostSteerPrompt(payload) {
+    return hostPost({ type: "steer_prompt", ...payload });
+  }
+
   function hostFindSearch(query) {
     return hostPost({ type: "find_search", query: String(query || "") });
   }
@@ -698,6 +723,50 @@
       t.turnId !== undefined ? t.turnId : (t.turn_id !== undefined ? t.turn_id : t.id)
     );
 
+    const rawStatusNotes = Array.isArray(t.statusNotes || t.status_notes)
+      ? (t.statusNotes || t.status_notes)
+      : [];
+    const statusNotes = rawStatusNotes
+      .filter(function (n) {
+        return n && typeof n === "object" && typeof n.text === "string";
+      })
+      .map(function (n) {
+        return {
+          at_ms: Number(n.at_ms !== undefined ? n.at_ms : (n.atMs || 0)),
+          kind: String(n.kind || "status").toLowerCase(),
+          text: String(n.text || ""),
+          answer:
+            n.answer !== undefined && n.answer !== null ? String(n.answer) : null
+        };
+      });
+    const rawPendingQ = t.pendingQuestion || t.pending_question || null;
+    const pendingQuestion =
+      rawPendingQ && typeof rawPendingQ === "object" && rawPendingQ.question
+        ? {
+            question: String(rawPendingQ.question),
+            kind: String(rawPendingQ.kind || "open").toLowerCase(),
+            asked_at_ms: Number(
+              rawPendingQ.asked_at_ms !== undefined
+                ? rawPendingQ.asked_at_ms
+                : (rawPendingQ.askedAtMs || 0)
+            )
+          }
+        : null;
+    const rawQueued = Array.isArray(t.queuedMessages || t.queued_messages)
+      ? (t.queuedMessages || t.queued_messages)
+      : [];
+    const queuedMessages = rawQueued
+      .filter(function (m) {
+        return m && typeof m === "object" && typeof m.text === "string";
+      })
+      .map(function (m) {
+        return {
+          at_ms: Number(m.at_ms !== undefined ? m.at_ms : (m.atMs || 0)),
+          from: String(m.from || "user"),
+          text: String(m.text || "")
+        };
+      });
+
     return {
       id:
         t.id !== undefined
@@ -717,7 +786,7 @@
       hidePrompt: Boolean(t.hidePrompt || t.hide_prompt),
       badge: t.badge || t.profile || threadDefaults.badge || "default",
       profile: t.profile || "",
-      lane: t.lane || threadDefaults.lane || "interactive",
+      lane: t.lane || threadDefaults.lane || "thread",
       origin: t.origin || "cli",
       status: String(t.status || "completed").toLowerCase(),
       errorMessage: t.errorMessage || t.error_message || null,
@@ -740,6 +809,12 @@
         "Now",
       widgets: Array.isArray(t.widgets) ? t.widgets : [],
       toolCalls: normalizeProvenance(t),
+      toolIcons: Array.isArray(t.toolIcons || t.tool_icons)
+        ? (t.toolIcons || t.tool_icons)
+        : [],
+      statusNotes: statusNotes,
+      pendingQuestion: pendingQuestion,
+      queuedMessages: queuedMessages,
       html: ensureMarkdownWrapper(html, markdown),
       markdown: markdown,
       isMorningBrief: idx === 0 && isMorningBriefHeuristic(t, threadDefaults.title),
@@ -767,7 +842,7 @@
       title: title,
       prompt: th.prompt || "",
       badge: th.badge || th.profile || "default",
-      lane: th.lane || "interactive",
+      lane: th.lane || "thread",
       createdAt: th.createdAt || th.created_at || "",
       projectSlug: threadProjectSlug,
       dropCapHint: Boolean(th.dropCapHint || th.drop_cap_hint || fallbackDropCap)
@@ -778,6 +853,9 @@
       badge: defaults.badge,
       createdAt: defaults.createdAt,
       projectSlug: threadProjectSlug,
+      activeConversationId: parsePositiveTurnId(
+        th.activeConversationId || th.active_conversation_id
+      ),
       dropCapHint: defaults.dropCapHint,
       turns: rawTurns.map(function (t, idx) {
         return normalizeTurn(t, idx, defaults);
@@ -919,6 +997,9 @@
       selectedProfile: "auto",
       thread: thread,
       latestTurnId: latestTurnId,
+      activeThreads: Array.isArray(boot.activeThreads || boot.active_threads)
+        ? (boot.activeThreads || boot.active_threads)
+        : [],
       history: Array.isArray(boot.history || boot.recentTurns || boot.recent_turns)
         ? (boot.history || boot.recentTurns || boot.recent_turns)
         : [],
@@ -974,7 +1055,46 @@
   const DEFAULT_COMPOSER_PLACEHOLDER =
     "Ask Computer a follow-up… (i to focus, Ctrl+Enter to send, Esc for Normal)";
 
+  function isTurnActiveStatus(status) {
+    const st = String(status || "").toLowerCase();
+    return st === "running" || st === "queued" || st === "needs_attention";
+  }
+
+  function resolveActiveConversationId() {
+    if (activeStreamRef) {
+      if (activeStreamRef.conversationId) return activeStreamRef.conversationId;
+      if (activeStreamRef.turn) {
+        if (activeStreamRef.turn.conversationId) return activeStreamRef.turn.conversationId;
+        if (activeStreamRef.turn.turnId) return activeStreamRef.turn.turnId;
+      }
+    }
+    if (state.thread) {
+      if (state.thread.activeConversationId) return state.thread.activeConversationId;
+      if (Array.isArray(state.thread.turns) && state.thread.turns.length > 0) {
+        const first = state.thread.turns[0];
+        if (first.conversationId) return first.conversationId;
+        if (first.turnId) return first.turnId;
+      }
+    }
+    return state.latestTurnId || null;
+  }
+
+  function hasActivePendingQuestion() {
+    return Boolean(
+      activeStreamRef &&
+      activeStreamRef.turn &&
+      activeStreamRef.turn.pendingQuestion &&
+      activeStreamRef.turn.pendingQuestion.question
+    );
+  }
+
   function getComposerPlaceholder() {
+    if (activeStreamRef) {
+      if (hasActivePendingQuestion()) {
+        return "Reply to question… (Enter to answer, Shift+Enter for newline)";
+      }
+      return "Queue a follow-up… (Enter to queue, Ctrl+Shift+Enter to steer now)";
+    }
     if (state.viewMode === "project_detail" && state.projectDetail && state.projectDetail.summary) {
       const slug = state.projectDetail.summary.slug || state.activeProjectSlug;
       if (slug) {
@@ -1300,11 +1420,31 @@
     }
   }
 
-  function syncComposerBusy(isBusy) {
+  function syncComposerState() {
+    const isRunning = Boolean(activeStreamRef);
+    const awaitingReply = hasActivePendingQuestion();
     if (dom.sendBtn) {
-      dom.sendBtn.disabled = Boolean(isBusy);
-      dom.sendBtn.textContent = isBusy ? "Streaming…" : "Send ↵";
+      dom.sendBtn.disabled = false;
+      if (!isRunning) {
+        dom.sendBtn.textContent = "Send ↵";
+      } else if (awaitingReply) {
+        dom.sendBtn.textContent = "Reply ↵";
+      } else {
+        dom.sendBtn.textContent = "Queue ↵";
+      }
     }
+    if (dom.steerBtn) {
+      dom.steerBtn.hidden = !isRunning || awaitingReply;
+    }
+    if (dom.composerCard) {
+      dom.composerCard.classList.toggle("is-thread-active", isRunning);
+      dom.composerCard.classList.toggle("is-awaiting-reply", awaitingReply);
+    }
+    syncComposerPlaceholder();
+  }
+
+  function syncComposerBusy() {
+    syncComposerState();
   }
 
   /* ------------------------------------------------------------------------
@@ -1866,7 +2006,7 @@
     }
 
     addKv("profile", turn.profile || turn.badge || "default");
-    addKv("lane", turn.lane || "interactive");
+    addKv("lane", turn.lane || "thread");
     if (turn.origin) addKv("origin", turn.origin);
     if (turn.status && turn.status !== "completed") addKv("status", turn.status);
     if (turn.scheduleName) addKv("schedule", turn.scheduleName);
@@ -1880,6 +2020,10 @@
 
     if (Array.isArray(turn.denied) && turn.denied.length > 0) {
       addKv("denied", turn.denied.join(", "));
+    }
+
+    if (Array.isArray(turn.toolIcons) && turn.toolIcons.length > 0) {
+      addKv("tools", turn.toolIcons.join(" "));
     }
 
     const crumbs = Array.isArray(turn.toolCalls) ? turn.toolCalls : [];
@@ -1974,24 +2118,237 @@
       return;
     }
 
-    if ((status === "running" || status === "queued") && !hasProse) {
+    if (
+      (status === "running" || status === "queued" || status === "needs_attention") &&
+      !hasProse &&
+      !turn.pendingQuestion
+    ) {
       const aside = el("aside", "callout callout-note");
       aside.appendChild(
-        el("div", "callout-title", status === "running" ? "Running" : "Queued")
+        el(
+          "div",
+          "callout-title",
+          status === "needs_attention"
+            ? "Needs Reply"
+            : (status === "running" ? "Running" : "Queued")
+        )
       );
       const inner = el("div", "callout-body");
       inner.appendChild(
         el(
           "p",
           "",
-          status === "running"
-            ? "This turn is still running in the background."
-            : "This turn is queued to run."
+          status === "needs_attention"
+            ? "Waiting for your reply to continue."
+            : (status === "running"
+                ? "This turn is still running in the background."
+                : "This turn is queued to run.")
         )
       );
       aside.appendChild(inner);
       bodyEl.appendChild(aside);
     }
+  }
+
+  function formatActivitySummary(notes) {
+    let statusCount = 0;
+    let questionCount = 0;
+    notes.forEach(function (n) {
+      if (!n) return;
+      if (String(n.kind || "").toLowerCase() === "question") {
+        questionCount += 1;
+      } else {
+        statusCount += 1;
+      }
+    });
+    const parts = [];
+    if (statusCount > 0) {
+      if (questionCount > 0) {
+        parts.push(statusCount + (statusCount === 1 ? " update" : " updates"));
+      } else {
+        parts.push(statusCount + (statusCount === 1 ? " status update" : " status updates"));
+      }
+    }
+    if (questionCount > 0) {
+      parts.push(
+        questionCount + (questionCount === 1 ? " question answered" : " questions answered")
+      );
+    }
+    if (parts.length === 0) {
+      return "Activity · " + notes.length;
+    }
+    return "Activity · " + parts.join(", ");
+  }
+
+  function formatActivityKindLabel(kind) {
+    const k = String(kind || "status").toLowerCase();
+    if (k === "narration") return "note";
+    if (k === "question") return "question";
+    return "status";
+  }
+
+  function renderTurnActivityLog(wrapEl, notes) {
+    if (!wrapEl) return;
+    const list = Array.isArray(notes) ? notes : [];
+    if (list.length === 0) {
+      wrapEl.innerHTML = "";
+      wrapEl.hidden = true;
+      return;
+    }
+    const existingDetails = wrapEl.querySelector("details.turn-activity-log");
+    const wasOpen = Boolean(existingDetails && existingDetails.open);
+    wrapEl.hidden = false;
+    wrapEl.innerHTML = "";
+
+    const details = el("details", "turn-activity-log");
+    if (wasOpen) {
+      details.open = true;
+    }
+    const summary = el("summary", "turn-activity-summary", formatActivitySummary(list));
+    details.appendChild(summary);
+
+    const ul = el("ul", "turn-activity-list");
+    list.forEach(function (note) {
+      if (!note || !note.text) return;
+      const li = el("li", "turn-activity-item");
+      const kind = String(note.kind || "status").toLowerCase();
+      const badge = el("span", "turn-activity-badge", formatActivityKindLabel(kind));
+      badge.dataset.kind = kind;
+      li.appendChild(badge);
+
+      const content = el("span", "turn-activity-content");
+      content.appendChild(el("span", "turn-activity-text", note.text));
+      if (note.answer !== null && note.answer !== undefined && String(note.answer).trim()) {
+        content.appendChild(
+          el("span", "turn-activity-answer", " → " + String(note.answer).trim())
+        );
+      }
+      li.appendChild(content);
+      ul.appendChild(li);
+    });
+    details.appendChild(ul);
+    wrapEl.appendChild(details);
+  }
+
+  function submitQuestionAnswer(convId, answerText, btnGroup) {
+    const clean = String(answerText || "").trim();
+    if (!clean) return;
+    const targetConvId = convId || resolveActiveConversationId();
+    if (!targetConvId) {
+      showToast("No active conversation for reply", "error");
+      return;
+    }
+    if (Array.isArray(btnGroup)) {
+      btnGroup.forEach(function (b) {
+        if (b) b.disabled = true;
+      });
+    }
+    if (!hostAnswerQuestion(targetConvId, clean)) {
+      if (Array.isArray(btnGroup)) {
+        btnGroup.forEach(function (b) {
+          if (b) b.disabled = false;
+        });
+      }
+      showToast("Viewer host bridge is not available", "error");
+    }
+  }
+
+  function renderTurnQuestionBanner(wrapEl, turn) {
+    if (!wrapEl) return;
+    const pq = turn && turn.pendingQuestion;
+    if (!pq || !pq.question) {
+      wrapEl.innerHTML = "";
+      wrapEl.hidden = true;
+      return;
+    }
+    wrapEl.hidden = false;
+    wrapEl.innerHTML = "";
+
+    const card = el("section", "turn-question-card");
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-label", "Runtime question");
+
+    const header = el("div", "turn-question-header");
+    header.appendChild(el("span", "turn-question-dot"));
+    header.appendChild(el("span", "turn-question-title", "Needs your reply"));
+    card.appendChild(header);
+
+    card.appendChild(el("p", "turn-question-text", pq.question));
+
+    const convId =
+      (turn && (turn.conversationId || turn.turnId)) || resolveActiveConversationId();
+
+    if (String(pq.kind || "").toLowerCase() === "yes_no") {
+      const actions = el("div", "turn-question-actions");
+      const yesBtn = el("button", "w-btn w-btn-primary turn-question-btn", "Yes");
+      yesBtn.type = "button";
+      const noBtn = el("button", "w-btn turn-question-btn", "No");
+      noBtn.type = "button";
+      const pair = [yesBtn, noBtn];
+      yesBtn.addEventListener("click", function () {
+        submitQuestionAnswer(convId, "Yes", pair);
+      });
+      noBtn.addEventListener("click", function () {
+        submitQuestionAnswer(convId, "No", pair);
+      });
+      actions.appendChild(yesBtn);
+      actions.appendChild(noBtn);
+      card.appendChild(actions);
+      card.appendChild(
+        el("div", "turn-question-hint", "Or type details in the composer below…")
+      );
+    } else {
+      card.appendChild(
+        el("div", "turn-question-hint", "Type your reply in the composer below…")
+      );
+    }
+
+    wrapEl.appendChild(card);
+  }
+
+  function renderTurnQueuedInbox(wrapEl, messages) {
+    if (!wrapEl) return;
+    const list = Array.isArray(messages) ? messages : [];
+    if (list.length === 0) {
+      wrapEl.innerHTML = "";
+      wrapEl.hidden = true;
+      return;
+    }
+    wrapEl.hidden = false;
+    wrapEl.innerHTML = "";
+
+    const box = el("aside", "turn-queued-inbox");
+    box.appendChild(
+      el(
+        "div",
+        "turn-queued-header",
+        list.length === 1 ? "Queued follow-up" : ("Queued follow-ups (" + list.length + ")")
+      )
+    );
+    const ul = el("ul", "turn-queued-list");
+    list.forEach(function (msg) {
+      if (!msg || !msg.text) return;
+      const li = el("li", "turn-queued-item");
+      const sender = String(msg.from || "user");
+      li.appendChild(el("span", "turn-queued-from", sender));
+      li.appendChild(el("span", "turn-queued-text", msg.text));
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    wrapEl.appendChild(box);
+  }
+
+  function streamStatusLabelForTurn(turn, progressText) {
+    const st = String((turn && turn.status) || "running").toLowerCase();
+    if (st === "needs_attention") return "Needs your reply";
+    if (st === "queued") return "Queued…";
+    if (progressText && String(progressText).trim() && String(progressText).trim() !== "Thinking…") {
+      return String(progressText).trim();
+    }
+    if (turn && turn.markdown && turn.markdown.trim()) {
+      return "Streaming…";
+    }
+    return thinkingLabelForProfile((turn && (turn.profile || turn.badge)) || "");
   }
 
   function createTurnElement(turn, isStreaming) {
@@ -2035,16 +2392,30 @@
     const metaRight = el("div", "turn-meta-right");
     let streamIndicator = null;
     let streamStatusSpan = null;
+    let cancelBtn = null;
     if (isStreaming) {
       streamIndicator = el("span", "streaming-indicator");
       streamIndicator.appendChild(el("span", "streaming-dot"));
-      streamStatusSpan = el(
-        "span",
-        "",
-        thinkingLabelForProfile(turn.profile || turn.badge)
-      );
+      streamStatusSpan = el("span", "", streamStatusLabelForTurn(turn, null));
       streamIndicator.appendChild(streamStatusSpan);
       metaRight.appendChild(streamIndicator);
+
+      cancelBtn = el("button", "turn-cancel-btn", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.title = "Cancel this running thread";
+      cancelBtn.addEventListener("click", function () {
+        const convId =
+          (turn && (turn.conversationId || turn.turnId)) || resolveActiveConversationId();
+        if (!convId) return;
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling…";
+        if (!hostCancelThread(convId)) {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = "Cancel";
+          showToast("Viewer host bridge is not available", "error");
+        }
+      });
+      metaRight.appendChild(cancelBtn);
     }
 
     metaRow.appendChild(metaLeft);
@@ -2071,6 +2442,14 @@
 
     article.appendChild(header);
 
+    const activityWrap = el("div", "turn-activity-slot");
+    renderTurnActivityLog(activityWrap, turn.statusNotes);
+    article.appendChild(activityWrap);
+
+    const questionWrap = el("div", "turn-question-slot");
+    renderTurnQuestionBanner(questionWrap, turn);
+    article.appendChild(questionWrap);
+
     const body = el("div", "turn-body");
     body.innerHTML = turn.html || '<div class="markdown-content"></div>';
     if (!isStreaming) {
@@ -2091,17 +2470,25 @@
     }
     article.appendChild(widgetsWrap);
 
+    const queuedWrap = el("div", "turn-queued-slot");
+    renderTurnQueuedInbox(queuedWrap, turn.queuedMessages);
+    article.appendChild(queuedWrap);
+
     return {
       article: article,
       header: header,
       promptBox: promptBox,
+      activityWrap: activityWrap,
+      questionWrap: questionWrap,
       body: body,
       widgetsWrap: widgetsWrap,
+      queuedWrap: queuedWrap,
       infoStrip: infoStrip,
       tsSpan: tsSpan,
       renderProjectBadge: renderTurnProjectBadge,
       streamIndicator: streamIndicator,
-      streamStatusSpan: streamStatusSpan
+      streamStatusSpan: streamStatusSpan,
+      cancelBtn: cancelBtn
     };
   }
 
@@ -2193,16 +2580,32 @@
       if (!thread || !thread.projectSlug) {
         renderEmptyState();
       }
+      syncComposerState();
       return;
     }
 
     let scrollEl = null;
+    const lastIdx = thread.turns.length - 1;
     thread.turns.forEach(function (turn, tIdx) {
-      const rendered = createTurnElement(turn, false);
+      const isTrailingActive =
+        tIdx === lastIdx &&
+        Boolean(thread.activeConversationId || isTurnActiveStatus(turn.status)) &&
+        isTurnActiveStatus(turn.status);
+      const rendered = createTurnElement(turn, isTrailingActive);
       if (tIdx === 0 && isMorningBriefHeuristic(turn, thread.title)) {
         rendered.article.classList.add("always-drop-cap");
       }
       dom.readingColumn.appendChild(rendered.article);
+      if (isTrailingActive) {
+        activeStreamRef = {
+          turn: turn,
+          refs: rendered,
+          boundId: turn.turnId !== null ? String(turn.turnId) : String(turn.id),
+          conversationId:
+            thread.activeConversationId || turn.conversationId || turn.turnId || null,
+          rawBuffer: turn.markdown || ""
+        };
+      }
       if (
         scrollTargetTurnId !== undefined &&
         scrollTargetTurnId !== null &&
@@ -2211,6 +2614,7 @@
         scrollEl = rendered.article;
       }
     });
+    syncComposerState();
 
     updateActivatedDayPlanDates(null);
 
@@ -3476,21 +3880,217 @@
     if (empty) empty.remove();
   }
 
+  function upsertTurnInActiveThread(turn) {
+    if (!state.thread) return;
+    if (!Array.isArray(state.thread.turns)) {
+      state.thread.turns = [];
+    }
+    const tid = parsePositiveTurnId(turn && (turn.turnId || turn.id));
+    if (tid !== null) {
+      const idx = state.thread.turns.findIndex(function (t) {
+        return parsePositiveTurnId(t && (t.turnId || t.id)) === tid;
+      });
+      if (idx >= 0) {
+        state.thread.turns[idx] = turn;
+        return;
+      }
+    }
+    state.thread.turns.push(turn);
+  }
+
+  function cleanupActiveStreamCard(nextStatus) {
+    if (!activeStreamRef) return;
+    const prev = activeStreamRef;
+    cancelStreamRenderRaf(prev);
+    prev.pendingHtml = null;
+    if (prev.refs.streamIndicator) {
+      prev.refs.streamIndicator.remove();
+    }
+    if (prev.refs.cancelBtn) {
+      prev.refs.cancelBtn.remove();
+    }
+    if (prev.refs.questionWrap) {
+      renderTurnQuestionBanner(prev.refs.questionWrap, null);
+    }
+    if (prev.refs.queuedWrap) {
+      renderTurnQueuedInbox(prev.refs.queuedWrap, []);
+    }
+    prev.turn.status = nextStatus || "cancelled";
+    prev.turn.pendingQuestion = null;
+    prev.turn.queuedMessages = [];
+    if (prev.turn.turnId !== null) {
+      upsertTurnInActiveThread(prev.turn);
+    } else if (
+      !prev.rawBuffer &&
+      (!Array.isArray(prev.turn.statusNotes) || prev.turn.statusNotes.length === 0)
+    ) {
+      prev.refs.article.remove();
+    }
+    activeStreamRef = null;
+  }
+
+  function mountOptimisticStreamingTurn(cleanText, opts) {
+    const options = opts || {};
+    const profile = options.profile || "";
+    const hidePrompt = Boolean(options.hidePrompt);
+    const projectSlug = options.projectSlug || null;
+    const convId = options.conversationId || null;
+    const initialThinking = thinkingLabelForProfile(profile);
+    const tempTurn = {
+      id: "stream-" + Date.now(),
+      turnId: null,
+      conversationId: convId,
+      prompt: cleanText,
+      hidePrompt: hidePrompt,
+      badge: profile || "default",
+      profile: profile || "",
+      lane: "thread",
+      origin: "typed",
+      status: "running",
+      projectSlug: projectSlug,
+      durationMs: null,
+      denied: [],
+      readingTime: "",
+      createdAt: "Just now",
+      widgets: [],
+      toolCalls: [],
+      toolIcons: [],
+      statusNotes: [],
+      pendingQuestion: null,
+      queuedMessages: [],
+      html:
+        '<div class="markdown-content"><p><em>' +
+        escapeHtml(initialThinking) +
+        "</em></p></div>",
+      markdown: ""
+    };
+
+    const refs = createTurnElement(tempTurn, true);
+    dom.readingColumn.appendChild(refs.article);
+    activeStreamRef = {
+      turn: tempTurn,
+      refs: refs,
+      boundId: null,
+      conversationId: convId,
+      rawBuffer: ""
+    };
+    syncComposerState();
+    refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    return activeStreamRef;
+  }
+
+  function sendQueuePrompt(text, opts) {
+    const cleanText = String(text || "").trim();
+    if (!cleanText) return;
+    const options = opts && typeof opts === "object" ? opts : {};
+    const convId = resolveActiveConversationId();
+    if (!convId) {
+      window.sendPrompt(cleanText, options);
+      return;
+    }
+
+    if (state.viewMode !== "thread") {
+      pushJumpPoint();
+      renderActiveThread(null, { preserveScroll: true });
+    }
+
+    const profile = options.profile || "";
+    const effectiveProject =
+      options.project || options.projectSlug || options.project_slug ||
+      (state.thread && state.thread.projectSlug) || null;
+
+    if (activeStreamRef && activeStreamRef.turn) {
+      if (!Array.isArray(activeStreamRef.turn.queuedMessages)) {
+        activeStreamRef.turn.queuedMessages = [];
+      }
+      activeStreamRef.turn.queuedMessages.push({
+        _optimistic: true,
+        at_ms: Date.now(),
+        from: "user",
+        text: cleanText
+      });
+      renderTurnQueuedInbox(
+        activeStreamRef.refs.queuedWrap,
+        activeStreamRef.turn.queuedMessages
+      );
+      if (activeStreamRef.refs.queuedWrap) {
+        activeStreamRef.refs.queuedWrap.scrollIntoView({ behavior: "instant", block: "nearest" });
+      }
+    }
+
+    if (!hostQueuePrompt({
+      conversationId: convId,
+      conversation_id: convId,
+      prompt: cleanText,
+      text: cleanText,
+      profile: profile || undefined,
+      project: effectiveProject || undefined
+    })) {
+      showToast("Viewer host bridge is not available.", "error");
+    }
+  }
+
+  function sendSteerPrompt(text, opts) {
+    const cleanText = String(text || "").trim();
+    if (!cleanText) return;
+    const options = opts && typeof opts === "object" ? opts : {};
+    const convId = resolveActiveConversationId();
+    if (!convId) {
+      window.sendPrompt(cleanText, options);
+      return;
+    }
+
+    if (state.viewMode !== "thread") {
+      pushJumpPoint();
+      renderActiveThread(null, { preserveScroll: true });
+    }
+    cleanupActiveStreamCard("cancelled");
+    clearEmptyPlaceholder();
+
+    const profile = options.profile || "";
+    const effectiveProject =
+      options.project || options.projectSlug || options.project_slug ||
+      (state.thread && state.thread.projectSlug) || null;
+
+    mountOptimisticStreamingTurn(cleanText, {
+      profile: profile,
+      hidePrompt: isSyntheticSystemPrompt(cleanText),
+      projectSlug: effectiveProject,
+      conversationId: convId
+    });
+
+    if (!hostSteerPrompt({
+      conversationId: convId,
+      conversation_id: convId,
+      replyTo: convId,
+      prompt: cleanText,
+      text: cleanText,
+      profile: profile || undefined,
+      project: effectiveProject || undefined
+    })) {
+      window.__hcDispatch({
+        type: "stream_error",
+        message: "Viewer host bridge is not available."
+      });
+    }
+  }
+
   window.sendPrompt = function (text, opts) {
     const cleanText = String(text || "").trim();
     if (!cleanText) return;
-    if (activeStreamRef) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    if (activeStreamRef && !options.interrupt) {
       showToast("Wait for the current answer to finish streaming", "warn");
       return;
     }
 
-    const options = opts && typeof opts === "object" ? opts : {};
     const profile = options.profile || "";
     const isNew = Boolean(options.new);
     const projectSlug =
       options.project || options.projectSlug || options.project_slug || null;
 
     if (isNew) {
+      cleanupActiveStreamCard("cancelled");
       pushJumpPoint();
       state.thread = {
         id: "stream-" + Date.now(),
@@ -3498,6 +4098,7 @@
         badge: profile || "default",
         createdAt: "Just now",
         projectSlug: projectSlug || null,
+        activeConversationId: null,
         dropCapHint: dropCapEnabled,
         turns: []
       };
@@ -3506,6 +4107,8 @@
     } else if (state.viewMode !== "thread") {
       pushJumpPoint();
       renderActiveThread(null, { preserveScroll: true });
+    } else if (options.interrupt && activeStreamRef) {
+      cleanupActiveStreamCard("cancelled");
     }
 
     const explicitReplyTo = isNew ? null : parsePositiveTurnId(options.replyTo);
@@ -3531,48 +4134,20 @@
 
     clearEmptyPlaceholder();
 
-    const initialThinking = thinkingLabelForProfile(profile);
     const effectiveProject =
       projectSlug || (state.thread && state.thread.projectSlug) || null;
-    const tempTurn = {
-      id: "stream-" + Date.now(),
-      turnId: null,
-      prompt: cleanText,
+    mountOptimisticStreamingTurn(cleanText, {
+      profile: profile,
       hidePrompt: hidePrompt,
-      badge: profile || "default",
-      profile: profile || "",
-      lane: "interactive",
-      origin: "typed",
-      status: "running",
       projectSlug: effectiveProject,
-      durationMs: null,
-      denied: [],
-      readingTime: "",
-      createdAt: "Just now",
-      widgets: [],
-      toolCalls: [],
-      html:
-        '<div class="markdown-content"><p><em>' +
-        escapeHtml(initialThinking) +
-        "</em></p></div>",
-      markdown: ""
-    };
-
-    const refs = createTurnElement(tempTurn, true);
-    dom.readingColumn.appendChild(refs.article);
-    activeStreamRef = {
-      turn: tempTurn,
-      refs: refs,
-      boundId: null,
-      rawBuffer: ""
-    };
-    syncComposerBusy(true);
-    refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+      conversationId: isNew ? null : (resolveActiveConversationId() || replyTo)
+    });
 
     const payload = {
       prompt: promptToSend,
       text: promptToSend,
       new: isNew || undefined,
+      interrupt: options.interrupt ? true : undefined,
       project: projectSlug || undefined,
       hidePrompt: hidePrompt || undefined,
       profile: profile || undefined,
@@ -3609,6 +4184,351 @@
     }
   }
 
+  function handleStreamSnapshot(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const convId = parsePositiveTurnId(ev.conversationId || ev.conversation_id);
+    const turnId = parsePositiveTurnId(ev.turnId || ev.turn_id || ev.id);
+    const evHidePrompt = Boolean(
+      ev.hidePrompt || ev.hide_prompt || isSyntheticSystemPrompt(ev.prompt)
+    );
+
+    if (state.viewMode !== "thread") {
+      pushJumpPoint();
+      renderActiveThread(null, { preserveScroll: true });
+    }
+    if (!state.thread) {
+      state.thread = {
+        id: convId ? ("thread-" + convId) : ("stream-" + Date.now()),
+        title: String(ev.prompt || "Ask Computer").slice(0, 68),
+        badge: ev.profile || "default",
+        createdAt: "Just now",
+        projectSlug: ev.projectSlug || ev.project_slug || null,
+        activeConversationId: convId,
+        dropCapHint: dropCapEnabled,
+        turns: []
+      };
+    }
+
+    const snapTurn = normalizeTurn(
+      {
+        id: turnId !== null ? String(turnId) : (ev.id || ("stream-" + Date.now())),
+        turnId: turnId,
+        conversationId: convId,
+        prompt: ev.prompt || "",
+        hidePrompt: evHidePrompt,
+        badge: ev.profile || "default",
+        profile: ev.profile || "",
+        lane: "thread",
+        origin: "typed",
+        status: ev.status || "running",
+        projectSlug: ev.projectSlug || ev.project_slug || state.thread.projectSlug || null,
+        widgets: Array.isArray(ev.widgets) ? ev.widgets : [],
+        statusNotes: Array.isArray(ev.statusNotes || ev.status_notes)
+          ? (ev.statusNotes || ev.status_notes)
+          : [],
+        pendingQuestion: ev.pendingQuestion || ev.pending_question || null,
+        queuedMessages: Array.isArray(ev.queuedMessages || ev.queued_messages)
+          ? (ev.queuedMessages || ev.queued_messages)
+          : [],
+        markdown: ev.markdown || "",
+        html: ev.html || ""
+      },
+      0,
+      {
+        id: state.thread.id || "stream",
+        projectSlug: state.thread.projectSlug || null,
+        dropCapHint: dropCapEnabled
+      }
+    );
+
+    const statusLabel = streamStatusLabelForTurn(snapTurn, ev.progress);
+    const incomingId = snapTurn.id;
+
+    if (
+      activeStreamRef &&
+      (!activeStreamRef.boundId ||
+        String(activeStreamRef.boundId) === String(incomingId) ||
+        (turnId !== null && activeStreamRef.turn && activeStreamRef.turn.turnId === turnId))
+    ) {
+      cancelStreamRenderRaf(activeStreamRef);
+      activeStreamRef.pendingHtml = null;
+      activeStreamRef.boundId = String(incomingId);
+      activeStreamRef.conversationId = convId || activeStreamRef.conversationId;
+      const t = activeStreamRef.turn;
+      t.id = String(incomingId);
+      if (turnId !== null) t.turnId = turnId;
+      if (convId !== null) t.conversationId = convId;
+      t.status = snapTurn.status;
+      if (snapTurn.prompt) {
+        t.prompt = snapTurn.prompt;
+        if (activeStreamRef.refs.promptBox) {
+          const textEl = activeStreamRef.refs.promptBox.querySelector(".turn-prompt-text");
+          if (textEl) textEl.textContent = cleanDisplayPrompt(snapTurn.prompt);
+        }
+      }
+      if (evHidePrompt) {
+        hideActiveStreamPromptBox();
+      }
+      if (snapTurn.profile) {
+        t.profile = snapTurn.profile;
+        t.badge = snapTurn.profile;
+      }
+      if (snapTurn.projectSlug) {
+        t.projectSlug = snapTurn.projectSlug;
+        if (activeStreamRef.refs.renderProjectBadge) {
+          activeStreamRef.refs.renderProjectBadge(snapTurn.projectSlug);
+        }
+      }
+      t.statusNotes = snapTurn.statusNotes;
+      t.pendingQuestion = snapTurn.pendingQuestion;
+      t.queuedMessages = snapTurn.queuedMessages;
+      t.markdown = snapTurn.markdown;
+      t.html = snapTurn.html;
+      activeStreamRef.rawBuffer = snapTurn.markdown;
+      activeStreamRef.refs.article.dataset.turnId = String(incomingId);
+
+      if (snapTurn.markdown) {
+        activeStreamRef.refs.body.innerHTML = snapTurn.html;
+        hydrateTurnContent(activeStreamRef.refs.body, t.id);
+      } else {
+        activeStreamRef.refs.body.innerHTML =
+          '<div class="markdown-content"><p><em>' +
+          escapeHtml(statusLabel) +
+          "</em></p></div>";
+      }
+
+      if (Array.isArray(ev.widgets) && window.HCWidgets) {
+        t.widgets = ev.widgets;
+        activeStreamRef.refs.widgetsWrap.innerHTML = "";
+        ev.widgets.forEach(function (w) {
+          activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
+        });
+      }
+      renderTurnActivityLog(activeStreamRef.refs.activityWrap, t.statusNotes);
+      renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, t);
+      renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, t.queuedMessages);
+      populateTurnInfoStrip(activeStreamRef.refs.infoStrip, t);
+      if (activeStreamRef.refs.streamStatusSpan) {
+        activeStreamRef.refs.streamStatusSpan.textContent = statusLabel;
+      }
+    } else {
+      if (activeStreamRef) {
+        cleanupActiveStreamCard("cancelled");
+      }
+      clearEmptyPlaceholder();
+      if (!snapTurn.markdown) {
+        snapTurn.html =
+          '<div class="markdown-content"><p><em>' +
+          escapeHtml(statusLabel) +
+          "</em></p></div>";
+      }
+      const refs = createTurnElement(snapTurn, true);
+      if (refs.streamStatusSpan) {
+        refs.streamStatusSpan.textContent = statusLabel;
+      }
+      dom.readingColumn.appendChild(refs.article);
+      if (snapTurn.markdown) {
+        hydrateTurnContent(refs.body, snapTurn.id);
+      }
+      activeStreamRef = {
+        turn: snapTurn,
+        refs: refs,
+        boundId: String(incomingId),
+        conversationId: convId,
+        rawBuffer: snapTurn.markdown || ""
+      };
+      refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    }
+
+    if (convId !== null && state.thread) {
+      state.thread.activeConversationId = convId;
+    }
+    if (turnId !== null) {
+      state.latestTurnId = turnId;
+    }
+    if (snapTurn.projectSlug && state.thread && state.thread.projectSlug !== snapTurn.projectSlug) {
+      state.thread.projectSlug = snapTurn.projectSlug;
+      renderThreadProjectBreadcrumb();
+    }
+    syncComposerState();
+  }
+
+  function handleStreamStatusNote(ev) {
+    if (!activeStreamRef || !ev || !ev.note || typeof ev.note !== "object") return;
+    const note = ev.note;
+    if (!Array.isArray(activeStreamRef.turn.statusNotes)) {
+      activeStreamRef.turn.statusNotes = [];
+    }
+    const duplicate = activeStreamRef.turn.statusNotes.some(function (prev) {
+      return (
+        prev &&
+        Number(prev.at_ms || 0) === Number(note.at_ms || 0) &&
+        String(prev.kind || "") === String(note.kind || "") &&
+        String(prev.text || "") === String(note.text || "") &&
+        String(prev.answer || "") === String(note.answer || "")
+      );
+    });
+    if (!duplicate) {
+      activeStreamRef.turn.statusNotes.push({
+        at_ms: Number(note.at_ms || 0),
+        kind: String(note.kind || "note"),
+        text: String(note.text || ""),
+        answer: note.answer !== undefined && note.answer !== null ? String(note.answer) : null
+      });
+    }
+    renderTurnActivityLog(
+      activeStreamRef.refs.activityWrap,
+      activeStreamRef.turn.statusNotes
+    );
+    if (activeStreamRef.refs.streamStatusSpan && note.text) {
+      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
+        activeStreamRef.turn,
+        note.text
+      );
+    }
+  }
+
+  function handleStreamQuestion(ev) {
+    if (!activeStreamRef || !ev || !ev.question || typeof ev.question !== "object") return;
+    const q = ev.question;
+    const convId = parsePositiveTurnId(ev.conversationId || ev.conversation_id);
+    if (convId !== null) {
+      activeStreamRef.conversationId = convId;
+      activeStreamRef.turn.conversationId = convId;
+      if (state.thread) {
+        state.thread.activeConversationId = convId;
+      }
+    }
+    activeStreamRef.turn.pendingQuestion = {
+      question: String(q.question || ""),
+      kind: String(q.kind || "open").toLowerCase(),
+      asked_at_ms: Number(q.asked_at_ms !== undefined ? q.asked_at_ms : (q.askedAtMs || 0))
+    };
+    activeStreamRef.turn.status = "needs_attention";
+    renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
+    if (activeStreamRef.refs.streamStatusSpan) {
+      activeStreamRef.refs.streamStatusSpan.textContent = "Needs your reply";
+    }
+    syncComposerState();
+    if (activeStreamRef.refs.questionWrap) {
+      activeStreamRef.refs.questionWrap.scrollIntoView({ behavior: "instant", block: "nearest" });
+    }
+  }
+
+  function handleStreamQuestionCleared(ev) {
+    if (!activeStreamRef) return;
+    const prevQ = activeStreamRef.turn.pendingQuestion;
+    const answerText = ev && ev.answer !== undefined && ev.answer !== null
+      ? String(ev.answer)
+      : "";
+    activeStreamRef.turn.pendingQuestion = null;
+    activeStreamRef.turn.status = "running";
+    if (prevQ && prevQ.question) {
+      if (!Array.isArray(activeStreamRef.turn.statusNotes)) {
+        activeStreamRef.turn.statusNotes = [];
+      }
+      const alreadyArchived = activeStreamRef.turn.statusNotes.some(function (n) {
+        return (
+          n &&
+          String(n.kind || "").toLowerCase() === "question" &&
+          String(n.text || "") === String(prevQ.question) &&
+          String(n.answer || "") === answerText
+        );
+      });
+      if (!alreadyArchived) {
+        activeStreamRef.turn.statusNotes.push({
+          at_ms: Date.now(),
+          kind: "question",
+          text: String(prevQ.question),
+          answer: answerText || null
+        });
+        renderTurnActivityLog(
+          activeStreamRef.refs.activityWrap,
+          activeStreamRef.turn.statusNotes
+        );
+      }
+    }
+    renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
+    if (activeStreamRef.refs.streamStatusSpan) {
+      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
+        activeStreamRef.turn,
+        "Resuming…"
+      );
+    }
+    syncComposerState();
+  }
+
+  function handleStreamInboxQueued(ev) {
+    if (!activeStreamRef || !ev || !ev.message || typeof ev.message !== "object") return;
+    const msg = ev.message;
+    if (!Array.isArray(activeStreamRef.turn.queuedMessages)) {
+      activeStreamRef.turn.queuedMessages = [];
+    }
+    const list = activeStreamRef.turn.queuedMessages;
+    const normalized = {
+      at_ms: Number(msg.at_ms !== undefined ? msg.at_ms : (msg.atMs || 0)),
+      from: String(msg.from || "user"),
+      text: String(msg.text || "")
+    };
+    const optIdx = list.findIndex(function (m) {
+      return m && m._optimistic && String(m.text || "").trim() === normalized.text.trim();
+    });
+    if (optIdx >= 0) {
+      list[optIdx] = normalized;
+    } else {
+      const duplicate = list.some(function (m) {
+        return (
+          m &&
+          Number(m.at_ms || 0) === normalized.at_ms &&
+          String(m.from || "") === normalized.from &&
+          String(m.text || "") === normalized.text
+        );
+      });
+      if (!duplicate) {
+        list.push(normalized);
+      }
+    }
+    renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, list);
+  }
+
+  function handleStreamAttachEnded() {
+    if (activeStreamRef) {
+      cancelStreamRenderRaf(activeStreamRef);
+      activeStreamRef.pendingHtml = null;
+      if (activeStreamRef.refs.streamIndicator) {
+        activeStreamRef.refs.streamIndicator.remove();
+      }
+      if (activeStreamRef.refs.cancelBtn) {
+        activeStreamRef.refs.cancelBtn.remove();
+      }
+      activeStreamRef = null;
+    }
+    if (state.thread) {
+      state.thread.activeConversationId = null;
+    }
+    syncComposerState();
+  }
+
+  function handleQueuePromptError() {
+    if (!activeStreamRef || !Array.isArray(activeStreamRef.turn.queuedMessages)) return;
+    activeStreamRef.turn.queuedMessages = activeStreamRef.turn.queuedMessages.filter(
+      function (m) {
+        return !m || !m._optimistic;
+      }
+    );
+    renderTurnQueuedInbox(
+      activeStreamRef.refs.queuedWrap,
+      activeStreamRef.turn.queuedMessages
+    );
+  }
+
+  function handleQuestionAnswerError() {
+    if (!activeStreamRef || !activeStreamRef.turn) return;
+    if (activeStreamRef.turn.pendingQuestion) {
+      renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
+    }
+  }
+
   function handleStreamStart(ev) {
     const evHidePrompt = Boolean(
       ev.hidePrompt || ev.hide_prompt || isSyntheticSystemPrompt(ev.prompt)
@@ -3624,11 +4544,12 @@
       const tempTurn = {
         id: "stream-" + Date.now(),
         turnId: null,
+        conversationId: resolveActiveConversationId(),
         prompt: ev.prompt || "Follow-up",
         hidePrompt: evHidePrompt,
         badge: ev.profile || "default",
         profile: ev.profile || "",
-        lane: "interactive",
+        lane: "thread",
         origin: "typed",
         status: "running",
         durationMs: null,
@@ -3637,6 +4558,10 @@
         createdAt: ev.createdAt || "Just now",
         widgets: [],
         toolCalls: [],
+        toolIcons: [],
+        statusNotes: [],
+        pendingQuestion: null,
+        queuedMessages: [],
         html:
           '<div class="markdown-content"><p><em>' +
           escapeHtml(optThinking) +
@@ -3649,9 +4574,10 @@
         turn: tempTurn,
         refs: refs,
         boundId: null,
+        conversationId: tempTurn.conversationId,
         rawBuffer: ""
       };
-      syncComposerBusy(true);
+      syncComposerState();
       refs.article.scrollIntoView({ behavior: "instant", block: "end" });
       return;
     }
@@ -3659,11 +4585,18 @@
     const incomingId =
       ev.id || ev.turnId || ev.turn_id || ev.replyId || ("stream-" + Date.now());
     const parsedNum = parsePositiveTurnId(incomingId);
+    const incomingConv = parsePositiveTurnId(ev.conversationId || ev.conversation_id);
 
     if (activeStreamRef && !activeStreamRef.boundId) {
       activeStreamRef.boundId = String(incomingId);
       activeStreamRef.turn.id = String(incomingId);
       activeStreamRef.turn.turnId = parsedNum;
+      if (incomingConv !== null) {
+        activeStreamRef.turn.conversationId = incomingConv;
+        activeStreamRef.conversationId = incomingConv;
+      } else if (!activeStreamRef.turn.conversationId && parsedNum !== null) {
+        activeStreamRef.turn.conversationId = parsedNum;
+      }
       activeStreamRef.refs.article.dataset.turnId = String(incomingId);
       if (evHidePrompt) {
         hideActiveStreamPromptBox();
@@ -3677,8 +4610,9 @@
         activeStreamRef.refs.tsSpan.textContent = activeStreamRef.turn.createdAt;
       }
       if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = thinkingLabelForProfile(
-          activeStreamRef.turn.profile || activeStreamRef.turn.badge
+        activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
+          activeStreamRef.turn,
+          null
         );
       }
       populateTurnInfoStrip(activeStreamRef.refs.infoStrip, activeStreamRef.turn);
@@ -3701,11 +4635,12 @@
     const turn = {
       id: String(incomingId),
       turnId: parsedNum,
+      conversationId: incomingConv || resolveActiveConversationId() || parsedNum,
       prompt: ev.prompt || "Follow-up",
       hidePrompt: evHidePrompt,
       badge: ev.profile || ev.badge || "default",
       profile: ev.profile || "",
-      lane: "interactive",
+      lane: "thread",
       origin: "typed",
       status: "running",
       durationMs: null,
@@ -3714,6 +4649,10 @@
       createdAt: ev.createdAt || ev.created_at || "Just now",
       widgets: [],
       toolCalls: [],
+      toolIcons: [],
+      statusNotes: [],
+      pendingQuestion: null,
+      queuedMessages: [],
       html:
         '<div class="markdown-content"><p><em>' +
         escapeHtml(startThinking) +
@@ -3726,23 +4665,25 @@
       turn: turn,
       refs: refs,
       boundId: String(incomingId),
+      conversationId: turn.conversationId,
       rawBuffer: ""
     };
-    syncComposerBusy(true);
+    syncComposerState();
     refs.article.scrollIntoView({ behavior: "instant", block: "end" });
   }
 
   function handleStreamProgress(ev) {
     if (!activeStreamRef) return;
     const rawStatus = String(ev.status || "").trim();
+    if (activeStreamRef.turn.status === "queued" || activeStreamRef.turn.status === "needs_attention") {
+      activeStreamRef.turn.status = "running";
+      syncComposerState();
+    }
     if (activeStreamRef.refs.streamStatusSpan) {
-      if (!rawStatus || rawStatus === "Thinking…") {
-        activeStreamRef.refs.streamStatusSpan.textContent = thinkingLabelForProfile(
-          activeStreamRef.turn.profile || activeStreamRef.turn.badge
-        );
-      } else {
-        activeStreamRef.refs.streamStatusSpan.textContent = rawStatus;
-      }
+      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
+        activeStreamRef.turn,
+        rawStatus
+      );
     }
   }
 
@@ -3832,6 +4773,7 @@
     const html = ev.html || ev.renderedHtml || ev.rendered_html || "";
     const md = ev.markdown !== undefined ? ev.markdown : activeStreamRef.rawBuffer;
     const finishedTurnId = parsePositiveTurnId(ev.turnId || ev.id);
+    const doneConvId = parsePositiveTurnId(ev.conversationId || ev.conversation_id);
 
     activeStreamRef.turn.status = "completed";
     if (finishedTurnId !== null) {
@@ -3839,6 +4781,9 @@
       activeStreamRef.turn.id = String(finishedTurnId);
       activeStreamRef.refs.article.dataset.turnId = String(finishedTurnId);
       state.latestTurnId = finishedTurnId;
+    }
+    if (doneConvId !== null) {
+      activeStreamRef.turn.conversationId = doneConvId;
     }
     if (ev.profile) {
       activeStreamRef.turn.profile = ev.profile;
@@ -3859,7 +4804,6 @@
         }
       }
       renderThreadProjectBreadcrumb();
-      syncComposerPlaceholder();
     }
     if (typeof ev.durationMs === "number") {
       activeStreamRef.turn.durationMs = ev.durationMs;
@@ -3867,6 +4811,19 @@
     if (Array.isArray(ev.denied)) {
       activeStreamRef.turn.denied = ev.denied;
     }
+    const doneNotes = ev.statusNotes || ev.status_notes;
+    if (Array.isArray(doneNotes) && doneNotes.length > 0) {
+      activeStreamRef.turn.statusNotes = doneNotes;
+    }
+    renderTurnActivityLog(
+      activeStreamRef.refs.activityWrap,
+      activeStreamRef.turn.statusNotes
+    );
+    activeStreamRef.turn.pendingQuestion = null;
+    activeStreamRef.turn.queuedMessages = [];
+    renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, null);
+    renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, []);
+
     if (ev.createdAt) {
       activeStreamRef.turn.createdAt = ev.createdAt;
       activeStreamRef.refs.tsSpan.textContent = ev.createdAt;
@@ -3901,12 +4858,18 @@
     if (activeStreamRef.refs.streamIndicator) {
       activeStreamRef.refs.streamIndicator.remove();
     }
+    if (activeStreamRef.refs.cancelBtn) {
+      activeStreamRef.refs.cancelBtn.remove();
+    }
 
     if (ev.hidePrompt || ev.hide_prompt) {
       hideActiveStreamPromptBox();
     }
 
-    state.thread.turns.push(activeStreamRef.turn);
+    upsertTurnInActiveThread(activeStreamRef.turn);
+    if (state.thread) {
+      state.thread.activeConversationId = null;
+    }
     if (
       (!state.thread.title || state.thread.title === "Ask Computer") &&
       activeStreamRef.turn.prompt &&
@@ -3922,30 +4885,50 @@
     activeStreamRef.refs.article.scrollIntoView({ behavior: "instant", block: "end" });
     lastSyncedThreadRef = state.thread;
     activeStreamRef = null;
-    syncComposerBusy(false);
+    syncComposerState();
     updateActivatedDayPlanDates(ev.activatedDayPlanDates || ev.activated_day_plan_dates || null);
   }
 
   function handleStreamError(ev) {
-    const errMsg = String(ev.message || "Request failed.");
+    const errMsg = String((ev && ev.message) || "Request failed.");
+    const isCancelled = /cancel/i.test(errMsg);
     if (activeStreamRef) {
       cancelStreamRenderRaf(activeStreamRef);
       activeStreamRef.pendingHtml = null;
       if (activeStreamRef.refs.streamIndicator) {
         activeStreamRef.refs.streamIndicator.remove();
       }
+      if (activeStreamRef.refs.cancelBtn) {
+        activeStreamRef.refs.cancelBtn.remove();
+      }
+      activeStreamRef.turn.pendingQuestion = null;
+      activeStreamRef.turn.queuedMessages = [];
+      activeStreamRef.turn.status = isCancelled ? "cancelled" : "failed";
+      renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, null);
+      renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, []);
       if (!activeStreamRef.rawBuffer) {
         activeStreamRef.refs.body.innerHTML = "";
-        const callout = el("aside", "callout callout-caution");
-        callout.appendChild(el("div", "callout-title", "Request Failed"));
+        const callout = el(
+          "aside",
+          "callout " + (isCancelled ? "callout-note" : "callout-caution")
+        );
+        callout.appendChild(
+          el("div", "callout-title", isCancelled ? "Cancelled" : "Request Failed")
+        );
         const body = el("div", "callout-body");
         body.appendChild(el("p", "", errMsg));
         callout.appendChild(body);
         activeStreamRef.refs.body.appendChild(callout);
       }
+      if (activeStreamRef.turn.turnId !== null) {
+        upsertTurnInActiveThread(activeStreamRef.turn);
+      }
       activeStreamRef = null;
     }
-    syncComposerBusy(false);
+    if (state.thread) {
+      state.thread.activeConversationId = null;
+    }
+    syncComposerState();
   }
 
   /* ------------------------------------------------------------------------
@@ -4276,23 +5259,147 @@
     }
   }
 
-  function renderHistoryResults(items) {
+  function renderHistoryResults(items, activeThreads) {
     const list = Array.isArray(items) ? items : [];
     state.history = list;
+    if (Array.isArray(activeThreads)) {
+      state.activeThreads = activeThreads;
+    }
+    const activeList = Array.isArray(state.activeThreads) ? state.activeThreads : [];
     if (!dom.drawerHistoryList || state.drawerTab !== "history") return;
     dom.drawerHistoryList.innerHTML = "";
     drawerItemNodes = [];
     selectedDrawerNode = null;
     drawerSelectedIdx = 0;
 
-    if (list.length === 0) {
+    if (activeList.length === 0 && list.length === 0) {
       dom.drawerHistoryList.appendChild(
         el("div", "w-muted", "No matching turns in history.db.")
       );
       return;
     }
 
-    list.forEach(function (entry, idx) {
+    let navIdx = 0;
+
+    if (activeList.length > 0) {
+      dom.drawerHistoryList.appendChild(
+        el("div", "drawer-section-subtitle", "Active Threads")
+      );
+      activeList.forEach(function (entry) {
+        const entryTurnId = parsePositiveTurnId(
+          entry.id || entry.conversation_id || entry.conversationId
+        );
+        const entryConvId = parsePositiveTurnId(
+          entry.conversation_id || entry.conversationId || entry.id
+        );
+        const isCurrent =
+          state.viewMode === "thread" &&
+          state.thread &&
+          ((entryConvId !== null && state.thread.activeConversationId === entryConvId) ||
+            (entryTurnId !== null &&
+              Array.isArray(state.thread.turns) &&
+              state.thread.turns.some(function (t) {
+                return (
+                  t.turnId === entryTurnId ||
+                  (entryConvId !== null && t.conversationId === entryConvId)
+                );
+              })));
+
+        const btn = el(
+          "button",
+          "drawer-item drawer-active-thread" + (isCurrent ? " is-active" : "")
+        );
+        btn.type = "button";
+        const top = el("div", "drawer-item-top");
+        top.appendChild(
+          el(
+            "span",
+            "",
+            entry.title || entry.request || ("Thread #" + (entryConvId || entryTurnId))
+          )
+        );
+        const badgeGroup = el("span", "drawer-item-badges");
+        const entryProject = entry.project_slug || entry.projectSlug || null;
+        if (entryProject) {
+          const pBadge = el(
+            "span",
+            "project-badge-chip is-compact",
+            "[" + entryProject + "]"
+          );
+          pBadge.title = 'Open project "' + entryProject + '"';
+          pBadge.addEventListener("click", function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openProjectDetailView(entryProject);
+            toggleHistoryDrawer(false);
+          });
+          badgeGroup.appendChild(pBadge);
+        }
+
+        const rawStatus = String(entry.status || "running").toLowerCase();
+        const statusLabel =
+          rawStatus === "needs_attention"
+            ? "Needs Reply"
+            : rawStatus === "queued"
+            ? "Queued"
+            : "Running";
+        const statusBadge = el("span", "thread-status-badge", statusLabel);
+        statusBadge.dataset.status = rawStatus;
+        badgeGroup.appendChild(statusBadge);
+
+        if (entry.profile) {
+          const pPill = el("span", "profile-badge", entry.profile);
+          pPill.dataset.badge = String(entry.profile).toLowerCase();
+          badgeGroup.appendChild(pPill);
+        }
+        top.appendChild(badgeGroup);
+        btn.appendChild(top);
+
+        const pq = entry.pending_question || entry.pendingQuestion || null;
+        const statusText = entry.latest_status || entry.latestStatus || "";
+        const preview =
+          pq && pq.question
+            ? "Question: " + pq.question
+            : statusText ||
+              (entry.request && entry.request !== entry.title ? entry.request : "");
+        if (preview) {
+          btn.appendChild(el("div", "drawer-item-snippet", preview));
+        }
+        const elapsedSecs = Number(entry.elapsed_secs || entry.elapsedSecs || 0);
+        const elapsedText =
+          elapsedSecs >= 60
+            ? Math.floor(elapsedSecs / 60) + "m " + (elapsedSecs % 60) + "s active"
+            : elapsedSecs + "s active";
+        btn.appendChild(
+          el("div", "w-muted", elapsedText + " · #" + (entryTurnId || entryConvId))
+        );
+
+        const myIdx = navIdx;
+        navIdx += 1;
+        btn.addEventListener("mouseenter", function () {
+          drawerSelectedIdx = myIdx;
+          syncDrawerSelection(false);
+        });
+        btn.addEventListener("click", function () {
+          if (entryTurnId !== null) {
+            pushJumpPoint();
+            stopTtsIfSpeaking();
+            hostOpenHistoryTurn(entryTurnId);
+          }
+          toggleHistoryDrawer(false);
+        });
+
+        dom.drawerHistoryList.appendChild(btn);
+      });
+    }
+
+    if (activeList.length > 0 && list.length > 0) {
+      dom.drawerHistoryList.appendChild(
+        el("div", "drawer-section-subtitle", "Recent History")
+      );
+    }
+
+    list.forEach(function (entry) {
       const entryTurnId = parsePositiveTurnId(entry.turnId || entry.turn_id || entry.id);
       const isCurrent =
         state.viewMode === "thread" &&
@@ -4337,8 +5444,10 @@
         btn.appendChild(el("div", "w-muted", entry.createdAt));
       }
 
+      const myIdx = navIdx;
+      navIdx += 1;
       btn.addEventListener("mouseenter", function () {
-        drawerSelectedIdx = idx;
+        drawerSelectedIdx = myIdx;
         syncDrawerSelection(false);
       });
 
@@ -4835,12 +5944,44 @@
         break;
       }
 
+      case "stream_snapshot":
+        handleStreamSnapshot(ev);
+        break;
+
       case "stream_start":
         handleStreamStart(ev);
         break;
 
       case "stream_progress":
         handleStreamProgress(ev);
+        break;
+
+      case "stream_status_note":
+        handleStreamStatusNote(ev);
+        break;
+
+      case "stream_question":
+        handleStreamQuestion(ev);
+        break;
+
+      case "stream_question_cleared":
+        handleStreamQuestionCleared(ev);
+        break;
+
+      case "stream_inbox_queued":
+        handleStreamInboxQueued(ev);
+        break;
+
+      case "stream_attach_ended":
+        handleStreamAttachEnded(ev);
+        break;
+
+      case "queue_prompt_error":
+        handleQueuePromptError(ev);
+        break;
+
+      case "question_answer_error":
+        handleQuestionAnswerError(ev);
         break;
 
       case "stream_chunk":
@@ -4865,7 +6006,8 @@
 
       case "history_results": {
         const results = ev.results || ev.items || ev.turns || [];
-        renderHistoryResults(results);
+        const active = ev.activeThreads || ev.active_threads;
+        renderHistoryResults(results, active);
         break;
       }
 
@@ -4899,7 +6041,6 @@
       case "thread_loaded": {
         cancelStreamRenderRaf(activeStreamRef);
         activeStreamRef = null;
-        syncComposerBusy(false);
         if (Array.isArray(ev.activatedDayPlanDates || ev.activated_day_plan_dates)) {
           state.activatedDayPlanDates = (
             ev.activatedDayPlanDates || ev.activated_day_plan_dates
@@ -5163,6 +6304,7 @@
     /* 3. Clean Sticky Bottom Follow-Up Composer */
     const composerDock = el("footer", "composer-dock");
     const composerCard = el("form", "composer-card");
+    dom.composerCard = composerCard;
 
     const textarea = el("textarea", "composer-textarea");
     textarea.rows = 1;
@@ -5177,11 +6319,85 @@
       textarea.style.height = "auto";
       textarea.style.height = Math.min(150, textarea.scrollHeight) + "px";
     }
+
+    function submitComposer(steerMode) {
+      const val = textarea.value.trim();
+      if (!val) return;
+
+      if (activeStreamRef && hasActivePendingQuestion()) {
+        const convId = resolveActiveConversationId();
+        textarea.value = "";
+        autoResizeComposer();
+        submitQuestionAnswer(convId, val, null);
+        return;
+      }
+
+      let resolvedProfile =
+        state.selectedProfile && state.selectedProfile !== "auto"
+          ? state.selectedProfile
+          : undefined;
+      let promptText = val;
+      const slashMatch = val.match(/^\/(carbon|c|deep|d|fast)(?:\s+([\s\S]*))?$/i);
+      if (slashMatch) {
+        const alias = slashMatch[1].toLowerCase();
+        const rest = String(slashMatch[2] || "").trim();
+        if (!rest) {
+          showToast("Enter a prompt after /" + alias, "warn");
+          return;
+        }
+        if (alias === "carbon" || alias === "c") {
+          resolvedProfile = "carbon";
+        } else if (alias === "deep" || alias === "d") {
+          resolvedProfile = "deep";
+        } else if (alias === "fast") {
+          resolvedProfile = "fast";
+        }
+        promptText = rest;
+      }
+
+      textarea.value = "";
+      autoResizeComposer();
+
+      const sendOpts = {};
+      if (resolvedProfile) {
+        sendOpts.profile = resolvedProfile;
+      }
+      if (state.viewMode === "project_detail" && state.activeProjectSlug) {
+        sendOpts.new = true;
+        sendOpts.project = state.activeProjectSlug;
+      }
+      const optsArg = Object.keys(sendOpts).length > 0 ? sendOpts : undefined;
+
+      if (activeStreamRef) {
+        if (steerMode) {
+          sendSteerPrompt(promptText, optsArg);
+        } else {
+          sendQueuePrompt(promptText, optsArg);
+        }
+        return;
+      }
+
+      window.sendPrompt(promptText, optsArg);
+    }
+
     textarea.addEventListener("input", autoResizeComposer);
     textarea.addEventListener("keydown", function (ev) {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key === "Enter") {
         ev.preventDefault();
-        composerCard.requestSubmit();
+        submitComposer(Boolean(activeStreamRef) && !hasActivePendingQuestion());
+      } else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        submitComposer(false);
+      } else if (
+        ev.key === "Enter" &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        activeStreamRef
+      ) {
+        ev.preventDefault();
+        submitComposer(false);
       } else if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -5218,59 +6434,32 @@
     });
     dom.profilePill = profilePill;
 
+    const steerBtn = el("button", "composer-steer-btn", "Steer now");
+    steerBtn.type = "button";
+    steerBtn.hidden = true;
+    steerBtn.title = "Interrupt current turn and steer immediately (Ctrl+Shift+Enter)";
+    steerBtn.addEventListener("click", function () {
+      submitComposer(true);
+    });
+    dom.steerBtn = steerBtn;
+
     const sendBtn = el("button", "composer-send-btn", "Send ↵");
     sendBtn.type = "submit";
     dom.sendBtn = sendBtn;
 
     composerCard.addEventListener("submit", function (ev) {
       ev.preventDefault();
-      if (activeStreamRef) return;
-      const val = textarea.value.trim();
-      if (!val) return;
-      let resolvedProfile =
-        state.selectedProfile && state.selectedProfile !== "auto"
-          ? state.selectedProfile
-          : undefined;
-      let promptText = val;
-      const slashMatch = val.match(/^\/(carbon|c|deep|d|fast)(?:\s+([\s\S]*))?$/i);
-      if (slashMatch) {
-        const alias = slashMatch[1].toLowerCase();
-        const rest = String(slashMatch[2] || "").trim();
-        if (!rest) {
-          showToast("Enter a prompt after /" + alias, "warn");
-          return;
-        }
-        if (alias === "carbon" || alias === "c") {
-          resolvedProfile = "carbon";
-        } else if (alias === "deep" || alias === "d") {
-          resolvedProfile = "deep";
-        } else if (alias === "fast") {
-          resolvedProfile = "fast";
-        }
-        promptText = rest;
-      }
-      textarea.value = "";
-      autoResizeComposer();
-      const sendOpts = {};
-      if (resolvedProfile) {
-        sendOpts.profile = resolvedProfile;
-      }
-      if (state.viewMode === "project_detail" && state.activeProjectSlug) {
-        sendOpts.new = true;
-        sendOpts.project = state.activeProjectSlug;
-      }
-      window.sendPrompt(
-        promptText,
-        Object.keys(sendOpts).length > 0 ? sendOpts : undefined
-      );
+      submitComposer(false);
     });
 
     composerCard.appendChild(textarea);
     composerCard.appendChild(profilePill);
+    composerCard.appendChild(steerBtn);
     composerCard.appendChild(sendBtn);
     composerDock.appendChild(composerCard);
     document.body.appendChild(composerDock);
     dom.composerInput = textarea;
+    syncComposerState();
 
     /* 4. Slide-Over History & Schedules Drawer (inert when closed) */
     const drawerBackdrop = el("div", "drawer-backdrop");
@@ -5542,6 +6731,8 @@
       ["n / N", "Next / previous match"],
       ["i / c", "Focus follow-up composer"],
       ["Ctrl+Enter", "Send follow-up prompt"],
+      ["Enter (running)", "Reply to question or queue follow-up"],
+      ["Ctrl+Shift+Enter", "Steer active thread immediately"],
       ["s", "Speak / stop TTS"],
       ["P", "Projects view"],
       ["S", "Scheduled Actions view"],

@@ -822,6 +822,19 @@ pub fn resolve_mcp_call(
                 (!tool.is_empty()).then(|| tool.to_string()),
             ));
         }
+        let threads_prefix = format!("{}_", crate::mcp::INTERNAL_THREADS_MCP_SERVER);
+        if let Some(tool) = rest.strip_prefix(&threads_prefix) {
+            let longer_known = known_servers.iter().any(|s| {
+                s.len() > crate::mcp::INTERNAL_THREADS_MCP_SERVER.len()
+                    && rest.starts_with(&format!("{s}_"))
+            });
+            if !longer_known {
+                return Some((
+                    crate::mcp::INTERNAL_THREADS_MCP_SERVER.to_string(),
+                    (!tool.is_empty()).then(|| tool.to_string()),
+                ));
+            }
+        }
         if let Some(server) = known_servers
             .iter()
             .filter(|s| rest.starts_with(&format!("{s}_")))
@@ -1011,14 +1024,59 @@ pub fn extract_mcp_subagent_call(call: &Value) -> Option<McpSubagentCall> {
     })
 }
 
+/// Extracted `threads` internal MCP tool invocation, supporting both lazy
+/// `call_mcp_tool` and eager `mcp_threads_*` forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpThreadsCall {
+    pub tool_name: String,
+    pub caller_turn_id: Option<u64>,
+}
+
+/// Extract `(tool_name, caller_turn_id)` when `params` targets the internal
+/// `threads` server from ACP `tool_call`, `tool_call_update`, or
+/// `session/request_permission` params.
+pub fn extract_mcp_threads_call(params: &Value) -> Option<McpThreadsCall> {
+    let call = params.get("toolCall").unwrap_or(params);
+    let name = call.get("name").and_then(Value::as_str);
+    if name == Some("call_mcp_tool") {
+        if mcp_server_name(call).as_deref() != Some(crate::mcp::INTERNAL_THREADS_MCP_SERVER) {
+            return None;
+        }
+        let tool_name = mcp_tool_name(call)?;
+        let args = extract_mcp_ui_arguments(call, true);
+        let caller_turn_id = args
+            .as_ref()
+            .and_then(|a| a.get("caller_turn_id"))
+            .and_then(Value::as_u64);
+        return Some(McpThreadsCall {
+            tool_name,
+            caller_turn_id,
+        });
+    }
+    let prefix = format!("mcp_{}_", crate::mcp::INTERNAL_THREADS_MCP_SERVER);
+    let tool_name = name?.strip_prefix(&prefix)?;
+    if tool_name.is_empty() {
+        return None;
+    }
+    let args = extract_mcp_ui_arguments(call, false);
+    let caller_turn_id = args
+        .as_ref()
+        .and_then(|a| a.get("caller_turn_id"))
+        .and_then(Value::as_u64);
+    Some(McpThreadsCall {
+        tool_name: tool_name.to_string(),
+        caller_turn_id,
+    })
+}
+
 /// The shell command on a `toolCall` object, if it is one.
 ///
 /// Scoped to shell-execution tool calls (`kind == "execute"` or
-/// `name == "run_command"`) and explicitly excludes lazy MCP dispatch tools so
+/// `name == "run_command"`) and explicitly excludes lazy and eager MCP tools so
 /// MCP calls are never misparsed as shell commands.
 pub fn tool_command(call: &Value) -> Option<String> {
     let name = call.get("name").and_then(Value::as_str);
-    if is_lazy_mcp_tool(name) {
+    if is_lazy_mcp_tool(name) || name.is_some_and(|n| n.starts_with("mcp_")) {
         return None;
     }
     let is_execute =
@@ -1099,6 +1157,22 @@ pub fn tool_progress(tool_call: &Value) -> Option<String> {
         return sanitize_status(&label, PROGRESS_STATUS_CHARS);
     }
 
+    if let Some(threads) = extract_mcp_threads_call(tool_call) {
+        if is_update {
+            return None;
+        }
+        let label = match threads.tool_name.as_str() {
+            "list_threads" => Some("Listing threads…"),
+            "read_thread" => Some("Reading thread…"),
+            "send_thread_message" => Some("Messaging thread…"),
+            "cancel_thread" => Some("Cancelling thread…"),
+            // `notify_user`, `ask_user`, `attach_to_thread`, and `check_inbox`
+            // update thread state directly or run silently without progress spam.
+            _ => None,
+        };
+        return label.and_then(|s| sanitize_status(s, PROGRESS_STATUS_CHARS));
+    }
+
     let raw_title = tool_call.get("title").and_then(Value::as_str);
     if is_update && raw_title.is_none() {
         return None;
@@ -1118,7 +1192,12 @@ pub fn tool_progress(tool_call: &Value) -> Option<String> {
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("other");
-    if kind == "execute" {
+    if kind == "execute"
+        && !tool_call
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.starts_with("mcp_"))
+    {
         let label = tool_command(tool_call)
             .as_deref()
             .and_then(command_program)
@@ -1761,10 +1840,14 @@ mod tests {
             resolve_mcp_call(&json!({"name": "call_mcp_tool"}), &known),
             None
         );
-        // Eager internal mcp-ui.
+        // Eager internal mcp-ui and threads.
         assert_eq!(
             resolve_mcp_call(&json!({"name": "mcp_mcp-ui_show_widget"}), &known),
             Some(("mcp-ui".to_string(), Some("show_widget".to_string())))
+        );
+        assert_eq!(
+            resolve_mcp_call(&json!({"name": "mcp_threads_notify_user"}), &known),
+            Some(("threads".to_string(), Some("notify_user".to_string())))
         );
         // Longest server name wins for underscored server names.
         assert_eq!(
@@ -1774,6 +1857,142 @@ mod tests {
         // Non-MCP tool returns None.
         assert_eq!(
             resolve_mcp_call(&json!({"name": "run_command"}), &known),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_lazy_and_eager_mcp_threads_calls_across_acp_events() {
+        // 1. Lazy call_mcp_tool on tool_call with object Arguments and caller_turn_id.
+        let lazy_call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_th_1",
+            "name": "call_mcp_tool",
+            "kind": "execute",
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "notify_user",
+                "Arguments": {
+                    "message": "Checking calendar",
+                    "caller_turn_id": 42
+                }
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call(&lazy_call),
+            Some(McpThreadsCall {
+                tool_name: "notify_user".to_string(),
+                caller_turn_id: Some(42),
+            })
+        );
+        assert_eq!(tool_command(&lazy_call), None);
+        assert_eq!(tool_progress(&lazy_call), None);
+
+        // 2. Lazy call_mcp_tool inside session/request_permission params with JSON string Arguments.
+        let perm_params = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_th_2",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {
+                    "ServerName": "threads",
+                    "ToolName": "ask_user",
+                    "Arguments": "{\"question\":\"Deploy?\",\"kind\":\"yes_no\",\"caller_turn_id\":99}"
+                }
+            },
+            "options": []
+        });
+        assert_eq!(
+            extract_mcp_threads_call(&perm_params),
+            Some(McpThreadsCall {
+                tool_name: "ask_user".to_string(),
+                caller_turn_id: Some(99),
+            })
+        );
+        assert_eq!(permission_command(&perm_params), None);
+        assert_eq!(tool_progress(&perm_params["toolCall"]), None);
+
+        // 3. Lazy tool_call_update without caller_turn_id.
+        let lazy_update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_th_3",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "args": {
+                "serverName": "threads",
+                "toolName": "list_threads",
+                "arguments": {"include_recent": true}
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call(&lazy_update),
+            Some(McpThreadsCall {
+                tool_name: "list_threads".to_string(),
+                caller_turn_id: None,
+            })
+        );
+        assert_eq!(tool_progress(&lazy_update), None);
+
+        // 4. Eager mcp_threads_<tool> calls (including kind="execute") never misparse as shell commands.
+        let eager_attach = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_th_4",
+            "name": "mcp_threads_attach_to_thread",
+            "kind": "execute",
+            "args": {
+                "conversation_id": 7,
+                "caller_turn_id": 105
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call(&eager_attach),
+            Some(McpThreadsCall {
+                tool_name: "attach_to_thread".to_string(),
+                caller_turn_id: Some(105),
+            })
+        );
+        assert_eq!(tool_command(&eager_attach), None);
+        assert_eq!(tool_progress(&eager_attach), None);
+
+        let eager_read = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc_th_5",
+            "name": "mcp_threads_read_thread",
+            "kind": "execute",
+            "rawInput": {"conversation_id": 12}
+        });
+        assert_eq!(
+            extract_mcp_threads_call(&eager_read),
+            Some(McpThreadsCall {
+                tool_name: "read_thread".to_string(),
+                caller_turn_id: None,
+            })
+        );
+        assert_eq!(tool_command(&eager_read), None);
+        assert_eq!(
+            tool_progress(&eager_read).as_deref(),
+            Some("Reading thread…")
+        );
+
+        // Non-threads calls and incomplete stubs return None.
+        assert_eq!(
+            extract_mcp_threads_call(&json!({
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}
+            })),
+            None
+        );
+        assert_eq!(
+            extract_mcp_threads_call(&json!({"name": "mcp_threads_"})),
+            None
+        );
+        assert_eq!(
+            extract_mcp_threads_call(&json!({
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "threads"}
+            })),
             None
         );
     }

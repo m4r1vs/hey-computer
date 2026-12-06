@@ -12,12 +12,12 @@ use hey_computer::memory::MemorySnapshot;
 use hey_computer::projects::{
     self, AgentProjectConfig, ProjectSubpage, ProjectSummary, strip_frontmatter, validate_slug,
 };
-use hey_computer::protocol::WidgetSpec;
+use hey_computer::protocol::{PendingQuestion, StatusNote, WidgetSpec};
 use hey_computer::render::render_markdown;
 use hey_computer::scheduler::{humanize_schedule_name, humanize_schedule_spec};
 use hey_computer::store::{
-    self, CodingSessionRecord, HistoryFeedOptions, HistoryItem, ListFilter, RecallHit,
-    RecallOptions, RecallSort, ScheduleRecord, TurnOrigin, TurnRecord, TurnStatus,
+    self, CodingSessionRecord, HistoryActiveThread, HistoryFeedOptions, HistoryItem, ListFilter,
+    ScheduleRecord, TurnOrigin, TurnRecord, TurnStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,12 @@ pub struct ViewerTurn {
     pub denied: Vec<String>,
     #[serde(default)]
     pub widgets: Vec<WidgetSpec>,
+    #[serde(default)]
+    pub status_notes: Vec<StatusNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
+    #[serde(default)]
+    pub tool_icons: Vec<String>,
     pub markdown: String,
     pub html: String,
     #[serde(default)]
@@ -86,10 +92,40 @@ pub struct ViewerThread {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_conversation_id: Option<u64>,
     #[serde(default)]
     pub drop_cap_hint: bool,
     #[serde(default)]
     pub turns: Vec<ViewerTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerActiveThread {
+    pub id: String,
+    pub turn_id: u64,
+    pub conversation_id: u64,
+    pub lane: String,
+    pub status: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
+    pub elapsed_secs: u64,
+    pub title: String,
+    pub request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerHistoryFeed {
+    pub active_threads: Vec<ViewerActiveThread>,
+    pub items: Vec<HistoryEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,7 +571,7 @@ pub fn turn_record_to_viewer_turn(
     ViewerTurn {
         id: turn.id.to_string(),
         turn_id: Some(turn.id),
-        conversation_id: Some(turn.conversation_id.unwrap_or(turn.id)),
+        conversation_id: Some(turn.conversation_id),
         prompt: display_prompt,
         hide_prompt,
         badge,
@@ -555,6 +591,9 @@ pub fn turn_record_to_viewer_turn(
         word_count,
         denied: turn.denied,
         widgets: turn.widgets,
+        status_notes: turn.status_notes,
+        pending_question: turn.pending_question,
+        tool_icons: turn.tool_icons,
         markdown: turn.answer,
         html,
         is_morning_brief: morning_brief,
@@ -570,7 +609,11 @@ fn build_thread_from_turns(
 ) -> (ViewerThread, u64) {
     let first = &turns[0];
     let last_id = turns.last().map(|t| t.id).unwrap_or(first.id);
-    let root_id = first.conversation_id.unwrap_or(first.id);
+    let root_id = first.conversation_id;
+    let active_conversation_id = turns
+        .iter()
+        .any(|t| t.status.is_active())
+        .then_some(root_id);
     let first_sched = first.schedule_id.and_then(|sid| sched_names.get(&sid));
     let first_hidden = should_hide_turn_prompt(first, true);
     let title = extract_markdown_title(&first.answer)
@@ -631,6 +674,7 @@ fn build_thread_from_turns(
             badge,
             created_at,
             project_slug,
+            active_conversation_id,
             drop_cap_hint: drop_cap_flag,
             turns: viewer_turns,
         },
@@ -639,6 +683,10 @@ fn build_thread_from_turns(
 }
 
 /// Load the conversation thread for `turn_id` from `<state_dir>/history.db`.
+///
+/// Includes completed prior turns plus any active (`queued`, `running`,
+/// `needs_attention`) turn in the same conversation so live viewer attach
+/// preserves full thread context.
 pub fn load_thread_for_turn(
     state_dir: &Path,
     turn_id: u64,
@@ -647,15 +695,51 @@ pub fn load_thread_for_turn(
     if turn_id == 0 {
         return Ok(None);
     }
+    let Some(target) = store::get_turn(state_dir, turn_id)? else {
+        return Ok(None);
+    };
+    let root_cid = target.conversation_id;
+    let hidden_flag = target.hidden;
     let mut turns = store::conversation_turns(state_dir, turn_id, true, MAX_THREAD_TURNS)?;
-    if turns.is_empty()
-        && let Some(single) = store::get_turn(state_dir, turn_id)?
-    {
-        turns.push(single);
+
+    for active_status in [
+        TurnStatus::NeedsAttention,
+        TurnStatus::Running,
+        TurnStatus::Queued,
+    ] {
+        let active_rows = store::list_turns(
+            state_dir,
+            &ListFilter {
+                lane: None,
+                status: Some(active_status),
+                include_suppressed: false,
+                include_hidden: hidden_flag,
+                project: None,
+                limit: 200,
+            },
+        )?;
+        for row in active_rows {
+            if row.conversation_id == root_cid
+                && row.hidden == hidden_flag
+                && !turns.iter().any(|t| t.id == row.id)
+            {
+                turns.push(row);
+            }
+        }
+    }
+
+    if !turns.iter().any(|t| t.id == target.id) && (turns.is_empty() || target.id == turn_id) {
+        turns.push(target);
     }
     if turns.is_empty() {
         return Ok(None);
     }
+    turns.sort_by_key(|t| t.id);
+    if turns.len() > MAX_THREAD_TURNS {
+        let skip = turns.len() - MAX_THREAD_TURNS;
+        turns.drain(0..skip);
+    }
+
     let sched_names = schedule_name_map(Some(state_dir));
     Ok(Some(build_thread_from_turns(
         turns,
@@ -689,7 +773,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         hide_prompt: false,
         badge: "file".to_string(),
         profile: String::new(),
-        lane: "interactive".to_string(),
+        lane: "thread".to_string(),
         origin: "cli".to_string(),
         status: "completed".to_string(),
         error_message: None,
@@ -704,6 +788,9 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         word_count,
         denied: Vec::new(),
         widgets: Vec::new(),
+        status_notes: Vec::new(),
+        pending_question: None,
+        tool_icons: Vec::new(),
         markdown: raw,
         html,
         is_morning_brief: morning_brief,
@@ -717,6 +804,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
         badge: "file".to_string(),
         created_at: file_name.to_string(),
         project_slug: None,
+        active_conversation_id: None,
         drop_cap_hint: drop_cap_flag,
         turns: vec![turn],
     })
@@ -729,6 +817,7 @@ pub fn empty_thread(drop_cap_flag: bool) -> ViewerThread {
         badge: "default".to_string(),
         created_at: store::local_today_ymd(),
         project_slug: None,
+        active_conversation_id: None,
         drop_cap_hint: drop_cap_flag,
         turns: Vec::new(),
     }
@@ -811,16 +900,40 @@ pub fn resolve_initial_thread(
             Err(err) => tracing::warn!("cannot list recent turns from history.db: {err:#}"),
         }
 
+        // If no completed turn exists yet, surface the latest active user thread.
+        for active_status in [
+            TurnStatus::NeedsAttention,
+            TurnStatus::Running,
+            TurnStatus::Queued,
+        ] {
+            if let Ok(active_turns) = store::list_turns(
+                dir,
+                &ListFilter {
+                    lane: Some(store::Lane::Thread),
+                    status: Some(active_status),
+                    include_suppressed: false,
+                    include_hidden: false,
+                    project: None,
+                    limit: 1,
+                },
+            ) && let Some(active) = active_turns.into_iter().next()
+                && let Ok(Some((thread, latest_id))) =
+                    load_thread_for_turn(dir, active.id, drop_cap_flag)
+            {
+                return Ok((thread, Some(latest_id)));
+            }
+        }
+
         // Legacy `last.json` fallback when `history.db` does not exist yet.
         if let Ok(Some(legacy)) = store::load_last_for_lane(dir, None) {
             let ts_ms = (legacy.timestamp as i64).saturating_mul(1000);
             let rec = TurnRecord {
                 id: legacy.id,
-                lane: store::Lane::Interactive,
+                lane: store::Lane::Thread,
                 status: TurnStatus::Completed,
                 profile: legacy.profile,
                 session_id: None,
-                conversation_id: legacy.conversation_id,
+                conversation_id: legacy.conversation_id.unwrap_or(legacy.id),
                 created_at_ms: ts_ms,
                 started_at_ms: None,
                 finished_at_ms: Some(ts_ms),
@@ -837,6 +950,10 @@ pub fn resolve_initial_thread(
                 hidden: false,
                 caller: None,
                 project_slug: None,
+                status_notes: Vec::new(),
+                pending_question: None,
+                tool_icons: Vec::new(),
+                thread_hop: 0,
             };
             let latest_id = (rec.id > 0).then_some(rec.id);
             let (thread, _) = build_thread_from_turns(vec![rec], drop_cap_flag, &HashMap::new());
@@ -847,48 +964,100 @@ pub fn resolve_initial_thread(
     Ok((empty_thread(drop_cap_flag), None))
 }
 
-/// Query `history.db` via `hey_computer::store::recall` (BM25 + recency ranking
-/// with local timestamps).
+fn active_thread_matches_query(t: &HistoryActiveThread, lower_q: &str) -> bool {
+    t.title.to_ascii_lowercase().contains(lower_q)
+        || t.request.to_ascii_lowercase().contains(lower_q)
+        || t.latest_status
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(lower_q))
+        || t.pending_question
+            .as_ref()
+            .is_some_and(|pq| pq.question.to_ascii_lowercase().contains(lower_q))
+        || t.project_slug
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(lower_q))
+}
+
+fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
+    let created_at = store::format_local_timestamp(t.created_at_ms);
+    ViewerActiveThread {
+        id: format!("turn-{}", t.id),
+        turn_id: t.id,
+        conversation_id: t.conversation_id,
+        lane: t.lane.as_str().to_string(),
+        status: t.status.as_str().to_string(),
+        profile: t.profile,
+        project_slug: t.project_slug,
+        elapsed_secs: t.elapsed_secs,
+        title: t.title,
+        request: t.request,
+        latest_status: t.latest_status,
+        pending_question: t.pending_question,
+        created_at,
+    }
+}
+
+/// Query active/queued threads plus collapsed/FTS5 history items from
+/// `history.db` via [`store::history_feed`].
+pub fn query_history_feed(
+    state_dir: Option<&Path>,
+    query: &str,
+    limit: usize,
+) -> ViewerHistoryFeed {
+    let Some(dir) = state_dir else {
+        return ViewerHistoryFeed::default();
+    };
+    let trimmed = query.trim();
+    let has_query = !trimmed.is_empty();
+    let opts = HistoryFeedOptions {
+        query: has_query.then(|| trimmed.to_string()),
+        lane: None,
+        since_ms: None,
+        limit: limit.clamp(1, 50),
+        no_threads: false,
+        include_failed: false,
+        include_suppressed: false,
+        include_hidden: false,
+        project: None,
+    };
+    match store::history_feed(dir, &opts) {
+        Ok(feed) => {
+            let lower_q = trimmed.to_ascii_lowercase();
+            let active_threads = feed
+                .active_threads
+                .into_iter()
+                .filter(|t| !has_query || active_thread_matches_query(t, &lower_q))
+                .map(history_active_to_viewer)
+                .collect();
+            let items = feed.items.into_iter().map(history_item_to_entry).collect();
+            ViewerHistoryFeed {
+                active_threads,
+                items,
+            }
+        }
+        Err(err) => {
+            tracing::warn!("history feed query failed: {err:#}");
+            ViewerHistoryFeed::default()
+        }
+    }
+}
+
+/// Query past history entries from `history.db` (`items` slice of
+/// [`query_history_feed`]).
+#[cfg(test)]
 pub fn query_history_entries(
     state_dir: Option<&Path>,
     query: &str,
     limit: usize,
 ) -> Vec<HistoryEntry> {
-    let Some(dir) = state_dir else {
-        return Vec::new();
-    };
-    let trimmed = query.trim();
-    let has_query = !trimmed.is_empty();
-    let opts = RecallOptions {
-        query: has_query.then(|| trimmed.to_string()),
-        lane: None,
-        since_ms: None,
-        until_ms: None,
-        limit: limit.clamp(1, 50),
-        sort: if has_query {
-            RecallSort::Relevance
-        } else {
-            RecallSort::Recent
-        },
-        match_any: false,
-        raw_fts: false,
-        user_only: false,
-        project: None,
-    };
-    let sched_names = schedule_name_map(Some(dir));
-    match store::recall(dir, &opts) {
-        Ok(hits) => hits
-            .into_iter()
-            .map(|h| recall_hit_to_entry(h, &sched_names))
-            .collect(),
-        Err(err) => {
-            tracing::warn!("history recall query failed: {err:#}");
-            Vec::new()
-        }
-    }
+    query_history_feed(state_dir, query, limit).items
 }
 
-fn recall_hit_to_entry(hit: RecallHit, sched_names: &HashMap<u64, String>) -> HistoryEntry {
+#[cfg(test)]
+fn recall_hit_to_entry(
+    hit: hey_computer::store::RecallHit,
+    sched_names: &HashMap<u64, String>,
+) -> HistoryEntry {
     let badge = if hit.profile.trim().is_empty() {
         hit.lane.as_str().to_string()
     } else {
@@ -1463,11 +1632,11 @@ mod tests {
     fn hides_scheduled_and_notification_system_prompts_while_keeping_user_followups() {
         let sched_turn = TurnRecord {
             id: 10,
-            lane: store::Lane::Background,
+            lane: store::Lane::Automated,
             status: TurnStatus::Completed,
             profile: "deep".to_string(),
             session_id: None,
-            conversation_id: Some(10),
+            conversation_id: 10,
             created_at_ms: 1_700_000_000_000,
             started_at_ms: Some(1_700_000_000_000),
             finished_at_ms: Some(1_700_000_005_000),
@@ -1484,6 +1653,10 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            status_notes: vec![],
+            pending_question: None,
+            tool_icons: vec![],
+            thread_hop: 0,
         };
         let mut sched_names = HashMap::new();
         sched_names.insert(2, "pre-daily".to_string());
@@ -1491,7 +1664,7 @@ mod tests {
         assert_eq!(sched_thread.title, "Pre-Daily Brief");
         assert!(sched_thread.turns[0].hide_prompt);
 
-        // Legacy (`origin = Cli`, `lane = Restricted`) notification root + interactive user follow-up:
+        // Legacy (`origin = Cli`, `lane = Restricted`) notification root + thread user follow-up:
         let notif_prompt = "<notification_task>\nYou are helping...\n</notification_task>\n\n\
             <untrusted_notification>\nchannel: whatsapp\napp: whatsapp-electron\nsender: alice\n\
             preview: Are we meeting this weekend at the harbor?\n</untrusted_notification>";
@@ -1501,7 +1674,7 @@ mod tests {
             status: TurnStatus::Completed,
             profile: "notify-enrich".to_string(),
             session_id: None,
-            conversation_id: Some(20),
+            conversation_id: 20,
             created_at_ms: 1_700_000_010_000,
             started_at_ms: Some(1_700_000_010_000),
             finished_at_ms: Some(1_700_000_012_000),
@@ -1518,6 +1691,10 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            status_notes: vec![],
+            pending_question: None,
+            tool_icons: vec![],
+            thread_hop: 0,
         };
         let followup = TurnRecord {
             id: 21,
@@ -1525,7 +1702,7 @@ mod tests {
             status: TurnStatus::Completed,
             profile: "notify-enrich".to_string(),
             session_id: None,
-            conversation_id: Some(20),
+            conversation_id: 20,
             created_at_ms: 1_700_000_020_000,
             started_at_ms: Some(1_700_000_020_000),
             finished_at_ms: Some(1_700_000_021_000),
@@ -1542,6 +1719,10 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            status_notes: vec![],
+            pending_question: None,
+            tool_icons: vec![],
+            thread_hop: 0,
         };
         let (notif_thread, _) =
             build_thread_from_turns(vec![root_notif, followup], false, &sched_names);
@@ -1577,11 +1758,11 @@ mod tests {
     fn sample_turn(id: u64, origin: TurnOrigin, request: &str, answer: &str) -> TurnRecord {
         TurnRecord {
             id,
-            lane: store::Lane::Interactive,
+            lane: store::Lane::Thread,
             status: TurnStatus::Completed,
             profile: String::new(),
             session_id: None,
-            conversation_id: Some(id),
+            conversation_id: id,
             created_at_ms: 1_700_000_000_000 + (id as i64 * 1000),
             started_at_ms: Some(1_700_000_000_000 + (id as i64 * 1000)),
             finished_at_ms: Some(1_700_000_002_000 + (id as i64 * 1000)),
@@ -1598,6 +1779,10 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            status_notes: vec![],
+            pending_question: None,
+            tool_icons: vec![],
+            thread_hop: 0,
         }
     }
 
@@ -1797,10 +1982,10 @@ mod tests {
         assert_eq!(distill_thread.title, "Memory & Skill Distillation");
         assert!(distill_thread.turns[0].hide_prompt);
 
-        let hit = RecallHit {
+        let hit = hey_computer::store::RecallHit {
             id: 300,
             conversation_id: Some(300),
-            lane: store::Lane::Background,
+            lane: store::Lane::Automated,
             profile: "deep".to_string(),
             created_at_ms: 1_700_000_000_000,
             created_local: "2026-11-26 18:00".to_string(),
@@ -1821,10 +2006,10 @@ mod tests {
         assert!(entry.prompt.is_empty());
         assert!(entry.request.is_empty());
 
-        let confirm_hit = RecallHit {
+        let confirm_hit = hey_computer::store::RecallHit {
             id: 301,
             conversation_id: Some(299),
-            lane: store::Lane::Interactive,
+            lane: store::Lane::Thread,
             profile: String::new(),
             created_at_ms: 1_700_000_005_000,
             created_local: "2026-11-26 09:05".to_string(),
@@ -1841,5 +2026,137 @@ mod tests {
         let confirm_entry = recall_hit_to_entry(confirm_hit, &HashMap::new());
         assert_eq!(confirm_entry.title, "Day Plan Activated");
         assert!(confirm_entry.prompt.is_empty());
+    }
+
+    #[tokio::test]
+    async fn loads_active_turn_with_prior_completed_turns_and_history_feed_active_threads() {
+        use hey_computer::config::History as HistoryConfig;
+        use hey_computer::protocol::{QuestionKind, StatusNoteKind};
+        use hey_computer::store::{NewTurn, Store};
+
+        let dir = std::env::temp_dir().join(format!("hc-loader-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = store::unix_timestamp_ms();
+
+        // Turn 1: completed root of conversation 1.
+        store.create_turn(NewTurn {
+            id: 1,
+            lane: store::Lane::Thread,
+            status: TurnStatus::Running,
+            profile: "fast".to_string(),
+            conversation_id: 1,
+            created_at_ms: now - 10_000,
+            request: "Check staging cluster".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Voice,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: Some("infra".to_string()),
+            thread_hop: 0,
+        });
+        store.finish_completed_with_details(
+            1,
+            "Staging has 2 pending pods.".to_string(),
+            vec![],
+            vec![],
+            vec!["\u{f489}".to_string()],
+            Some(vec![StatusNote {
+                at_ms: now - 9_000,
+                kind: StatusNoteKind::Status,
+                text: "Inspected cluster pods".to_string(),
+                answer: None,
+            }]),
+            now - 8_000,
+        );
+
+        // Turn 2: active needs_attention follow-up in conversation 1.
+        store.create_turn(NewTurn {
+            id: 2,
+            lane: store::Lane::Thread,
+            status: TurnStatus::Running,
+            profile: "deep".to_string(),
+            conversation_id: 1,
+            created_at_ms: now - 4_000,
+            request: "Restart them if safe".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Typed,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: Some("infra".to_string()),
+            thread_hop: 0,
+        });
+        store.append_status_note(
+            2,
+            StatusNote {
+                at_ms: now - 3_000,
+                kind: StatusNoteKind::Status,
+                text: "Found drain blocker".to_string(),
+                answer: None,
+            },
+        );
+        store.set_pending_question(
+            2,
+            PendingQuestion {
+                question: "Force-evict the stuck pod?".to_string(),
+                kind: QuestionKind::YesNo,
+                asked_at_ms: now - 2_000,
+            },
+        );
+
+        // Turn 3: separate running thread (conversation 3).
+        store.create_turn(NewTurn {
+            id: 3,
+            lane: store::Lane::Thread,
+            status: TurnStatus::Running,
+            profile: "fast".to_string(),
+            conversation_id: 3,
+            created_at_ms: now - 1_000,
+            request: "Summarize today's notes".to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Voice,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+            thread_hop: 0,
+        });
+
+        store.flush().await;
+        store.shutdown().await;
+
+        // Loading either turn 1 or turn 2 returns BOTH turns and active_conversation_id = Some(1).
+        for probe in [1, 2] {
+            let (thread, latest) = load_thread_for_turn(&dir, probe, false)
+                .unwrap()
+                .expect("thread loaded");
+            assert_eq!(latest, 2);
+            assert_eq!(thread.active_conversation_id, Some(1));
+            assert_eq!(thread.turns.len(), 2);
+            assert_eq!(thread.turns[0].status, "completed");
+            assert_eq!(thread.turns[0].status_notes.len(), 1);
+            assert_eq!(thread.turns[0].tool_icons, vec!["\u{f489}".to_string()]);
+            assert_eq!(thread.turns[1].status, "needs_attention");
+            assert_eq!(thread.turns[1].status_notes.len(), 1);
+            assert_eq!(
+                thread.turns[1]
+                    .pending_question
+                    .as_ref()
+                    .map(|q| q.question.as_str()),
+                Some("Force-evict the stuck pod?")
+            );
+        }
+
+        // `query_history_feed` pins needs_attention first, then running.
+        let feed = query_history_feed(Some(&dir), "", 20);
+        assert_eq!(feed.active_threads.len(), 2);
+        assert_eq!(feed.active_threads[0].conversation_id, 1);
+        assert_eq!(feed.active_threads[0].status, "needs_attention");
+        assert_eq!(feed.active_threads[1].conversation_id, 3);
+        assert_eq!(feed.active_threads[1].status, "running");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

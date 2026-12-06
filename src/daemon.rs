@@ -41,7 +41,7 @@ const REPLY_GRACE: Duration = Duration::from_secs(1);
 /// Run the daemon with the desktop presenter until SIGTERM or SIGINT.
 pub async fn run(config: Config, socket: &Path) -> Result<()> {
     let answers = ipc::runtime_dir()?.join("hey-computer");
-    let desktop = Desktop::spawn(&config.present, answers);
+    let desktop = Desktop::spawn_with_socket(&config.present, answers, Some(socket.to_path_buf()));
     let presenter: Arc<dyn Presenter> = desktop.clone();
     let result = serve(config, socket, presenter, termination()).await;
     // The last popup replaces "Thinking…"; without it that one would stay up
@@ -420,11 +420,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             wait,
             new,
             profile,
-            background,
             suppress_token,
             attachments,
             source,
             reply_to,
+            interrupt,
+            thread_hop,
             stream,
             distill,
             schedule_id,
@@ -518,7 +519,6 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 text,
                 new,
                 profile,
-                background,
                 restricted: false,
                 suppress_token,
                 attachments: loaded_attachments,
@@ -540,6 +540,8 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 caller_cwd,
                 depth,
                 orchestrated_session_id,
+                interrupt,
+                thread_hop,
             };
             if stream {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -617,6 +619,124 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             }
         }
+        Request::Attach { conversation_id } => match handle.attach(conversation_id).await {
+            Ok((snapshot, mut rx)) => {
+                send(&mut write, &snapshot).await?;
+                loop {
+                    let next = tokio::select! {
+                        item = rx.recv() => item,
+                        () = hung_up(&mut reader) => {
+                            // Viewer detaches passively without cancelling the live thread.
+                            tracing::debug!(
+                                "viewer detached from live conversation {conversation_id}"
+                            );
+                            return Ok(());
+                        }
+                    };
+                    match next {
+                        Some(reply) => {
+                            let terminal = matches!(
+                                reply,
+                                Reply::Answer { .. }
+                                    | Reply::Failed { .. }
+                                    | Reply::Cancelled { .. }
+                            );
+                            send(&mut write, &reply).await?;
+                            if terminal {
+                                return Ok(());
+                            }
+                        }
+                        None => return Ok(()),
+                    }
+                }
+            }
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::AnswerQuestion {
+            conversation_id,
+            answer,
+        } => match handle.answer_question(conversation_id, answer).await {
+            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::ThreadNotify {
+            kind,
+            message,
+            question_kind,
+            caller_turn_id,
+        } => {
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let reply = tokio::select! {
+                reply = handle.thread_notify(kind, message, question_kind, caller_turn_id, cancel_rx) => reply,
+                () = hung_up(&mut reader) => {
+                    let _ = cancel_tx.send(());
+                    tracing::debug!("thread_notify client disconnected while waiting");
+                    return Ok(());
+                }
+            };
+            match reply {
+                Ok(reply) => send(&mut write, &reply).await,
+                Err(message) => send(&mut write, &Reply::Error { message }).await,
+            }
+        }
+        Request::ThreadList {
+            include_recent,
+            caller_turn_id,
+        } => match handle.thread_list(include_recent, caller_turn_id).await {
+            Ok(reply) => send(&mut write, &reply).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::ThreadRead {
+            conversation_id,
+            caller_turn_id,
+        } => match handle.thread_read(conversation_id, caller_turn_id).await {
+            Ok(reply) => send(&mut write, &reply).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::ThreadAttach {
+            target_conversation_id,
+            caller_turn_id,
+        } => match handle
+            .thread_attach(target_conversation_id, caller_turn_id)
+            .await
+        {
+            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::ThreadSendMessage {
+            target_conversation_id,
+            message,
+            wake_if_idle,
+            caller_turn_id,
+        } => match handle
+            .thread_send_message(
+                target_conversation_id,
+                message,
+                wake_if_idle,
+                caller_turn_id,
+            )
+            .await
+        {
+            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
+        Request::ThreadCheckInbox { caller_turn_id } => {
+            match handle.thread_check_inbox(caller_turn_id).await {
+                Ok(messages) => send(&mut write, &Reply::ThreadInbox { messages }).await,
+                Err(message) => send(&mut write, &Reply::Error { message }).await,
+            }
+        }
+        Request::ThreadCancel {
+            target_conversation_id,
+            reason,
+            caller_turn_id,
+        } => match handle
+            .thread_cancel(target_conversation_id, reason, caller_turn_id)
+            .await
+        {
+            Ok(id) => send(&mut write, &Reply::Cancelled { id }).await,
+            Err(message) => send(&mut write, &Reply::Error { message }).await,
+        },
         Request::NotifyHold {
             noti_id,
             replaces_id: _,
@@ -1153,10 +1273,7 @@ async fn handle_notify_hold(
                     );
                 } else if !matches!(
                     reason,
-                    FailReason::Cancelled
-                        | FailReason::Superseded
-                        | FailReason::KeyringLocked
-                        | FailReason::Unconfigured
+                    FailReason::Cancelled | FailReason::KeyringLocked | FailReason::Unconfigured
                 ) {
                     svc.presenter.present(Presentation::Error {
                         summary: format!(
@@ -1186,7 +1303,6 @@ async fn handle_notify_hold(
             text: prompt,
             new: true,
             profile: svc.config.notifications.profile.clone(),
-            background: true,
             restricted: true,
             suppress_token: Some("HEARTBEAT_OK".to_string()),
             attachments: Vec::new(),
@@ -1202,6 +1318,8 @@ async fn handle_notify_hold(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
         },
         Sink::Client(tx),
     ) {
@@ -1247,10 +1365,7 @@ async fn handle_notify_hold(
         }) => {
             if !matches!(
                 reason,
-                FailReason::Cancelled
-                    | FailReason::Superseded
-                    | FailReason::KeyringLocked
-                    | FailReason::Unconfigured
+                FailReason::Cancelled | FailReason::KeyringLocked | FailReason::Unconfigured
             ) {
                 svc.presenter.present(Presentation::Error {
                     summary: format!(
@@ -1572,7 +1687,7 @@ done
             agent_log.to_string_lossy().into_owned(),
             dir.to_string_lossy().into_owned(),
         ];
-        cfg.conversation.follow_up_secs = 0.05;
+        cfg.threads.warm_sessions = 1;
         cfg.present.speak.enabled = true;
         cfg.present.speak.voice_only = true;
 
@@ -1603,11 +1718,12 @@ done
                 wait: true,
                 new: true,
                 profile: None,
-                background: false,
                 suppress_token: None,
                 attachments: vec![],
                 source: InputSource::Typed,
                 reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
                 stream: true,
                 distill: false,
                 schedule_id: None,
@@ -1658,9 +1774,7 @@ done
         assert!(seen_progress, "expected Render widget progress");
         assert!(seen_widget, "expected streamed Reply::Widget");
 
-        // 2. Wait past follow_up_secs (50 ms) and test Path A (`reply_to = Some(t1_id)`):
-        //    reuses live session `s1` (`ack s1/t2`) even after follow_up_secs expired!
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // 2. Test Path A (`reply_to = Some(t1_id)`): reuses warm live session `s1` (`ack s1/t2`).
         let (t2_id, mut c2) = ipc::ask_request(
             &socket,
             &Request::Ask {
@@ -1668,11 +1782,12 @@ done
                 wait: true,
                 new: false,
                 profile: None,
-                background: false,
                 suppress_token: None,
                 attachments: vec![],
                 source: InputSource::Typed,
                 reply_to: Some(t1_id),
+                interrupt: false,
+                thread_hop: 0,
                 stream: false,
                 distill: false,
                 schedule_id: None,
@@ -1698,20 +1813,69 @@ done
             other => panic!("unexpected reply: {other:?}"),
         }
 
-        // 3. Branching `reply_to = Some(t1_id)` now that `last_turn_id == Some(t2_id)`
-        //    takes Path B: opens a fresh session seeded with `<untrusted_conversation_history>`.
+        // 3. Voice vs. Text Modality on Sink::Present (`wait = false`), AND evicting `t1_id`
+        //    from the 1-slot warm pool (`warm_sessions = 1`):
+        //    - Typed request NEVER emits Speech* when `voice_only = true`.
+        let (typed_id, _) = ipc::ask_request(
+            &socket,
+            &Request::Ask {
+                text: "typed hello".to_string(),
+                wait: false,
+                new: true,
+                profile: None,
+                suppress_token: None,
+                attachments: vec![],
+                source: InputSource::Typed,
+                reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
+                stream: false,
+                distill: false,
+                schedule_id: None,
+                automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items.iter().any(|i| {
+                    matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == typed_id)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(
+            !recorder.items().iter().any(|i| matches!(
+                i,
+                Presentation::SpeechStart { .. }
+                    | Presentation::SpeechChunk { .. }
+                    | Presentation::SpeechFinish { .. }
+            )),
+            "typed request must not emit Speech* when voice_only is true: {:?}",
+            recorder.items()
+        );
+
+        // 4. Now that `typed_id` evicted `t1_id`'s warm session, `reply_to = Some(t1_id)` takes
+        //    Path B: opens a fresh session seeded with `<untrusted_conversation_history>`.
         let (_t3_id, mut c3) = ipc::ask_request(
             &socket,
             &Request::Ask {
-                text: "branch from turn 1".to_string(),
+                text: "branch from evicted thread".to_string(),
                 wait: true,
                 new: false,
                 profile: None,
-                background: false,
                 suppress_token: None,
                 attachments: vec![],
                 source: InputSource::Typed,
                 reply_to: Some(t1_id),
+                interrupt: false,
+                thread_hop: 0,
                 stream: false,
                 distill: false,
                 schedule_id: None,
@@ -1741,53 +1905,7 @@ done
         }
         assert!(t2_id > t1_id);
 
-        // 4. Voice vs. Text Modality on Sink::Present (`wait = false`):
-        //    - Typed request NEVER emits Speech* when `voice_only = true`.
-        //    - Voice request prepends `<modality source="voice">` and DOES emit SpeechStart/SpeechChunk/SpeechFinish!
-        let (typed_id, _) = ipc::ask_request(
-            &socket,
-            &Request::Ask {
-                text: "typed hello".to_string(),
-                wait: false,
-                new: true,
-                profile: None,
-                background: false,
-                suppress_token: None,
-                attachments: vec![],
-                source: InputSource::Typed,
-                reply_to: None,
-                stream: false,
-                distill: false,
-                schedule_id: None,
-                automated: false,
-                project: None,
-                caller: None,
-                caller_cwd: None,
-                depth: 0,
-                orchestrated_session_id: None,
-            },
-        )
-        .await
-        .unwrap();
-        recorder
-            .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == typed_id))
-            })
-            .await
-            .unwrap();
-        assert!(
-            !recorder.items().iter().any(|i| matches!(
-                i,
-                Presentation::SpeechStart { .. }
-                    | Presentation::SpeechChunk { .. }
-                    | Presentation::SpeechFinish { .. }
-            )),
-            "typed request must not emit Speech* when voice_only is true: {:?}",
-            recorder.items()
-        );
-
+        // 5. Voice request prepends `<modality source="voice">` and DOES emit Speech*.
         let (voice_id, _) = ipc::ask_request(
             &socket,
             &Request::Ask {
@@ -1795,11 +1913,12 @@ done
                 wait: false,
                 new: true,
                 profile: None,
-                background: false,
                 suppress_token: None,
                 attachments: vec![],
                 source: InputSource::Voice,
                 reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
                 stream: false,
                 distill: false,
                 schedule_id: None,
@@ -1815,9 +1934,9 @@ done
         .unwrap();
         let items = recorder
             .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == voice_id))
+                items.iter().any(|i| {
+                    matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == voice_id)
+                })
             })
             .await
             .unwrap();

@@ -79,17 +79,11 @@
         script_timeout_secs = 30;
         max_jobs = 64;
       };
-      tasks = {
-        max_concurrent = 1;
-        max_queued = 16;
-        profile = "deep";
-      };
       history = {
         retention_days = 90;
         max_entries = 5000;
         suppressed_days = 7;
       };
-      conversation.follow_up_secs = 60;
       instructions.extra = "Prefer metric units.";
       context = {
         time = true;
@@ -171,7 +165,6 @@
       draftProfile = "lean";
       selfChat = {
         enable = true;
-        lane = "background";
         profile = "deep";
       };
       extraBindReadOnlyPaths = ["/run/secrets/signal-account"];
@@ -293,6 +286,26 @@
 
   withSubagentsDisabled = evaluate {
     subagents.enable = false;
+  };
+
+  withThreads = evaluate {
+    threads = {
+      maxConcurrent = 6;
+      maxQueued = 64;
+      warmSessions = 12;
+      warmTtlSecs = 900;
+      fastReturnSecs = 5;
+      questionTimeoutSecs = 1800;
+      narrationMaxChars = 200;
+    };
+  };
+
+  withThreadsMerged = evaluate {
+    threads = {
+      maxConcurrent = 3;
+      warmSessions = 4;
+    };
+    settings.threads.narration_max_chars = 160;
   };
 
   withNoTimeouts = evaluate {
@@ -559,6 +572,30 @@
   "profiles.carbon forwards model, thought_level, and thinking_label";
   assert lib.assertMsg (!((settingsOf full) ? subagents))
   "unset subagents.* options keep settings free of [subagents]";
+  assert lib.assertMsg (!((settingsOf full) ? threads))
+  "unset threads.* options keep settings free of [threads]";
+  assert lib.assertMsg (
+    (settingsOf withThreads).threads
+    == {
+      max_concurrent = 6;
+      max_queued = 64;
+      warm_sessions = 12;
+      warm_ttl_secs = 900;
+      fast_return_secs = 5;
+      question_timeout_secs = 1800;
+      narration_max_chars = 200;
+    }
+  )
+  "threads.* options lower cleanly into settings.threads";
+  assert lib.assertMsg (
+    (settingsOf withThreadsMerged).threads
+    == {
+      max_concurrent = 3;
+      warm_sessions = 4;
+      narration_max_chars = 160;
+    }
+  )
+  "threads.* options merge cleanly with freeform settings.threads";
   assert lib.assertMsg (
     (settingsOf withSubagents).subagents
     == {
@@ -642,6 +679,8 @@
   "tmux.tmpDir = null explicitly omits TMUX_TMPDIR"; true;
 
   configFile = full.xdg.configFile."hey-computer/config.toml".source;
+  threadsConfig = withThreads.xdg.configFile."hey-computer/config.toml".source;
+  threadsMergedConfig = withThreadsMerged.xdg.configFile."hey-computer/config.toml".source;
   subagentsConfig = withSubagents.xdg.configFile."hey-computer/config.toml".source;
   noTimeoutsConfig = withNoTimeouts.xdg.configFile."hey-computer/config.toml".source;
   projectsCallerCodingConfig = withProjectsCallerCoding.xdg.configFile."hey-computer/config.toml".source;
@@ -668,6 +707,8 @@ in
       test -f "${package}/share/hey-computer/assets/viewer.css" || { echo "missing viewer.css asset" >&2; exit 1; }
 
       $hc --config ${configFile} debug config > /dev/null
+      $hc --config ${threadsConfig} debug config > /dev/null
+      $hc --config ${threadsMergedConfig} debug config > /dev/null
       $hc --config ${subagentsConfig} debug config > /dev/null
       $hc --config ${noTimeoutsConfig} debug config > /dev/null
       $hc --config ${projectsCallerCodingConfig} debug config > /dev/null

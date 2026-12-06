@@ -41,6 +41,10 @@ pub const CLAUDE_STRIP_ENV: &[&str] = &["HEY_COMPUTER_AGENT_TURN", "HEY_COMPUTER
 const STDERR_TAIL_BYTES: usize = 4096;
 const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const AGY_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
+const AGY_IDLE_SILENCE_THRESHOLD: Duration = Duration::from_secs(30);
+const AGY_IDLE_CONFIRMATIONS: u32 = 2;
+const AGY_CANCEL_GRACE: Duration = Duration::from_secs(3);
 const CLAUDE_EXIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Supported coding CLIs for orchestration, discovery, and jump-in.
@@ -267,6 +271,9 @@ pub struct AgyAcpDriver {
     stderr_tail: Arc<Mutex<String>>,
     conv_id: String,
     model: Option<String>,
+    watchdog_interval: Duration,
+    idle_silence_threshold: Duration,
+    agy_dir_override: Option<PathBuf>,
 }
 
 impl AgyAcpDriver {
@@ -329,6 +336,9 @@ impl AgyAcpDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            watchdog_interval: AGY_WATCHDOG_INTERVAL,
+            idle_silence_threshold: AGY_IDLE_SILENCE_THRESHOLD,
+            agy_dir_override: None,
         };
 
         // 1. initialize
@@ -416,6 +426,22 @@ impl AgyAcpDriver {
         &self.conv_id
     }
 
+    pub fn conversation_id(&self) -> Option<&str> {
+        (!self.conv_id.is_empty()).then_some(self.conv_id.as_str())
+    }
+
+    #[doc(hidden)]
+    pub fn set_watchdog_for_test(
+        &mut self,
+        watchdog_interval: Duration,
+        idle_silence_threshold: Duration,
+        agy_dir_override: Option<PathBuf>,
+    ) {
+        self.watchdog_interval = watchdog_interval;
+        self.idle_silence_threshold = idle_silence_threshold;
+        self.agy_dir_override = agy_dir_override;
+    }
+
     /// Extract a title from an ACP `session_info_update` notification payload.
     pub fn extract_session_info_title(update: &Value) -> Option<String> {
         if update.get("sessionUpdate").and_then(Value::as_str) != Some("session_info_update") {
@@ -449,6 +475,14 @@ impl AgyAcpDriver {
         let mut text = String::new();
         let mut title: Option<String> = None;
         let mut cancelled = false;
+        let mut last_activity = tokio::time::Instant::now();
+        let mut idle_confirmations: u32 = 0;
+        let mut watchdog = tokio::time::interval_at(
+            tokio::time::Instant::now() + self.watchdog_interval,
+            self.watchdog_interval,
+        );
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cancel_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
         let prompt_result = loop {
             tokio::select! {
@@ -461,6 +495,8 @@ impl AgyAcpDriver {
                 event = sub.rx.recv() => {
                     match event {
                         Some(SessionEvent::Update(update)) => {
+                            last_activity = tokio::time::Instant::now();
+                            idle_confirmations = 0;
                             if let Some(delta) = acp::chunk_text(&update) {
                                 text.push_str(delta);
                             }
@@ -469,6 +505,8 @@ impl AgyAcpDriver {
                             }
                         }
                         Some(SessionEvent::Permission { id, params }) => {
+                            last_activity = tokio::time::Instant::now();
+                            idle_confirmations = 0;
                             let outcome = if cancelled {
                                 json!({"outcome": {"outcome": "cancelled"}})
                             } else {
@@ -480,10 +518,10 @@ impl AgyAcpDriver {
                             self.respond(id, outcome);
                         }
                         None => {
-                            // Stream closed; wait briefly for prompt_rx to report Closed.
-                            break match prompt_rx.await {
-                                Ok(inner) => inner,
-                                Err(_) => Err(CallError::Closed),
+                            // Stream closed; wait briefly for prompt_rx to report Closed or final reply.
+                            break match tokio::time::timeout(Duration::from_secs(1), &mut prompt_rx).await {
+                                Ok(Ok(inner)) => inner,
+                                _ => Err(CallError::Closed),
                             };
                         }
                     }
@@ -498,6 +536,71 @@ impl AgyAcpDriver {
                 }, if !cancelled => {
                     cancelled = true;
                     self.cancel_turn();
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                }
+                _ = async {
+                    match cancel_deadline.as_mut() {
+                        Some(sleep) => sleep.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if cancelled && cancel_deadline.is_some() => {
+                    tracing::warn!(
+                        "agy session {} did not reply to session/prompt after session/cancel; aborting wait",
+                        self.conv_id
+                    );
+                    break Err(CallError::Closed);
+                }
+                _ = watchdog.tick() => {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            // Child exited: give prompt_rx a tiny window in case the final reply raced with exit.
+                            break match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
+                                Ok(Ok(inner)) => inner,
+                                Ok(Err(_)) => Err(CallError::Closed),
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "agy child exited ({status}) without replying to session/prompt"
+                                    );
+                                    Err(CallError::Closed)
+                                }
+                            };
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!("agy try_wait error: {e}");
+                        }
+                    }
+
+                    if last_activity.elapsed() >= self.idle_silence_threshold
+                        && let Some(conv_id) = self.conversation_id().map(ToOwned::to_owned)
+                    {
+                        let dir_override = self.agy_dir_override.clone();
+                        let conv_for_query = conv_id.clone();
+                        let is_idle = tokio::task::spawn_blocking(move || match dir_override {
+                            Some(dir) => crate::coding::discovery::is_agy_conversation_idle_in(
+                                &dir,
+                                &conv_for_query,
+                            ),
+                            None => crate::coding::discovery::is_agy_conversation_idle(&conv_for_query),
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if is_idle == Some(true) {
+                            idle_confirmations += 1;
+                            if idle_confirmations >= AGY_IDLE_CONFIRMATIONS {
+                                tracing::warn!(
+                                    "agy session {conv_id} is idle in conversation_summaries.db with no prompt reply; synthesizing turn completion"
+                                );
+                                break Ok(Value::Null);
+                            }
+                        } else {
+                            idle_confirmations = 0;
+                        }
+                    } else {
+                        idle_confirmations = 0;
+                    }
                 }
             }
         };

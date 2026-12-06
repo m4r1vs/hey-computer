@@ -670,9 +670,10 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
     let now = unix_timestamp_ms();
     store.create_turn(NewTurn {
         id: 1,
-        lane: Lane::Interactive,
+        lane: Lane::Thread,
         status: TurnStatus::Running,
         profile: String::new(),
+        conversation_id: 1,
         created_at_ms: now - 1_000,
         request: "MCP status?".to_string(),
         attachments: Vec::new(),
@@ -681,6 +682,7 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
         hidden: false,
         caller: None,
         project_slug: Some("meetovo-mcp".to_string()),
+        thread_hop: 0,
     });
     store.finish_completed(1, "All green.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;
@@ -791,9 +793,10 @@ async fn partitioned_distill_resolves_independent_project_memory_and_scopes_turn
     let now = unix_timestamp_ms();
     store.create_turn(NewTurn {
         id: 1,
-        lane: Lane::Interactive,
+        lane: Lane::Thread,
         status: TurnStatus::Running,
         profile: String::new(),
+        conversation_id: 1,
         created_at_ms: now - 1_000,
         request: "Demo decision".to_string(),
         attachments: Vec::new(),
@@ -802,6 +805,7 @@ async fn partitioned_distill_resolves_independent_project_memory_and_scopes_turn
         hidden: false,
         caller: None,
         project_slug: Some("demo".to_string()),
+        thread_hop: 0,
     });
     store.finish_completed(1, "Decided X.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;

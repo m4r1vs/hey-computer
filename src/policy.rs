@@ -239,6 +239,12 @@ pub struct LanePolicy {
     /// Checked before the internal-server early-allow (`false` on restricted and
     /// subagent lanes so recursion depth is strictly <= 1).
     pub allow_subagents: bool,
+    /// Whether the internal `threads` server (`notify_user`, `ask_user`,
+    /// `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`,
+    /// `check_inbox`, `cancel_thread`) is permitted on this lane.
+    /// Checked before the internal-server early-allow (`true` only on visible/human
+    /// standard turns; `false` on automated, restricted, subagent, and caller lanes).
+    pub allow_threads: bool,
     /// Optional per-turn allowlist of MCP server names (`None` allows all
     /// configured servers when `allow_mcp` is true).
     pub allowed_mcp_servers: Option<Vec<String>>,
@@ -261,6 +267,7 @@ impl LanePolicy {
             allow_mcp: true,
             allow_mcp_ui: true,
             allow_subagents: true,
+            allow_threads: true,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
@@ -270,8 +277,9 @@ impl LanePolicy {
     /// Restricted read-only lane: refuses mutating, network, search, and
     /// unknown tool kinds (`RESTRICTED_DENY_KINDS`), blocks risky tool names
     /// (`RESTRICTED_DENY_NAMES`) even if reported as `"read"`, and disables all
-    /// MCP servers (including internal `mcp-ui` and `subagents`) unless specific
-    /// read-only `"server/tool"` entries are added via [`Self::with_allowed_mcp_tools`].
+    /// MCP servers (including internal `mcp-ui`, `subagents`, and `threads`) unless
+    /// specific read-only `"server/tool"` entries are added via
+    /// [`Self::with_allowed_mcp_tools`].
     pub fn restricted() -> Self {
         Self {
             lane: PolicyLane::Restricted,
@@ -287,6 +295,7 @@ impl LanePolicy {
             allow_mcp: false,
             allow_mcp_ui: false,
             allow_subagents: false,
+            allow_threads: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
@@ -296,8 +305,8 @@ impl LanePolicy {
     /// Subagent worker lane: same read/write file, shell (`execute`), web, and
     /// MCP capabilities as the main agent (enforcing `base_deny`), while
     /// structurally blocking `mcp-ui` (`allow_mcp_ui = false`), `subagents`
-    /// (`allow_subagents = false`, depth <= 1), and built-in orchestration tools
-    /// (`SUBAGENT_DENY_NAMES`).
+    /// (`allow_subagents = false`, depth <= 1), `threads` (`allow_threads = false`),
+    /// and built-in orchestration tools (`SUBAGENT_DENY_NAMES`).
     ///
     /// When `caller_allowed_mcp_servers` is `Some`, it is intersected with
     /// `profile_mcp_servers` so callers may narrow — never widen — the child
@@ -327,6 +336,7 @@ impl LanePolicy {
             allow_mcp: true,
             allow_mcp_ui: false,
             allow_subagents: false,
+            allow_threads: false,
             allowed_mcp_servers: Some(effective_mcp),
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
@@ -336,11 +346,11 @@ impl LanePolicy {
     /// Coding-CLI `--caller` lane: full trust for tools, MCP servers, Obsidian,
     /// and schedules (inheriting `config.permissions.deny` and configured MCP
     /// servers like [`Self::standard`]), while disabling `mcp-ui` (prevents
-    /// empty stdout widget-only turns) and `subagents`, and adding `claude`,
-    /// `agy`, `hey-computer ask`, and `hey-computer coding` to `deny_commands`
-    /// to prevent recursive CLI spawning or re-entering `hey-computer ask`
-    /// while still permitting non-recursive subcommands like `projects`,
-    /// `memory`, `recall`, and `schedule`.
+    /// empty stdout widget-only turns), `subagents`, and `threads`, and adding
+    /// `claude`, `agy`, `hey-computer ask`, and `hey-computer coding` to
+    /// `deny_commands` to prevent recursive CLI spawning or re-entering
+    /// `hey-computer ask` while still permitting non-recursive subcommands like
+    /// `projects`, `memory`, `recall`, and `schedule`.
     pub fn caller(config: &crate::config::Config) -> Self {
         let mut deny = config.permissions.deny.clone();
         for cmd in ["claude", "agy", "hey-computer ask", "hey-computer coding"] {
@@ -352,6 +362,7 @@ impl LanePolicy {
         for internal in [
             crate::mcp::INTERNAL_UI_MCP_SERVER,
             crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
+            crate::config::INTERNAL_THREADS_MCP_SERVER,
         ] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
                 known_mcp_servers.push(internal.to_string());
@@ -368,6 +379,7 @@ impl LanePolicy {
             allow_mcp: true,
             allow_mcp_ui: false,
             allow_subagents: false,
+            allow_threads: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
@@ -388,6 +400,17 @@ impl LanePolicy {
     pub fn with_subagents(mut self, allow: bool) -> Self {
         self.allow_subagents = allow;
         self
+    }
+
+    /// Control whether this lane may call the internal `threads` MCP server.
+    pub fn with_allow_threads(mut self, allow: bool) -> Self {
+        self.allow_threads = allow;
+        self
+    }
+
+    /// Whether this lane allows calls to the internal `threads` MCP server.
+    pub fn allows_threads(&self) -> bool {
+        self.allow_threads
     }
 
     /// Return a copy of this policy scoped to a specific MCP server allowlist.
@@ -509,6 +532,17 @@ impl LanePolicy {
                     }
                 };
             }
+            if server.as_deref() == Some(crate::config::INTERNAL_THREADS_MCP_SERVER) {
+                return if self.allow_threads {
+                    ToolDecision::Allow
+                } else {
+                    ToolDecision::Deny {
+                        tag: "mcp".to_string(),
+                        detail,
+                        source: DenySource::Mcp,
+                    }
+                };
+            }
             if let Some(allowed) = &self.allowed_mcp_servers
                 && !server
                     .as_deref()
@@ -560,6 +594,22 @@ impl LanePolicy {
                 crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
             )) {
                 return if self.allow_subagents {
+                    ToolDecision::Allow
+                } else {
+                    ToolDecision::Deny {
+                        tag: "mcp".to_string(),
+                        detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
+                    }
+                };
+            }
+            let threads_prefix = format!("mcp_{}_", crate::config::INTERNAL_THREADS_MCP_SERVER);
+            let longer_known_threads_prefix = self.known_mcp_servers.iter().any(|s| {
+                s.len() > crate::config::INTERNAL_THREADS_MCP_SERVER.len()
+                    && mcp_name.starts_with(&format!("mcp_{s}_"))
+            });
+            if !longer_known_threads_prefix && mcp_name.starts_with(&threads_prefix) {
+                return if self.allow_threads {
                     ToolDecision::Allow
                 } else {
                     ToolDecision::Deny {
@@ -2340,5 +2390,120 @@ EOF
         assert!(restricted.is_restricted());
         let info = restricted.denied_update_info(&sudo_update).unwrap();
         assert!(info.abort_on_in_progress);
+    }
+
+    #[test]
+    fn threads_mcp_server_is_isolated_to_human_standard_lane_and_bypasses_profile_allowlists() {
+        use serde_json::json;
+
+        let std_default = LanePolicy::standard(&["sudo".to_string()]);
+        assert!(std_default.allows_threads());
+
+        // Bypasses per-profile `mcp_servers = Some([])` (e.g. "fast" or "deep" profiles).
+        let std_empty_mcp = std_default.with_mcp_servers(Some(vec![]));
+        assert!(std_empty_mcp.allows_threads());
+
+        // Automated turns on standard lane disable `threads` via `with_allow_threads(false)`.
+        let std_automated = LanePolicy::standard(&["sudo".to_string()]).with_allow_threads(false);
+        assert!(!std_automated.allows_threads());
+
+        let restricted = LanePolicy::restricted();
+        assert!(!restricted.allows_threads());
+        let restricted_cal = LanePolicy::restricted()
+            .with_known_mcp_servers(vec!["google-workspace".to_string()])
+            .with_allowed_mcp_tools(vec!["google-workspace/get_events".to_string()]);
+        assert!(!restricted_cal.allows_threads());
+
+        let subagent = LanePolicy::subagent(
+            &["sudo".to_string()],
+            &["google-workspace".to_string()],
+            None,
+            vec!["google-workspace".to_string(), "threads".to_string()],
+        );
+        assert!(!subagent.allows_threads());
+
+        let caller_cfg = crate::config::Config::default();
+        let caller = LanePolicy::caller(&caller_cfg);
+        assert!(!caller.allows_threads());
+        assert!(caller.known_mcp_servers.iter().any(|s| s == "threads"));
+
+        let thread_calls = [
+            json!({"toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "threads", "ToolName": "notify_user", "Arguments": {"message": "Working"}}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "threads", "ToolName": "ask_user", "Arguments": {"question": "Proceed?"}}
+            }}),
+            json!({"toolCall": {
+                "kind": "read",
+                "name": "list_resources",
+                "rawInput": {"ServerName": "threads"}
+            }}),
+            json!({"toolCall": {
+                "kind": "read",
+                "name": "read_resource",
+                "rawInput": {"ServerName": "threads", "Uri": "threads://active"}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "mcp_threads_attach_to_thread",
+                "rawInput": {"conversation_id": 7}
+            }}),
+        ];
+
+        for call in &thread_calls {
+            assert_eq!(
+                std_default.evaluate_permission(call),
+                PermissionDecision::Allow,
+                "standard default should allow {call}"
+            );
+            assert_eq!(
+                std_empty_mcp.evaluate_permission(call),
+                PermissionDecision::Allow,
+                "standard empty mcp_servers allowlist should still allow {call}"
+            );
+            for denied_policy in [
+                &std_automated,
+                &restricted,
+                &restricted_cal,
+                &subagent,
+                &caller,
+            ] {
+                assert!(
+                    matches!(
+                        denied_policy.evaluate_permission(call),
+                        PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+                    ),
+                    "{:?} lane must deny {call}",
+                    denied_policy.lane()
+                );
+                assert!(
+                    denied_policy.will_deny_update(&call["toolCall"]),
+                    "{:?} lane will_deny_update must deny {call}",
+                    denied_policy.lane()
+                );
+            }
+        }
+
+        // Longest-prefix disambiguation: a server named `threads_custom` is NOT confused with internal `threads`.
+        let custom_prefix_policy = LanePolicy::standard(&[])
+            .with_known_mcp_servers(vec!["threads".to_string(), "threads_custom".to_string()])
+            .with_mcp_servers(Some(vec![]));
+        assert!(matches!(
+            custom_prefix_policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "other", "name": "mcp_threads_custom_ping"}
+            })),
+            PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+        ));
+        assert_eq!(
+            custom_prefix_policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "other", "name": "mcp_threads_notify_user"}
+            })),
+            PermissionDecision::Allow
+        );
     }
 }

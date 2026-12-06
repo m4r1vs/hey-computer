@@ -27,8 +27,7 @@ pub struct Config {
     /// per turn by `LanePolicy` (using each profile's `mcp_servers` allowlist).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServer>,
-    pub conversation: Conversation,
-    pub tasks: Tasks,
+    pub threads: Threads,
     pub subagents: Subagents,
     pub scheduler: Scheduler,
     pub routing: Routing,
@@ -145,15 +144,6 @@ impl Default for CodingConfig {
     }
 }
 
-/// Lane used for verified phone self-chat turns (`[messenger]`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SelfChatLane {
-    #[default]
-    Background,
-    Interactive,
-}
-
 fn is_empty_path(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
@@ -178,8 +168,6 @@ pub struct MessengerConfig {
     /// Accept verified phone self-chat ("Message Yourself" / "Note to Self") requests.
     #[serde(default = "default_true")]
     pub self_chat_enabled: bool,
-    /// Lane used for verified phone self-chat requests (`background` or `interactive`).
-    pub self_chat_lane: SelfChatLane,
     /// Optional profile for verified phone self-chat requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_chat_profile: Option<String>,
@@ -201,7 +189,6 @@ impl Default for MessengerConfig {
             draft_profile: None,
             prefer_over_notifications: true,
             self_chat_enabled: true,
-            self_chat_lane: SelfChatLane::Background,
             self_chat_profile: None,
             cooldown_secs: 60.0,
             quiet_start: String::new(),
@@ -487,34 +474,43 @@ pub struct Agent {
     pub settings: toml::Table,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Conversation {
-    /// A request this soon after the previous answer continues that
-    /// conversation; a later one starts a new one.
-    pub follow_up_secs: f64,
-}
+/// Reserved internal MCP server name for unified thread orchestration.
+pub const INTERNAL_THREADS_MCP_SERVER: &str = "threads";
 
-/// Concurrency and queueing settings for background tasks (`ask --background`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Concurrency, warm-session pooling, and interaction settings for unified
+/// user threads (`[threads]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Tasks {
-    /// Maximum background tasks running concurrently alongside the interactive
-    /// lane.
+pub struct Threads {
+    /// Maximum concurrent user threads executing simultaneously (`1..=8`).
     pub max_concurrent: usize,
-    /// Maximum background tasks waiting in the FIFO queue.
+    /// Maximum threads waiting in the FIFO queue (`1..=256`).
     pub max_queued: usize,
-    /// Default profile for background tasks when `--profile` is omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
+    /// Maximum idle ACP sessions retained in the LRU warm pool (`0..=32`).
+    pub warm_sessions: usize,
+    /// Idle TTL in seconds for warm ACP sessions (`0.0..=MAX_SECS`; `0` closes immediately).
+    pub warm_ttl_secs: f64,
+    /// Window in seconds within which rich/widget answers auto-open
+    /// `hey-computer-viewer` (`0.0..=60.0`; `0` disables auto-open).
+    pub fast_return_secs: f64,
+    /// Timeout in seconds for an unanswered `needs_attention` runtime
+    /// question (`0.0..=MAX_SECS`; `0` = unlimited).
+    pub question_timeout_secs: f64,
+    /// Max plain-text characters before a non-UI tool call promoted as live
+    /// status narration (`0..=1000`; `0` disables safety net).
+    pub narration_max_chars: usize,
 }
 
-impl Default for Tasks {
+impl Default for Threads {
     fn default() -> Self {
         Self {
-            max_concurrent: 1,
+            max_concurrent: 4,
             max_queued: 32,
-            profile: None,
+            warm_sessions: 8,
+            warm_ttl_secs: 1800.0,
+            fast_return_secs: 8.0,
+            question_timeout_secs: 3600.0,
+            narration_max_chars: 240,
         }
     }
 }
@@ -619,20 +615,16 @@ impl Default for ScheduledJobConfig {
     }
 }
 
-/// Automatic model/effort profile and background-lane routing when `--profile`
-/// and `--background` are omitted.
+/// Automatic model/effort profile routing when `--profile` is omitted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Routing {
-    /// Enable automatic profile and lane routing.
+    /// Enable automatic profile routing.
     pub enabled: bool,
-    /// Profile used for fast/simple interactive turns (`"default"` or a named profile).
+    /// Profile used for fast/simple turns (`"default"` or a named profile).
     pub fast_profile: String,
     /// Profile used for complex/analytical turns or escalations.
     pub deep_profile: String,
-    /// Automatically route long multi-step / delegation prompts on new non-waiting
-    /// turns to the background lane.
-    pub auto_background: bool,
     /// Retry once on `deep_profile` if an auto-routed `fast_profile` turn ends
     /// with an empty answer or retryable agent/tool failure.
     pub escalate_on_failure: bool,
@@ -649,7 +641,6 @@ impl Default for Routing {
             enabled: false,
             fast_profile: "default".to_string(),
             deep_profile: "deep".to_string(),
-            auto_background: true,
             escalate_on_failure: true,
             triage_non_voice: true,
             triage_timeout_secs: 8.0,
@@ -884,14 +875,6 @@ impl Default for Agent {
     }
 }
 
-impl Default for Conversation {
-    fn default() -> Self {
-        Self {
-            follow_up_secs: 90.0,
-        }
-    }
-}
-
 impl Default for Permissions {
     fn default() -> Self {
         Self {
@@ -1000,9 +983,10 @@ impl Config {
             ),
             ("agent.max_turn_secs", self.agent.max_turn_secs),
             ("agent.restart_delay_secs", self.agent.restart_delay_secs),
+            ("threads.warm_ttl_secs", self.threads.warm_ttl_secs),
             (
-                "conversation.follow_up_secs",
-                self.conversation.follow_up_secs,
+                "threads.question_timeout_secs",
+                self.threads.question_timeout_secs,
             ),
         ] {
             if !value.is_finite() || value < 0.0 {
@@ -1204,6 +1188,11 @@ impl Config {
                     crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
                 );
             }
+            if name.eq_ignore_ascii_case(INTERNAL_THREADS_MCP_SERVER) {
+                bail!(
+                    "mcp.{name}: \"{INTERNAL_THREADS_MCP_SERVER}\" is reserved for hey-computer's internal threads server"
+                );
+            }
             let has_cmd = !server.command.is_empty();
             let has_url = !server.url.is_empty();
             if has_cmd == has_url {
@@ -1281,22 +1270,37 @@ impl Config {
                 validate_icon_value(&format!("mcp.{name}.tool_icons.{pattern}"), icon)?;
             }
         }
-        if !(1..=8).contains(&self.tasks.max_concurrent) {
+        if !(1..=8).contains(&self.threads.max_concurrent) {
             bail!(
-                "tasks.max_concurrent must be between 1 and 8, not {}",
-                self.tasks.max_concurrent
+                "threads.max_concurrent must be between 1 and 8, not {}",
+                self.threads.max_concurrent
             );
         }
-        if !(1..=256).contains(&self.tasks.max_queued) {
+        if !(1..=256).contains(&self.threads.max_queued) {
             bail!(
-                "tasks.max_queued must be between 1 and 256, not {}",
-                self.tasks.max_queued
+                "threads.max_queued must be between 1 and 256, not {}",
+                self.threads.max_queued
             );
         }
-        if let Some(profile) = self.tasks.profile.as_deref()
-            && let Err(msg) = self.resolve_profile(Some(profile))
+        if self.threads.warm_sessions > 32 {
+            bail!(
+                "threads.warm_sessions must be between 0 and 32, not {}",
+                self.threads.warm_sessions
+            );
+        }
+        if !self.threads.fast_return_secs.is_finite()
+            || !(0.0..=60.0).contains(&self.threads.fast_return_secs)
         {
-            bail!("tasks.profile: {msg}");
+            bail!(
+                "threads.fast_return_secs must be between 0 and 60, not {}",
+                self.threads.fast_return_secs
+            );
+        }
+        if self.threads.narration_max_chars > 1000 {
+            bail!(
+                "threads.narration_max_chars must be between 0 and 1000, not {}",
+                self.threads.narration_max_chars
+            );
         }
         if !(1..=16).contains(&self.subagents.max_concurrent) {
             bail!(
@@ -1636,14 +1640,16 @@ impl Config {
     }
 
     /// The configuration the API-key agent's conductor runs with: the same
-    /// profiles, budgets and lanes, but its own start/idle policy, no keyring
-    /// wait (the keyring holds the OAuth login it must not use), and
-    /// `automation.settings` merged over `agent.settings`.
+    /// profiles and budgets, but its own start/idle policy, no keyring wait
+    /// (the keyring holds the OAuth login it must not use), no warm-session
+    /// pool (scheduled/automated jobs are one-shot), and `automation.settings`
+    /// merged over `agent.settings`.
     pub fn automated_config(&self) -> Self {
         let mut config = self.clone();
         config.agent.warm_start = self.automation.warm_start;
         config.agent.idle_stop_secs = self.automation.idle_stop_secs;
         config.agent.wait_for_keyring = false;
+        config.threads.warm_sessions = 0;
         for (key, value) in &self.automation.settings {
             config.agent.settings.insert(key.clone(), value.clone());
         }
@@ -1875,7 +1881,13 @@ mod tests {
         assert_eq!(parsed.agent.thought_level, "medium");
         assert_eq!(parsed.agent.inactivity_timeout_secs, 45.0);
         assert_eq!(parsed.present.max_lines, 6);
-        assert_eq!(parsed.conversation.follow_up_secs, 90.0);
+        assert_eq!(parsed.threads.max_concurrent, 4);
+        assert_eq!(parsed.threads.max_queued, 32);
+        assert_eq!(parsed.threads.warm_sessions, 8);
+        assert_eq!(parsed.threads.warm_ttl_secs, 1800.0);
+        assert_eq!(parsed.threads.fast_return_secs, 8.0);
+        assert_eq!(parsed.threads.question_timeout_secs, 3600.0);
+        assert_eq!(parsed.threads.narration_max_chars, 240);
         assert_eq!(parsed.permissions.deny[0], "sudo");
         assert!(parsed.instructions.memory_file.as_os_str().is_empty());
         assert_eq!(
@@ -1887,14 +1899,12 @@ mod tests {
     #[test]
     fn whole_seconds_and_fractions_both_parse() {
         let parsed: Config = toml::from_str(
-            "[agent]\ninactivity_timeout_secs = 30\n[conversation]\nfollow_up_secs = 0.5\n",
+            "[agent]\ninactivity_timeout_secs = 30\n[threads]\nfast_return_secs = 0.5\n",
         )
         .unwrap();
         assert_eq!(parsed.agent.inactivity_timeout_secs, 30.0);
         assert_eq!(
-            secs(parsed.conversation.follow_up_secs)
-                .unwrap()
-                .as_millis(),
+            secs(parsed.threads.fast_return_secs).unwrap().as_millis(),
             500
         );
         assert_eq!(secs(0.0), None);
@@ -1904,6 +1914,13 @@ mod tests {
     fn unknown_keys_are_errors() {
         assert!(toml::from_str::<Config>("[agent]\nmodle = \"x\"\n").is_err());
         assert!(toml::from_str::<Config>("colour = 1\n").is_err());
+        assert!(toml::from_str::<Config>("[conversation]\nfollow_up_secs = 60\n").is_err());
+        assert!(toml::from_str::<Config>("[tasks]\nmax_concurrent = 2\n").is_err());
+        assert!(toml::from_str::<Config>("[routing]\nauto_background = true\n").is_err());
+        assert!(
+            toml::from_str::<Config>("[messenger]\nself_chat_lane = \"background\"\n").is_err()
+        );
+        assert!(toml::from_str::<Config>("[threads]\nunknown_key = true\n").is_err());
     }
 
     #[test]
@@ -1946,7 +1963,11 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
-        config.conversation.follow_up_secs = 1e19;
+        config.threads.warm_ttl_secs = 1e19;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.threads.question_timeout_secs = 1e19;
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
@@ -1959,7 +1980,8 @@ mod tests {
 
         let mut config = Config::default();
         config.agent.idle_stop_secs = MAX_SECS;
-        config.conversation.follow_up_secs = MAX_SECS;
+        config.threads.warm_ttl_secs = MAX_SECS;
+        config.threads.question_timeout_secs = MAX_SECS;
         config.agent.restart_delay_secs = 60.0;
         config.validate().unwrap();
     }
@@ -2264,6 +2286,8 @@ mod tests {
         assert_eq!(automated.agent.idle_stop_secs, 60.0);
         // The keyring holds the OAuth login, which the API-key agent must not wait for.
         assert!(!automated.agent.wait_for_keyring);
+        // Automated turns are one-shot and never retain a warm session pool.
+        assert_eq!(automated.threads.warm_sessions, 0);
         assert_eq!(
             automated.agent.settings["showTips"],
             toml::Value::Boolean(true)
@@ -2367,7 +2391,6 @@ mod tests {
         assert!(!cfg.messenger.enabled);
         assert!(cfg.messenger.prefer_over_notifications);
         assert!(cfg.messenger.self_chat_enabled);
-        assert_eq!(cfg.messenger.self_chat_lane, SelfChatLane::Background);
         assert_eq!(cfg.messenger.cooldown_secs, 60.0);
         cfg.validate().unwrap();
 
@@ -2398,7 +2421,6 @@ mod tests {
             draft_profile = "fast"
             prefer_over_notifications = true
             self_chat_enabled = true
-            self_chat_lane = "interactive"
             self_chat_profile = "fast"
             cooldown_secs = 30
             quiet_start = "23:00"
@@ -2407,7 +2429,6 @@ mod tests {
         )
         .unwrap();
         parsed.validate().unwrap();
-        assert_eq!(parsed.messenger.self_chat_lane, SelfChatLane::Interactive);
 
         for bad in [
             "[notifications]\nmax_hold_secs = 0.5\n",
@@ -2678,6 +2699,56 @@ mod tests {
             "[coding]\nagy_bin = \"   \"\n",
             "[coding]\nclaude_permission_mode = \"\"\n",
             "[coding]\nagy_model = \"\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+    }
+
+    #[test]
+    fn threads_config_defaults_validation_and_reserved_mcp_name() {
+        let cfg = Config::default();
+        assert_eq!(cfg.threads.max_concurrent, 4);
+        assert_eq!(cfg.threads.max_queued, 32);
+        assert_eq!(cfg.threads.warm_sessions, 8);
+        assert_eq!(cfg.threads.warm_ttl_secs, 1800.0);
+        assert_eq!(cfg.threads.fast_return_secs, 8.0);
+        assert_eq!(cfg.threads.question_timeout_secs, 3600.0);
+        assert_eq!(cfg.threads.narration_max_chars, 240);
+        cfg.validate().unwrap();
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [threads]
+            max_concurrent = 8
+            max_queued = 256
+            warm_sessions = 0
+            warm_ttl_secs = 0
+            fast_return_secs = 60
+            question_timeout_secs = 0
+            narration_max_chars = 1000
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.threads.max_concurrent, 8);
+        assert_eq!(parsed.threads.warm_sessions, 0);
+        assert_eq!(parsed.threads.fast_return_secs, 60.0);
+        assert_eq!(parsed.threads.narration_max_chars, 1000);
+
+        for bad in [
+            "[mcp.threads]\ncommand = \"/bin/true\"\n",
+            "[mcp.Threads]\ncommand = \"/bin/true\"\n",
+            "[threads]\nmax_concurrent = 0\n",
+            "[threads]\nmax_concurrent = 9\n",
+            "[threads]\nmax_queued = 0\n",
+            "[threads]\nmax_queued = 257\n",
+            "[threads]\nwarm_sessions = 33\n",
+            "[threads]\nwarm_ttl_secs = -1\n",
+            "[threads]\nfast_return_secs = -0.1\n",
+            "[threads]\nfast_return_secs = 60.1\n",
+            "[threads]\nquestion_timeout_secs = -1\n",
+            "[threads]\nnarration_max_chars = 1001\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");

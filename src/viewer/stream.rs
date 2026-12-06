@@ -17,7 +17,10 @@ use anyhow::{Result, bail};
 use gtk4::glib;
 use hey_computer::config::Speak as SpeakConfig;
 use hey_computer::ipc;
-use hey_computer::protocol::{InputSource, Reply, Request, WidgetSpec};
+use hey_computer::protocol::{
+    InboxMessage, InputSource, PendingQuestion, Reply, Request, StatusNote, ThreadRunState,
+    WidgetSpec,
+};
 use hey_computer::render::{CodeHighlightCache, render_markdown_cached};
 
 use super::loader::load_activated_day_plan_dates;
@@ -45,12 +48,45 @@ fn viewer_runtime() -> Result<&'static tokio::runtime::Runtime> {
 
 #[derive(Debug)]
 pub enum StreamUiEvent {
+    Snapshot {
+        conversation_id: u64,
+        turn_id: u64,
+        status: ThreadRunState,
+        request: String,
+        profile: Option<String>,
+        project_slug: Option<String>,
+        markdown: String,
+        html: String,
+        progress: Option<String>,
+        status_notes: Vec<StatusNote>,
+        widgets: Vec<WidgetSpec>,
+        pending_question: Option<PendingQuestion>,
+        queued_messages: Vec<InboxMessage>,
+    },
     Started {
         id: u64,
     },
     Progress {
         id: u64,
         status: String,
+    },
+    StatusNote {
+        id: u64,
+        note: StatusNote,
+    },
+    Question {
+        id: u64,
+        conversation_id: u64,
+        question: PendingQuestion,
+    },
+    QuestionCleared {
+        id: u64,
+        conversation_id: u64,
+        answer: String,
+    },
+    InboxQueued {
+        conversation_id: u64,
+        message: InboxMessage,
     },
     Chunk {
         id: u64,
@@ -74,11 +110,16 @@ pub enum StreamUiEvent {
         denied: Vec<String>,
         profile: Option<String>,
         project_slug: Option<String>,
+        status_notes: Vec<StatusNote>,
         duration_ms: u64,
         activated_day_plan_dates: Vec<String>,
     },
     Error {
         id: Option<u64>,
+        message: String,
+    },
+    AttachUnavailable {
+        conversation_id: u64,
         message: String,
     },
 }
@@ -176,14 +217,229 @@ pub struct AskStreamParams {
     pub prompt: String,
     pub profile: Option<String>,
     pub reply_to: Option<u64>,
+    pub interrupt: bool,
     pub new_conversation: bool,
     pub project: Option<String>,
+}
+
+pub struct AttachStreamParams {
+    pub socket: PathBuf,
+    pub state_dir: Option<PathBuf>,
+    pub conversation_id: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_stream_loop<F>(
+    mut client: ipc::Client,
+    coalescer: Arc<ChunkCoalescer<F>>,
+    state_dir: Option<PathBuf>,
+    active_turn_id: u64,
+    mut text_buf: String,
+    mut widgets_buf: Vec<WidgetSpec>,
+    mut code_cache: CodeHighlightCache,
+    mut last_render: Option<Instant>,
+    started: Instant,
+    is_attach: bool,
+    attach_conversation_id: Option<u64>,
+) where
+    F: Fn(StreamUiEvent) + Send + Sync + 'static,
+{
+    let mut pending_delta = String::new();
+    let mut pending_chunk_id = active_turn_id;
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let reply_opt = match flush_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    res = client.next(None) => Some(res),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            }
+            None => Some(client.next(None).await),
+        };
+
+        let Some(reply_res) = reply_opt else {
+            flush_deadline = None;
+            if !pending_delta.is_empty() {
+                let delta = std::mem::take(&mut pending_delta);
+                let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                last_render = Some(Instant::now());
+                coalescer.push_chunk(pending_chunk_id, delta, html);
+            }
+            continue;
+        };
+
+        match reply_res {
+            Ok(Reply::Progress { id, status }) => {
+                coalescer.send_immediate(StreamUiEvent::Progress { id, status });
+            }
+            Ok(Reply::StatusNote { id, note }) => {
+                coalescer.send_immediate(StreamUiEvent::StatusNote { id, note });
+            }
+            Ok(Reply::Question {
+                id,
+                conversation_id,
+                question,
+            }) => {
+                coalescer.send_immediate(StreamUiEvent::Question {
+                    id,
+                    conversation_id,
+                    question,
+                });
+            }
+            Ok(Reply::QuestionCleared {
+                id,
+                conversation_id,
+                answer,
+            }) => {
+                coalescer.send_immediate(StreamUiEvent::QuestionCleared {
+                    id,
+                    conversation_id,
+                    answer,
+                });
+            }
+            Ok(Reply::InboxQueued {
+                conversation_id,
+                message,
+            }) => {
+                coalescer.send_immediate(StreamUiEvent::InboxQueued {
+                    conversation_id,
+                    message,
+                });
+            }
+            Ok(Reply::Chunk { id, text }) => {
+                if text.is_empty() {
+                    continue;
+                }
+                text_buf.push_str(&text);
+                pending_delta.push_str(&text);
+                pending_chunk_id = id;
+
+                let should_render_now = match last_render {
+                    None => true,
+                    Some(prev) => prev.elapsed() >= STREAM_RENDER_INTERVAL,
+                };
+                if should_render_now {
+                    flush_deadline = None;
+                    let delta = std::mem::take(&mut pending_delta);
+                    let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                    last_render = Some(Instant::now());
+                    coalescer.push_chunk(id, delta, html);
+                } else if flush_deadline.is_none() {
+                    let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
+                    let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
+                    flush_deadline = Some(tokio::time::Instant::now() + wait);
+                }
+            }
+            Ok(Reply::Widget { id, widget }) => {
+                widgets_buf.push(widget.clone());
+                coalescer.send_immediate(StreamUiEvent::Widget {
+                    id,
+                    widget,
+                    widgets: widgets_buf.clone(),
+                });
+            }
+            Ok(Reply::Reset { id }) => {
+                text_buf.clear();
+                pending_delta.clear();
+                widgets_buf.clear();
+                code_cache.clear();
+                last_render = None;
+                flush_deadline = None;
+                coalescer.clear_pending_chunk();
+                coalescer.send_immediate(StreamUiEvent::Reset { id });
+            }
+            Ok(Reply::Answer {
+                id,
+                text,
+                denied,
+                widgets,
+                conversation_id,
+                profile,
+                project_slug,
+                status_notes,
+                ..
+            }) => {
+                coalescer.clear_pending_chunk();
+
+                let final_md = if text.is_empty() && !text_buf.is_empty() {
+                    text_buf
+                } else {
+                    text
+                };
+                let final_widgets = if widgets.is_empty() && !widgets_buf.is_empty() {
+                    widgets_buf
+                } else {
+                    widgets
+                };
+                let final_html = render_markdown_cached(&final_md, Some(&mut code_cache));
+                let activated_day_plan_dates = load_activated_day_plan_dates(state_dir.as_deref());
+                coalescer.send_immediate(StreamUiEvent::Done {
+                    id,
+                    conversation_id: conversation_id.unwrap_or(id),
+                    markdown: final_md,
+                    html: final_html,
+                    widgets: final_widgets,
+                    denied,
+                    profile,
+                    project_slug,
+                    status_notes,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    activated_day_plan_dates,
+                });
+                break;
+            }
+            Ok(Reply::Failed {
+                id,
+                reason,
+                message,
+            }) => {
+                coalescer.clear_pending_chunk();
+                let msg = if message.trim().is_empty() {
+                    reason.headline().to_string()
+                } else {
+                    format!("{}: {message}", reason.headline())
+                };
+                coalescer.send_immediate(StreamUiEvent::Error {
+                    id: Some(id),
+                    message: msg,
+                });
+                break;
+            }
+            Ok(Reply::Error { message }) => {
+                coalescer.clear_pending_chunk();
+                coalescer.send_immediate(StreamUiEvent::Error {
+                    id: Some(active_turn_id),
+                    message,
+                });
+                break;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                coalescer.clear_pending_chunk();
+                if is_attach && let Some(cid) = attach_conversation_id {
+                    coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
+                        conversation_id: cid,
+                        message: format!("{err:#}"),
+                    });
+                } else {
+                    coalescer.send_immediate(StreamUiEvent::Error {
+                        id: Some(active_turn_id),
+                        message: format!("{err:#}"),
+                    });
+                }
+                break;
+            }
+        }
+    }
 }
 
 pub fn spawn_ask_stream(
     params: AskStreamParams,
     deliver: impl Fn(StreamUiEvent) + Send + Sync + 'static,
-) {
+) -> Option<tokio::task::AbortHandle> {
     let coalescer = ChunkCoalescer::new(deliver);
     let rt = match viewer_runtime() {
         Ok(rt) => rt,
@@ -192,17 +448,16 @@ pub fn spawn_ask_stream(
                 id: None,
                 message: format!("{err:#}"),
             });
-            return;
+            return None;
         }
     };
 
-    rt.spawn(async move {
+    let handle = rt.spawn(async move {
         let request = Request::Ask {
             text: params.prompt,
             wait: true,
             new: params.new_conversation,
             profile: params.profile,
-            background: false,
             suppress_token: None,
             attachments: Vec::new(),
             source: InputSource::Typed,
@@ -211,6 +466,8 @@ pub fn spawn_ask_stream(
             } else {
                 params.reply_to
             },
+            interrupt: params.interrupt,
+            thread_hop: 0,
             stream: true,
             distill: false,
             schedule_id: None,
@@ -225,7 +482,7 @@ pub fn spawn_ask_stream(
         };
 
         let started = Instant::now();
-        let (accepted_id, mut client) = match ipc::ask_request(&params.socket, &request).await {
+        let (accepted_id, client) = match ipc::ask_request(&params.socket, &request).await {
             Ok(pair) => pair,
             Err(err) => {
                 coalescer.send_immediate(StreamUiEvent::Error {
@@ -238,157 +495,244 @@ pub fn spawn_ask_stream(
 
         coalescer.send_immediate(StreamUiEvent::Started { id: accepted_id });
 
-        let mut text_buf = String::new();
-        let mut pending_delta = String::new();
-        let mut pending_chunk_id = accepted_id;
-        let mut widgets_buf: Vec<WidgetSpec> = Vec::new();
-        let mut code_cache = CodeHighlightCache::new();
-        let mut last_render: Option<Instant> = None;
-        let mut flush_deadline: Option<tokio::time::Instant> = None;
+        drive_stream_loop(
+            client,
+            coalescer,
+            params.state_dir,
+            accepted_id,
+            String::new(),
+            Vec::new(),
+            CodeHighlightCache::new(),
+            None,
+            started,
+            false,
+            None,
+        )
+        .await;
+    });
+    Some(handle.abort_handle())
+}
 
-        loop {
-            let reply_opt = match flush_deadline {
-                Some(deadline) => {
-                    tokio::select! {
-                        biased;
-                        res = client.next(None) => Some(res),
-                        _ = tokio::time::sleep_until(deadline) => None,
-                    }
-                }
-                None => Some(client.next(None).await),
-            };
+pub fn spawn_attach_stream(
+    params: AttachStreamParams,
+    deliver: impl Fn(StreamUiEvent) + Send + Sync + 'static,
+) -> Option<tokio::task::AbortHandle> {
+    let coalescer = ChunkCoalescer::new(deliver);
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
+                conversation_id: params.conversation_id,
+                message: format!("{err:#}"),
+            });
+            return None;
+        }
+    };
 
-            let Some(reply_res) = reply_opt else {
-                flush_deadline = None;
-                if !pending_delta.is_empty() {
-                    let delta = std::mem::take(&mut pending_delta);
-                    let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
-                    last_render = Some(Instant::now());
-                    coalescer.push_chunk(pending_chunk_id, delta, html);
-                }
-                continue;
-            };
-
-            match reply_res {
-                Ok(Reply::Progress { id, status }) => {
-                    coalescer.send_immediate(StreamUiEvent::Progress { id, status });
-                }
-                Ok(Reply::Chunk { id, text }) => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    text_buf.push_str(&text);
-                    pending_delta.push_str(&text);
-                    pending_chunk_id = id;
-
-                    let should_render_now = match last_render {
-                        None => true,
-                        Some(prev) => prev.elapsed() >= STREAM_RENDER_INTERVAL,
-                    };
-                    if should_render_now {
-                        flush_deadline = None;
-                        let delta = std::mem::take(&mut pending_delta);
-                        let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
-                        last_render = Some(Instant::now());
-                        coalescer.push_chunk(id, delta, html);
-                    } else if flush_deadline.is_none() {
-                        let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
-                        let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
-                        flush_deadline = Some(tokio::time::Instant::now() + wait);
-                    }
-                }
-                Ok(Reply::Widget { id, widget }) => {
-                    widgets_buf.push(widget.clone());
-                    coalescer.send_immediate(StreamUiEvent::Widget {
-                        id,
-                        widget,
-                        widgets: widgets_buf.clone(),
-                    });
-                }
-                Ok(Reply::Reset { id }) => {
-                    text_buf.clear();
-                    pending_delta.clear();
-                    widgets_buf.clear();
-                    code_cache.clear();
-                    last_render = None;
-                    flush_deadline = None;
-                    coalescer.clear_pending_chunk();
-                    coalescer.send_immediate(StreamUiEvent::Reset { id });
-                }
-                Ok(Reply::Answer {
-                    id,
-                    text,
-                    denied,
-                    widgets,
-                    conversation_id,
-                    profile,
-                    project_slug,
-                    ..
-                }) => {
-                    coalescer.clear_pending_chunk();
-
-                    let final_md = if text.is_empty() && !text_buf.is_empty() {
-                        text_buf
-                    } else {
-                        text
-                    };
-                    let final_widgets = if widgets.is_empty() && !widgets_buf.is_empty() {
-                        widgets_buf
-                    } else {
-                        widgets
-                    };
-                    let final_html = render_markdown_cached(&final_md, Some(&mut code_cache));
-                    let activated_day_plan_dates =
-                        load_activated_day_plan_dates(params.state_dir.as_deref());
-                    coalescer.send_immediate(StreamUiEvent::Done {
-                        id,
-                        conversation_id: conversation_id.unwrap_or(id),
-                        markdown: final_md,
-                        html: final_html,
-                        widgets: final_widgets,
-                        denied,
-                        profile,
-                        project_slug,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        activated_day_plan_dates,
-                    });
-                    break;
-                }
-                Ok(Reply::Failed {
-                    id,
-                    reason,
-                    message,
-                }) => {
-                    coalescer.clear_pending_chunk();
-                    let msg = if message.trim().is_empty() {
-                        reason.headline().to_string()
-                    } else {
-                        format!("{}: {message}", reason.headline())
-                    };
-                    coalescer.send_immediate(StreamUiEvent::Error {
-                        id: Some(id),
-                        message: msg,
-                    });
-                    break;
-                }
-                Ok(Reply::Error { message }) => {
-                    coalescer.clear_pending_chunk();
-                    coalescer.send_immediate(StreamUiEvent::Error {
-                        id: Some(accepted_id),
-                        message,
-                    });
-                    break;
-                }
-                Ok(_) => {}
+    let handle = rt.spawn(async move {
+        let started = Instant::now();
+        let (snapshot, client) =
+            match ipc::attach_request(&params.socket, params.conversation_id).await {
+                Ok(pair) => pair,
                 Err(err) => {
-                    coalescer.clear_pending_chunk();
-                    coalescer.send_immediate(StreamUiEvent::Error {
-                        id: Some(accepted_id),
+                    coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
+                        conversation_id: params.conversation_id,
                         message: format!("{err:#}"),
                     });
-                    break;
+                    return;
                 }
-            }
+            };
+
+        let Reply::ThreadSnapshot {
+            conversation_id,
+            turn_id,
+            status,
+            request,
+            profile,
+            project_slug,
+            text_so_far,
+            progress,
+            status_notes,
+            widgets,
+            pending_question,
+            queued_messages,
+        } = snapshot
+        else {
+            coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
+                conversation_id: params.conversation_id,
+                message: "unexpected reply to attach".to_string(),
+            });
+            return;
+        };
+
+        let mut code_cache = CodeHighlightCache::new();
+        let (html, last_render) = if text_so_far.is_empty() {
+            (String::new(), None)
+        } else {
+            (
+                render_markdown_cached(&text_so_far, Some(&mut code_cache)),
+                Some(Instant::now()),
+            )
+        };
+
+        coalescer.send_immediate(StreamUiEvent::Snapshot {
+            conversation_id,
+            turn_id,
+            status,
+            request,
+            profile,
+            project_slug,
+            markdown: text_so_far.clone(),
+            html,
+            progress,
+            status_notes,
+            widgets: widgets.clone(),
+            pending_question,
+            queued_messages,
+        });
+
+        drive_stream_loop(
+            client,
+            coalescer,
+            params.state_dir,
+            turn_id,
+            text_so_far,
+            widgets,
+            code_cache,
+            last_render,
+            started,
+            true,
+            Some(conversation_id),
+        )
+        .await;
+    });
+    Some(handle.abort_handle())
+}
+
+pub fn send_cancel_thread(
+    socket: PathBuf,
+    conversation_id: u64,
+    deliver: impl FnOnce(Result<Option<u64>>) + 'static,
+) {
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            glib::MainContext::default().spawn_local(async move {
+                deliver(Err(err));
+            });
+            return;
+        }
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let res = match ipc::request(
+            &socket,
+            &Request::Cancel {
+                id: Some(conversation_id),
+            },
+        )
+        .await
+        {
+            Ok(Reply::Cancelled { id }) => Ok(id),
+            Ok(Reply::Error { message }) => Err(anyhow::anyhow!("{message}")),
+            Ok(other) => Err(anyhow::anyhow!("unexpected daemon reply: {other:?}")),
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(res);
+    });
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(res) = rx.await {
+            deliver(res);
+        }
+    });
+}
+
+pub fn send_answer_question(
+    socket: PathBuf,
+    conversation_id: u64,
+    answer: String,
+    deliver: impl FnOnce(Result<()>) + 'static,
+) {
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            glib::MainContext::default().spawn_local(async move {
+                deliver(Err(err));
+            });
+            return;
+        }
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let res = match ipc::request(
+            &socket,
+            &Request::AnswerQuestion {
+                conversation_id,
+                answer,
+            },
+        )
+        .await
+        {
+            Ok(Reply::Ok { .. }) => Ok(()),
+            Ok(Reply::Error { message }) => Err(anyhow::anyhow!("{message}")),
+            Ok(other) => Err(anyhow::anyhow!("unexpected daemon reply: {other:?}")),
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(res);
+    });
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(res) = rx.await {
+            deliver(res);
+        }
+    });
+}
+
+pub fn send_queue_prompt(
+    socket: PathBuf,
+    prompt: String,
+    conversation_id: u64,
+    profile: Option<String>,
+    project: Option<String>,
+    deliver: impl FnOnce(Result<u64>) + 'static,
+) {
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            glib::MainContext::default().spawn_local(async move {
+                deliver(Err(err));
+            });
+            return;
+        }
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let req = Request::Ask {
+            text: prompt,
+            wait: false,
+            new: false,
+            profile,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: Some(conversation_id),
+            interrupt: false,
+            thread_hop: 0,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+        };
+        let res = ipc::ask_request(&socket, &req).await.map(|(id, _)| id);
+        let _ = tx.send(res);
+    });
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(res) = rx.await {
+            deliver(res);
         }
     });
 }

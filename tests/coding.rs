@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hey_computer::coding::discovery::{
-    clean_tmux_pane_title, decode_file_uri, discover_coding_sessions_with,
-    extract_claude_jsonl_meta, extract_tmux_pane_id, is_derived_claude_name,
-    is_interactive_agy_cmdline, parse_pbtxt_title, parse_proc_stat, parse_tmux_panes_output,
+    DiscoveredCodingSession, clean_tmux_pane_title, decode_file_uri, discover_coding_sessions_with,
+    extract_claude_jsonl_meta, extract_tmux_pane_id, is_agy_conversation_idle_in,
+    is_derived_claude_name, is_interactive_agy_cmdline, merge_managed_sessions, parse_pbtxt_title,
+    parse_proc_stat, parse_tmux_panes_output,
 };
 use hey_computer::coding::driver::{
     AgyAcpDriver, ClaudeStreamDriver, ClaudeStreamEvent, CodingCli, DriverSpawnConfig,
@@ -477,26 +478,59 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
     )
     .unwrap();
 
-    // Managed record linked to the Claude session (actively running under orchestrator)
-    let managed = vec![CodingSessionRecord {
-        id: "cs-managed01".to_string(),
-        cli: "claude".to_string(),
-        conv_id: Some("aaaa1111-1111-1111-1111-111111111111".to_string()),
-        project_slug: Some("meetovo-mcp".to_string()),
-        cwd: "/home/mn/repo".to_string(),
-        title: "Main Claude Task".to_string(),
-        model: String::new(),
-        owner: CodingSessionOwner::Orchestrator,
-        status: CodingSessionStatus::Running,
-        tmux_pane: None,
-        tmux_window: None,
-        handback_requested: false,
-        created_at_ms: 1_700_000_000_000,
-        updated_at_ms: 1_700_000_001_000,
-        handed_off_at_ms: None,
-        last_summary: "Investigating MR !98".to_string(),
-        last_error: None,
-    }];
+    // Live orchestrated driver process in `/proc` for `cs-managed01` (only `cs-managed01` is attached)
+    let live_pid_dir = proc_dir.join("4242");
+    fs::create_dir_all(&live_pid_dir).unwrap();
+    fs::write(live_pid_dir.join("cmdline"), b"claude\0-p\0").unwrap();
+    fs::write(
+        live_pid_dir.join("environ"),
+        b"PATH=/usr/bin\0HEY_COMPUTER_ORCHESTRATED_SESSION_ID=cs-managed01\0",
+    )
+    .unwrap();
+
+    // Managed records:
+    // - `cs-managed01`: actively running under orchestrator with live driver in `/proc`
+    // - `cs-orphan02`: stale `Running` DB row for the stopped Agy session with NO live driver
+    let managed = vec![
+        CodingSessionRecord {
+            id: "cs-managed01".to_string(),
+            cli: "claude".to_string(),
+            conv_id: Some("aaaa1111-1111-1111-1111-111111111111".to_string()),
+            project_slug: Some("meetovo-mcp".to_string()),
+            cwd: "/home/mn/repo".to_string(),
+            title: "Main Claude Task".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            handed_off_at_ms: None,
+            last_summary: "Investigating MR !98".to_string(),
+            last_error: None,
+        },
+        CodingSessionRecord {
+            id: "cs-orphan02".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("cccc3333-3333-3333-3333-333333333333".to_string()),
+            project_slug: None,
+            cwd: "/home/mn/My Repo".to_string(),
+            title: "Stale Orphan Agy".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_500,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+        },
+    ];
 
     let results =
         discover_coding_sessions_with(&claude_dir, &agy_dir, &proc_dir, &[], &managed, 50, None)
@@ -518,7 +552,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
         Some("cs-managed01")
     );
 
-    // Stale Agy RUNNING row corroborated as Stopped, with decoded URI & pbtxt title
+    // Stale Agy RUNNING row (both Agy DB and orphan managed DB row) corroborated as Stopped!
     assert_eq!(results[1].cli, CodingCli::Agy);
     assert_eq!(
         results[1].session_id,
@@ -526,6 +560,10 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
     );
     assert!(!results[1].is_live);
     assert_eq!(results[1].status, DiscoveredSessionStatus::Stopped);
+    assert_eq!(
+        results[1].managed.as_ref().map(|m| m.status),
+        Some(CodingSessionStatus::Idle)
+    );
     assert_eq!(results[1].title, "Renamed Agy Session");
     assert_eq!(results[1].cwd, "/home/mn/My Repo");
 
@@ -753,6 +791,462 @@ exit 0
 
     let stopped = mgr.stop(&started.id).await.unwrap();
     assert_eq!(stopped.status, CodingSessionStatus::Exited);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
+    let mut sessions = vec![DiscoveredCodingSession {
+        cli: CodingCli::Agy,
+        session_id: "11111111-2222-3333-4444-555555555555".to_string(),
+        title: "Discovered Stopped Agy".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        status: DiscoveredSessionStatus::Stopped,
+        is_live: false,
+        is_background_job: false,
+        bg_job_id: None,
+        pid: None,
+        tmux_session_id: None,
+        tmux_session_name: None,
+        tmux_window_id: None,
+        tmux_window_name: None,
+        tmux_pane_id: None,
+        updated_at_ms: 1_700_000_000_000,
+        project_slug: None,
+        managed: None,
+    }];
+
+    let managed = vec![
+        CodingSessionRecord {
+            id: "cs-stale-matched".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            project_slug: None,
+            cwd: "/tmp/repo".to_string(),
+            title: "Stale Matched".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_001_000,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+        },
+        CodingSessionRecord {
+            id: "cs-stale-unmatched".to_string(),
+            cli: "agy".to_string(),
+            conv_id: None,
+            project_slug: None,
+            cwd: "/tmp/repo".to_string(),
+            title: "Stale Unmatched".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Spawning,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_002_000,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+        },
+    ];
+
+    // With empty `live_ids` (`driver_attached = false`), neither entry may report `Running` or `is_live = true`.
+    let no_live = HashSet::new();
+    merge_managed_sessions(&mut sessions, &managed, &no_live);
+    assert_eq!(sessions.len(), 2);
+    assert!(!sessions[0].is_live);
+    assert_eq!(sessions[0].status, DiscoveredSessionStatus::Stopped);
+    assert_eq!(
+        sessions[0].managed.as_ref().map(|m| m.status),
+        Some(CodingSessionStatus::Idle)
+    );
+    assert!(!sessions[1].is_live);
+    assert_eq!(sessions[1].status, DiscoveredSessionStatus::Stopped);
+    assert_eq!(
+        sessions[1].managed.as_ref().map(|m| m.status),
+        Some(CodingSessionStatus::Exited)
+    );
+
+    // When `live_ids` confirms `cs-stale-matched` is attached, it reports `Running` + `is_live = true`.
+    let mut one_live = HashSet::new();
+    one_live.insert("cs-stale-matched".to_string());
+    let mut sessions_live = vec![DiscoveredCodingSession {
+        cli: CodingCli::Agy,
+        session_id: "11111111-2222-3333-4444-555555555555".to_string(),
+        title: "Discovered Stopped Agy".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        status: DiscoveredSessionStatus::Stopped,
+        is_live: false,
+        is_background_job: false,
+        bg_job_id: None,
+        pid: None,
+        tmux_session_id: None,
+        tmux_session_name: None,
+        tmux_window_id: None,
+        tmux_window_name: None,
+        tmux_pane_id: None,
+        updated_at_ms: 1_700_000_000_000,
+        project_slug: None,
+        managed: None,
+    }];
+    merge_managed_sessions(&mut sessions_live, &managed[..1], &one_live);
+    assert!(sessions_live[0].is_live);
+    assert_eq!(sessions_live[0].status, DiscoveredSessionStatus::Running);
+    assert_eq!(
+        sessions_live[0].managed.as_ref().map(|m| m.status),
+        Some(CodingSessionStatus::Running)
+    );
+}
+
+#[tokio::test]
+async fn shutdown_all_while_turn_running_transitions_status_out_of_running() {
+    let dir = temp_dir("shutdown-running");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Mock agy that initializes + creates session (`conv_id` known), then hangs on `session/prompt`
+    // until `session/cancel` / `session/close` / EOF.
+    let mock_agy = dir.join("mock-agy-hang.sh");
+    write_executable(
+        &mock_agy,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'* | *'"method":"session/resume"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"aaaa1111-2222-3333-4444-555555555555"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "${prompt_id:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
+        prompt_id=""
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+
+    // Mock claude that hangs on first turn without emitting `init` (so `conv_id` is None).
+    let mock_claude = dir.join("mock-claude-hang.sh");
+    write_executable(
+        &mock_claude,
+        r#"#!/bin/sh
+while IFS= read -r _line; do
+  sleep 30
+done
+"#,
+    );
+
+    let coding_cfg = CodingConfig {
+        agy_bin: mock_agy.to_string_lossy().into_owned(),
+        claude_bin: mock_claude.to_string_lossy().into_owned(),
+        ..CodingConfig::default()
+    };
+
+    let (store, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+    let mgr = Arc::new(CodingManager::new(
+        store,
+        coding_cfg.clone(),
+        state_dir.clone(),
+        PathBuf::new(),
+        6000,
+    ));
+
+    let agy_started = mgr
+        .start_session(StartCodingSessionParams {
+            cli: Some(CodingCli::Agy),
+            cwd: dir.clone(),
+            prompt: "Run long agy task".to_string(),
+            project_slug: None,
+            title: Some("Running Agy".to_string()),
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(agy_started.status, CodingSessionStatus::Running);
+    assert_eq!(
+        agy_started.conv_id.as_deref(),
+        Some("aaaa1111-2222-3333-4444-555555555555")
+    );
+
+    let claude_started = mgr
+        .start_session(StartCodingSessionParams {
+            cli: Some(CodingCli::Claude),
+            cwd: dir.clone(),
+            prompt: "Run long claude task".to_string(),
+            project_slug: None,
+            title: Some("Running Claude".to_string()),
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(claude_started.status, CodingSessionStatus::Running);
+    assert!(claude_started.conv_id.is_none());
+
+    let agy_status_before = mgr.status(Some(&agy_started.id)).await.unwrap();
+    assert_eq!(agy_status_before["driver_attached"], true);
+
+    // Shut down manager while both turns are still Running.
+    mgr.shutdown_all().await;
+
+    let agy_after = get_coding_session(&state_dir, &agy_started.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(agy_after.status, CodingSessionStatus::Idle);
+
+    let claude_after = get_coding_session(&state_dir, &claude_started.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claude_after.status, CodingSessionStatus::Exited);
+
+    let agy_status_after = mgr.status(Some(&agy_started.id)).await.unwrap();
+    assert_eq!(agy_status_after["driver_attached"], false);
+
+    // Even if a DB row were stranded at `Running` with NO live driver attached,
+    // `send_turn` must recover via resume instead of failing with `busy (running)`.
+    let mock_agy_ok = dir.join("mock-agy-ok.sh");
+    write_executable(
+        &mock_agy_ok,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"aaaa1111-2222-3333-4444-555555555555"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"aaaa1111-2222-3333-4444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered reply."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+    let conn = Connection::open(state_dir.join("history.db")).unwrap();
+    conn.execute(
+        "UPDATE coding_sessions SET status = 'running' WHERE id = ?1",
+        [&agy_started.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (store2, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+    // Wait: simulate an un-reconciled stale DB row on a live manager with no handle in `sessions`.
+    let conn = Connection::open(state_dir.join("history.db")).unwrap();
+    conn.execute(
+        "UPDATE coding_sessions SET status = 'running' WHERE id = ?1",
+        [&agy_started.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mgr2 = Arc::new(CodingManager::new(
+        store2,
+        CodingConfig {
+            agy_bin: mock_agy_ok.to_string_lossy().into_owned(),
+            ..coding_cfg
+        },
+        state_dir.clone(),
+        PathBuf::new(),
+        6000,
+    ));
+    let resumed = mgr2
+        .send_turn(&agy_started.id, "Continue work".to_string())
+        .await
+        .expect("send_turn should recover unattached Running row via resume");
+    assert_eq!(resumed.status, CodingSessionStatus::Running);
+
+    let mut settled = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(rec) = get_coding_session(&state_dir, &agy_started.id).unwrap()
+            && rec.status == CodingSessionStatus::Idle
+        {
+            settled = Some(rec);
+            break;
+        }
+    }
+    let settled = settled.expect("recovered session should finish at Idle");
+    assert_eq!(settled.last_summary, "Recovered reply.");
+    mgr2.shutdown_all().await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agy_idle_watchdog_synthesizes_completion_and_handles_child_exit() {
+    let dir = temp_dir("agy-watchdog");
+    let agy_dir = dir.join("gemini").join("antigravity-cli");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let db_path = agy_dir.join("conversation_summaries.db");
+
+    let conv_id = "dddd1111-2222-3333-4444-555555555555";
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY,
+            status text NOT NULL DEFAULT '',
+            not_fully_idle numeric NOT NULL DEFAULT 0
+        );
+        INSERT INTO conversation_summaries VALUES
+            ('dddd1111-2222-3333-4444-555555555555', 'CASCADE_RUN_STATUS_RUNNING', 1);",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_eq!(is_agy_conversation_idle_in(&agy_dir, conv_id), Some(false));
+    assert_eq!(is_agy_conversation_idle_in(&agy_dir, "missing-id"), None);
+
+    // Mock agy that emits updates on `session/prompt` and then drops the final JSON-RPC reply.
+    let mock_drop = dir.join("mock-agy-drop.sh");
+    write_executable(
+        &mock_drop,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"dddd1111-2222-3333-4444-555555555555"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dddd1111-2222-3333-4444-555555555555","update":{"sessionUpdate":"session_info_update","title":"Dropped Reply Title"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dddd1111-2222-3333-4444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial text before drop"}}}}\n'
+      # Intentionally drop the JSON-RPC reply to session/prompt!
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+
+    let mut driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-watch01".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_drop.to_string_lossy().into_owned(),
+            ..CodingConfig::default()
+        },
+    })
+    .await
+    .unwrap();
+    driver.set_watchdog_for_test(
+        Duration::from_millis(40),
+        Duration::from_millis(60),
+        Some(agy_dir.clone()),
+    );
+
+    // Flip DB row to idle after a short delay while `send_turn` is waiting.
+    let db_for_flip = db_path.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let conn = Connection::open(&db_for_flip).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries
+             SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0
+             WHERE conversation_id = 'dddd1111-2222-3333-4444-555555555555'",
+            [],
+        )
+        .unwrap();
+    });
+
+    assert_eq!(driver.conversation_id(), Some(conv_id));
+    let out = tokio::time::timeout(Duration::from_secs(3), driver.send_turn("Do work", None))
+        .await
+        .expect("watchdog must synthesize completion instead of hanging")
+        .expect("synthesized completion should succeed");
+    assert_eq!(out.text, "Partial text before drop");
+    assert_eq!(out.title.as_deref(), Some("Dropped Reply Title"));
+    assert!(!out.is_error);
+    driver.close().await;
+
+    // Child exit without closing stdout (simulated via background sleep holding pipe FD)
+    // must return a clean error rather than blocking forever.
+    let mock_exit = dir.join("mock-agy-exit.sh");
+    write_executable(
+        &mock_exit,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"eeee1111-2222-3333-4444-555555555555"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sleep 5 &
+      exit 1
+      ;;
+  esac
+done
+"#,
+    );
+    let mut exit_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-watch02".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_exit.to_string_lossy().into_owned(),
+            ..CodingConfig::default()
+        },
+    })
+    .await
+    .unwrap();
+    exit_driver.set_watchdog_for_test(
+        Duration::from_millis(40),
+        Duration::from_secs(30),
+        Some(agy_dir),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(2), exit_driver.send_turn("Crash", None))
+        .await
+        .expect("child exit watchdog must unblock prompt wait")
+        .expect_err("exited child must return an error");
+    assert!(err.to_string().contains("agy session/prompt failed"));
+    exit_driver.close().await;
 
     let _ = fs::remove_dir_all(&dir);
 }

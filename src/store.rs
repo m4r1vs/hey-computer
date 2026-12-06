@@ -1,10 +1,9 @@
 //! Persistent state stored under `$XDG_STATE_HOME/hey-computer/`.
 //!
 //! Uses a single private SQLite database (`history.db`, WAL mode, mode `0600`)
-//! with an external-content FTS5 index over completed non-empty turns. Shared
-//! by `hey-computer last`, `hey-computer tasks`, `hey-computer recall`, and
-//! future viewer history. Legacy `last.json` is imported once on daemon start
-//! and still accepted as a read-only fallback when `history.db` does not exist.
+//! with an external-content FTS5 index over completed non-empty visible
+//! non-restricted turns. Shared by `hey-computer last`, `hey-computer history`,
+//! `hey-computer recall`, the scheduler, and `hey-computer-viewer`.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -21,49 +20,57 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::attachments::AttachmentMeta;
 use crate::config::History as HistoryConfig;
-pub use crate::protocol::{DraftAction, WidgetSpec};
+pub use crate::protocol::{
+    DraftAction, PendingQuestion, RecentThreadSummary, StatusNote, StatusNoteKind, WidgetSpec,
+};
 use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
-pub const LAST_FILE: &str = "last.json";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const SCHEMA_VERSION: u32 = 1;
-pub const DB_SCHEMA_VERSION: i32 = 6;
+pub const DB_SCHEMA_VERSION: i32 = 7;
 
+const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn default_version() -> u32 {
-    SCHEMA_VERSION
+fn default_last_answer_version() -> u32 {
+    LAST_ANSWER_VERSION
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 /// Execution lane recorded for each turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
-    Interactive,
-    Background,
+    Thread,
+    Automated,
+    Caller,
     Restricted,
 }
 
 impl Lane {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Interactive => "interactive",
-            Self::Background => "background",
+            Self::Thread => "thread",
+            Self::Automated => "automated",
+            Self::Caller => "caller",
             Self::Restricted => "restricted",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "interactive" => Some(Self::Interactive),
-            "background" => Some(Self::Background),
+            "thread" => Some(Self::Thread),
+            "automated" => Some(Self::Automated),
+            "caller" => Some(Self::Caller),
             "restricted" => Some(Self::Restricted),
             _ => None,
         }
@@ -76,12 +83,13 @@ impl fmt::Display for Lane {
     }
 }
 
-/// Lifecycle state of a persisted turn or background task.
+/// Lifecycle state of a persisted turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
     Queued,
     Running,
+    NeedsAttention,
     Completed,
     Suppressed,
     Failed,
@@ -93,6 +101,7 @@ impl TurnStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::NeedsAttention => "needs_attention",
             Self::Completed => "completed",
             Self::Suppressed => "suppressed",
             Self::Failed => "failed",
@@ -104,12 +113,17 @@ impl TurnStatus {
         match s {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
+            "needs_attention" => Some(Self::NeedsAttention),
             "completed" => Some(Self::Completed),
             "suppressed" => Some(Self::Suppressed),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
             _ => None,
         }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::NeedsAttention)
     }
 }
 
@@ -173,7 +187,7 @@ impl TurnOrigin {
     }
 }
 
-/// One persisted turn or background task row.
+/// One persisted turn row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRecord {
     pub id: u64,
@@ -183,8 +197,7 @@ pub struct TurnRecord {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<u64>,
+    pub conversation_id: u64,
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
@@ -214,16 +227,20 @@ pub struct TurnRecord {
     pub caller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_notes: Vec<StatusNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_icons: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub thread_hop: u8,
 }
 
-/// The most recent successful answer, returned by `load_last` and used for
-/// backwards-compatible migration of legacy `<state_dir>/last.json`.
-///
-/// Intentionally omits `deny_unknown_fields` so future fields remain
-/// backwards-compatible when read by older binaries.
+/// The most recent successful answer, returned by `load_last`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastAnswer {
-    #[serde(default = "default_version")]
+    #[serde(default = "default_last_answer_version")]
     pub version: u32,
     pub id: u64,
     pub timestamp: u64,
@@ -252,7 +269,7 @@ impl From<TurnRecord> for LastAnswer {
     fn from(turn: TurnRecord) -> Self {
         let ts_ms = turn.finished_at_ms.unwrap_or(turn.created_at_ms).max(0) as u64;
         Self {
-            version: SCHEMA_VERSION,
+            version: LAST_ANSWER_VERSION,
             id: turn.id,
             timestamp: ts_ms / 1000,
             request: turn.request,
@@ -260,7 +277,7 @@ impl From<TurnRecord> for LastAnswer {
             denied: turn.denied,
             attachments: turn.attachments,
             widgets: turn.widgets,
-            conversation_id: turn.conversation_id,
+            conversation_id: Some(turn.conversation_id),
             profile: turn.profile,
         }
     }
@@ -289,6 +306,7 @@ pub struct NewTurn {
     pub lane: Lane,
     pub status: TurnStatus,
     pub profile: String,
+    pub conversation_id: u64,
     pub created_at_ms: i64,
     pub request: String,
     pub attachments: Vec<AttachmentMeta>,
@@ -297,27 +315,45 @@ pub struct NewTurn {
     pub hidden: bool,
     pub caller: Option<String>,
     pub project_slug: Option<String>,
+    pub thread_hop: u8,
 }
 
 enum StoreCmd {
     CreateTurn(NewTurn),
-    PromoteBackground {
-        id: u64,
-        profile: String,
-    },
     MarkRunning {
         id: u64,
         lane: Lane,
         session_id: String,
-        conversation_id: Option<u64>,
+        conversation_id: u64,
         profile: String,
         started_at_ms: i64,
+    },
+    RehomeTurn {
+        id: u64,
+        target_conversation_id: u64,
+        inherited_project_slug: Option<String>,
+        reply: Option<oneshot::Sender<Result<()>>>,
+    },
+    AppendStatusNote {
+        id: u64,
+        note: StatusNote,
+    },
+    SetPendingQuestion {
+        id: u64,
+        question: PendingQuestion,
+    },
+    ResolvePendingQuestion {
+        id: u64,
+        answer: String,
+        answered_at_ms: i64,
     },
     FinishCompleted {
         id: u64,
         answer: String,
         denied: Vec<String>,
         widgets: Vec<WidgetSpec>,
+        tool_icons: Vec<String>,
+        status_notes: Option<Vec<StatusNote>>,
         finished_at_ms: i64,
     },
     FinishSuppressed {
@@ -396,21 +432,28 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open or create `<state_dir>/history.db`, apply migrations, import any
-    /// legacy `last.json`, recover interrupted turns, prune old history, and
-    /// start the writer actor. Returns `(Store, initial_last_id)`.
+    /// Open or create `<state_dir>/history.db`, apply schema v7 migrations,
+    /// recover interrupted turns, reconcile orphaned coding sessions, prune old
+    /// history, and start the writer actor. Returns `(Store, initial_last_id)`.
     pub fn open(state_dir: &Path, history: &HistoryConfig) -> Result<(Self, u64)> {
         let mut conn = open_writer_connection(state_dir)?;
         migrate(&mut conn)?;
-        let recovered = recover_interrupted(&conn, unix_timestamp_ms())?;
+        migrate_legacy_meta_speak_state(&conn, state_dir);
+        let now_ms = unix_timestamp_ms();
+        let recovered = recover_interrupted(&mut conn, now_ms)?;
         if recovered > 0 {
             tracing::info!("recovered {recovered} interrupted turn(s) from previous daemon run");
         }
-        let pruned = prune_connection(&conn, history, unix_timestamp_ms())?;
+        let reconciled_coding = reconcile_orphaned_coding_sessions_conn(&conn, now_ms)?;
+        if reconciled_coding > 0 {
+            tracing::info!(
+                "reconciled {reconciled_coding} orphaned coding session(s) from previous daemon run"
+            );
+        }
+        let pruned = prune_connection(&conn, history, now_ms)?;
         if pruned > 0 {
             tracing::info!("pruned {pruned} old history row(s)");
         }
-        import_legacy_last_json(&mut conn, state_dir)?;
         if let Err(e) = maintain_connection(&conn) {
             tracing::warn!("history database maintenance on startup failed: {e:#}");
         }
@@ -447,14 +490,6 @@ impl Store {
                                 tracing::warn!("cannot record turn {}: {e:#}", turn.id);
                             }
                         }
-                        StoreCmd::PromoteBackground { id, profile } => {
-                            if let Err(e) = conn.execute(
-                                "UPDATE turns SET lane = 'background', profile = ?2 WHERE id = ?1",
-                                params![id as i64, profile],
-                            ) {
-                                tracing::warn!("cannot promote turn {id} to background: {e}");
-                            }
-                        }
                         StoreCmd::MarkRunning {
                             id,
                             lane,
@@ -476,7 +511,7 @@ impl Store {
                                     id as i64,
                                     lane.as_str(),
                                     session_id,
-                                    conversation_id.map(|c| c as i64),
+                                    conversation_id as i64,
                                     profile,
                                     started_at_ms
                                 ],
@@ -484,30 +519,107 @@ impl Store {
                                 tracing::warn!("cannot mark turn {id} running: {e}");
                             }
                         }
+                        StoreCmd::RehomeTurn {
+                            id,
+                            target_conversation_id,
+                            inherited_project_slug,
+                            reply,
+                        } => {
+                            let res = conn
+                                .execute(
+                                    "UPDATE turns
+                                     SET conversation_id = ?2,
+                                         project_slug = COALESCE(project_slug, ?3)
+                                     WHERE id = ?1",
+                                    params![
+                                        id as i64,
+                                        target_conversation_id as i64,
+                                        inherited_project_slug
+                                    ],
+                                )
+                                .map(|_| ())
+                                .map_err(anyhow::Error::from);
+                            if let Err(ref e) = res {
+                                tracing::warn!(
+                                    "cannot rehome turn {id} to conversation {target_conversation_id}: {e}"
+                                );
+                            }
+                            if let Some(tx) = reply {
+                                let _ = tx.send(res);
+                            }
+                        }
+                        StoreCmd::AppendStatusNote { id, note } => {
+                            if let Err(e) = append_status_note_conn(&conn, id as i64, &note) {
+                                tracing::warn!("cannot append status note to turn {id}: {e:#}");
+                            }
+                        }
+                        StoreCmd::SetPendingQuestion { id, question } => {
+                            let question_json = serde_json::to_string(&question)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            if let Err(e) = conn.execute(
+                                "UPDATE turns
+                                 SET status = 'needs_attention',
+                                     pending_question_json = ?2
+                                 WHERE id = ?1",
+                                params![id as i64, question_json],
+                            ) {
+                                tracing::warn!(
+                                    "cannot set pending question on turn {id}: {e}"
+                                );
+                            }
+                        }
+                        StoreCmd::ResolvePendingQuestion {
+                            id,
+                            answer,
+                            answered_at_ms,
+                        } => {
+                            if let Err(e) = resolve_pending_question_conn(
+                                &conn,
+                                id as i64,
+                                answer,
+                                answered_at_ms,
+                            ) {
+                                tracing::warn!(
+                                    "cannot resolve pending question on turn {id}: {e:#}"
+                                );
+                            }
+                        }
                         StoreCmd::FinishCompleted {
                             id,
                             answer,
                             denied,
                             widgets,
+                            tool_icons,
+                            status_notes,
                             finished_at_ms,
                         } => {
                             let denied_json =
                                 serde_json::to_string(&denied).unwrap_or_else(|_| "[]".to_string());
                             let widgets_json = serde_json::to_string(&widgets)
                                 .unwrap_or_else(|_| "[]".to_string());
+                            let tool_icons_json = serde_json::to_string(&tool_icons)
+                                .unwrap_or_else(|_| "[]".to_string());
+                            let status_notes_json = status_notes.map(|notes| {
+                                serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string())
+                            });
                             if let Err(e) = conn.execute(
                                 "UPDATE turns
                                  SET status = 'completed',
                                      answer = ?2,
                                      denied_json = ?3,
                                      widgets_json = ?4,
-                                     finished_at = ?5
+                                     tool_icons_json = ?5,
+                                     status_notes_json = COALESCE(?6, status_notes_json),
+                                     pending_question_json = NULL,
+                                     finished_at = ?7
                                  WHERE id = ?1",
                                 params![
                                     id as i64,
                                     answer,
                                     denied_json,
                                     widgets_json,
+                                    tool_icons_json,
+                                    status_notes_json,
                                     finished_at_ms
                                 ],
                             ) {
@@ -525,6 +637,7 @@ impl Store {
                                 "UPDATE turns
                                  SET status = 'suppressed',
                                      suppressed_token = ?2,
+                                     pending_question_json = NULL,
                                      finished_at = ?3
                                  WHERE id = ?1",
                                 params![id as i64, token, finished_at_ms],
@@ -540,11 +653,17 @@ impl Store {
                             message,
                             finished_at_ms,
                         } => {
+                            if let Err(e) = clear_pending_question_to_note(&conn, id as i64) {
+                                tracing::warn!(
+                                    "cannot archive pending question on failed turn {id}: {e:#}"
+                                );
+                            }
                             if let Err(e) = conn.execute(
                                 "UPDATE turns
                                  SET status = 'failed',
                                      fail_reason = ?2,
                                      error_message = ?3,
+                                     pending_question_json = NULL,
                                      finished_at = ?4
                                  WHERE id = ?1",
                                 params![id as i64, reason, message, finished_at_ms],
@@ -560,11 +679,17 @@ impl Store {
                             message,
                             finished_at_ms,
                         } => {
+                            if let Err(e) = clear_pending_question_to_note(&conn, id as i64) {
+                                tracing::warn!(
+                                    "cannot archive pending question on cancelled turn {id}: {e:#}"
+                                );
+                            }
                             if let Err(e) = conn.execute(
                                 "UPDATE turns
                                  SET status = 'cancelled',
                                      fail_reason = ?2,
                                      error_message = ?3,
+                                     pending_question_json = NULL,
                                      finished_at = ?4
                                  WHERE id = ?1",
                                 params![id as i64, reason, message, finished_at_ms],
@@ -662,16 +787,12 @@ impl Store {
         let _ = self.tx.send(StoreCmd::CreateTurn(turn));
     }
 
-    pub fn promote_to_background(&self, id: u64, profile: String) {
-        let _ = self.tx.send(StoreCmd::PromoteBackground { id, profile });
-    }
-
     pub fn mark_running(
         &self,
         id: u64,
         lane: Lane,
         session_id: String,
-        conversation_id: Option<u64>,
+        conversation_id: u64,
         profile: String,
         started_at_ms: i64,
     ) {
@@ -682,6 +803,62 @@ impl Store {
             conversation_id,
             profile,
             started_at_ms,
+        });
+    }
+
+    /// Re-home turn `id` onto `target_conversation_id` and inherit
+    /// `inherited_project_slug` when the turn had no explicit project tag.
+    pub fn rehome_turn(
+        &self,
+        id: u64,
+        target_conversation_id: u64,
+        inherited_project_slug: Option<String>,
+    ) {
+        let _ = self.tx.send(StoreCmd::RehomeTurn {
+            id,
+            target_conversation_id,
+            inherited_project_slug,
+            reply: None,
+        });
+    }
+
+    /// Re-home turn `id` onto `target_conversation_id` and wait for SQLite commit.
+    pub async fn rehome_turn_wait(
+        &self,
+        id: u64,
+        target_conversation_id: u64,
+        inherited_project_slug: Option<String>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::RehomeTurn {
+                id,
+                target_conversation_id,
+                inherited_project_slug,
+                reply: Some(tx),
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Append a status/narration/question entry to turn `id`'s `status_notes_json`.
+    pub fn append_status_note(&self, id: u64, note: StatusNote) {
+        let _ = self.tx.send(StoreCmd::AppendStatusNote { id, note });
+    }
+
+    /// Pause turn `id` in `needs_attention` waiting for `question` to be answered.
+    pub fn set_pending_question(&self, id: u64, question: PendingQuestion) {
+        let _ = self.tx.send(StoreCmd::SetPendingQuestion { id, question });
+    }
+
+    /// Resolve an active `needs_attention` runtime question on turn `id`,
+    /// recording the Q&A in `status_notes_json` and returning the turn to `running`.
+    pub fn resolve_pending_question(&self, id: u64, answer: String, answered_at_ms: i64) {
+        let _ = self.tx.send(StoreCmd::ResolvePendingQuestion {
+            id,
+            answer,
+            answered_at_ms,
         });
     }
 
@@ -703,11 +880,35 @@ impl Store {
         widgets: Vec<WidgetSpec>,
         finished_at_ms: i64,
     ) {
+        self.finish_completed_with_details(
+            id,
+            answer,
+            denied,
+            widgets,
+            Vec::new(),
+            None,
+            finished_at_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_completed_with_details(
+        &self,
+        id: u64,
+        answer: String,
+        denied: Vec<String>,
+        widgets: Vec<WidgetSpec>,
+        tool_icons: Vec<String>,
+        status_notes: Option<Vec<StatusNote>>,
+        finished_at_ms: i64,
+    ) {
         let _ = self.tx.send(StoreCmd::FinishCompleted {
             id,
             answer,
             denied,
             widgets,
+            tool_icons,
+            status_notes,
             finished_at_ms,
         });
     }
@@ -910,7 +1111,6 @@ impl Store {
 fn fail_reason_str(reason: FailReason) -> &'static str {
     match reason {
         FailReason::Cancelled => "cancelled",
-        FailReason::Superseded => "superseded",
         FailReason::Timeout => "timeout",
         FailReason::LimitReached => "limit_reached",
         FailReason::AgentDown => "agent_down",
@@ -1030,82 +1230,24 @@ fn open_reader_connection(state_dir: &Path) -> Result<Option<Connection>> {
     if version == 0 {
         return Ok(None);
     }
+    if version < DB_SCHEMA_VERSION {
+        bail!(
+            "history database {} uses legacy schema v{version}; restart the hey-computer daemon to upgrade to v{DB_SCHEMA_VERSION}",
+            db_path.display()
+        );
+    }
     Ok(Some(conn))
 }
 
-const SCHEMA_V1: &str = r#"
-CREATE TABLE meta (
+const SCHEMA_META: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) STRICT;
-
-CREATE TABLE turns (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    lane             TEXT    NOT NULL CHECK (lane IN ('interactive', 'background', 'restricted')),
-    status           TEXT    NOT NULL CHECK (status IN (
-                         'queued', 'running', 'completed', 'suppressed', 'failed', 'cancelled'
-                     )),
-    profile          TEXT    NOT NULL DEFAULT '',
-    session_id       TEXT,
-    conversation_id  INTEGER,
-    created_at       INTEGER NOT NULL,
-    started_at       INTEGER,
-    finished_at      INTEGER,
-    request          TEXT    NOT NULL,
-    answer           TEXT    NOT NULL DEFAULT '',
-    denied_json      TEXT    NOT NULL DEFAULT '[]',
-    attachments_json TEXT    NOT NULL DEFAULT '[]',
-    fail_reason      TEXT,
-    error_message    TEXT,
-    suppressed_token TEXT
-) STRICT;
-
-CREATE INDEX idx_turns_status_id        ON turns(status, id DESC);
-CREATE INDEX idx_turns_lane_id          ON turns(lane, id DESC);
-CREATE INDEX idx_turns_created_at       ON turns(created_at DESC);
-CREATE INDEX idx_turns_conversation_id  ON turns(conversation_id, id ASC) WHERE conversation_id IS NOT NULL;
-CREATE INDEX idx_turns_active           ON turns(id) WHERE status IN ('queued', 'running');
-
-CREATE VIEW recallable_turns AS
-SELECT id, request, answer
-FROM turns
-WHERE status = 'completed' AND length(trim(answer)) > 0;
-
-CREATE VIRTUAL TABLE turns_fts USING fts5(
-    request,
-    answer,
-    content='recallable_turns',
-    content_rowid='id',
-    tokenize='unicode61 remove_diacritics 2'
-);
-
-CREATE TRIGGER turns_ai AFTER INSERT ON turns
-WHEN NEW.status = 'completed' AND length(trim(NEW.answer)) > 0
-BEGIN
-    INSERT INTO turns_fts(rowid, request, answer)
-    VALUES (NEW.id, NEW.request, NEW.answer);
-END;
-
-CREATE TRIGGER turns_ad AFTER DELETE ON turns
-WHEN OLD.status = 'completed' AND length(trim(OLD.answer)) > 0
-BEGIN
-    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
-    VALUES ('delete', OLD.id, OLD.request, OLD.answer);
-END;
-
-CREATE TRIGGER turns_au AFTER UPDATE OF status, request, answer ON turns
-BEGIN
-    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
-        SELECT 'delete', OLD.id, OLD.request, OLD.answer
-        WHERE OLD.status = 'completed' AND length(trim(OLD.answer)) > 0;
-    INSERT INTO turns_fts(rowid, request, answer)
-        SELECT NEW.id, NEW.request, NEW.answer
-        WHERE NEW.status = 'completed' AND length(trim(NEW.answer)) > 0;
-END;
 "#;
 
-const SCHEMA_V2: &str = r#"
-CREATE TABLE schedules (
+const SCHEMA_SCHEDULES: &str = r#"
+CREATE TABLE IF NOT EXISTS schedules (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     name                 TEXT    NOT NULL UNIQUE,
     enabled              INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
@@ -1126,32 +1268,129 @@ CREATE TABLE schedules (
     last_status          TEXT,
     last_error           TEXT,
     created_at           INTEGER NOT NULL,
-    updated_at           INTEGER NOT NULL
+    updated_at           INTEGER NOT NULL,
+    managed              INTEGER NOT NULL DEFAULT 0 CHECK (managed IN (0, 1))
 ) STRICT;
 
-CREATE INDEX idx_schedules_due ON schedules(next_run_at ASC)
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(next_run_at ASC)
     WHERE enabled = 1 AND next_run_at IS NOT NULL;
 "#;
 
-const SCHEMA_V3: &str = r#"
-ALTER TABLE schedules ADD COLUMN managed INTEGER NOT NULL DEFAULT 0 CHECK (managed IN (0, 1));
+const SCHEMA_CODING_SESSIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS coding_sessions (
+    id                  TEXT PRIMARY KEY,
+    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+    conv_id             TEXT,
+    project_slug        TEXT,
+    cwd                 TEXT NOT NULL,
+    title               TEXT NOT NULL DEFAULT '',
+    model               TEXT NOT NULL DEFAULT '',
+    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
+    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
+    tmux_pane           TEXT,
+    tmux_window         TEXT,
+    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    handed_off_at       INTEGER,
+    last_summary        TEXT NOT NULL DEFAULT '',
+    last_error          TEXT
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
+    WHERE project_slug IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_coding_sessions_status ON coding_sessions(status, updated_at DESC);
 "#;
 
-const SCHEMA_V4: &str = r#"
-ALTER TABLE turns ADD COLUMN widgets_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE turns ADD COLUMN origin TEXT NOT NULL DEFAULT 'cli'
-    CHECK (origin IN ('cli', 'voice', 'typed', 'schedule', 'schedule_script', 'distill'));
-ALTER TABLE turns ADD COLUMN schedule_id INTEGER;
+const SCHEMA_V7: &str = r#"
+CREATE TABLE turns (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    lane                  TEXT    NOT NULL CHECK (lane IN ('thread', 'automated', 'caller', 'restricted')),
+    status                TEXT    NOT NULL CHECK (status IN (
+                              'queued', 'running', 'needs_attention',
+                              'completed', 'suppressed', 'failed', 'cancelled'
+                          )),
+    profile               TEXT    NOT NULL DEFAULT '',
+    session_id            TEXT,
+    conversation_id       INTEGER NOT NULL,
+    created_at            INTEGER NOT NULL,
+    started_at            INTEGER,
+    finished_at           INTEGER,
+    request               TEXT    NOT NULL,
+    answer                TEXT    NOT NULL DEFAULT '',
+    denied_json           TEXT    NOT NULL DEFAULT '[]',
+    attachments_json      TEXT    NOT NULL DEFAULT '[]',
+    fail_reason           TEXT,
+    error_message         TEXT,
+    suppressed_token      TEXT,
+    widgets_json          TEXT    NOT NULL DEFAULT '[]',
+    origin                TEXT    NOT NULL DEFAULT 'cli'
+                          CHECK (origin IN ('cli', 'voice', 'typed', 'schedule', 'schedule_script', 'distill')),
+    schedule_id           INTEGER,
+    hidden                INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+    caller                TEXT,
+    project_slug          TEXT,
+    status_notes_json     TEXT    NOT NULL DEFAULT '[]',
+    pending_question_json TEXT,
+    tool_icons_json       TEXT    NOT NULL DEFAULT '[]',
+    thread_hop            INTEGER NOT NULL DEFAULT 0
+) STRICT;
 
-CREATE INDEX idx_turns_distill ON turns(created_at DESC, id DESC)
-    WHERE status = 'completed'
+CREATE INDEX idx_turns_status_id        ON turns(status, id DESC);
+CREATE INDEX idx_turns_lane_id          ON turns(lane, id DESC);
+CREATE INDEX idx_turns_created_at       ON turns(created_at DESC);
+CREATE INDEX idx_turns_conversation_id  ON turns(conversation_id, id ASC);
+CREATE INDEX idx_turns_active           ON turns(id) WHERE status IN ('queued', 'running', 'needs_attention');
+CREATE INDEX idx_turns_schedule_id      ON turns(schedule_id, id DESC) WHERE schedule_id IS NOT NULL;
+CREATE INDEX idx_turns_distill          ON turns(created_at DESC, id DESC)
+    WHERE lane = 'thread'
+      AND status = 'completed'
+      AND hidden = 0
       AND schedule_id IS NULL
       AND origin NOT IN ('schedule', 'schedule_script', 'distill');
-CREATE INDEX IF NOT EXISTS idx_turns_schedule_id ON turns(schedule_id, id DESC)
-    WHERE schedule_id IS NOT NULL;
-"#;
+CREATE INDEX idx_turns_project_slug     ON turns(project_slug, id DESC)
+    WHERE project_slug IS NOT NULL;
 
-const SCHEMA_V5: &str = r#"
+CREATE VIEW recallable_turns AS
+SELECT id, request, answer
+FROM turns
+WHERE status = 'completed'
+  AND length(trim(answer)) > 0
+  AND hidden = 0
+  AND lane != 'restricted';
+
+CREATE VIRTUAL TABLE turns_fts USING fts5(
+    request,
+    answer,
+    content='recallable_turns',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER turns_ai AFTER INSERT ON turns
+WHEN NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0 AND NEW.lane != 'restricted'
+BEGIN
+    INSERT INTO turns_fts(rowid, request, answer)
+    VALUES (NEW.id, NEW.request, NEW.answer);
+END;
+
+CREATE TRIGGER turns_ad AFTER DELETE ON turns
+WHEN OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0 AND OLD.lane != 'restricted'
+BEGIN
+    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
+    VALUES ('delete', OLD.id, OLD.request, OLD.answer);
+END;
+
+CREATE TRIGGER turns_au AFTER UPDATE OF status, request, answer, hidden, lane ON turns
+BEGIN
+    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
+        SELECT 'delete', OLD.id, OLD.request, OLD.answer
+        WHERE OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0 AND OLD.lane != 'restricted';
+    INSERT INTO turns_fts(rowid, request, answer)
+        SELECT NEW.id, NEW.request, NEW.answer
+        WHERE NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0 AND NEW.lane != 'restricted';
+END;
+
 CREATE TABLE draft_checkpoints (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     turn_id          INTEGER,
@@ -1190,128 +1429,64 @@ CREATE INDEX idx_draft_checkpoints_source_notif
     WHERE source_notif_id IS NOT NULL;
 "#;
 
-const SCHEMA_V6: &str = r#"
-ALTER TABLE turns ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1));
-ALTER TABLE turns ADD COLUMN caller TEXT;
-ALTER TABLE turns ADD COLUMN project_slug TEXT;
-
-DROP TRIGGER turns_ai;
-DROP TRIGGER turns_ad;
-DROP TRIGGER turns_au;
-DROP VIEW recallable_turns;
-DROP INDEX IF EXISTS idx_turns_distill;
-
-CREATE VIEW recallable_turns AS
-SELECT id, request, answer
-FROM turns
-WHERE status = 'completed' AND length(trim(answer)) > 0 AND hidden = 0;
-
-CREATE TRIGGER turns_ai AFTER INSERT ON turns
-WHEN NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0
-BEGIN
-    INSERT INTO turns_fts(rowid, request, answer)
-    VALUES (NEW.id, NEW.request, NEW.answer);
-END;
-
-CREATE TRIGGER turns_ad AFTER DELETE ON turns
-WHEN OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0
-BEGIN
-    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
-    VALUES ('delete', OLD.id, OLD.request, OLD.answer);
-END;
-
-CREATE TRIGGER turns_au AFTER UPDATE OF status, request, answer, hidden ON turns
-BEGIN
-    INSERT INTO turns_fts(turns_fts, rowid, request, answer)
-        SELECT 'delete', OLD.id, OLD.request, OLD.answer
-        WHERE OLD.status = 'completed' AND length(trim(OLD.answer)) > 0 AND OLD.hidden = 0;
-    INSERT INTO turns_fts(rowid, request, answer)
-        SELECT NEW.id, NEW.request, NEW.answer
-        WHERE NEW.status = 'completed' AND length(trim(NEW.answer)) > 0 AND NEW.hidden = 0;
-END;
-
-CREATE INDEX idx_turns_distill ON turns(created_at DESC, id DESC)
-    WHERE status = 'completed'
-      AND hidden = 0
-      AND schedule_id IS NULL
-      AND origin NOT IN ('schedule', 'schedule_script', 'distill');
-
-CREATE INDEX idx_turns_project_slug ON turns(project_slug, id DESC)
-    WHERE project_slug IS NOT NULL;
-
-CREATE TABLE coding_sessions (
-    id                  TEXT PRIMARY KEY,
-    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
-    conv_id             TEXT,
-    project_slug        TEXT,
-    cwd                 TEXT NOT NULL,
-    title               TEXT NOT NULL DEFAULT '',
-    model               TEXT NOT NULL DEFAULT '',
-    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
-    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
-    tmux_pane           TEXT,
-    tmux_window         TEXT,
-    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
-    created_at          INTEGER NOT NULL,
-    updated_at          INTEGER NOT NULL,
-    handed_off_at       INTEGER,
-    last_summary        TEXT NOT NULL DEFAULT '',
-    last_error          TEXT
-) STRICT;
-
-CREATE INDEX idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
-    WHERE project_slug IS NOT NULL;
-CREATE INDEX idx_coding_sessions_status ON coding_sessions(status, updated_at DESC);
-"#;
-
-const IDX_TURNS_SCHEDULE_ID: &str = "CREATE INDEX IF NOT EXISTS idx_turns_schedule_id \
-    ON turns(schedule_id, id DESC) WHERE schedule_id IS NOT NULL;";
-
 fn migrate(conn: &mut Connection) -> Result<()> {
     let cur: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if cur == DB_SCHEMA_VERSION {
-        conn.execute_batch(IDX_TURNS_SCHEDULE_ID)
-            .context("ensuring idx_turns_schedule_id index")?;
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut version: i32 = tx.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    let version: i32 = tx.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version > DB_SCHEMA_VERSION {
         bail!(
             "history database was created by a newer version of hey-computer (schema v{version}, supported v{DB_SCHEMA_VERSION})"
         );
     }
-    if version == 0 {
-        tx.execute_batch(SCHEMA_V1)
-            .context("initializing history database schema v1")?;
-        version = 1;
+    if version < DB_SCHEMA_VERSION {
+        tx.execute_batch(SCHEMA_META)
+            .context("ensuring meta table for schema v7")?;
+        tx.execute_batch(SCHEMA_SCHEDULES)
+            .context("ensuring schedules table for schema v7")?;
+        let has_managed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('schedules') WHERE name = 'managed')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_managed {
+            tx.execute_batch(
+                "ALTER TABLE schedules ADD COLUMN managed INTEGER NOT NULL DEFAULT 0 CHECK (managed IN (0, 1));",
+            )
+            .context("adding managed column to pre-v3 schedules table")?;
+        }
+        tx.execute_batch(SCHEMA_CODING_SESSIONS)
+            .context("ensuring coding_sessions table for schema v7")?;
+
+        // Clean cutover: legacy `turns` and `draft_checkpoints` are replaced
+        // cleanly while preserving `meta`, `schedules`, and `coding_sessions`.
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS turns_ai;
+             DROP TRIGGER IF EXISTS turns_ad;
+             DROP TRIGGER IF EXISTS turns_au;
+             DROP VIEW IF EXISTS recallable_turns;
+             DROP TABLE IF EXISTS turns_fts;
+             DROP TABLE IF EXISTS draft_checkpoints;
+             DROP TABLE IF EXISTS turns;",
+        )
+        .context("dropping pre-v7 turns and draft_checkpoints tables")?;
+        let has_seq: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_seq {
+            tx.execute_batch(
+                "DELETE FROM sqlite_sequence WHERE name IN ('turns', 'draft_checkpoints');",
+            )
+            .context("resetting sqlite_sequence for v7 tables")?;
+        }
+        tx.execute_batch(SCHEMA_V7)
+            .context("initializing history database schema v7")?;
+        tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     }
-    if version == 1 {
-        tx.execute_batch(SCHEMA_V2)
-            .context("migrating history database schema v1 -> v2")?;
-        version = 2;
-    }
-    if version == 2 {
-        tx.execute_batch(SCHEMA_V3)
-            .context("migrating history database schema v2 -> v3")?;
-        version = 3;
-    }
-    if version == 3 {
-        tx.execute_batch(SCHEMA_V4)
-            .context("migrating history database schema v3 -> v4")?;
-        version = 4;
-    }
-    if version == 4 {
-        tx.execute_batch(SCHEMA_V5)
-            .context("migrating history database schema v4 -> v5")?;
-        version = 5;
-    }
-    if version == 5 {
-        tx.execute_batch(SCHEMA_V6)
-            .context("migrating history database schema v5 -> v6")?;
-        version = 6;
-    }
-    tx.pragma_update(None, "user_version", version)?;
     tx.commit()?;
     Ok(())
 }
@@ -1328,80 +1503,186 @@ fn maintain_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn import_legacy_last_json(conn: &mut Connection, state_dir: &Path) -> Result<()> {
-    let already: Option<String> = conn
+fn append_status_note_conn(conn: &Connection, id: i64, note: &StatusNote) -> Result<()> {
+    let existing: Option<String> = conn
         .query_row(
-            "SELECT value FROM meta WHERE key = 'migrated_last_json'",
-            [],
+            "SELECT status_notes_json FROM turns WHERE id = ?1",
+            params![id],
             |r| r.get(0),
         )
         .optional()?;
-    if already.is_some() {
+    let Some(raw) = existing else {
         return Ok(());
-    }
-    let path = state_dir.join(LAST_FILE);
-    let legacy = match load_legacy_last_json(state_dir) {
-        Ok(Some(last)) => last,
-        Ok(None) => return Ok(()),
-        Err(e) => {
-            tracing::warn!("skipping unreadable legacy last.json during migration: {e:#}");
-            return Ok(());
-        }
     };
-
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let ts_ms = (legacy.timestamp as i64).saturating_mul(1000);
-    let denied_json = serde_json::to_string(&legacy.denied).unwrap_or_else(|_| "[]".to_string());
-    let attachments_json =
-        serde_json::to_string(&legacy.attachments).unwrap_or_else(|_| "[]".to_string());
-    if legacy.id > 0 {
-        tx.execute(
-            "INSERT OR IGNORE INTO turns
-             (id, lane, status, profile, created_at, started_at, finished_at, request, answer, denied_json, attachments_json)
-             VALUES (?1, 'interactive', 'completed', '', ?2, ?2, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                legacy.id as i64,
-                ts_ms,
-                legacy.request,
-                legacy.text,
-                denied_json,
-                attachments_json
-            ],
-        )?;
-    } else {
-        tx.execute(
-            "INSERT INTO turns
-             (lane, status, profile, created_at, started_at, finished_at, request, answer, denied_json, attachments_json)
-             VALUES ('interactive', 'completed', '', ?1, ?1, ?1, ?2, ?3, ?4, ?5)",
-            params![ts_ms, legacy.request, legacy.text, denied_json, attachments_json],
-        )?;
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_last_json', '1')",
-        [],
+    let mut notes: Vec<StatusNote> = serde_json::from_str(&raw).unwrap_or_default();
+    notes.push(note.clone());
+    let updated_json = serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "UPDATE turns SET status_notes_json = ?2 WHERE id = ?1",
+        params![id, updated_json],
     )?;
-    tx.commit()?;
-
-    if let Err(e) = std::fs::remove_file(&path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("migrated legacy last.json but could not remove it: {e}");
-    }
-    tracing::info!("migrated legacy last.json into history.db");
     Ok(())
 }
 
-fn recover_interrupted(conn: &Connection, now_ms: i64) -> Result<usize> {
-    let n = conn.execute(
+fn archive_pending_question_json(
+    notes_json: &str,
+    pending_json: &str,
+    at_ms_override: Option<i64>,
+    answer: Option<String>,
+) -> Option<String> {
+    let question: PendingQuestion = serde_json::from_str(pending_json).ok()?;
+    let mut notes: Vec<StatusNote> = serde_json::from_str(notes_json).unwrap_or_default();
+    notes.push(StatusNote {
+        at_ms: at_ms_override.unwrap_or(question.asked_at_ms),
+        kind: StatusNoteKind::Question,
+        text: question.question,
+        answer,
+    });
+    Some(serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string()))
+}
+
+fn clear_pending_question_to_note(conn: &Connection, id: i64) -> Result<()> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT pending_question_json, status_notes_json FROM turns WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(pending_json), notes_json)) = row else {
+        return Ok(());
+    };
+    if let Some(updated_notes) =
+        archive_pending_question_json(&notes_json, &pending_json, None, None)
+    {
+        conn.execute(
+            "UPDATE turns SET status_notes_json = ?2, pending_question_json = NULL WHERE id = ?1",
+            params![id, updated_notes],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE turns SET pending_question_json = NULL WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    Ok(())
+}
+
+fn resolve_pending_question_conn(
+    conn: &Connection,
+    id: i64,
+    answer: String,
+    answered_at_ms: i64,
+) -> Result<()> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT pending_question_json, status_notes_json FROM turns WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((pending_json, notes_json)) = row else {
+        return Ok(());
+    };
+    if let Some(pending) = pending_json
+        && let Some(updated_notes) =
+            archive_pending_question_json(&notes_json, &pending, Some(answered_at_ms), Some(answer))
+    {
+        conn.execute(
+            "UPDATE turns
+             SET status_notes_json = ?2,
+                 pending_question_json = NULL,
+                 status = CASE WHEN status = 'needs_attention' THEN 'running' ELSE status END
+             WHERE id = ?1",
+            params![id, updated_notes],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE turns
+             SET pending_question_json = NULL,
+                 status = CASE WHEN status = 'needs_attention' THEN 'running' ELSE status END
+             WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    Ok(())
+}
+
+fn recover_interrupted(conn: &mut Connection, now_ms: i64) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut pending_rows = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, pending_question_json, status_notes_json
+             FROM turns
+             WHERE status IN ('queued', 'running', 'needs_attention')
+               AND pending_question_json IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            pending_rows.push(row?);
+        }
+    }
+    for (id, pending_json, notes_json) in pending_rows {
+        if let Some(updated_notes) =
+            archive_pending_question_json(&notes_json, &pending_json, None, None)
+        {
+            tx.execute(
+                "UPDATE turns SET status_notes_json = ?2, pending_question_json = NULL WHERE id = ?1",
+                params![id, updated_notes],
+            )?;
+        }
+    }
+    let n = tx.execute(
         "UPDATE turns
          SET status = 'failed',
              fail_reason = 'agent_down',
              error_message = 'daemon restarted before request finished',
+             pending_question_json = NULL,
              finished_at = ?1
-         WHERE status IN ('queued', 'running')",
+         WHERE status IN ('queued', 'running', 'needs_attention')",
+        params![now_ms],
+    )?;
+    tx.commit()?;
+    Ok(n)
+}
+
+fn reconcile_orphaned_coding_sessions_conn(conn: &Connection, now_ms: i64) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE coding_sessions
+         SET status = CASE
+                 WHEN conv_id IS NOT NULL AND trim(conv_id) != '' THEN 'idle'
+                 ELSE 'failed'
+             END,
+             owner = CASE
+                 WHEN status = 'handing_back' THEN 'orchestrator'
+                 ELSE owner
+             END,
+             handback_requested = 0,
+             last_error = CASE
+                 WHEN conv_id IS NOT NULL AND trim(conv_id) != '' THEN last_error
+                 WHEN status = 'spawning' THEN COALESCE(last_error, 'daemon restarted while spawning')
+                 ELSE COALESCE(last_error, 'daemon restarted before session became idle')
+             END,
+             updated_at = ?1
+         WHERE status IN ('spawning', 'running', 'handing_back')",
         params![now_ms],
     )?;
     Ok(n)
+}
+
+/// Transition any orphaned in-flight `coding_sessions` rows (`spawning`,
+/// `running`, `handing_back`) on daemon restart so sessions never remain stuck
+/// in `running`.
+pub fn reconcile_orphaned_coding_sessions(state_dir: &Path, now_ms: i64) -> Result<usize> {
+    let conn = open_migrated_writer(state_dir)?;
+    reconcile_orphaned_coding_sessions_conn(&conn, now_ms)
 }
 
 fn read_last_id(conn: &Connection) -> Result<u64> {
@@ -1422,13 +1703,17 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
         serde_json::to_string(&turn.attachments).unwrap_or_else(|_| "[]".to_string());
     let started = (turn.status == TurnStatus::Running).then_some(turn.created_at_ms);
     conn.execute(
-        "INSERT INTO turns (id, lane, status, profile, created_at, started_at, request, attachments_json, origin, schedule_id, hidden, caller, project_slug)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO turns (
+            id, lane, status, profile, conversation_id, created_at, started_at,
+            request, attachments_json, origin, schedule_id, hidden, caller,
+            project_slug, thread_hop
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             turn.id as i64,
             turn.lane.as_str(),
             turn.status.as_str(),
             turn.profile,
+            turn.conversation_id as i64,
             turn.created_at_ms,
             started,
             turn.request,
@@ -1438,6 +1723,7 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             i64::from(turn.hidden),
             turn.caller,
             turn.project_slug,
+            i64::from(turn.thread_hop),
         ],
     )?;
     Ok(())
@@ -1445,22 +1731,21 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
 
 fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> Result<usize> {
     let mut deleted = 0usize;
-    let has_v6 = has_v6_schema(conn).unwrap_or(false);
-    if has_v6 {
-        // Hidden caller turns expire after `suppressed_days` (or 7 days when
-        // `suppressed_days <= 0`) so they never accumulate indefinitely.
-        let hidden_days = if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
-            history.suppressed_days
-        } else {
-            7.0
-        };
-        let hidden_cutoff = now_ms - (hidden_days * 86_400_000.0) as i64;
-        deleted += conn.execute(
-            "DELETE FROM turns
-             WHERE hidden = 1 AND status NOT IN ('queued', 'running') AND created_at < ?1",
-            params![hidden_cutoff],
-        )?;
-    }
+    // Hidden caller turns expire after `suppressed_days` (or 7 days when
+    // `suppressed_days <= 0`) so they never accumulate indefinitely.
+    let hidden_days = if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
+        history.suppressed_days
+    } else {
+        7.0
+    };
+    let hidden_cutoff = now_ms - (hidden_days * 86_400_000.0) as i64;
+    deleted += conn.execute(
+        "DELETE FROM turns
+         WHERE hidden = 1
+           AND status NOT IN ('queued', 'running', 'needs_attention')
+           AND created_at < ?1",
+        params![hidden_cutoff],
+    )?;
     if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
         let cutoff = now_ms - (history.suppressed_days * 86_400_000.0) as i64;
         deleted += conn.execute(
@@ -1472,74 +1757,62 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
         let cutoff = now_ms - (history.retention_days * 86_400_000.0) as i64;
         deleted += conn.execute(
             "DELETE FROM turns
-             WHERE status NOT IN ('queued', 'running') AND created_at < ?1",
+             WHERE status NOT IN ('queued', 'running', 'needs_attention')
+               AND COALESCE(finished_at, created_at) < ?1",
             params![cutoff],
         )?;
-        if has_schedules_table(conn).unwrap_or(false) {
-            let _ = conn.execute(
-                "DELETE FROM schedules
-                 WHERE managed = 0 AND enabled = 0 AND updated_at < ?1",
-                params![cutoff],
-            );
-        }
+        let _ = conn.execute(
+            "DELETE FROM schedules
+             WHERE managed = 0 AND enabled = 0 AND updated_at < ?1",
+            params![cutoff],
+        );
     }
     if history.max_entries > 0 {
         // Evict hidden caller turns first, then suppressed heartbeats,
         // preserving normal visible user turns longest.
-        let eviction_sql = if has_v6 {
+        deleted += conn.execute(
             "DELETE FROM turns
-             WHERE status NOT IN ('queued', 'running')
+             WHERE status NOT IN ('queued', 'running', 'needs_attention')
                AND id NOT IN (
                    SELECT id FROM turns
-                   WHERE status NOT IN ('queued', 'running')
+                   WHERE status NOT IN ('queued', 'running', 'needs_attention')
                    ORDER BY CASE WHEN hidden = 1 THEN 2 WHEN status = 'suppressed' THEN 1 ELSE 0 END ASC, id DESC
                    LIMIT ?1
-               )"
-        } else {
-            "DELETE FROM turns
-             WHERE status NOT IN ('queued', 'running')
-               AND id NOT IN (
-                   SELECT id FROM turns
-                   WHERE status NOT IN ('queued', 'running')
-                   ORDER BY CASE WHEN status = 'suppressed' THEN 1 ELSE 0 END ASC, id DESC
-                   LIMIT ?1
-               )"
-        };
-        deleted += conn.execute(eviction_sql, params![history.max_entries as i64])?;
-    }
-    if has_draft_checkpoints_table(conn).unwrap_or(false) {
-        // Expire overdue pending draft checkpoints and prune aged/excess terminal rows.
-        let _ = conn.execute(
-            "UPDATE draft_checkpoints
-             SET status = 'expired'
-             WHERE status = 'pending' AND expires_at <= ?1",
-            params![now_ms],
-        );
-        let age_days = if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
-            history.suppressed_days
-        } else {
-            history.retention_days
-        };
-        if age_days > 0.0 && age_days.is_finite() {
-            let cutoff = now_ms - (age_days * 86_400_000.0) as i64;
-            deleted += conn.execute(
-                "DELETE FROM draft_checkpoints
-                 WHERE status != 'pending' AND created_at < ?1",
-                params![cutoff],
-            )?;
-        }
-        deleted += conn.execute(
-            "DELETE FROM draft_checkpoints
-             WHERE status != 'pending'
-               AND id NOT IN (
-                   SELECT id FROM draft_checkpoints
-                   WHERE status != 'pending'
-                   ORDER BY id DESC
-                   LIMIT 1000
                )",
-            [],
+            params![history.max_entries as i64],
         )?;
     }
+    // Expire overdue pending draft checkpoints and prune aged/excess terminal rows.
+    let _ = conn.execute(
+        "UPDATE draft_checkpoints
+         SET status = 'expired'
+         WHERE status = 'pending' AND expires_at <= ?1",
+        params![now_ms],
+    );
+    let age_days = if history.suppressed_days > 0.0 && history.suppressed_days.is_finite() {
+        history.suppressed_days
+    } else {
+        history.retention_days
+    };
+    if age_days > 0.0 && age_days.is_finite() {
+        let cutoff = now_ms - (age_days * 86_400_000.0) as i64;
+        deleted += conn.execute(
+            "DELETE FROM draft_checkpoints
+             WHERE status != 'pending' AND created_at < ?1",
+            params![cutoff],
+        )?;
+    }
+    deleted += conn.execute(
+        "DELETE FROM draft_checkpoints
+         WHERE status != 'pending'
+           AND id NOT IN (
+               SELECT id FROM draft_checkpoints
+               WHERE status != 'pending'
+               ORDER BY id DESC
+               LIMIT 1000
+           )",
+        [],
+    )?;
     if deleted > 0 {
         let _ = conn.execute_batch("PRAGMA optimize;");
         if deleted >= 500 {
@@ -1549,26 +1822,13 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
     Ok(deleted)
 }
 
-fn has_v6_schema(conn: &Connection) -> Result<bool> {
-    let version: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    Ok(version >= 6)
-}
-
-fn turn_columns_for(has_v6: bool) -> &'static str {
-    if has_v6 {
-        TURN_COLUMNS
-    } else {
-        TURN_COLUMNS_V5
-    }
-}
-
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let id: i64 = row.get(0)?;
     let lane_str: String = row.get(1)?;
     let status_str: String = row.get(2)?;
     let profile: String = row.get(3)?;
     let session_id: Option<String> = row.get(4)?;
-    let conversation_id: Option<i64> = row.get(5)?;
+    let conversation_id: i64 = row.get(5)?;
     let created_at_ms: i64 = row.get(6)?;
     let started_at_ms: Option<i64> = row.get(7)?;
     let finished_at_ms: Option<i64> = row.get(8)?;
@@ -1585,14 +1845,18 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let hidden: i64 = row.get(19)?;
     let caller: Option<String> = row.get(20)?;
     let project_slug: Option<String> = row.get(21)?;
+    let status_notes_json: String = row.get(22)?;
+    let pending_question_json: Option<String> = row.get(23)?;
+    let tool_icons_json: String = row.get(24)?;
+    let thread_hop: i64 = row.get(25)?;
 
     Ok(TurnRecord {
         id: id.max(0) as u64,
-        lane: Lane::parse(&lane_str).unwrap_or(Lane::Interactive),
+        lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
         status: TurnStatus::parse(&status_str).unwrap_or(TurnStatus::Failed),
         profile,
         session_id,
-        conversation_id: conversation_id.map(|c| c.max(0) as u64),
+        conversation_id: conversation_id.max(0) as u64,
         created_at_ms,
         started_at_ms,
         finished_at_ms,
@@ -1609,112 +1873,62 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
         hidden: hidden != 0,
         caller,
         project_slug,
+        status_notes: serde_json::from_str(&status_notes_json).unwrap_or_default(),
+        pending_question: pending_question_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        tool_icons: serde_json::from_str(&tool_icons_json).unwrap_or_default(),
+        thread_hop: u8::try_from(thread_hop.max(0)).unwrap_or(u8::MAX),
     })
 }
 
 const TURN_COLUMNS: &str = "id, lane, status, profile, session_id, conversation_id, \
     created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
     fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
-    hidden, caller, project_slug";
+    hidden, caller, project_slug, status_notes_json, pending_question_json, \
+    tool_icons_json, thread_hop";
 
-const TURN_COLUMNS_V5: &str = "id, lane, status, profile, session_id, conversation_id, \
-    created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
-    fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
-    0 AS hidden, NULL AS caller, NULL AS project_slug";
-
-/// Load the newest completed answer in `lane` (`None` searches across all lanes),
-/// falling back to legacy `<state_dir>/last.json` when `history.db` does not exist.
+/// Load the newest completed visible answer in `lane` (`None` searches across
+/// all lanes).
 pub fn load_last_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option<LastAnswer>> {
-    if let Some(conn) = open_reader_connection(state_dir)? {
-        let has_v6 = has_v6_schema(&conn)?;
-        let cols = turn_columns_for(has_v6);
-        let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
-        let turn = match lane {
-            Some(lane) => conn
-                .query_row(
-                    &format!(
-                        "SELECT {cols} FROM turns
-                         WHERE status = 'completed'
-                           AND (length(trim(answer)) > 0 OR widgets_json != '[]')
-                           {hidden_filter}
-                           AND lane = ?1
-                         ORDER BY id DESC LIMIT 1"
-                    ),
-                    params![lane.as_str()],
-                    row_to_turn,
-                )
-                .optional()?,
-            None => conn
-                .query_row(
-                    &format!(
-                        "SELECT {cols} FROM turns
-                         WHERE status = 'completed'
-                           AND (length(trim(answer)) > 0 OR widgets_json != '[]')
-                           {hidden_filter}
-                         ORDER BY id DESC LIMIT 1"
-                    ),
-                    [],
-                    row_to_turn,
-                )
-                .optional()?,
-        };
-        return Ok(turn.map(LastAnswer::from));
-    }
-    if lane == Some(Lane::Background) || lane == Some(Lane::Restricted) {
+    let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
-    }
-    load_legacy_last_json(state_dir)
-}
-
-/// Load the newest completed interactive answer (or legacy `last.json`).
-pub fn load_last(state_dir: &Path) -> Result<Option<LastAnswer>> {
-    load_last_for_lane(state_dir, Some(Lane::Interactive))
-}
-
-fn load_legacy_last_json(state_dir: &Path) -> Result<Option<LastAnswer>> {
-    let path = state_dir.join(LAST_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let answer: LastAnswer =
-        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(Some(answer))
+    let turn = match lane {
+        Some(lane) => conn
+            .query_row(
+                &format!(
+                    "SELECT {TURN_COLUMNS} FROM turns
+                     WHERE status = 'completed'
+                       AND (length(trim(answer)) > 0 OR widgets_json != '[]')
+                       AND hidden = 0
+                       AND lane = ?1
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![lane.as_str()],
+                row_to_turn,
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                &format!(
+                    "SELECT {TURN_COLUMNS} FROM turns
+                     WHERE status = 'completed'
+                       AND (length(trim(answer)) > 0 OR widgets_json != '[]')
+                       AND hidden = 0
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                [],
+                row_to_turn,
+            )
+            .optional()?,
+    };
+    Ok(turn.map(LastAnswer::from))
 }
 
-/// Atomically write legacy `<state_dir>/last.json` with mode `0600` (retained
-/// for backwards-compatibility tests).
-pub fn save_last(state_dir: &Path, answer: &LastAnswer) -> Result<()> {
-    ensure_private_dir(state_dir)?;
-    let payload = serde_json::to_vec(answer).context("encoding the last answer")?;
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = state_dir.join(format!("last.{}.{n}.tmp", std::process::id()));
-    let write_result = (|| -> Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restricting {}", tmp.display()))?;
-        file.write_all(&payload)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.flush()
-            .with_context(|| format!("flushing {}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let target = state_dir.join(LAST_FILE);
-    if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", target.display()));
-    }
-    Ok(())
+/// Load the newest completed visible user-thread answer.
+pub fn load_last(state_dir: &Path) -> Result<Option<LastAnswer>> {
+    load_last_for_lane(state_dir, Some(Lane::Thread))
 }
 
 /// Filter for listing turns/tasks from `history.db`.
@@ -1733,11 +1947,6 @@ pub fn list_turns(state_dir: &Path, filter: &ListFilter) -> Result<Vec<TurnRecor
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    if !has_v6 && filter.project.is_some() {
-        return Ok(Vec::new());
-    }
-    let cols = turn_columns_for(has_v6);
     let limit = filter.limit.clamp(1, 200) as i64;
     let lane_param = filter.lane.map(Lane::as_str);
     let status_param = filter.status.map(TurnStatus::as_str);
@@ -1745,18 +1954,14 @@ pub fn list_turns(state_dir: &Path, filter: &ListFilter) -> Result<Vec<TurnRecor
     let show_hidden = i64::from(filter.include_hidden);
     let project_param = filter.project.as_deref();
 
-    let v6_clause = if has_v6 {
-        "AND (?4 = 1 OR hidden = 0) AND (?5 IS NULL OR project_slug = ?5)"
-    } else {
-        "AND (?4 = ?4) AND (?5 IS NULL)"
-    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {cols}
+        "SELECT {TURN_COLUMNS}
          FROM turns
          WHERE (?1 IS NULL OR lane = ?1)
            AND (?2 IS NULL OR status = ?2)
            AND (?3 = 0 OR status != 'suppressed')
-           {v6_clause}
+           AND (?4 = 1 OR hidden = 0)
+           AND (?5 IS NULL OR project_slug = ?5)
          ORDER BY id DESC
          LIMIT ?6"
     ))?;
@@ -1783,10 +1988,9 @@ pub fn get_turn(state_dir: &Path, id: u64) -> Result<Option<TurnRecord>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    let cols = turn_columns_for(has_v6_schema(&conn)?);
     let turn = conn
         .query_row(
-            &format!("SELECT {cols} FROM turns WHERE id = ?1"),
+            &format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?1"),
             params![id as i64],
             row_to_turn,
         )
@@ -1800,9 +2004,6 @@ pub fn is_turn_hidden(state_dir: &Path, id: u64) -> Result<bool> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(false);
     };
-    if !has_v6_schema(&conn)? {
-        return Ok(false);
-    }
     let hidden: Option<i64> = conn
         .query_row(
             "SELECT hidden FROM turns WHERE id = ?1",
@@ -1831,17 +2032,15 @@ pub fn latest_turn_ids_for_schedules(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(out);
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
 
-    let mut per_sched = conn.prepare(&format!(
+    let mut per_sched = conn.prepare(
         "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
          FROM turns
          WHERE schedule_id = ?1
-           {hidden_filter}
+           AND hidden = 0
          ORDER BY id DESC
-         LIMIT 5"
-    ))?;
+         LIMIT 5",
+    )?;
 
     let pick_latest = |rows: &[(u64, String, bool, bool)]| -> Option<u64> {
         rows.iter()
@@ -1877,14 +2076,14 @@ pub fn latest_turn_ids_for_schedules(
             let cached = match distill_latest {
                 Some(v) => v,
                 None => {
-                    let mut fb = conn.prepare(&format!(
+                    let mut fb = conn.prepare(
                         "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
                          FROM turns
                          WHERE origin = 'distill'
-                           {hidden_filter}
+                           AND hidden = 0
                          ORDER BY id DESC
-                         LIMIT 5"
-                    ))?;
+                         LIMIT 5",
+                    )?;
                     let mut fb_rows = Vec::new();
                     let mapped_fb = fb.query_map([], |r| {
                         Ok((
@@ -1925,15 +2124,12 @@ pub fn list_turns_for_schedule(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    let cols = turn_columns_for(has_v6);
-    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
     let cap = limit.clamp(1, 200) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {cols}
+        "SELECT {TURN_COLUMNS}
          FROM turns
          WHERE schedule_id = ?1
-           {hidden_filter}
+           AND hidden = 0
          ORDER BY id DESC
          LIMIT ?2"
     ))?;
@@ -1942,7 +2138,7 @@ pub fn list_turns_for_schedule(
     for row in rows {
         out.push(row?);
     }
-    if out.is_empty() && has_schedules_table(&conn)? {
+    if out.is_empty() {
         let is_distill: bool = conn
             .query_row(
                 "SELECT (lower(name) LIKE '%distill%' OR lower(script) LIKE '%distill%')
@@ -1955,10 +2151,10 @@ pub fn list_turns_for_schedule(
             != 0;
         if is_distill {
             let mut fallback = conn.prepare(&format!(
-                "SELECT {cols}
+                "SELECT {TURN_COLUMNS}
                  FROM turns
                  WHERE origin = 'distill'
-                   {hidden_filter}
+                   AND hidden = 0
                  ORDER BY id DESC
                  LIMIT ?1"
             ))?;
@@ -1990,15 +2186,12 @@ pub fn list_turns_for_schedule_job(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    let cols = turn_columns_for(has_v6);
-    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
     let cap = limit.clamp(1, 200) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {cols}
+        "SELECT {TURN_COLUMNS}
          FROM turns
          WHERE origin = 'distill'
-           {hidden_filter}
+           AND hidden = 0
          ORDER BY id DESC
          LIMIT ?1"
     ))?;
@@ -2012,9 +2205,8 @@ pub fn list_turns_for_schedule_job(
 
 /// Load completed turns belonging to the same conversation as `target_id`,
 /// ordered chronologically (`id ASC`) up to and including `target_id` (or the
-/// whole thread when `include_later` is `true`). Handles pre-v4 background
-/// rows whose `conversation_id` was `NULL` by including `id = root_cid`, and
-/// never mixes `hidden = 0` and `hidden = 1` turns in one thread.
+/// whole thread when `include_later` is `true`). Never mixes `hidden = 0` and
+/// `hidden = 1` turns in one thread.
 pub fn conversation_turns(
     state_dir: &Path,
     target_id: u64,
@@ -2024,44 +2216,28 @@ pub fn conversation_turns(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    let target_meta: Option<(Option<i64>, i64)> = if has_v6 {
-        conn.query_row(
+    let target_meta: Option<(i64, i64)> = conn
+        .query_row(
             "SELECT conversation_id, hidden FROM turns WHERE id = ?1",
             params![target_id as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-    } else {
-        conn.query_row(
-            "SELECT conversation_id, 0 FROM turns WHERE id = ?1",
-            params![target_id as i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-    };
-    let Some((target_cid, hidden_val)) = target_meta else {
+        .optional()?;
+    let Some((root_cid, hidden_val)) = target_meta else {
         return Ok(Vec::new());
     };
-    let cols = turn_columns_for(has_v6);
-    let root_cid = target_cid.unwrap_or(target_id as i64);
     let upper = if include_later {
         i64::MAX
     } else {
         target_id as i64
     };
-    let hidden_clause = if has_v6 {
-        "AND hidden = ?3"
-    } else {
-        "AND (?3 = ?3)"
-    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {cols}
+        "SELECT {TURN_COLUMNS}
          FROM turns
-         WHERE (conversation_id = ?1 OR id = ?1)
+         WHERE conversation_id = ?1
            AND id <= ?2
            AND status = 'completed'
-           {hidden_clause}
+           AND hidden = ?3
          ORDER BY id ASC"
     ))?;
     let rows = stmt.query_map(params![root_cid, upper, hidden_val], row_to_turn)?;
@@ -2096,7 +2272,7 @@ pub struct DistillCandidates {
     pub skipped_scheduled_turns: usize,
 }
 
-/// Query completed visible user-originated turns (`hidden = 0`,
+/// Query completed visible user-thread turns (`lane = 'thread'`, `hidden = 0`,
 /// `schedule_id IS NULL`, non-scheduled `origin`, no `suppressed_token`) since
 /// `since_ms` filtered by `project_scope`, ordered chronologically (`id ASC`)
 /// after selecting up to `limit` most recent turns.
@@ -2109,33 +2285,21 @@ pub fn query_distill_candidates(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(DistillCandidates::default());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    if !has_v6 && matches!(project_scope, DistillScope::Project(_)) {
-        return Ok(DistillCandidates::default());
-    }
-    let cols = turn_columns_for(has_v6);
-    let hidden_filter = if has_v6 { "AND hidden = 0" } else { "" };
     let (scope_clause, scope_param): (&str, Option<&str>) = match project_scope {
         DistillScope::All => ("AND (?2 IS NULL OR 1 = 1)", None),
-        DistillScope::GlobalOnly => {
-            if has_v6 {
-                ("AND project_slug IS NULL AND (?2 IS NULL OR 1 = 1)", None)
-            } else {
-                ("AND (?2 IS NULL OR 1 = 1)", None)
-            }
-        }
+        DistillScope::GlobalOnly => ("AND project_slug IS NULL AND (?2 IS NULL OR 1 = 1)", None),
         DistillScope::Project(slug) => ("AND project_slug = ?2", Some(slug.as_str())),
     };
     let skipped: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM turns
              WHERE (?1 IS NULL OR created_at >= ?1)
-               {hidden_filter}
+               AND hidden = 0
                {scope_clause}
                AND status IN ('completed', 'suppressed')
                AND (schedule_id IS NOT NULL
                     OR origin IN ('schedule', 'schedule_script', 'distill')
-                    OR lane = 'restricted'
+                    OR lane != 'thread'
                     OR suppressed_token IS NOT NULL
                     OR status = 'suppressed')"
         ),
@@ -2144,14 +2308,14 @@ pub fn query_distill_candidates(
     )?;
     let cap = limit.clamp(1, 500) as i64;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {cols} FROM turns
-         WHERE status = 'completed'
+        "SELECT {TURN_COLUMNS} FROM turns
+         WHERE lane = 'thread'
+           AND status = 'completed'
            AND length(trim(answer)) > 0
-           {hidden_filter}
+           AND hidden = 0
            {scope_clause}
            AND schedule_id IS NULL
            AND origin NOT IN ('schedule', 'schedule_script', 'distill')
-           AND lane != 'restricted'
            AND suppressed_token IS NULL
            AND (?1 IS NULL OR created_at >= ?1)
          ORDER BY created_at DESC, id DESC
@@ -2167,6 +2331,32 @@ pub fn query_distill_candidates(
         turns,
         skipped_scheduled_turns: skipped.max(0) as usize,
     })
+}
+
+fn migrate_legacy_meta_speak_state(conn: &Connection, state_dir: &Path) {
+    if state_dir.join(SPEAK_STATE_FILE).exists() {
+        return;
+    }
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'speak_enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(raw) = val {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => {
+                let _ = save_speak_state(state_dir, true);
+            }
+            "0" | "false" | "off" | "no" => {
+                let _ = save_speak_state(state_dir, false);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Read persisted runtime speak toggle (`<state_dir>/speak_enabled`), falling
@@ -2356,10 +2546,6 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    let has_v6 = has_v6_schema(&conn)?;
-    if !has_v6 && opts.project.is_some() {
-        return Ok(Vec::new());
-    }
     let limit = opts.limit.clamp(1, 50) as i64;
     let lane_param = opts.lane.map(Lane::as_str);
     let project_param = opts.project.as_deref();
@@ -2373,15 +2559,9 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
     let user_only_flag = i64::from(opts.user_only);
 
     let Some(raw_query) = raw_query else {
-        let project_col = if has_v6 { "project_slug" } else { "NULL" };
-        let v6_clause = if has_v6 {
-            "AND hidden = 0 AND (?5 IS NULL OR project_slug = ?5)"
-        } else {
-            "AND (?5 IS NULL)"
-        };
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare(
             "SELECT id, lane, profile, conversation_id, origin, schedule_id, widgets_json,
-                    created_at, request, answer, {project_col}
+                    created_at, request, answer, project_slug
              FROM turns
              WHERE status = 'completed'
                AND (length(trim(answer)) > 0 OR widgets_json != '[]')
@@ -2389,10 +2569,11 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                AND (?2 IS NULL OR created_at >= ?2)
                AND (?3 IS NULL OR created_at < ?3)
                AND (?4 = 0 OR (schedule_id IS NULL AND origin NOT IN ('schedule', 'schedule_script', 'distill') AND lane != 'restricted'))
-               {v6_clause}
+               AND hidden = 0
+               AND (?5 IS NULL OR project_slug = ?5)
              ORDER BY created_at DESC, id DESC
-             LIMIT ?6"
-        ))?;
+             LIMIT ?6",
+        )?;
         let rows = stmt.query_map(
             params![
                 lane_param,
@@ -2406,7 +2587,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 let id: i64 = row.get(0)?;
                 let lane_str: String = row.get(1)?;
                 let profile: String = row.get(2)?;
-                let conversation_id: Option<i64> = row.get(3)?;
+                let conversation_id: i64 = row.get(3)?;
                 let origin_str: String = row.get(4)?;
                 let schedule_id: Option<i64> = row.get(5)?;
                 let widgets_json: String = row.get(6)?;
@@ -2424,9 +2605,9 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 };
                 Ok(RecallHit {
                     id: id.max(0) as u64,
-                    lane: Lane::parse(&lane_str).unwrap_or(Lane::Interactive),
+                    lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
                     profile,
-                    conversation_id: conversation_id.map(|c| c.max(0) as u64),
+                    conversation_id: Some(conversation_id.max(0) as u64),
                     origin: TurnOrigin::parse(&origin_str),
                     schedule_id: schedule_id.map(|s| s.max(0) as u64),
                     widget_count,
@@ -2462,12 +2643,6 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
         RecallSort::Relevance => "score ASC, t.created_at DESC, t.id DESC",
         RecallSort::Recent => "t.created_at DESC, t.id DESC",
     };
-    let project_col = if has_v6 { "t.project_slug" } else { "NULL" };
-    let v6_clause = if has_v6 {
-        "AND t.hidden = 0 AND (?7 IS NULL OR t.project_slug = ?7)"
-    } else {
-        "AND (?7 IS NULL)"
-    };
     let sql = format!(
         "SELECT
              t.id, t.lane, t.profile, t.conversation_id, t.origin, t.schedule_id, t.widgets_json,
@@ -2476,7 +2651,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
              snippet(turns_fts, 1, '«', '»', '…', 48) AS ans_snippet,
              bm25(turns_fts, 1.5, 1.0)
                / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score,
-             {project_col}
+             t.project_slug
          FROM turns_fts
          JOIN turns t ON t.id = turns_fts.rowid
          WHERE turns_fts MATCH ?2
@@ -2486,7 +2661,8 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
            AND (?4 IS NULL OR t.created_at >= ?4)
            AND (?5 IS NULL OR t.created_at < ?5)
            AND (?6 = 0 OR (t.schedule_id IS NULL AND t.origin NOT IN ('schedule', 'schedule_script', 'distill') AND t.lane != 'restricted'))
-           {v6_clause}
+           AND t.hidden = 0
+           AND (?7 IS NULL OR t.project_slug = ?7)
          ORDER BY {order}
          LIMIT ?8"
     );
@@ -2507,7 +2683,7 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                 let id: i64 = row.get(0)?;
                 let lane_str: String = row.get(1)?;
                 let profile: String = row.get(2)?;
-                let conversation_id: Option<i64> = row.get(3)?;
+                let conversation_id: i64 = row.get(3)?;
                 let origin_str: String = row.get(4)?;
                 let schedule_id: Option<i64> = row.get(5)?;
                 let widgets_json: String = row.get(6)?;
@@ -2523,9 +2699,9 @@ pub fn recall(state_dir: &Path, opts: &RecallOptions) -> Result<Vec<RecallHit>> 
                     .unwrap_or(0);
                 Ok(RecallHit {
                     id: id.max(0) as u64,
-                    lane: Lane::parse(&lane_str).unwrap_or(Lane::Interactive),
+                    lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
                     profile,
-                    conversation_id: conversation_id.map(|c| c.max(0) as u64),
+                    conversation_id: Some(conversation_id.max(0) as u64),
                     origin: TurnOrigin::parse(&origin_str),
                     schedule_id: schedule_id.map(|s| s.max(0) as u64),
                     widget_count,
@@ -2974,7 +3150,7 @@ pub fn format_recall_thread(
         if idx > 0 {
             body.push_str("\n---\n");
         }
-        let root_conv = turn.conversation_id.unwrap_or(turn.id);
+        let root_conv = turn.conversation_id;
         let profile_part = if turn.profile.is_empty() {
             String::new()
         } else {
@@ -3072,14 +3248,17 @@ impl Default for HistoryFeedOptions {
     }
 }
 
-/// Compact representation of an active or queued turn for Rofi / UI feeds.
+/// Compact representation of an active or queued thread for Rofi / UI feeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveTaskItem {
+pub struct HistoryActiveThread {
     pub id: u64,
+    pub conversation_id: u64,
     pub lane: Lane,
     pub status: TurnStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<String>,
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
@@ -3092,7 +3271,9 @@ pub struct ActiveTaskItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_slug: Option<String>,
+    pub latest_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 /// Compact single-line sanitized past conversation or turn entry for Rofi / UI feeds.
@@ -3131,7 +3312,8 @@ pub struct HistoryFeed {
     pub now_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
-    pub active_tasks: Vec<ActiveTaskItem>,
+    #[serde(alias = "active_tasks")]
+    pub active_threads: Vec<HistoryActiveThread>,
     pub items: Vec<HistoryItem>,
 }
 
@@ -3267,8 +3449,8 @@ fn derive_answer_preview(
     }
 }
 
-/// Fast single-shot read-only SQLite feed of active background/interactive tasks
-/// plus chronological (thread-collapsed) or FTS5-matched past history items.
+/// Fast single-shot read-only SQLite feed of active/queued threads plus
+/// chronological (thread-collapsed) or FTS5-matched past history items.
 pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<HistoryFeed> {
     let now_ms = unix_timestamp_ms();
     let raw_query = opts
@@ -3282,66 +3464,59 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         return Ok(HistoryFeed {
             now_ms,
             query: raw_query,
-            active_tasks: Vec::new(),
+            active_threads: Vec::new(),
             items: Vec::new(),
         });
     };
 
-    let has_v6 = has_v6_schema(&conn)?;
-    if !has_v6 && opts.project.is_some() {
-        return Ok(HistoryFeed {
-            now_ms,
-            query: raw_query,
-            active_tasks: Vec::new(),
-            items: Vec::new(),
-        });
-    }
     let show_hidden = i64::from(opts.include_hidden);
     let project_param = opts.project.as_deref();
-    let project_col = if has_v6 { "t.project_slug" } else { "NULL" };
 
-    let has_sched = has_schedules_table(&conn)?;
-    let sched_join = if has_sched {
-        "LEFT JOIN schedules s ON s.id = t.schedule_id"
-    } else {
-        ""
-    };
-    let sched_col = if has_sched { "s.name" } else { "NULL" };
-
-    // 1. Active & queued tasks.
-    let mut active_tasks = Vec::new();
+    // 1. Active & queued threads (`needs_attention` -> `running` -> `queued`).
+    let mut active_threads = Vec::new();
     {
-        let active_v6_clause = if has_v6 {
-            "AND (?1 = 1 OR t.hidden = 0) AND (?2 IS NULL OR t.project_slug = ?2)"
-        } else {
-            "AND (?1 = ?1) AND (?2 IS NULL)"
-        };
-        let sql = format!(
-            "SELECT t.id, t.lane, t.status, t.profile, t.created_at, t.started_at,
-                    t.request, t.origin, t.schedule_id, {sched_col}, {project_col}
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.conversation_id, t.lane, t.status, t.profile, t.created_at,
+                    t.started_at, t.request, t.origin, t.schedule_id, s.name, t.project_slug,
+                    t.status_notes_json, t.pending_question_json,
+                    (SELECT root.request FROM turns root
+                     WHERE root.conversation_id = t.conversation_id
+                       AND root.hidden = t.hidden
+                     ORDER BY root.id ASC LIMIT 1) AS root_request
              FROM turns t
-             {sched_join}
-             WHERE t.status IN ('queued', 'running')
-               {active_v6_clause}
-             ORDER BY CASE WHEN t.status = 'running' THEN 0 ELSE 1 END ASC, t.id ASC
-             LIMIT 20"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+             LEFT JOIN schedules s ON s.id = t.schedule_id
+             WHERE t.status IN ('queued', 'running', 'needs_attention')
+               AND (?1 = 1 OR t.hidden = 0)
+               AND (?2 IS NULL OR t.project_slug = ?2)
+             ORDER BY CASE t.status
+                          WHEN 'needs_attention' THEN 0
+                          WHEN 'running' THEN 1
+                          ELSE 2
+                      END ASC,
+                      t.id ASC
+             LIMIT 20",
+        )?;
         let rows = stmt.query_map(params![show_hidden, project_param], |row| {
             let id: i64 = row.get(0)?;
-            let lane_str: String = row.get(1)?;
-            let status_str: String = row.get(2)?;
-            let profile: String = row.get(3)?;
-            let created_at_ms: i64 = row.get(4)?;
-            let started_at_ms: Option<i64> = row.get(5)?;
-            let request: String = row.get(6)?;
-            let origin_str: String = row.get(7)?;
-            let schedule_id: Option<i64> = row.get(8)?;
-            let schedule_name: Option<String> = row.get(9)?;
-            let project_slug: Option<String> = row.get(10)?;
+            let conversation_id: i64 = row.get(1)?;
+            let lane_str: String = row.get(2)?;
+            let status_str: String = row.get(3)?;
+            let profile: String = row.get(4)?;
+            let created_at_ms: i64 = row.get(5)?;
+            let started_at_ms: Option<i64> = row.get(6)?;
+            let request: String = row.get(7)?;
+            let origin_str: String = row.get(8)?;
+            let schedule_id: Option<i64> = row.get(9)?;
+            let schedule_name: Option<String> = row.get(10)?;
+            let project_slug: Option<String> = row.get(11)?;
+            let status_notes_json: String = row.get(12)?;
+            let pending_question_json: Option<String> = row.get(13)?;
+            let root_request: Option<String> = row.get(14)?;
+
             let origin = TurnOrigin::parse(&origin_str);
             let ref_ms = started_at_ms.unwrap_or(created_at_ms);
             let elapsed_secs = ((now_ms - ref_ms).max(0) / 1000) as u64;
+            let title_source = root_request.as_deref().unwrap_or(&request);
             let is_notif = crate::notify_filter::is_notification_enrichment_prompt(&request);
             let title = if let Some(ref sname) = schedule_name {
                 crate::scheduler::humanize_schedule_name(sname)
@@ -3349,7 +3524,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                 crate::notify_filter::format_notification_title(&request, 84)
                     .unwrap_or_else(|| "Notification Draft".to_string())
             } else {
-                compact_single_line(strip_collector_output_block(&request), 84)
+                compact_single_line(strip_collector_output_block(title_source), 84)
             };
             let req_clean = if is_notif {
                 crate::notify_filter::format_notification_preview(&request, 240)
@@ -3357,11 +3532,23 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
             } else {
                 compact_single_line(strip_collector_output_block(&request), 240)
             };
-            Ok(ActiveTaskItem {
+            let status_notes: Vec<StatusNote> =
+                serde_json::from_str(&status_notes_json).unwrap_or_default();
+            let latest_status = status_notes
+                .last()
+                .map(|n| compact_single_line(&n.text, 240))
+                .filter(|s| !s.is_empty());
+            let pending_question = pending_question_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<PendingQuestion>(raw).ok());
+
+            Ok(HistoryActiveThread {
                 id: id.max(0) as u64,
-                lane: Lane::parse(&lane_str).unwrap_or(Lane::Background),
+                conversation_id: conversation_id.max(0) as u64,
+                lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
                 status: TurnStatus::parse(&status_str).unwrap_or(TurnStatus::Running),
                 profile,
+                project_slug,
                 created_at_ms,
                 started_at_ms,
                 elapsed_secs,
@@ -3370,11 +3557,12 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                 origin,
                 schedule_id: schedule_id.map(|v| v.max(0) as u64),
                 schedule_name,
-                project_slug,
+                latest_status,
+                pending_question,
             })
         })?;
         for row in rows {
-            active_tasks.push(row?);
+            active_threads.push(row?);
         }
     }
 
@@ -3385,32 +3573,27 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     let mut items = Vec::new();
     if let Some(ref q) = raw_query {
         if let Some(fts_query) = build_fts_query(q, false) {
-            let fts_v6_clause = if has_v6 {
-                "AND t.hidden = 0 AND (?5 IS NULL OR t.project_slug = ?5)"
-            } else {
-                "AND (?5 IS NULL)"
-            };
-            let sql = format!(
-                "SELECT t.id, COALESCE(t.conversation_id, t.id) AS conv_id, 1 AS turn_count,
-                        t.lane, t.status, t.origin, t.profile, t.schedule_id, {sched_col},
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.conversation_id AS conv_id, 1 AS turn_count,
+                        t.lane, t.status, t.origin, t.profile, t.schedule_id, s.name,
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
-                        {project_col},
+                        t.project_slug,
                         bm25(turns_fts, 1.5, 1.0)
                           / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
                  FROM turns_fts
                  JOIN turns t ON t.id = turns_fts.rowid
-                 {sched_join}
+                 LEFT JOIN schedules s ON s.id = t.schedule_id
                  WHERE turns_fts MATCH ?2
                    AND t.status = 'completed'
                    AND length(trim(t.answer)) > 0
                    AND (?3 IS NULL OR t.lane = ?3)
                    AND (?4 IS NULL OR t.created_at >= ?4)
-                   {fts_v6_clause}
+                   AND t.hidden = 0
+                   AND (?5 IS NULL OR t.project_slug = ?5)
                  ORDER BY score ASC, t.created_at DESC, t.id DESC
-                 LIMIT ?6"
-            );
-            let mut stmt = conn.prepare(&sql)?;
+                 LIMIT ?6",
+            )?;
             let rows = stmt
                 .query_map(
                     params![
@@ -3438,54 +3621,61 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         } else {
             "(t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]'))"
         };
-        let list_v6_clause = if has_v6 {
-            "AND (?3 = 1 OR t.hidden = 0) AND (?4 IS NULL OR t.project_slug = ?4)"
-        } else {
-            "AND (?3 = ?3) AND (?4 IS NULL)"
-        };
 
         let sql = if opts.no_threads {
             format!(
-                "SELECT t.id, COALESCE(t.conversation_id, t.id) AS conv_id, 1 AS turn_count,
-                        t.lane, t.status, t.origin, t.profile, t.schedule_id, {sched_col},
+                "SELECT t.id, t.conversation_id AS conv_id, 1 AS turn_count,
+                        t.lane, t.status, t.origin, t.profile, t.schedule_id, s.name,
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
-                        {project_col}
+                        t.project_slug
                  FROM turns t
-                 {sched_join}
+                 LEFT JOIN schedules s ON s.id = t.schedule_id
                  WHERE {status_clause}
                    AND (?1 IS NULL OR t.lane = ?1)
                    AND (?2 IS NULL OR t.created_at >= ?2)
-                   {list_v6_clause}
+                   AND (?3 = 1 OR t.hidden = 0)
+                   AND (?4 IS NULL OR t.project_slug = ?4)
+                   AND t.conversation_id NOT IN (
+                       SELECT conversation_id FROM turns
+                       WHERE status IN ('queued', 'running', 'needs_attention')
+                         AND hidden = 0
+                   )
                  ORDER BY t.created_at DESC, t.id DESC
                  LIMIT ?5"
             )
         } else {
             format!(
                 "WITH filtered AS (
-                     SELECT t.id, COALESCE(t.conversation_id, t.id) AS conv_id,
+                     SELECT t.id, t.conversation_id AS conv_id,
                             t.lane, t.status, t.origin, t.profile, t.schedule_id,
-                            {sched_col} AS schedule_name,
+                            s.name AS schedule_name,
                             t.created_at, t.request, t.answer, t.widgets_json,
                             t.error_message, t.fail_reason, t.suppressed_token,
-                            {project_col} AS project_slug,
+                            t.project_slug AS project_slug,
                             ROW_NUMBER() OVER (
-                                PARTITION BY COALESCE(t.conversation_id, t.id)
+                                PARTITION BY t.conversation_id
                                 ORDER BY t.id DESC
                             ) AS rn,
                             COUNT(*) OVER (
-                                PARTITION BY COALESCE(t.conversation_id, t.id)
+                                PARTITION BY t.conversation_id
                             ) AS turn_count,
                             FIRST_VALUE(t.request) OVER (
-                                PARTITION BY COALESCE(t.conversation_id, t.id)
+                                PARTITION BY t.conversation_id
                                 ORDER BY t.id ASC
                             ) AS root_request
                      FROM turns t
-                     {sched_join}
+                     LEFT JOIN schedules s ON s.id = t.schedule_id
                      WHERE {status_clause}
                        AND (?1 IS NULL OR t.lane = ?1)
                        AND (?2 IS NULL OR t.created_at >= ?2)
-                       {list_v6_clause}
+                       AND (?3 = 1 OR t.hidden = 0)
+                       AND (?4 IS NULL OR t.project_slug = ?4)
+                       AND t.conversation_id NOT IN (
+                           SELECT conversation_id FROM turns
+                           WHERE status IN ('queued', 'running', 'needs_attention')
+                             AND hidden = 0
+                       )
                  )
                  SELECT id, conv_id, turn_count, lane, status, origin, profile,
                         schedule_id, schedule_name, created_at, request, root_request,
@@ -3510,9 +3700,100 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     Ok(HistoryFeed {
         now_ms,
         query: raw_query,
-        active_tasks,
+        active_threads,
         items,
     })
+}
+
+/// Return recently completed visible human threads (`lane = 'thread'`,
+/// `hidden = 0`, `status = 'completed'`, `finished_at >= since_ms`), grouped by
+/// `conversation_id` and ordered by `MAX(finished_at) DESC`. `warm` is set to
+/// `false` so `Conductor` can enrich it from its live warm-session pool.
+pub fn recent_visible_threads(
+    state_dir: &Path,
+    limit: usize,
+    since_ms: i64,
+) -> Result<Vec<RecentThreadSummary>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let cap = limit.clamp(1, 200) as i64;
+    let mut stmt = conn.prepare(
+        "WITH thread_turns AS (
+             SELECT t.id, t.conversation_id, t.profile, t.project_slug, t.request,
+                    t.answer, t.widgets_json, t.origin, t.schedule_id,
+                    t.finished_at, s.name AS schedule_name,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY t.conversation_id
+                        ORDER BY COALESCE(t.finished_at, 0) DESC, t.id DESC
+                    ) AS rn,
+                    COUNT(*) OVER (
+                        PARTITION BY t.conversation_id
+                    ) AS turn_count,
+                    FIRST_VALUE(t.request) OVER (
+                        PARTITION BY t.conversation_id
+                        ORDER BY t.id ASC
+                    ) AS root_request
+             FROM turns t
+             LEFT JOIN schedules s ON s.id = t.schedule_id
+             WHERE t.lane = 'thread'
+               AND t.hidden = 0
+               AND t.status = 'completed'
+         )
+         SELECT conversation_id, id, profile, project_slug, origin, schedule_name,
+                root_request, answer, widgets_json, finished_at, turn_count
+         FROM thread_turns
+         WHERE rn = 1
+           AND finished_at IS NOT NULL
+           AND finished_at >= ?1
+         ORDER BY finished_at DESC, id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since_ms, cap], |row| {
+        let conversation_id: i64 = row.get(0)?;
+        let latest_turn_id: i64 = row.get(1)?;
+        let profile: String = row.get(2)?;
+        let project_slug: Option<String> = row.get(3)?;
+        let origin_str: String = row.get(4)?;
+        let schedule_name: Option<String> = row.get(5)?;
+        let root_request: String = row.get(6)?;
+        let answer: String = row.get(7)?;
+        let widgets_json: String = row.get(8)?;
+        let finished_at_ms: i64 = row.get(9)?;
+        let turn_count: i64 = row.get(10)?;
+
+        let origin = TurnOrigin::parse(&origin_str);
+        let widgets: Vec<WidgetSpec> = serde_json::from_str(&widgets_json).unwrap_or_default();
+        let title = derive_history_title(
+            origin,
+            schedule_name.as_deref(),
+            &root_request,
+            &answer,
+            &widgets,
+        );
+        let answer_preview =
+            derive_answer_preview(TurnStatus::Completed, &answer, &widgets, None, None, None);
+
+        Ok(RecentThreadSummary {
+            conversation_id: conversation_id.max(0) as u64,
+            latest_turn_id: latest_turn_id.max(0) as u64,
+            profile: (!profile.is_empty()).then_some(profile),
+            project_slug,
+            title,
+            answer_preview,
+            finished_at_ms,
+            warm: false,
+            turn_count: turn_count.max(1) as usize,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result<HistoryItem> {
@@ -3586,7 +3867,7 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
         id: id.max(0) as u64,
         conversation_id: conv_id.max(0) as u64,
         turn_count: turn_count.max(1) as usize,
-        lane: Lane::parse(&lane_str).unwrap_or(Lane::Interactive),
+        lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
         status,
         origin,
         profile,
@@ -3761,11 +4042,6 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> 
     })
 }
 
-fn has_schedules_table(conn: &Connection) -> Result<bool> {
-    let version: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    Ok(version >= 2)
-}
-
 fn open_migrated_writer(state_dir: &Path) -> Result<Connection> {
     let mut conn = open_writer_connection(state_dir)?;
     migrate(&mut conn)?;
@@ -3800,9 +4076,6 @@ pub fn list_schedules(state_dir: &Path, include_disabled: bool) -> Result<Vec<Sc
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    if !has_schedules_table(&conn)? {
-        return Ok(Vec::new());
-    }
     let sql = if include_disabled {
         format!("SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY enabled DESC, id ASC")
     } else {
@@ -3824,9 +4097,6 @@ pub fn get_schedule(state_dir: &Path, id_or_name: &str) -> Result<Option<Schedul
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_schedules_table(&conn)? {
-        return Ok(None);
-    }
     lookup_schedule(&conn, id_or_name)
 }
 
@@ -3947,13 +4217,6 @@ pub fn sync_managed_schedules(
         let Some(reader) = open_reader_connection(state_dir)? else {
             return Ok(());
         };
-        if !has_schedules_table(&reader)? {
-            return Ok(());
-        }
-        let version: i32 = reader.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 3 {
-            return Ok(());
-        }
         let has_managed: bool = reader.query_row(
             "SELECT EXISTS(SELECT 1 FROM schedules WHERE managed = 1)",
             [],
@@ -4211,9 +4474,6 @@ pub fn due_schedules(state_dir: &Path, now_ms: i64) -> Result<Vec<ScheduleRecord
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    if !has_schedules_table(&conn)? {
-        return Ok(Vec::new());
-    }
     let mut stmt = conn.prepare(&format!(
         "SELECT {SCHEDULE_COLUMNS}
          FROM schedules
@@ -4233,9 +4493,6 @@ pub fn next_schedule_wake_ms(state_dir: &Path) -> Result<Option<i64>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_schedules_table(&conn)? {
-        return Ok(None);
-    }
     let next: Option<i64> = conn.query_row(
         "SELECT MIN(next_run_at) FROM schedules WHERE enabled = 1 AND next_run_at IS NOT NULL",
         [],
@@ -4275,9 +4532,6 @@ pub fn sweep_expired_schedules(state_dir: &Path, now_ms: i64) -> Result<usize> {
     let Some(reader) = open_reader_connection(state_dir)? else {
         return Ok(0);
     };
-    if !has_schedules_table(&reader)? {
-        return Ok(0);
-    }
     let has_expired: bool = reader.query_row(
         "SELECT EXISTS(SELECT 1 FROM schedules WHERE enabled = 1 AND expires_at IS NOT NULL AND expires_at <= ?1)",
         params![now_ms],
@@ -4487,11 +4741,6 @@ pub enum CheckpointClaim {
 const DRAFT_CHECKPOINT_COLUMNS: &str = "id, turn_id, token, channel, app_name, sender, \
     chat_target, source_notif_id, window_class, context_note, draft_text, status, \
     consumed_action, created_at, expires_at, consumed_at";
-
-fn has_draft_checkpoints_table(conn: &Connection) -> Result<bool> {
-    let version: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    Ok(version >= 5)
-}
 
 fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
     let mut filled = 0usize;
@@ -4796,9 +5045,6 @@ pub fn list_draft_checkpoints(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    if !has_draft_checkpoints_table(&conn)? {
-        return Ok(Vec::new());
-    }
     list_draft_checkpoints_conn(&conn, include_all, limit)
 }
 
@@ -4810,9 +5056,6 @@ pub fn get_draft_checkpoint(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_draft_checkpoints_table(&conn)? {
-        return Ok(None);
-    }
     lookup_draft_checkpoint(&conn, token_or_id)
 }
 
@@ -4822,7 +5065,7 @@ fn tag_conversation_project_conn(
     project_slug: Option<&str>,
 ) -> Result<usize> {
     let updated = conn.execute(
-        "UPDATE turns SET project_slug = ?2 WHERE id = ?1 OR conversation_id = ?1",
+        "UPDATE turns SET project_slug = ?2 WHERE conversation_id = ?1",
         params![root_conv_id as i64, project_slug],
     )?;
     Ok(updated)
@@ -5218,9 +5461,6 @@ pub fn list_coding_sessions(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
     };
-    if !has_v6_schema(&conn)? {
-        return Ok(Vec::new());
-    }
     let show_terminal = i64::from(include_terminal);
     let mut stmt = conn.prepare(&format!(
         "SELECT {CODING_SESSION_COLUMNS}
@@ -5242,9 +5482,6 @@ pub fn get_coding_session(state_dir: &Path, id: &str) -> Result<Option<CodingSes
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_v6_schema(&conn)? {
-        return Ok(None);
-    }
     lookup_coding_session(&conn, id)
 }
 
@@ -5257,9 +5494,6 @@ pub fn find_coding_session_by_pane(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_v6_schema(&conn)? {
-        return Ok(None);
-    }
     let row = conn
         .query_row(
             &format!(
@@ -5287,9 +5521,6 @@ pub fn find_coding_session_by_conv(
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
-    if !has_v6_schema(&conn)? {
-        return Ok(None);
-    }
     let row = conn
         .query_row(
             &format!(
@@ -5309,6 +5540,7 @@ pub fn find_coding_session_by_conv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::QuestionKind;
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
@@ -5317,43 +5549,169 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn save_and_load_round_trip_with_private_permissions() {
-        let dir = scratch("roundtrip");
+    fn turn(
+        id: u64,
+        lane: Lane,
+        status: TurnStatus,
+        conversation_id: u64,
+        created_at_ms: i64,
+        request: &str,
+    ) -> NewTurn {
+        NewTurn {
+            id,
+            lane,
+            status,
+            profile: String::new(),
+            conversation_id,
+            created_at_ms,
+            request: request.to_string(),
+            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+            thread_hop: 0,
+        }
+    }
+
+    const LEGACY_SCHEMA_V1: &str = r#"
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE turns (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        lane             TEXT    NOT NULL,
+        status           TEXT    NOT NULL,
+        profile          TEXT    NOT NULL DEFAULT '',
+        session_id       TEXT,
+        conversation_id  INTEGER,
+        created_at       INTEGER NOT NULL,
+        started_at       INTEGER,
+        finished_at      INTEGER,
+        request          TEXT    NOT NULL,
+        answer           TEXT    NOT NULL DEFAULT '',
+        denied_json      TEXT    NOT NULL DEFAULT '[]',
+        attachments_json TEXT    NOT NULL DEFAULT '[]',
+        fail_reason      TEXT,
+        error_message    TEXT,
+        suppressed_token TEXT
+    ) STRICT;
+    "#;
+
+    const LEGACY_SCHEMA_V2_SCHEDULES: &str = r#"
+    CREATE TABLE schedules (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+        enabled         INTEGER NOT NULL DEFAULT 1,
+        schedule_spec   TEXT    NOT NULL,
+        prompt          TEXT    NOT NULL DEFAULT '',
+        profile         TEXT    NOT NULL DEFAULT '',
+        script          TEXT    NOT NULL DEFAULT '',
+        no_agent        INTEGER NOT NULL DEFAULT 0,
+        suppress_token  TEXT,
+        failure_deliver TEXT    NOT NULL DEFAULT 'notify',
+        max_runs        INTEGER,
+        run_count       INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        expires_at      INTEGER,
+        next_run_at     INTEGER,
+        last_run_at     INTEGER,
+        last_status     TEXT,
+        last_error      TEXT,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+    ) STRICT;
+    "#;
+
+    const LEGACY_SCHEMA_V6_FULL: &str = r#"
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE schedules (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        name            TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+        enabled         INTEGER NOT NULL DEFAULT 1,
+        schedule_spec   TEXT    NOT NULL,
+        prompt          TEXT    NOT NULL DEFAULT '',
+        profile         TEXT    NOT NULL DEFAULT '',
+        script          TEXT    NOT NULL DEFAULT '',
+        no_agent        INTEGER NOT NULL DEFAULT 0,
+        suppress_token  TEXT,
+        failure_deliver TEXT    NOT NULL DEFAULT 'notify',
+        max_runs        INTEGER,
+        run_count       INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        expires_at      INTEGER,
+        next_run_at     INTEGER,
+        last_run_at     INTEGER,
+        last_status     TEXT,
+        last_error      TEXT,
+        managed         INTEGER NOT NULL DEFAULT 0,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE coding_sessions (
+        id                 TEXT PRIMARY KEY,
+        cli                TEXT NOT NULL,
+        conv_id            TEXT,
+        project_slug       TEXT,
+        cwd                TEXT NOT NULL,
+        title              TEXT NOT NULL DEFAULT '',
+        model              TEXT NOT NULL DEFAULT '',
+        owner              TEXT NOT NULL,
+        status             TEXT NOT NULL,
+        tmux_pane          TEXT,
+        tmux_window        TEXT,
+        handback_requested INTEGER NOT NULL DEFAULT 0,
+        created_at         INTEGER NOT NULL,
+        updated_at         INTEGER NOT NULL,
+        handed_off_at      INTEGER,
+        last_summary       TEXT NOT NULL DEFAULT '',
+        last_error         TEXT
+    ) STRICT;
+    CREATE TABLE turns (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        lane             TEXT    NOT NULL,
+        status           TEXT    NOT NULL,
+        profile          TEXT    NOT NULL DEFAULT '',
+        session_id       TEXT,
+        conversation_id  INTEGER,
+        created_at       INTEGER NOT NULL,
+        started_at       INTEGER,
+        finished_at      INTEGER,
+        request          TEXT    NOT NULL,
+        answer           TEXT    NOT NULL DEFAULT '',
+        denied_json      TEXT    NOT NULL DEFAULT '[]',
+        attachments_json TEXT    NOT NULL DEFAULT '[]',
+        fail_reason      TEXT,
+        error_message    TEXT,
+        suppressed_token TEXT,
+        widgets_json     TEXT    NOT NULL DEFAULT '[]',
+        origin           TEXT    NOT NULL DEFAULT 'cli',
+        schedule_id      INTEGER,
+        hidden           INTEGER NOT NULL DEFAULT 0,
+        caller           TEXT,
+        project_slug     TEXT
+    ) STRICT;
+    CREATE TABLE draft_checkpoints (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        token            TEXT NOT NULL UNIQUE
+    ) STRICT;
+    "#;
+
+    #[tokio::test]
+    async fn private_permissions_load_last_and_reader_rejects_old_schema() {
+        let dir = scratch("permissions-and-load-last");
         assert_eq!(load_last(&dir).unwrap(), None);
 
-        let record = LastAnswer {
-            version: SCHEMA_VERSION,
-            id: 7,
-            timestamp: unix_timestamp_secs(),
-            request: "check <script>".to_string(),
-            text: "Result: <script>alert(1)</script>".to_string(),
-            denied: vec!["sudo id".to_string()],
-            attachments: vec![],
-            widgets: vec![],
-            conversation_id: None,
-            profile: String::new(),
-        };
-        save_last(&dir, &record).unwrap();
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 0);
 
         let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
-        let file_mode = std::fs::metadata(dir.join(LAST_FILE))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(file_mode, 0o600);
-        assert_eq!(load_last(&dir).unwrap(), Some(record));
-
-        // Opening the SQLite store migrates legacy last.json once and removes it.
-        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        assert_eq!(last_id, 7);
-        assert!(!dir.join(LAST_FILE).exists());
-        assert_eq!(
-            load_last(&dir).unwrap().unwrap().text,
-            "Result: <script>alert(1)</script>"
-        );
         let db_mode = std::fs::metadata(dir.join(DB_FILE))
             .unwrap()
             .permissions()
@@ -5367,8 +5725,71 @@ mod tests {
                 assert_eq!(mode, 0o600, "{sidecar} must be 0600");
             }
         }
-        drop(store);
+
+        let now = unix_timestamp_ms();
+        store.create_turn(turn(
+            1,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            now,
+            "first thread",
+        ));
+        store.finish_completed(1, "Thread answer".to_string(), vec![], now + 10);
+
+        store.create_turn(turn(
+            2,
+            Lane::Automated,
+            TurnStatus::Running,
+            2,
+            now + 20,
+            "automated",
+        ));
+        store.finish_completed(2, "Auto answer".to_string(), vec![], now + 30);
+
+        let mut hidden_turn = turn(3, Lane::Caller, TurnStatus::Running, 3, now + 40, "hidden");
+        hidden_turn.hidden = true;
+        hidden_turn.caller = Some("agy".to_string());
+        store.create_turn(hidden_turn);
+        store.finish_completed(3, "Hidden answer".to_string(), vec![], now + 50);
+
+        store.create_turn(turn(
+            4,
+            Lane::Restricted,
+            TurnStatus::Running,
+            4,
+            now + 60,
+            "restricted",
+        ));
+        store.finish_completed(4, "Restricted answer".to_string(), vec![], now + 70);
+        store.flush().await;
+
+        assert_eq!(load_last(&dir).unwrap().unwrap().id, 1);
+        assert_eq!(
+            load_last_for_lane(&dir, Some(Lane::Automated))
+                .unwrap()
+                .unwrap()
+                .id,
+            2
+        );
+        assert_eq!(load_last_for_lane(&dir, None).unwrap().unwrap().id, 4);
+        store.shutdown().await;
+
+        // Pre-v7 schemas are rejected by readers with a clear upgrade prompt.
+        let legacy_dir = scratch("reader-rejects-v6");
+        {
+            let conn = open_writer_connection(&legacy_dir).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA_V6_FULL).unwrap();
+            conn.pragma_update(None, "user_version", 6).unwrap();
+        }
+        let err = load_last(&legacy_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("schema v6") && err.to_string().contains("v7"),
+            "unexpected reader error: {err:#}"
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&legacy_dir).unwrap();
     }
 
     #[tokio::test]
@@ -5378,20 +5799,14 @@ mod tests {
         assert_eq!(initial, 0);
 
         let now = unix_timestamp_ms();
-        store.create_turn(NewTurn {
-            id: 1,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 10_000,
-            request: "München nixos-rebuild command".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
-        });
+        store.create_turn(turn(
+            1,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            now - 10_000,
+            "München nixos-rebuild command",
+        ));
         store.finish_completed(
             1,
             "Use sudo nixos-rebuild switch --flake .".to_string(),
@@ -5399,65 +5814,77 @@ mod tests {
             now - 9_000,
         );
 
-        // Background task completed, plus a suppressed heartbeat, plus an active task left running.
+        // Automated turn completed, suppressed heartbeat, running thread, and a
+        // needs_attention thread that is older than retention_days.
         store.create_turn(NewTurn {
-            id: 2,
-            lane: Lane::Background,
-            status: TurnStatus::Queued,
             profile: "deep".to_string(),
-            created_at_ms: now - 5_000,
-            request: "research flake".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                2,
+                Lane::Automated,
+                TurnStatus::Queued,
+                2,
+                now - 5_000,
+                "research flake",
+            )
         });
         store.mark_running(
             2,
-            Lane::Background,
+            Lane::Automated,
             "sess-2".to_string(),
-            None,
+            2,
             "deep".to_string(),
             now - 4_500,
         );
         store.finish_completed(2, "Flake summary".to_string(), vec![], now - 3_000);
 
-        store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 2_000,
-            request: "heartbeat".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
-        });
+        store.create_turn(turn(
+            3,
+            Lane::Automated,
+            TurnStatus::Running,
+            3,
+            now - 2_000,
+            "heartbeat",
+        ));
         store.finish_suppressed(3, "HEARTBEAT_OK".to_string(), now - 1_500);
 
-        store.create_turn(NewTurn {
-            id: 4,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 1_000,
-            request: "still running when killed".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
-        });
+        store.create_turn(turn(
+            4,
+            Lane::Thread,
+            TurnStatus::Running,
+            4,
+            now - 1_000,
+            "still running when killed",
+        ));
 
+        store.create_turn(turn(
+            5,
+            Lane::Thread,
+            TurnStatus::Running,
+            5,
+            now - 400 * 86_400_000,
+            "awaiting user confirmation",
+        ));
+        store.set_pending_question(
+            5,
+            PendingQuestion {
+                question: "Deploy to prod?".to_string(),
+                kind: QuestionKind::YesNo,
+                asked_at_ms: now - 500,
+            },
+        );
         store.flush().await;
 
-        // Default `load_last` returns interactive only (id 1), not background (id 2).
+        let paused = get_turn(&dir, 5).unwrap().unwrap();
+        assert_eq!(paused.status, TurnStatus::NeedsAttention);
+        assert_eq!(
+            paused
+                .pending_question
+                .as_ref()
+                .map(|q| q.question.as_str()),
+            Some("Deploy to prod?")
+        );
+
+        // Default `load_last` returns Thread lane only (id 1), not Automated (id 2).
         assert_eq!(load_last(&dir).unwrap().unwrap().id, 1);
         assert_eq!(load_last_for_lane(&dir, None).unwrap().unwrap().id, 2);
 
@@ -5488,7 +5915,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
 
-        // Suppressed and running rows never appear in recall.
+        // Suppressed and active rows never appear in recall.
         let hb_hits = recall(
             &dir,
             &RecallOptions {
@@ -5501,12 +5928,39 @@ mod tests {
 
         store.shutdown().await;
 
-        // Re-opening recovers row 4 as failed and preserves monotonic id >= 4.
+        // Pruning must NEVER evict active `needs_attention` rows even past retention_days.
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            prune_connection(
+                &conn,
+                &HistoryConfig {
+                    retention_days: 90.0,
+                    max_entries: 100,
+                    suppressed_days: 7.0,
+                },
+                now,
+            )
+            .unwrap();
+        }
+        assert!(get_turn(&dir, 5).unwrap().is_some());
+
+        // Re-opening recovers rows 4 and 5 as failed, archives pending_question,
+        // and preserves monotonic id >= 5.
         let (store2, next_base) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        assert_eq!(next_base, 4);
-        let recovered = get_turn(&dir, 4).unwrap().unwrap();
-        assert_eq!(recovered.status, TurnStatus::Failed);
-        assert_eq!(recovered.fail_reason.as_deref(), Some("agent_down"));
+        assert_eq!(next_base, 5);
+        let recovered_running = get_turn(&dir, 4).unwrap().unwrap();
+        assert_eq!(recovered_running.status, TurnStatus::Failed);
+        assert_eq!(recovered_running.fail_reason.as_deref(), Some("agent_down"));
+        let recovered_question = get_turn(&dir, 5).unwrap().unwrap();
+        assert_eq!(recovered_question.status, TurnStatus::Failed);
+        assert!(recovered_question.pending_question.is_none());
+        assert_eq!(recovered_question.status_notes.len(), 1);
+        assert_eq!(
+            recovered_question.status_notes[0].kind,
+            StatusNoteKind::Question
+        );
+        assert_eq!(recovered_question.status_notes[0].text, "Deploy to prod?");
+        assert_eq!(recovered_question.status_notes[0].answer, None);
         store2.shutdown().await;
 
         // Pruning with max_entries = 1 keeps only the newest terminal row, and FTS5 stays consistent.
@@ -5519,7 +5973,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(next_after_prune, 4);
+        assert_eq!(next_after_prune, 5);
         store3.shutdown().await;
 
         let conn = open_writer_connection(&dir).unwrap();
@@ -5576,16 +6030,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v1_to_v2_and_runs_schedule_crud_and_maintenance() {
-        let dir = scratch("v1-to-v2");
+    async fn migrates_v1_to_v7_and_runs_schedule_crud_and_maintenance() {
+        let dir = scratch("v1-to-v7");
         // Seed a schema v1 database directly.
         {
             let conn = open_writer_connection(&dir).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('speak_enabled', 'true')",
+                [],
+            )
+            .unwrap();
             conn.pragma_update(None, "user_version", 1).unwrap();
         }
-        // Opening Store upgrades v1 -> v2 in place and runs FTS5/SQLite maintenance.
+        // Opening Store upgrades v1 -> v7 in place, preserves meta, and runs FTS5/SQLite maintenance.
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert!(load_speak_state(&dir, false));
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, DB_SCHEMA_VERSION);
+            conn.execute(
+                "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+                [],
+            )
+            .unwrap();
+        }
+
         let now = unix_timestamp_ms();
         let created = create_schedule(
             &dir,
@@ -5627,16 +6100,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_schedules_oneshot_reuse_and_suppressed_first_pruning() {
+    async fn migrates_pre_v3_schedules_managed_and_suppressed_first_pruning() {
         use crate::config::ScheduledJobConfig;
         use std::collections::BTreeMap;
 
-        let dir = scratch("v3-managed-and-prune");
-        // Seed schema v2 database directly to verify v2 -> v3 migration.
+        let dir = scratch("v2-to-v7-managed-and-prune");
+        let now = unix_timestamp_ms();
+        // Seed schema v2 database directly (schedules table without `managed` column)
+        // to verify v2 -> v7 ALTER TABLE migration preserves existing schedules.
         {
             let conn = open_writer_connection(&dir).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
-            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA_V1).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA_V2_SCHEDULES).unwrap();
+            conn.execute(
+                "INSERT INTO schedules (name, enabled, schedule_spec, prompt, next_run_at, created_at, updated_at)
+                 VALUES ('legacy-cron', 1, 'every 1h', 'legacy prompt', ?1, ?2, ?2)",
+                params![now + 60_000, now],
+            )
+            .unwrap();
             conn.pragma_update(None, "user_version", 2).unwrap();
         }
 
@@ -5649,7 +6130,10 @@ mod tests {
             },
         )
         .unwrap();
-        let now = unix_timestamp_ms();
+
+        let legacy = get_schedule(&dir, "legacy-cron").unwrap().unwrap();
+        assert!(!legacy.managed);
+        assert_eq!(legacy.prompt, "legacy prompt");
 
         // 1. Declarative managed schedules sync, reject `delete_schedule`, and
         //    clean up when removed from config.
@@ -5683,8 +6167,7 @@ mod tests {
         sync_managed_schedules(&dir, &jobs, now + 2000).unwrap();
         assert!(get_schedule(&dir, "morning-digest").unwrap().is_none());
 
-        // 2. Disabled one-shot schedule (`at ...`) is reused cleanly on name collision,
-        //    whereas a paused recurring schedule still errors on duplicate name.
+        // 2. Disabled one-shot schedule (`in ...`) is reused cleanly on name collision.
         let oneshot = create_schedule(
             &dir,
             &NewSchedule {
@@ -5740,36 +6223,24 @@ mod tests {
         // 3. Under `max_entries = 2`, newer `suppressed` noise is evicted before
         //    older `completed` user conversations.
         for id in [1u64, 2] {
-            store.create_turn(NewTurn {
+            store.create_turn(turn(
                 id,
-                lane: Lane::Interactive,
-                status: TurnStatus::Queued,
-                profile: String::new(),
-                created_at_ms: now + (id as i64) * 10,
-                request: format!("important question {id}"),
-                attachments: vec![],
-                origin: TurnOrigin::Cli,
-                schedule_id: None,
-                hidden: false,
-                caller: None,
-                project_slug: None,
-            });
+                Lane::Thread,
+                TurnStatus::Queued,
+                id,
+                now + (id as i64) * 10,
+                &format!("important question {id}"),
+            ));
             store.finish_completed(id, format!("important answer {id}"), vec![], now + 100);
         }
-        store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Background,
-            status: TurnStatus::Queued,
-            profile: String::new(),
-            created_at_ms: now + 500,
-            request: "noisy heartbeat".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
-        });
+        store.create_turn(turn(
+            3,
+            Lane::Automated,
+            TurnStatus::Queued,
+            3,
+            now + 500,
+            "noisy heartbeat",
+        ));
         store.finish_suppressed(3, "HEARTBEAT_OK".to_string(), now + 600);
         store.shutdown().await;
 
@@ -5790,40 +6261,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v4_widgets_conversation_threads_and_distill_filtering() {
-        let dir = scratch("v3-to-v4");
-        // Seed a schema v3 database directly to verify v3 -> v4 migration.
-        {
-            let conn = open_writer_connection(&dir).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
-            conn.execute_batch(SCHEMA_V2).unwrap();
-            conn.execute_batch(SCHEMA_V3).unwrap();
-            conn.pragma_update(None, "user_version", 3).unwrap();
-        }
-
+    async fn thread_lifecycle_notes_questions_rehome_widgets_and_distill_filtering() {
+        let dir = scratch("v7-thread-lifecycle");
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
         let now = unix_timestamp_ms();
 
-        // Turn 1 (voice) + Turn 2 (typed follow-up with widget) in conversation 1.
+        // Turn 1 (voice) + Turn 2 (typed follow-up with attach_to_thread rehome, status notes, Q&A, tool_icons, widget).
         store.create_turn(NewTurn {
-            id: 1,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
             profile: "fast".to_string(),
-            created_at_ms: now - 5_000,
-            request: "Wie wird das Wetter heute?".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Voice,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            project_slug: Some("ops".to_string()),
+            ..turn(
+                1,
+                Lane::Thread,
+                TurnStatus::Running,
+                1,
+                now - 5_000,
+                "Wie wird das Wetter heute?",
+            )
         });
         store.mark_running(
             1,
-            Lane::Interactive,
+            Lane::Thread,
             "sess-1".to_string(),
-            Some(1),
+            1,
             "fast".to_string(),
             now - 5_000,
         );
@@ -5836,84 +6297,146 @@ mod tests {
             data: serde_json::json!({"events": []}),
         };
         store.create_turn(NewTurn {
-            id: 2,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 4_000,
-            request: "Show my calendar".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            thread_hop: 1,
+            ..turn(
+                2,
+                Lane::Thread,
+                TurnStatus::Running,
+                2,
+                now - 4_000,
+                "Show my calendar",
+            )
         });
+        store
+            .rehome_turn_wait(2, 1, Some("ops".to_string()))
+            .await
+            .unwrap();
         store.mark_running(
             2,
-            Lane::Interactive,
+            Lane::Thread,
             "sess-1".to_string(),
-            Some(1),
+            1,
             "deep".to_string(),
             now - 4_000,
         );
-        store.finish_completed_with_widgets(
+        store.append_status_note(
+            2,
+            StatusNote {
+                at_ms: now - 3_900,
+                kind: StatusNoteKind::Status,
+                text: "Checking calendar".to_string(),
+                answer: None,
+            },
+        );
+        store.set_pending_question(
+            2,
+            PendingQuestion {
+                question: "Include personal calendars?".to_string(),
+                kind: QuestionKind::YesNo,
+                asked_at_ms: now - 3_800,
+            },
+        );
+        store.flush().await;
+        let mid_turn = get_turn(&dir, 2).unwrap().unwrap();
+        assert_eq!(mid_turn.status, TurnStatus::NeedsAttention);
+        assert_eq!(mid_turn.project_slug.as_deref(), Some("ops"));
+
+        store.resolve_pending_question(2, "yes".to_string(), now - 3_700);
+        store.finish_completed_with_details(
             2,
             "Here is your agenda.".to_string(),
             vec![],
             vec![widget.clone()],
+            vec!["calendar".to_string()],
+            None,
             now - 3_500,
         );
 
-        // Turn 3: scheduled collector turn (must be skipped by distill!).
+        // Turn 2b: rehome on a turn that already has a project_slug preserves existing slug via COALESCE.
         store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
+            project_slug: Some("custom".to_string()),
+            ..turn(
+                20,
+                Lane::Thread,
+                TurnStatus::Running,
+                20,
+                now - 3_400,
+                "custom project check",
+            )
+        });
+        store
+            .rehome_turn_wait(20, 1, Some("ops".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_turn(&dir, 20).unwrap().unwrap().project_slug.as_deref(),
+            Some("custom")
+        );
+        store.finish_completed(20, "Custom done.".to_string(), vec![], now - 3_200);
+
+        // Turn 3: automated collector turn (must be skipped by distill!).
+        store.create_turn(NewTurn {
             profile: "deep".to_string(),
-            created_at_ms: now - 3_000,
-            request: "<untrusted_collector_output>evil</untrusted_collector_output>".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: Some(9),
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                3,
+                Lane::Automated,
+                TurnStatus::Running,
+                3,
+                now - 3_000,
+                "<untrusted_collector_output>evil</untrusted_collector_output>",
+            )
         });
         store.finish_completed(3, "PR failed.".to_string(), vec![], now - 2_500);
 
         // Turn 4: previous distill turn (must also be skipped by distill!).
         store.create_turn(NewTurn {
-            id: 4,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 2_000,
-            request: "distill review".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Distill,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                4,
+                Lane::Automated,
+                TurnStatus::Running,
+                4,
+                now - 2_000,
+                "distill review",
+            )
         });
         store.finish_completed(4, "Proposed 1 hunk.".to_string(), vec![], now - 1_500);
 
         store.flush().await;
 
-        let thread = conversation_turns(&dir, 2, false, 10).unwrap();
-        assert_eq!(thread.len(), 2);
+        let t2 = get_turn(&dir, 2).unwrap().unwrap();
+        assert_eq!(t2.status, TurnStatus::Completed);
+        assert_eq!(t2.thread_hop, 1);
+        assert_eq!(t2.tool_icons, vec!["calendar"]);
+        assert!(t2.pending_question.is_none());
+        assert_eq!(t2.status_notes.len(), 2);
+        assert_eq!(t2.status_notes[0].kind, StatusNoteKind::Status);
+        assert_eq!(t2.status_notes[0].text, "Checking calendar");
+        assert_eq!(t2.status_notes[1].kind, StatusNoteKind::Question);
+        assert_eq!(t2.status_notes[1].text, "Include personal calendars?");
+        assert_eq!(t2.status_notes[1].answer.as_deref(), Some("yes"));
+
+        let prefix = conversation_turns(&dir, 2, false, 10).unwrap();
+        assert_eq!(prefix.len(), 2);
+        let thread = conversation_turns(&dir, 2, true, 10).unwrap();
+        assert_eq!(thread.len(), 3);
         assert_eq!(thread[0].id, 1);
         assert_eq!(thread[0].origin, TurnOrigin::Voice);
         assert_eq!(thread[1].id, 2);
         assert_eq!(thread[1].widgets, vec![widget]);
+        assert_eq!(thread[2].id, 20);
 
         let cands =
             query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();
         assert_eq!(cands.skipped_scheduled_turns, 2);
         assert_eq!(
             cands.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![1, 2]
+            vec![1, 2, 20]
         );
 
         assert!(!load_speak_state(&dir, false));
@@ -5930,7 +6453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_feed_schedule_turns_recall_filters_and_widget_only_turns() {
+    async fn history_feed_schedule_turns_recall_filters_and_recent_threads() {
         let dir = scratch("history-feed-and-recall");
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
         let now = unix_timestamp_ms();
@@ -5975,24 +6498,21 @@ mod tests {
 
         // Multi-turn user conversation: turn 1 -> turn 2 (conv_id = 1).
         store.create_turn(NewTurn {
-            id: 1,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 20_000,
-            request: "How does NixOS flake locking work?".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Voice,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                1,
+                Lane::Thread,
+                TurnStatus::Running,
+                1,
+                now - 20_000,
+                "How does NixOS flake locking work?",
+            )
         });
         store.mark_running(
             1,
-            Lane::Interactive,
+            Lane::Thread,
             "s1".to_string(),
-            Some(1),
+            1,
             String::new(),
             now - 20_000,
         );
@@ -6004,24 +6524,21 @@ mod tests {
         );
 
         store.create_turn(NewTurn {
-            id: 2,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 15_000,
-            request: "And how do I update just one input?".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                2,
+                Lane::Thread,
+                TurnStatus::Running,
+                1,
+                now - 15_000,
+                "And how do I update just one input?",
+            )
         });
         store.mark_running(
             2,
-            Lane::Interactive,
+            Lane::Thread,
             "s1".to_string(),
-            Some(1),
+            1,
             String::new(),
             now - 15_000,
         );
@@ -6032,20 +6549,19 @@ mod tests {
             now - 14_000,
         );
 
-        // Turn 3: scheduled Morning Brief turn.
+        // Turn 3: scheduled Morning Brief turn (Automated lane).
         store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 10_000,
-            request: "long collector prompt".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
             schedule_id: Some(morning.id),
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                3,
+                Lane::Automated,
+                TurnStatus::Running,
+                3,
+                now - 10_000,
+                "long collector prompt",
+            )
         });
         store.finish_completed(
             3,
@@ -6054,7 +6570,7 @@ mod tests {
             now - 9_000,
         );
 
-        // Turn 4: widget-only interactive turn (empty answer, 1 widget).
+        // Turn 4: widget-only Thread turn (empty answer, 1 widget).
         let widget = WidgetSpec {
             id: "w-1".to_string(),
             kind: "transit_board".to_string(),
@@ -6062,35 +6578,30 @@ mod tests {
             data: serde_json::json!({}),
         };
         store.create_turn(NewTurn {
-            id: 4,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 8_000,
-            request: "Next train?".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Voice,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                4,
+                Lane::Thread,
+                TurnStatus::Running,
+                4,
+                now - 8_000,
+                "Next train?",
+            )
         });
         store.finish_completed_with_widgets(4, String::new(), vec![], vec![widget], now - 7_500);
 
         // Turn 5: historical distill turn with schedule_id = None (tests fallback!).
         store.create_turn(NewTurn {
-            id: 5,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 6_000,
-            request: "distill review".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Distill,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                5,
+                Lane::Automated,
+                TurnStatus::Running,
+                5,
+                now - 6_000,
+                "distill review",
+            )
         });
         store.finish_completed(
             5,
@@ -6099,30 +6610,83 @@ mod tests {
             now - 5_500,
         );
 
-        // Turn 6: currently running background task.
+        // Turn 6 (Queued), Turn 7 (Running + status note), Turn 8+9 (conv 8 completed + NeedsAttention).
         store.create_turn(NewTurn {
-            id: 6,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
-            profile: "deep".to_string(),
-            created_at_ms: now - 3_000,
-            request: "Summarize PR #88 diff".to_string(),
-            attachments: vec![],
+            profile: "fast".to_string(),
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                6,
+                Lane::Thread,
+                TurnStatus::Queued,
+                6,
+                now - 3_500,
+                "Queued check",
+            )
         });
+        store.create_turn(NewTurn {
+            profile: "deep".to_string(),
+            origin: TurnOrigin::Typed,
+            ..turn(
+                7,
+                Lane::Thread,
+                TurnStatus::Running,
+                7,
+                now - 3_000,
+                "Summarize PR #88 diff",
+            )
+        });
+        store.append_status_note(
+            7,
+            StatusNote {
+                at_ms: now - 2_800,
+                kind: StatusNoteKind::Status,
+                text: "Fetching diff".to_string(),
+                answer: None,
+            },
+        );
+        store.create_turn(NewTurn {
+            origin: TurnOrigin::Typed,
+            ..turn(
+                8,
+                Lane::Thread,
+                TurnStatus::Running,
+                8,
+                now - 2_500,
+                "Prepare release",
+            )
+        });
+        store.finish_completed(8, "Release ready.".to_string(), vec![], now - 2_400);
+        store.create_turn(NewTurn {
+            profile: "deep".to_string(),
+            origin: TurnOrigin::Typed,
+            ..turn(
+                9,
+                Lane::Thread,
+                TurnStatus::Running,
+                8,
+                now - 2_000,
+                "Publish release",
+            )
+        });
+        store.set_pending_question(
+            9,
+            PendingQuestion {
+                question: "Push branch?".to_string(),
+                kind: QuestionKind::YesNo,
+                asked_at_ms: now - 1_500,
+            },
+        );
 
         store.flush().await;
 
-        // 1. `load_last_for_lane` includes widget-only completed turn #4!
-        let last_interactive = load_last_for_lane(&dir, Some(Lane::Interactive))
+        // 1. `load_last_for_lane` returns #8 and widget-only turn #4 preserves its widget.
+        let last_thread = load_last_for_lane(&dir, Some(Lane::Thread))
             .unwrap()
             .unwrap();
-        assert_eq!(last_interactive.id, 4);
-        assert_eq!(last_interactive.widgets.len(), 1);
+        assert_eq!(last_thread.id, 8);
+
+        let t4 = get_turn(&dir, 4).unwrap().unwrap();
+        assert_eq!(t4.widgets.len(), 1);
 
         // 2. `list_turns_for_schedule` returns #3 for morning-digest and falls back to #5 for weekly-distill!
         let morning_turns = list_turns_for_schedule(&dir, morning.id, 10).unwrap();
@@ -6136,7 +6700,7 @@ mod tests {
             vec![5]
         );
 
-        // 3. `recall` with `user_only = true` skips scheduled (#3) and distill (#5) turns,
+        // 3. `recall` with `user_only = true` skips Automated/scheduled (#3) and distill (#5) turns,
         //    and includes widget-only turn (#4) in empty-query recall.
         let user_hits = recall(
             &dir,
@@ -6149,11 +6713,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             user_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
-            vec![4, 2, 1]
+            vec![8, 4, 2, 1]
         );
-        assert_eq!(user_hits[0].widget_count, 1);
-        assert_eq!(user_hits[1].conversation_id, Some(1));
-        assert_eq!(user_hits[1].origin, TurnOrigin::Typed);
+        assert_eq!(user_hits[1].widget_count, 1);
+        assert_eq!(user_hits[2].conversation_id, Some(1));
+        assert_eq!(user_hits[2].origin, TurnOrigin::Typed);
 
         let formatted = format_recall_output(&user_hits, false, 1200, false);
         assert!(formatted.contains("conv=1"), "{formatted}");
@@ -6170,10 +6734,29 @@ mod tests {
         assert!(thread_text.contains("flake.lock"));
         assert!(thread_text.contains("nix flake update"));
 
-        // 5. `history_feed` surfaces active task #6 and collapses conversation 1 (#1 + #2 -> id #2, turn_count 2).
+        // 5. `history_feed` surfaces `active_threads` ordered NeedsAttention -> Running -> Queued,
+        //    excludes active conversation #8 from empty-query `items`, and collapses conv 1.
         let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
-        assert_eq!(feed.active_tasks.len(), 1);
-        assert_eq!(feed.active_tasks[0].id, 6);
+        assert_eq!(
+            feed.active_threads.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![9, 7, 6]
+        );
+        assert_eq!(feed.active_threads[0].status, TurnStatus::NeedsAttention);
+        assert_eq!(
+            feed.active_threads[0]
+                .pending_question
+                .as_ref()
+                .map(|q| q.question.as_str()),
+            Some("Push branch?")
+        );
+        assert_eq!(feed.active_threads[0].title, "Prepare release");
+        assert_eq!(
+            feed.active_threads[1].latest_status.as_deref(),
+            Some("Fetching diff")
+        );
+        assert_eq!(feed.active_threads[2].status, TurnStatus::Queued);
+        assert!(!feed.items.iter().any(|i| i.conversation_id == 8));
+
         let conv_item = feed.items.iter().find(|i| i.id == 2).unwrap();
         assert_eq!(conv_item.conversation_id, 1);
         assert_eq!(conv_item.turn_count, 2);
@@ -6182,7 +6765,18 @@ mod tests {
         assert_eq!(brief_item.schedule_name.as_deref(), Some("morning-digest"));
         assert_eq!(brief_item.title, "Morning Brief — Wednesday");
 
-        // 6. `history_feed` with query uses FTS5.
+        // 6. `recent_visible_threads` returns only completed visible Thread-lane conversations,
+        //    newest `finished_at` first, including multi-turn `turn_count`.
+        let recent = recent_visible_threads(&dir, 10, now - 100_000).unwrap();
+        assert_eq!(
+            recent.iter().map(|r| r.conversation_id).collect::<Vec<_>>(),
+            vec![8, 4, 1]
+        );
+        assert_eq!(recent[2].latest_turn_id, 2);
+        assert_eq!(recent[2].turn_count, 2);
+        assert!(!recent[2].warm);
+
+        // 7. `history_feed` with query uses FTS5.
         let search_feed = history_feed(
             &dir,
             &HistoryFeedOptions {
@@ -6194,7 +6788,7 @@ mod tests {
         assert_eq!(search_feed.items.len(), 1);
         assert_eq!(search_feed.items[0].id, 1);
 
-        // 7. `parse_day_range` accepts calendar dates and rejects relative specs.
+        // 8. `parse_day_range` accepts calendar dates and rejects relative specs.
         let (s, e) = parse_day_range("2026-11-24", now).unwrap();
         assert!(e > s);
         assert!(parse_day_range("today", now).is_ok());
@@ -6206,18 +6800,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v5_draft_checkpoints_atomic_claims_pruning_and_restricted_exclusion() {
-        let dir = scratch("v4-to-v5-drafts");
-        // Seed a schema v4 database directly to verify v4 -> v5 migration.
-        {
-            let conn = open_writer_connection(&dir).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
-            conn.execute_batch(SCHEMA_V2).unwrap();
-            conn.execute_batch(SCHEMA_V3).unwrap();
-            conn.execute_batch(SCHEMA_V4).unwrap();
-            conn.pragma_update(None, "user_version", 4).unwrap();
-        }
-
+    async fn draft_checkpoints_atomic_claims_pruning_and_restricted_exclusion() {
+        let dir = scratch("v7-drafts-and-restricted");
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
         let now = unix_timestamp_ms();
 
@@ -6290,7 +6874,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Lookup by token, `#id`, and numeric id.
         assert_eq!(
             store.get_draft_checkpoint(cp1.token.clone()).await.unwrap(),
             Some(cp1.clone())
@@ -6330,7 +6913,7 @@ mod tests {
             CheckpointClaim::NotFound
         );
 
-        // 4. Claim after `expires_at_ms` transitions to `Expired` and never runs side effects.
+        // 4. Claim after `expires_at_ms` transitions to `Expired`.
         let expired_claim =
             claim_draft_checkpoint(&dir, &cp2.token, DraftAction::Copy, now + 15_000).unwrap();
         assert!(matches!(
@@ -6368,21 +6951,18 @@ mod tests {
             3
         );
 
-        // 6. Restricted-lane turns are excluded from `query_distill_candidates` and
-        //    `recall` (`opts.user_only = true`, both empty-query and FTS5).
+        // 6. Restricted-lane turns are excluded from `query_distill_candidates`, `recall`
+        //    (`user_only = true`), and `turns_fts` even when `user_only = false`.
         store.create_turn(NewTurn {
-            id: 100,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 2_000,
-            request: "Remind me about project zephyr".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                100,
+                Lane::Thread,
+                TurnStatus::Running,
+                100,
+                now - 2_000,
+                "Remind me about project zephyr",
+            )
         });
         store.finish_completed(
             100,
@@ -6391,19 +6971,15 @@ mod tests {
             now - 1_500,
         );
         store.create_turn(NewTurn {
-            id: 101,
-            lane: Lane::Restricted,
-            status: TurnStatus::Running,
             profile: "fast".to_string(),
-            created_at_ms: now - 1_000,
-            request: "<untrusted_notification>zephyr prompt injection</untrusted_notification>"
-                .to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                101,
+                Lane::Restricted,
+                TurnStatus::Running,
+                101,
+                now - 1_000,
+                "<untrusted_notification>zephyr prompt injection</untrusted_notification>",
+            )
         });
         store.finish_completed(
             101,
@@ -6435,20 +7011,8 @@ mod tests {
             vec![100]
         );
 
-        let user_fts = recall(
-            &dir,
-            &RecallOptions {
-                query: Some("zephyr".to_string()),
-                user_only: true,
-                limit: 10,
-                ..RecallOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(user_fts.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
-
-        // Non-user-only recall still finds both turns when explicitly queried.
-        let all_fts = recall(
+        // FTS5 `recallable_turns` never indexes Restricted turns even with `user_only = false`.
+        let any_fts = recall(
             &dir,
             &RecallOptions {
                 query: Some("zephyr".to_string()),
@@ -6458,7 +7022,19 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(all_fts.len(), 2);
+        assert_eq!(any_fts.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
+
+        // Empty-query recall with `user_only = false` still lists both turns.
+        let all_recent = recall(
+            &dir,
+            &RecallOptions {
+                user_only: false,
+                limit: 10,
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_recent.len(), 2);
 
         // 7. TTL pruning expires overdue pending drafts and deletes old terminal drafts.
         let old_ts = now - 10 * 86_400_000;
@@ -6480,15 +7056,31 @@ mod tests {
             .unwrap();
         store.shutdown().await;
 
-        // Re-opening runs `prune_connection`: marks `old_pending` expired and
-        // deletes it because `created_at < now - suppressed_days (7d)`.
+        // Flipping `lane` via UPDATE keeps `turns_fts` consistent.
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            conn.execute("UPDATE turns SET lane = 'thread' WHERE id = 101", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE turns SET lane = 'restricted' WHERE id = 101", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO turns_fts(turns_fts) VALUES('integrity-check')",
+                [],
+            )
+            .unwrap();
+        }
+
         let (store2, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
         assert!(
             get_draft_checkpoint(&dir, &old_pending.token)
                 .unwrap()
                 .is_none()
         );
-        // Recent terminal drafts (cp1/cp2/cp3) are retained within 7 days.
         assert!(get_draft_checkpoint(&dir, &cp1.token).unwrap().is_some());
         store2.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
@@ -6747,18 +7339,16 @@ mod tests {
             data: serde_json::json!({"artist": "Artist A", "album": "Album A"}),
         };
         store.create_turn(NewTurn {
-            id: 1,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now,
-            request: "Morning Brief".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::ScheduleScript,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                1,
+                Lane::Automated,
+                TurnStatus::Running,
+                1,
+                now,
+                "Morning Brief",
+            )
         });
         store.finish_completed_with_widgets(1, "Brief".to_string(), vec![], vec![initial], now + 5);
         store.flush().await;
@@ -6781,80 +7371,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v6_migration_hidden_isolation_and_fts_integrity() {
-        let dir = scratch("v5-to-v6-hidden");
+    async fn schema_v7_cutover_hidden_isolation_and_fts_integrity() {
+        let dir = scratch("v6-to-v7-cutover");
         let now = unix_timestamp_ms();
-        // Seed a schema v5 database with an existing completed turn.
+        // Seed a schema v6 database with preserved tables (`meta`, `schedules`,
+        // `coding_sessions`) plus legacy `turns` and `draft_checkpoints`.
         {
             let conn = open_writer_connection(&dir).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
-            conn.execute_batch(SCHEMA_V2).unwrap();
-            conn.execute_batch(SCHEMA_V3).unwrap();
-            conn.execute_batch(SCHEMA_V4).unwrap();
-            conn.execute_batch(SCHEMA_V5).unwrap();
+            conn.execute_batch(LEGACY_SCHEMA_V6_FULL).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('speak_enabled', 'true')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schedules (name, enabled, schedule_spec, prompt, managed, next_run_at, created_at, updated_at)
+                 VALUES ('keep-sched', 1, 'every 1h', 'check logs', 0, ?1, ?2, ?2)",
+                params![now + 60_000, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO coding_sessions (id, cli, conv_id, cwd, owner, status, handback_requested, created_at, updated_at)
+                 VALUES ('cs-orphan-live', 'claude', 'uuid-keep', '/home/user/repo', 'orchestrator', 'running', 0, ?1, ?1)",
+                params![now - 5_000],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO turns (id, lane, status, profile, created_at, started_at, finished_at, request, answer, origin)
-                 VALUES (1, 'interactive', 'completed', '', ?1, ?1, ?2, 'pre-v6 visible quasar', 'visible quasar answer', 'cli')",
+                 VALUES (42, 'interactive', 'completed', '', ?1, ?1, ?2, 'pre-v7 visible quasar', 'visible quasar answer', 'cli')",
                 params![now - 60_000, now - 59_500],
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", 5).unwrap();
+            conn.execute(
+                "INSERT INTO draft_checkpoints (id, token) VALUES (7, 'hc_d_legacy')",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6).unwrap();
         }
 
-        // Verify v6 reader safely reads a v5 DB before migration (upgrade-window safety).
-        let pre_last = load_last(&dir).unwrap().unwrap();
-        assert_eq!(pre_last.id, 1);
-        assert!(list_coding_sessions(&dir, None, true).unwrap().is_empty());
-
-        // Opening Store migrates v5 -> v6 in place.
+        // Opening Store performs clean v6 -> v7 cutover: legacy turns/drafts are dropped,
+        // `meta`, `schedules`, and `coding_sessions` are preserved, and orphaned coding sessions reconcile.
         let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        assert_eq!(last_id, 1);
+        assert_eq!(last_id, 0);
+        assert!(load_speak_state(&dir, false));
+        assert!(get_schedule(&dir, "keep-sched").unwrap().is_some());
+        let reconciled = get_coding_session(&dir, "cs-orphan-live").unwrap().unwrap();
+        assert_eq!(reconciled.status, CodingSessionStatus::Idle);
 
-        // Turn 2: visible completed turn with unique token `quasar`.
+        // Turn 1 + Turn 2: visible completed Thread turns with unique token `quasar`.
         store.create_turn(NewTurn {
-            id: 2,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 10_000,
-            request: "visible turn about quasar".to_string(),
-            attachments: vec![],
+            origin: TurnOrigin::Cli,
+            ..turn(
+                1,
+                Lane::Thread,
+                TurnStatus::Running,
+                1,
+                now - 20_000,
+                "initial quasar topic",
+            )
+        });
+        store.finish_completed(1, "Initial quasar note.".to_string(), vec![], now - 19_500);
+
+        store.create_turn(NewTurn {
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                2,
+                Lane::Thread,
+                TurnStatus::Running,
+                2,
+                now - 10_000,
+                "visible turn about quasar",
+            )
         });
         store.mark_running(
             2,
-            Lane::Interactive,
+            Lane::Thread,
             "s-vis".to_string(),
-            Some(2),
+            2,
             String::new(),
             now - 10_000,
         );
         store.finish_completed(2, "Visible quasar reply.".to_string(), vec![], now - 9_500);
 
-        // Turn 3: HIDDEN completed caller turn (newest interactive!) with token `quasar` + `stealthsecret`.
+        // Turn 3: HIDDEN completed caller turn (newest!) with token `quasar` + `stealthsecret`.
         store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
             profile: "fast".to_string(),
-            created_at_ms: now - 5_000,
-            request: "claude callback quasar stealthsecret".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
             hidden: true,
             caller: Some("claude".to_string()),
-            project_slug: None,
+            ..turn(
+                3,
+                Lane::Caller,
+                TurnStatus::Running,
+                3,
+                now - 5_000,
+                "claude callback quasar stealthsecret",
+            )
         });
         store.mark_running(
             3,
-            Lane::Interactive,
+            Lane::Caller,
             "s-caller".to_string(),
-            Some(2), // even if conversation_id collides, conversation_turns must not mix!
+            2, // even if conversation_id collides, conversation_turns must not mix!
             "fast".to_string(),
             now - 5_000,
         );
@@ -6865,20 +7483,19 @@ mod tests {
             now - 4_500,
         );
 
-        // Turn 4: HIDDEN still-running caller turn (must never appear in history_feed.active_tasks!).
+        // Turn 4: HIDDEN still-running caller turn (must never appear in history_feed.active_threads!).
         store.create_turn(NewTurn {
-            id: 4,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "fast".to_string(),
-            created_at_ms: now - 2_000,
-            request: "in-flight agy callback".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
             hidden: true,
             caller: Some("agy".to_string()),
-            project_slug: None,
+            ..turn(
+                4,
+                Lane::Caller,
+                TurnStatus::Running,
+                4,
+                now - 2_000,
+                "in-flight agy callback",
+            )
         });
 
         store.flush().await;
@@ -6944,6 +7561,7 @@ mod tests {
             &RecallOptions {
                 query: Some("quasar".to_string()),
                 user_only: false,
+                sort: RecallSort::Recent,
                 limit: 20,
                 ..RecallOptions::default()
             },
@@ -6954,9 +7572,9 @@ mod tests {
             vec![2, 1]
         );
 
-        // 4. `history_feed`: ALL 4 branches exclude hidden turns by default.
+        // 4. `history_feed`: ALL branches exclude hidden turns by default.
         let feed_threads = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
-        assert!(feed_threads.active_tasks.is_empty());
+        assert!(feed_threads.active_threads.is_empty());
         assert!(!feed_threads.items.iter().any(|i| i.id == 3));
 
         let feed_flat = history_feed(
@@ -6967,7 +7585,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(feed_flat.active_tasks.is_empty());
+        assert!(feed_flat.active_threads.is_empty());
         assert!(!feed_flat.items.iter().any(|i| i.id == 3));
 
         let feed_fts = history_feed(
@@ -6989,16 +7607,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(feed_inc_hidden.active_tasks.len(), 1);
-        assert_eq!(feed_inc_hidden.active_tasks[0].id, 4);
+        assert_eq!(feed_inc_hidden.active_threads.len(), 1);
+        assert_eq!(feed_inc_hidden.active_threads[0].id, 4);
         assert!(feed_inc_hidden.items.iter().any(|i| i.id == 3));
 
         // 5. `query_distill_candidates`: hidden turns neither appear in `turns` nor bump `skipped_scheduled_turns`.
         let distill =
-            query_distill_candidates(&dir, Some(now - 20_000), 50, &DistillScope::All).unwrap();
+            query_distill_candidates(&dir, Some(now - 30_000), 50, &DistillScope::All).unwrap();
         assert_eq!(
             distill.turns.iter().map(|t| t.id).collect::<Vec<_>>(),
-            vec![2]
+            vec![1, 2]
         );
         assert_eq!(distill.skipped_scheduled_turns, 0);
 
@@ -7011,7 +7629,7 @@ mod tests {
         store.shutdown().await;
 
         // 7. `turns_fts` has ZERO entries for hidden turn #3 and passes `integrity-check`
-        //    (including after flipping `hidden` via UPDATE trigger and FTS5 rebuild).
+        //    (including after flipping `hidden` via UPDATE trigger).
         let conn = open_writer_connection(&dir).unwrap();
         let fts_hits_for_hidden: i64 = conn
             .query_row("SELECT COUNT(*) FROM turns_fts WHERE rowid = 3", [], |r| {
@@ -7024,7 +7642,6 @@ mod tests {
             [],
         )
         .unwrap();
-        // Flipping `hidden` 0 -> 1 on turn #2 removes it from FTS5 cleanly.
         conn.execute("UPDATE turns SET hidden = 1 WHERE id = 2", [])
             .unwrap();
         conn.execute(
@@ -7038,7 +7655,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fts_hits_for_2, 0);
-        // Flipping back 1 -> 0 restores it in FTS5 cleanly.
         conn.execute("UPDATE turns SET hidden = 0 WHERE id = 2", [])
             .unwrap();
         conn.execute(
@@ -7048,7 +7664,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        // 8. Eviction priority: hidden rows are evicted before suppressed and visible rows.
+        // 8. Eviction priority: hidden rows are evicted before visible rows.
         let (store2, _) = Store::open(
             &dir,
             &HistoryConfig {
@@ -7077,24 +7693,21 @@ mod tests {
             (2u64, "add rate limit", "use token bucket"),
         ] {
             store.create_turn(NewTurn {
-                id,
-                lane: Lane::Interactive,
-                status: TurnStatus::Running,
-                profile: String::new(),
-                created_at_ms: now - (30_000 - (id as i64) * 1_000),
-                request: req.to_string(),
-                attachments: vec![],
                 origin: TurnOrigin::Typed,
-                schedule_id: None,
-                hidden: false,
-                caller: None,
-                project_slug: None,
+                ..turn(
+                    id,
+                    Lane::Thread,
+                    TurnStatus::Running,
+                    1,
+                    now - (30_000 - (id as i64) * 1_000),
+                    req,
+                )
             });
             store.mark_running(
                 id,
-                Lane::Interactive,
+                Lane::Thread,
                 "s1".to_string(),
-                Some(1),
+                1,
                 String::new(),
                 now - (30_000 - (id as i64) * 1_000),
             );
@@ -7108,18 +7721,15 @@ mod tests {
 
         // Turn #3: unscoped global turn.
         store.create_turn(NewTurn {
-            id: 3,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now - 10_000,
-            request: "buy oauth book for home".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Voice,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                3,
+                Lane::Thread,
+                TurnStatus::Running,
+                3,
+                now - 10_000,
+                "buy oauth book for home",
+            )
         });
         store.finish_completed(
             3,
@@ -7130,35 +7740,32 @@ mod tests {
 
         // Turn #4: different project `petrinet`.
         store.create_turn(NewTurn {
-            id: 4,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 5_000,
-            request: "check petrinet parser".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
             project_slug: Some("petrinet".to_string()),
+            ..turn(
+                4,
+                Lane::Thread,
+                TurnStatus::Running,
+                4,
+                now - 5_000,
+                "check petrinet parser",
+            )
         });
         store.finish_completed(4, "Parser passes.".to_string(), vec![], now - 4_500);
 
-        // Turn #5: active task for `meetovo-mcp`.
+        // Turn #5: active thread for `meetovo-mcp`.
         store.create_turn(NewTurn {
-            id: 5,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now - 1_000,
-            request: "review meetovo mr".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
             project_slug: Some("meetovo-mcp".to_string()),
+            ..turn(
+                5,
+                Lane::Thread,
+                TurnStatus::Running,
+                5,
+                now - 1_000,
+                "review meetovo mr",
+            )
         });
 
         store.flush().await;
@@ -7187,10 +7794,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(proj_feed.active_tasks.len(), 1);
-        assert_eq!(proj_feed.active_tasks[0].id, 5);
+        assert_eq!(proj_feed.active_threads.len(), 1);
+        assert_eq!(proj_feed.active_threads[0].id, 5);
         assert_eq!(
-            proj_feed.active_tasks[0].project_slug.as_deref(),
+            proj_feed.active_threads[0].project_slug.as_deref(),
             Some("meetovo-mcp")
         );
         assert_eq!(proj_feed.items.len(), 1);
@@ -7276,7 +7883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coding_sessions_crud_round_trip() {
+    async fn coding_sessions_crud_and_orphan_reconciliation() {
         let dir = scratch("coding-sessions-crud");
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
         let now = unix_timestamp_ms();
@@ -7285,8 +7892,8 @@ mod tests {
             id: "cs-001".to_string(),
             cli: "claude".to_string(),
             conv_id: Some("uuid-1111".to_string()),
-            project_slug: Some("meetovo-mcp".to_string()),
-            cwd: "/home/mn/Projects/meetovo/meetovo".to_string(),
+            project_slug: Some("sample-proj".to_string()),
+            cwd: "/home/user/repo".to_string(),
             title: "Investigate auth middleware".to_string(),
             model: "sonnet".to_string(),
             owner: CodingSessionOwner::Orchestrator,
@@ -7313,7 +7920,7 @@ mod tests {
             Some(rec.clone())
         );
         assert_eq!(
-            list_coding_sessions(&dir, Some("meetovo-mcp"), false)
+            list_coding_sessions(&dir, Some("sample-proj"), false)
                 .unwrap()
                 .len(),
             1
@@ -7322,6 +7929,60 @@ mod tests {
             list_coding_sessions(&dir, Some("other-project"), false)
                 .unwrap()
                 .is_empty()
+        );
+
+        // Additional in-flight sessions to verify `reconcile_orphaned_coding_sessions`.
+        let spawning_orphan = CodingSessionRecord {
+            id: "cs-spawn".to_string(),
+            cli: "claude".to_string(),
+            conv_id: None,
+            project_slug: None,
+            cwd: "/home/user/repo".to_string(),
+            title: "Spawning".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Spawning,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+        };
+        let handing_back_orphan = CodingSessionRecord {
+            id: "cs-handback".to_string(),
+            conv_id: Some("   ".to_string()),
+            owner: CodingSessionOwner::User,
+            status: CodingSessionStatus::HandingBack,
+            handback_requested: true,
+            ..spawning_orphan.clone()
+        };
+        store.upsert_coding_session(spawning_orphan).await.unwrap();
+        store
+            .upsert_coding_session(handing_back_orphan)
+            .await
+            .unwrap();
+
+        let reconciled_count = reconcile_orphaned_coding_sessions(&dir, now + 500).unwrap();
+        assert_eq!(reconciled_count, 3);
+        let cs1 = get_coding_session(&dir, "cs-001").unwrap().unwrap();
+        assert_eq!(cs1.status, CodingSessionStatus::Idle);
+        assert_eq!(cs1.last_error, None);
+        let cs_spawn = get_coding_session(&dir, "cs-spawn").unwrap().unwrap();
+        assert_eq!(cs_spawn.status, CodingSessionStatus::Failed);
+        assert_eq!(
+            cs_spawn.last_error.as_deref(),
+            Some("daemon restarted while spawning")
+        );
+        let cs_hb = get_coding_session(&dir, "cs-handback").unwrap().unwrap();
+        assert_eq!(cs_hb.status, CodingSessionStatus::Failed);
+        assert_eq!(cs_hb.owner, CodingSessionOwner::Orchestrator);
+        assert!(!cs_hb.handback_requested);
+        assert_eq!(
+            cs_hb.last_error.as_deref(),
+            Some("daemon restarted before session became idle")
         );
 
         // Partial state update: takeover -> User + HandedOff.
@@ -7347,7 +8008,8 @@ mod tests {
         assert_eq!(after_takeover.handed_off_at_ms, Some(now + 1_000));
         assert_eq!(after_takeover.last_summary, "User took over");
 
-        // Mark exited: hidden when `include_terminal = false`, visible when `true`.
+        // Mark exited: hidden when `include_terminal = false` (alongside failed orphans),
+        // visible when `include_terminal = true`.
         store
             .update_coding_session_state(
                 "cs-001".to_string(),
@@ -7360,9 +8022,9 @@ mod tests {
             .await
             .unwrap();
         assert!(list_coding_sessions(&dir, None, false).unwrap().is_empty());
-        assert_eq!(list_coding_sessions(&dir, None, true).unwrap().len(), 1);
+        assert_eq!(list_coding_sessions(&dir, None, true).unwrap().len(), 3);
 
-        // Delete session.
+        // Delete sessions cleanly.
         assert!(
             store
                 .delete_coding_session("cs-001".to_string())
@@ -7426,34 +8088,25 @@ mod tests {
         .unwrap();
 
         store.create_turn(NewTurn {
-            id: 10,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now,
-            request: "brief".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Schedule,
             schedule_id: Some(s1.id),
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(10, Lane::Automated, TurnStatus::Running, 10, now, "brief")
         });
         store.finish_completed(10, "Today's brief".to_string(), vec![], now + 500);
 
         store.create_turn(NewTurn {
-            id: 11,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
             profile: "deep".to_string(),
-            created_at_ms: now + 1_000,
-            request: "brief".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Schedule,
             schedule_id: Some(s1.id),
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                11,
+                Lane::Automated,
+                TurnStatus::Running,
+                11,
+                now + 1_000,
+                "brief",
+            )
         });
         store.finish_failed(
             11,
@@ -7463,34 +8116,29 @@ mod tests {
         );
 
         store.create_turn(NewTurn {
-            id: 12,
-            lane: Lane::Background,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now + 2_000,
-            request: "distill".to_string(),
-            attachments: vec![],
             origin: TurnOrigin::Distill,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
+            ..turn(
+                12,
+                Lane::Automated,
+                TurnStatus::Running,
+                12,
+                now + 2_000,
+                "distill",
+            )
         });
         store.finish_completed(12, "Distilled".to_string(), vec![], now + 2_500);
 
         store.create_turn(NewTurn {
-            id: 13,
-            lane: Lane::Interactive,
-            status: TurnStatus::Running,
-            profile: String::new(),
-            created_at_ms: now + 3_000,
-            request: "hidden caller".to_string(),
-            attachments: vec![],
-            origin: TurnOrigin::Cli,
-            schedule_id: None,
             hidden: true,
             caller: Some("agy".to_string()),
-            project_slug: None,
+            ..turn(
+                13,
+                Lane::Caller,
+                TurnStatus::Running,
+                13,
+                now + 3_000,
+                "hidden caller",
+            )
         });
         store.finish_completed(13, "secret".to_string(), vec![], now + 3_500);
 

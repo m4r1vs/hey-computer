@@ -18,7 +18,9 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 pub use discovery::{
     ClaudeJsonlMeta, DiscoveredCodingSession, DiscoveredSessionStatus, ManagedSessionMeta,
     ProcStatInfo, TmuxPane, discover_coding_sessions, discover_coding_sessions_with,
-    extract_takeover_tail_summary, list_tmux_panes, resolve_tmux_tmpdir,
+    extract_takeover_tail_summary, is_agy_conversation_idle, is_agy_conversation_idle_in,
+    list_tmux_panes, merge_managed_sessions, resolve_tmux_tmpdir,
+    scan_live_orchestrated_driver_ids,
 };
 pub use driver::{
     AgyAcpDriver, ClaudeStreamDriver, ClaudeStreamEvent, CodingCli, CodingDriver,
@@ -83,6 +85,7 @@ struct ManagedSession {
     driver: AsyncMutex<Option<CodingDriver>>,
     cancel_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 impl ManagedSession {
@@ -91,6 +94,7 @@ impl ManagedSession {
             driver: AsyncMutex::new(Some(driver)),
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -257,7 +261,16 @@ impl CodingManager {
         rec.conv_id = driver.conv_id().map(ToOwned::to_owned);
         rec.status = CodingSessionStatus::Running;
         rec.updated_at_ms = store::unix_timestamp_ms();
-        self.store
+        let handle = Arc::new(ManagedSession::new(driver));
+        // Insert live driver handle before publishing `Running` in SQLite so
+        // concurrent `status` / `send_turn` callers always observe `driver_attached`.
+        self.sessions
+            .lock()
+            .await
+            .insert(id.clone(), Arc::clone(&handle));
+
+        if let Err(err) = self
+            .store
             .update_coding_session_state(
                 id.clone(),
                 CodingSessionStateUpdate {
@@ -267,13 +280,11 @@ impl CodingManager {
                     ..CodingSessionStateUpdate::default()
                 },
             )
-            .await?;
-
-        let handle = Arc::new(ManagedSession::new(driver));
-        self.sessions
-            .lock()
             .await
-            .insert(id.clone(), Arc::clone(&handle));
+        {
+            self.detach_dead_handle(&id, &handle).await;
+            return Err(err);
+        }
 
         self.spawn_turn_task(id, handle, prompt, rec.project_slug.clone());
 
@@ -300,16 +311,50 @@ impl CodingManager {
                 rec.owner
             );
         }
+        let driver_attached = self.sessions.lock().await.contains_key(&rec.id);
         if matches!(
             rec.status,
             CodingSessionStatus::Running
                 | CodingSessionStatus::Spawning
                 | CodingSessionStatus::HandingBack
         ) {
-            bail!("coding session `{id}` is busy ({})", rec.status);
+            if driver_attached {
+                bail!("coding session `{id}` is busy ({})", rec.status);
+            }
+            tracing::warn!(
+                "coding session `{id}` had status `{}` with no live driver attached; recovering via resume",
+                rec.status
+            );
         }
 
-        let handle = self.ensure_live_driver(&rec).await?;
+        let handle = match self.ensure_live_driver(&rec).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                if !driver_attached
+                    && rec.conv_id.is_none()
+                    && matches!(
+                        rec.status,
+                        CodingSessionStatus::Running
+                            | CodingSessionStatus::Spawning
+                            | CodingSessionStatus::HandingBack
+                    )
+                {
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            rec.id.clone(),
+                            CodingSessionStateUpdate {
+                                status: Some(CodingSessionStatus::Failed),
+                                last_error: Some(Some(format!("{err:#}"))),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
 
         rec.status = CodingSessionStatus::Running;
         rec.last_error = None;
@@ -574,16 +619,52 @@ impl CodingManager {
 
     /// Shut down every active orchestrated driver cleanly (called on daemon exit).
     pub async fn shutdown_all(&self) {
-        let handles: Vec<Arc<ManagedSession>> = {
+        let handles: Vec<(String, Arc<ManagedSession>)> = {
             let mut map = self.sessions.lock().await;
-            map.drain().map(|(_, h)| h).collect()
+            map.drain().collect()
         };
-        for handle in handles {
+        for (id, handle) in handles {
+            handle.shutting_down.store(true, Ordering::SeqCst);
             handle.closed.store(true, Ordering::SeqCst);
             handle.cancel_active_turn();
-            let mut guard = handle.driver.lock().await;
-            if let Some(driver) = guard.take() {
-                driver.close().await;
+            let driver_conv_id = {
+                let mut guard = handle.driver.lock().await;
+                if let Some(driver) = guard.take() {
+                    let cid = driver.conv_id().map(ToOwned::to_owned);
+                    driver.close().await;
+                    cid
+                } else {
+                    None
+                }
+            };
+            if let Ok(Some(rec)) = store::get_coding_session(&self.state_dir, &id)
+                && matches!(
+                    rec.status,
+                    CodingSessionStatus::Spawning
+                        | CodingSessionStatus::Running
+                        | CodingSessionStatus::HandingBack
+                        | CodingSessionStatus::NeedsAttention
+                )
+            {
+                let effective_conv = rec.conv_id.or(driver_conv_id);
+                let next_status = if effective_conv.is_some() {
+                    CodingSessionStatus::Idle
+                } else {
+                    CodingSessionStatus::Exited
+                };
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        id,
+                        CodingSessionStateUpdate {
+                            conv_id: effective_conv.map(Some),
+                            status: Some(next_status),
+                            handback_requested: Some(false),
+                            updated_at_ms: store::unix_timestamp_ms(),
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
             }
         }
     }
@@ -675,12 +756,36 @@ impl CodingManager {
                 slot.take();
             }
 
-            // If takeover/stop closed this handle while the turn was unwinding,
-            // only persist a newly learned conv_id without clobbering ownership.
+            // If shutdown/takeover/stop closed this handle while the turn was unwinding,
+            // persist `Idle`/`Exited` on daemon shutdown, or only persist a newly
+            // learned `conv_id` on takeover/stop without clobbering ownership.
             if handle.closed.load(Ordering::SeqCst) {
-                if let Ok(output) = turn_result
-                    && let Some(cid) = output.conv_id
-                {
+                let learned_conv_id = turn_result.as_ref().ok().and_then(|o| o.conv_id.clone());
+                if handle.shutting_down.load(Ordering::SeqCst) {
+                    let existing_conv = store::get_coding_session(&mgr.state_dir, &id)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.conv_id);
+                    let effective_conv = learned_conv_id.or(existing_conv);
+                    let next_status = if effective_conv.is_some() {
+                        CodingSessionStatus::Idle
+                    } else {
+                        CodingSessionStatus::Exited
+                    };
+                    let _ = mgr
+                        .store
+                        .update_coding_session_state(
+                            id,
+                            CodingSessionStateUpdate {
+                                conv_id: effective_conv.map(Some),
+                                status: Some(next_status),
+                                handback_requested: Some(false),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                } else if let Some(cid) = learned_conv_id {
                     let _ = mgr
                         .store
                         .update_coding_session_state(
@@ -824,6 +929,7 @@ mod tests {
             driver: AsyncMutex::new(None),
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         });
         mgr.sessions
             .lock()
@@ -841,6 +947,7 @@ mod tests {
             driver: AsyncMutex::new(None),
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         });
         mgr.sessions
             .lock()

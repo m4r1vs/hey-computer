@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -676,8 +677,10 @@ pub fn discover_coding_sessions_with(
         agy_dir, proc_root, tmux_panes, scan_cap,
     ));
 
-    // 3. Merge managed `coding_sessions` metadata from `history.db`
-    merge_managed_sessions(&mut sessions, managed_records);
+    // 3. Merge managed `coding_sessions` metadata from `history.db`,
+    //    corroborating active orchestrator state against live driver processes.
+    let live_driver_ids = scan_live_orchestrated_driver_ids(proc_root);
+    merge_managed_sessions(&mut sessions, managed_records, &live_driver_ids);
 
     // 4. Optional case-insensitive query filter
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1491,12 +1494,132 @@ pub fn is_interactive_agy_cmdline(args: &[String], default_gemini_dir: Option<&P
 }
 
 // ---------------------------------------------------------------------------
+// Agy conversation idle check & live orchestrated driver scan
+// ---------------------------------------------------------------------------
+
+/// Query Antigravity CLI's `conversation_summaries.db` read-only for whether
+/// `conv_id` is currently marked idle (`status != 'CASCADE_RUN_STATUS_RUNNING'`
+/// and `not_fully_idle == 0`).
+///
+/// Returns `None` if `conv_id` is empty, the database does not exist, no row
+/// matches `conv_id`, or the query fails.
+pub fn is_agy_conversation_idle(conv_id: &str) -> Option<bool> {
+    let agy_dir = dirs::home_dir()?.join(".gemini").join("antigravity-cli");
+    is_agy_conversation_idle_in(&agy_dir, conv_id)
+}
+
+/// Testable core of [`is_agy_conversation_idle`] rooted at an explicit `agy_dir`.
+pub fn is_agy_conversation_idle_in(agy_dir: &Path, conv_id: &str) -> Option<bool> {
+    let conv_id = conv_id.trim();
+    if conv_id.is_empty() {
+        return None;
+    }
+    let db_path = agy_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = open_agy_summaries_ro(&db_path).ok()?;
+    let row: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT status, not_fully_idle
+             FROM conversation_summaries
+             WHERE conversation_id = ?1",
+            [conv_id],
+            |r| {
+                let status = r.get::<_, String>(0)?;
+                let nfi = r.get_ref(1).map(sql_bool_nonzero).unwrap_or(false);
+                Ok((status, nfi))
+            },
+        )
+        .ok();
+    let (db_status, not_fully_idle) = row?;
+    let active = db_status == "CASCADE_RUN_STATUS_RUNNING" || not_fully_idle;
+    Some(!active)
+}
+
+fn sql_bool_nonzero(val: ValueRef<'_>) -> bool {
+    match val {
+        ValueRef::Null => false,
+        ValueRef::Integer(i) => i != 0,
+        ValueRef::Real(f) => f != 0.0,
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).unwrap_or("").trim();
+            !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+        }
+        ValueRef::Blob(b) => !b.is_empty(),
+    }
+}
+
+fn is_orchestrated_driver_cmdline(args: &[String]) -> bool {
+    let Some(argv0) = args.first() else {
+        return false;
+    };
+    let bin = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(argv0.as_str());
+    match bin {
+        "agy" | ".agy-wrapped" => args.iter().any(|a| a == "acp"),
+        "claude" | ".claude-wrapped" => args.iter().any(|a| a == "-p" || a == "--print"),
+        _ => false,
+    }
+}
+
+/// Scan `proc_root` for live orchestrated `agy acp` / `claude -p` driver
+/// processes and extract their `HEY_COMPUTER_ORCHESTRATED_SESSION_ID` values.
+pub fn scan_live_orchestrated_driver_ids(proc_root: &Path) -> HashSet<String> {
+    let mut live_ids = HashSet::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return live_ids;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.parse::<u32>().is_err() {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(cmdline_bytes) = fs::read(pid_dir.join("cmdline")) else {
+            continue;
+        };
+        if cmdline_bytes.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = cmdline_bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if !is_orchestrated_driver_cmdline(&args) {
+            continue;
+        }
+        let Ok(env_bytes) = fs::read(pid_dir.join("environ")) else {
+            continue;
+        };
+        for var in env_bytes.split(|&b| b == 0) {
+            if let Some(val) = var.strip_prefix(b"HEY_COMPUTER_ORCHESTRATED_SESSION_ID=") {
+                let sid = String::from_utf8_lossy(val).trim().to_string();
+                if !sid.is_empty() {
+                    live_ids.insert(sid);
+                }
+                break;
+            }
+        }
+    }
+    live_ids
+}
+
+// ---------------------------------------------------------------------------
 // Managed coding_sessions merge (`history.db`)
 // ---------------------------------------------------------------------------
 
-fn merge_managed_sessions(
+/// Merge persisted `coding_sessions` rows from `history.db` into discovered
+/// sessions, corroborating active orchestrator statuses against `live_driver_ids`.
+pub fn merge_managed_sessions(
     sessions: &mut Vec<DiscoveredCodingSession>,
     managed_records: &[CodingSessionRecord],
+    live_driver_ids: &HashSet<String>,
 ) {
     let mut matched_managed: HashSet<String> = HashSet::new();
 
@@ -1504,10 +1627,26 @@ fn merge_managed_sessions(
         let Some(rec_cli) = CodingCli::parse(&rec.cli) else {
             continue;
         };
+        let is_driver_attached = live_driver_ids.contains(&rec.id);
+        let effective_managed_status = if !is_driver_attached
+            && matches!(
+                rec.status,
+                CodingSessionStatus::Running
+                    | CodingSessionStatus::Spawning
+                    | CodingSessionStatus::HandingBack
+            ) {
+            if rec.conv_id.is_some() {
+                CodingSessionStatus::Idle
+            } else {
+                CodingSessionStatus::Exited
+            }
+        } else {
+            rec.status
+        };
         let meta = ManagedSessionMeta {
             id: rec.id.clone(),
             owner: rec.owner,
-            status: rec.status,
+            status: effective_managed_status,
             project_slug: rec.project_slug.clone(),
             last_summary: rec.last_summary.clone(),
             handback_requested: rec.handback_requested,
@@ -1535,27 +1674,49 @@ fn merge_managed_sessions(
             }
             existing.updated_at_ms = existing.updated_at_ms.max(rec.updated_at_ms);
 
-            // Propagate active orchestrator / handoff states even when no TUI lock exists.
+            // Propagate active orchestrator / handoff states only when corroborated
+            // by a live attached driver; stale DB `Running`/`Spawning`/`HandingBack`
+            // rows without a driver must never resurrect a stopped session as live.
+            let discovered_is_live = existing.is_live;
             if !rec.status.is_terminal() {
                 match rec.status {
-                    CodingSessionStatus::Spawning | CodingSessionStatus::Running => {
-                        existing.is_live = true;
-                        existing.status = DiscoveredSessionStatus::Running;
+                    CodingSessionStatus::Spawning
+                    | CodingSessionStatus::Running
+                    | CodingSessionStatus::HandingBack => {
+                        if is_driver_attached {
+                            existing.is_live = true;
+                            existing.status = DiscoveredSessionStatus::Running;
+                        } else {
+                            existing.is_live = discovered_is_live;
+                            if !discovered_is_live {
+                                existing.status = DiscoveredSessionStatus::Stopped;
+                            }
+                        }
                     }
                     CodingSessionStatus::Idle => {
-                        existing.is_live = true;
-                        existing.status = DiscoveredSessionStatus::Idle;
+                        if is_driver_attached {
+                            existing.is_live = true;
+                            existing.status = DiscoveredSessionStatus::Idle;
+                        } else {
+                            existing.is_live = discovered_is_live;
+                            if !discovered_is_live {
+                                existing.status = DiscoveredSessionStatus::Stopped;
+                            }
+                        }
                     }
                     CodingSessionStatus::NeedsAttention => {
-                        existing.is_live = true;
-                        existing.status = DiscoveredSessionStatus::NeedsAttention;
+                        if is_driver_attached {
+                            existing.is_live = true;
+                            existing.status = DiscoveredSessionStatus::NeedsAttention;
+                        } else {
+                            existing.is_live = discovered_is_live;
+                            if !discovered_is_live {
+                                existing.status = DiscoveredSessionStatus::Stopped;
+                            }
+                        }
                     }
                     CodingSessionStatus::HandedOff => {
                         existing.status = DiscoveredSessionStatus::HandedOff;
-                    }
-                    CodingSessionStatus::HandingBack => {
-                        existing.is_live = true;
-                        existing.status = DiscoveredSessionStatus::Running;
                     }
                     CodingSessionStatus::Exited | CodingSessionStatus::Failed => {}
                 }
@@ -1572,15 +1733,49 @@ fn merge_managed_sessions(
         let Some(rec_cli) = CodingCli::parse(&rec.cli) else {
             continue;
         };
-        let status = match rec.status {
+        let is_driver_attached = live_driver_ids.contains(&rec.id);
+        let effective_managed_status = if !is_driver_attached
+            && matches!(
+                rec.status,
+                CodingSessionStatus::Running
+                    | CodingSessionStatus::Spawning
+                    | CodingSessionStatus::HandingBack
+            ) {
+            if rec.conv_id.is_some() {
+                CodingSessionStatus::Idle
+            } else {
+                CodingSessionStatus::Exited
+            }
+        } else {
+            rec.status
+        };
+        let (is_live, status) = match rec.status {
             CodingSessionStatus::Spawning
             | CodingSessionStatus::Running
-            | CodingSessionStatus::HandingBack => DiscoveredSessionStatus::Running,
-            CodingSessionStatus::Idle => DiscoveredSessionStatus::Idle,
-            CodingSessionStatus::NeedsAttention => DiscoveredSessionStatus::NeedsAttention,
-            CodingSessionStatus::HandedOff => DiscoveredSessionStatus::HandedOff,
-            CodingSessionStatus::Exited => DiscoveredSessionStatus::Stopped,
-            CodingSessionStatus::Failed => DiscoveredSessionStatus::Failed,
+            | CodingSessionStatus::HandingBack => {
+                if is_driver_attached {
+                    (true, DiscoveredSessionStatus::Running)
+                } else {
+                    (false, DiscoveredSessionStatus::Stopped)
+                }
+            }
+            CodingSessionStatus::Idle => {
+                if is_driver_attached {
+                    (true, DiscoveredSessionStatus::Idle)
+                } else {
+                    (false, DiscoveredSessionStatus::Stopped)
+                }
+            }
+            CodingSessionStatus::NeedsAttention => {
+                if is_driver_attached {
+                    (true, DiscoveredSessionStatus::NeedsAttention)
+                } else {
+                    (false, DiscoveredSessionStatus::Stopped)
+                }
+            }
+            CodingSessionStatus::HandedOff => (false, DiscoveredSessionStatus::HandedOff),
+            CodingSessionStatus::Exited => (false, DiscoveredSessionStatus::Stopped),
+            CodingSessionStatus::Failed => (false, DiscoveredSessionStatus::Failed),
         };
         let sid = rec.conv_id.clone().unwrap_or_else(|| rec.id.clone());
         let title = if !rec.title.trim().is_empty() {
@@ -1594,7 +1789,7 @@ fn merge_managed_sessions(
             title,
             cwd: rec.cwd.clone(),
             status,
-            is_live: !rec.status.is_terminal(),
+            is_live,
             is_background_job: false,
             bg_job_id: None,
             pid: None,
@@ -1608,7 +1803,7 @@ fn merge_managed_sessions(
             managed: Some(ManagedSessionMeta {
                 id: rec.id.clone(),
                 owner: rec.owner,
-                status: rec.status,
+                status: effective_managed_status,
                 project_slug: rec.project_slug.clone(),
                 last_summary: rec.last_summary.clone(),
                 handback_requested: rec.handback_requested,

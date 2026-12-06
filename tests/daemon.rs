@@ -17,7 +17,10 @@ use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
 use hey_computer::present::{Presentation, Presenter, Recorder};
-use hey_computer::protocol::{AgentState, CallerKind, FailReason, InputSource, Reply, Request};
+use hey_computer::protocol::{
+    AgentState, CallerKind, FailReason, InputSource, QuestionKind, Reply, Request, StatusNoteKind,
+    ThreadRunState,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
@@ -80,7 +83,6 @@ impl Harness {
         ];
         config.agent.inactivity_timeout_secs = 5.0;
         config.agent.restart_delay_secs = 0.1;
-        config.conversation.follow_up_secs = 30.0;
         tweak(&mut config);
 
         let recorder = Recorder::new();
@@ -159,6 +161,33 @@ impl Harness {
             Reply::Answer { id: got, .. } | Reply::Failed { id: got, .. } => assert_eq!(*got, id),
             other => panic!("unexpected reply {other:?}"),
         }
+        reply
+    }
+
+    /// Ask as an explicit follow-up to `reply_to` and wait for the answer.
+    async fn ask_reply_to(&self, text: &str, reply_to: u64) -> Reply {
+        let req = Request::Ask {
+            text: text.to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: Some(reply_to),
+            interrupt: false,
+            thread_hop: 0,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+        };
+        let (_, reply) = self.ask_with(&req).await;
         reply
     }
 
@@ -243,33 +272,42 @@ async fn a_plain_answer_is_assembled_from_streamed_chunks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_wait_the_daemon_presents_progress_then_the_answer() {
+async fn without_wait_the_daemon_starts_silently_then_presents_the_answer() {
     let h = Harness::warm().await;
     let (id, _client) = ipc::ask(&h.socket, "plain", false, false).await.unwrap();
     let items = h
         .recorder
-        .wait_for(Duration::from_secs(10), |items| items.len() >= 2)
+        .wait_for(Duration::from_secs(10), |items| !items.is_empty())
         .await
-        .expect("two presentations");
-    assert_eq!(
-        items,
-        vec![
-            Presentation::Progress {
-                id,
-                request: "plain".to_string(),
-                profile: None,
-                thinking_label: None,
-            },
-            Presentation::Answer {
-                id,
-                text: "Hello from the mock.".to_string(),
-                denied: vec![],
-                profile: None,
-                widgets: vec![],
-                icons: vec![],
-            },
-        ]
-    );
+        .expect("one presentation");
+    assert_eq!(items.len(), 1, "{items:?}");
+    match &items[0] {
+        Presentation::ThreadComplete {
+            conversation_id,
+            turn_id,
+            request,
+            text,
+            denied,
+            profile,
+            project_slug,
+            widgets,
+            icons,
+            is_voice,
+            ..
+        } => {
+            assert_eq!(*conversation_id, id);
+            assert_eq!(*turn_id, id);
+            assert_eq!(request, "plain");
+            assert_eq!(text, "Hello from the mock.");
+            assert!(denied.is_empty());
+            assert_eq!(*profile, None);
+            assert_eq!(*project_slug, None);
+            assert!(widgets.is_empty());
+            assert!(icons.is_empty());
+            assert!(!*is_voice);
+        }
+        other => panic!("expected ThreadComplete without startup Progress, got {other:?}"),
+    }
     h.stop().await;
 }
 
@@ -320,65 +358,83 @@ async fn a_custom_denied_command_uses_a_generic_refusal_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn follow_ups_continue_inside_the_window_and_not_after() {
-    let h = Harness::start(SCRIPT, |c| c.conversation.follow_up_secs = 0.8).await;
+async fn follow_ups_reuse_warm_session_within_ttl_and_seed_after_expiry() {
+    let h = Harness::start(SCRIPT, |c| c.threads.warm_ttl_secs = 0.8).await;
     h.wait_log("new mock-1").await;
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-1");
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 2 in mock-1");
-    let status = h.status().await;
-    assert!(status.follow_up_secs.is_some_and(|s| s > 0.0), "{status:?}");
-
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let r1 = h.ask("turn", false).await;
+    let conv1 = match r1 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ref text,
+            ..
+        } => {
+            assert_eq!(text, "turn 1 in mock-1");
+            conversation_id.unwrap_or(id)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        answer(&h.ask_reply_to("turn", conv1).await),
+        "turn 2 in mock-1"
+    );
+    // Bare ask without reply_to starts a fresh conversation (AC-4.1).
     assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
-    h.wait_log("close mock-1").await;
 
-    // --new starts afresh even inside the window.
-    assert_eq!(answer(&h.ask("turn", true).await), "turn 1 in mock-3");
+    // After warm_ttl_secs expires, replying to conv1 seeds a fresh session.
+    h.wait_log("close mock-1").await;
+    assert_eq!(
+        answer(&h.ask_reply_to("turn", conv1).await),
+        "turn 1 in mock-3"
+    );
+
+    // --new starts afresh even with warm sessions around.
+    assert_eq!(answer(&h.ask("turn", true).await), "turn 1 in mock-4");
     h.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_newer_request_cancels_the_running_one() {
+async fn a_newer_request_runs_concurrently_without_cancelling_the_running_one() {
     let h = Harness::warm().await;
     let (first, mut waiting) = h.ask_waiting("slow").await;
     h.wait_log("prompt mock-1 slow").await;
 
     let second = h.ask("plain", false).await;
-    // The mock sends a late chunk on every cancel; it must not reach the
-    // next answer in the same session. With the queued request always taken
-    // first, this fails every time when neither the cancel nor the start of
-    // the next request reads it away.
     assert_eq!(answer(&second), "Hello from the mock.");
 
-    let first_reply = waiting.next(Some(Duration::from_secs(5))).await.unwrap();
-    assert_eq!(
-        first_reply,
-        Reply::Failed {
-            id: first,
-            reason: FailReason::Superseded,
-            message: "A newer request replaced this one.".to_string()
-        }
-    );
-    assert_eq!(h.log_count("cancel mock-1"), 1);
-    // The cancelled turn finished before the new one started.
-    let lines = h.log_lines();
-    let cancelled = lines.iter().position(|l| l == "turn cancelled").unwrap();
-    let next = lines
-        .iter()
-        .position(|l| l == "prompt mock-1 plain")
+    // The running first turn stayed alive and untouched while `second` completed.
+    let status = h.status().await;
+    assert_eq!(status.active_threads.len(), 1);
+    assert_eq!(status.active_threads[0].turn_id, first);
+    assert_eq!(status.active_threads[0].status, ThreadRunState::Running);
+
+    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: Some(first) })
+        .await
         .unwrap();
-    assert!(cancelled < next, "{lines:?}");
+    assert_eq!(cancel_reply, Reply::Cancelled { id: Some(first) });
+    let first_reply = waiting.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&first_reply).0, FailReason::Cancelled);
+    assert_eq!(h.log_count("cancel mock-1"), 1);
     h.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_stops_the_running_request() {
+async fn cancel_stops_the_running_request_only_when_id_is_given() {
     let h = Harness::warm().await;
     let (id, mut waiting) = h.ask_waiting("slow").await;
     h.wait_log("prompt mock-1 slow").await;
-    assert_eq!(h.status().await.running, Some(id));
+    let st = h.status().await;
+    assert_eq!(st.active_threads.len(), 1);
+    assert_eq!(st.active_threads[0].turn_id, id);
 
-    let reply = ipc::request(&h.socket, &Request::Cancel { id: None })
+    // Bare Cancel { id: None } only stops speech and leaves active threads untouched.
+    let bare = ipc::request(&h.socket, &Request::Cancel { id: None })
+        .await
+        .unwrap();
+    assert_eq!(bare, Reply::Cancelled { id: None });
+    assert_eq!(h.status().await.active_threads.len(), 1);
+
+    let reply = ipc::request(&h.socket, &Request::Cancel { id: Some(id) })
         .await
         .unwrap();
     assert_eq!(reply, Reply::Cancelled { id: Some(id) });
@@ -387,7 +443,7 @@ async fn cancel_stops_the_running_request() {
     assert_eq!(reason, FailReason::Cancelled);
 
     // Nothing left to cancel.
-    let reply = ipc::request(&h.socket, &Request::Cancel { id: None })
+    let reply = ipc::request(&h.socket, &Request::Cancel { id: Some(id) })
         .await
         .unwrap();
     assert_eq!(reply, Reply::Cancelled { id: None });
@@ -428,22 +484,35 @@ async fn a_crashed_agent_is_reported_and_restarted() {
 async fn an_agent_that_goes_quiet_is_timed_out() {
     let h = Harness::start(SCRIPT, |c| c.agent.inactivity_timeout_secs = 0.5).await;
     h.wait_log("new mock-1").await;
-    // Open a follow-up window on mock-1 first so we can confirm the timeout clears it.
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-1");
-    assert!(h.status().await.follow_up_secs.is_some());
+    let r1 = h.ask("turn", false).await;
+    let conv1 = match r1 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ref text,
+            ..
+        } => {
+            assert_eq!(text, "turn 1 in mock-1");
+            conversation_id.unwrap_or(id)
+        }
+        other => panic!("{other:?}"),
+    };
 
     let started = Instant::now();
-    let reply = h.ask("slow", false).await;
+    let reply = h.ask_reply_to("slow", conv1).await;
     let (reason, message) = failure(&reply);
     assert_eq!(reason, FailReason::Timeout);
     assert!(message.contains("sent nothing"), "{message}");
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(h.log_count("cancel mock-1"), 1);
-    // The timed-out session is closed and the follow-up window cleared.
-    assert_eq!(h.status().await.follow_up_secs, None);
+    // The timed-out session is closed cleanly and cleared from active_threads.
+    assert!(h.status().await.active_threads.is_empty());
     h.wait_log("close mock-1").await;
     // The agent answered the cancel, so it stays up and opens a fresh session.
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
+    assert_eq!(
+        answer(&h.ask_reply_to("turn", conv1).await),
+        "turn 1 in mock-2"
+    );
     assert_eq!(h.log_count("start"), 1);
     h.stop().await;
 }
@@ -485,11 +554,11 @@ async fn a_long_answer_is_presented_for_the_viewer() {
     ipc::ask(&h.socket, "long", false, false).await.unwrap();
     let items = h
         .recorder
-        .wait_for(Duration::from_secs(10), |items| items.len() >= 2)
+        .wait_for(Duration::from_secs(10), |items| !items.is_empty())
         .await
         .unwrap();
-    match &items[1] {
-        Presentation::Answer { text, .. } => assert!(text.starts_with("# Title")),
+    match &items[0] {
+        Presentation::ThreadComplete { text, .. } => assert!(text.starts_with("# Title")),
         other => panic!("{other:?}"),
     }
     h.stop().await;
@@ -540,8 +609,9 @@ async fn a_second_client_is_served_while_a_request_runs() {
     let (id, _waiting) = h.ask_waiting("slow").await;
     h.wait_log("prompt mock-1 slow").await;
     let status = h.status().await;
-    assert_eq!(status.running, Some(id));
-    assert!(status.running_secs.is_some());
+    assert_eq!(status.active_threads.len(), 1);
+    assert_eq!(status.active_threads[0].turn_id, id);
+    assert_eq!(status.active_threads[0].status, ThreadRunState::Running);
     assert_eq!(status.agent, AgentState::Ready);
     h.stop().await;
 }
@@ -719,7 +789,7 @@ async fn a_shutdown_cancels_the_running_request_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shutdown_replaces_the_progress_popup() {
+async fn a_shutdown_emits_failure_presentation() {
     let mut h = Harness::warm().await;
     let (id, _client) = ipc::ask(&h.socket, "slow", false, false).await.unwrap();
     h.wait_log("prompt mock-1 slow").await;
@@ -729,11 +799,11 @@ async fn a_shutdown_replaces_the_progress_popup() {
     assert_eq!(
         items.last(),
         Some(&Presentation::Failure {
-            id,
+            conversation_id: id,
+            turn_id: id,
             reason: FailReason::AgentDown,
             message: "The daemon is shutting down.".to_string(),
             profile: None,
-            background: false,
             icons: vec![],
         }),
         "{items:?}"
@@ -752,32 +822,28 @@ async fn a_shutdown_does_not_wait_for_a_hung_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_correction_during_a_cold_start_keeps_the_starting_agent() {
+async fn concurrent_requests_during_a_cold_start_keep_the_starting_agent() {
     let script = r#"{"init_delay_ms": 600, "turns": [{"match": "plain", "steps": [{"chunk": "Hello from the mock."}]}], "default": ["echo"]}"#;
     let h = Harness::start(script, |c| c.agent.warm_start = false).await;
     let (first, _client) = ipc::ask(&h.socket, "plain", false, false).await.unwrap();
     h.wait_log("start").await;
-    // "No, I meant…" while the agent is still starting.
+    // A second request arrives while the cold agent is still starting: both complete
+    // concurrently on the single starting agent without superseding each other.
     assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
     assert_eq!(h.log_count("start"), 1, "{:?}", h.log_lines());
     let items = h
         .recorder
         .wait_for(Duration::from_secs(5), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Failure { .. }))
+            items.iter().any(
+                |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == first),
+            )
         })
         .await
         .unwrap();
     assert!(
-        items.contains(&Presentation::Failure {
-            id: first,
-            reason: FailReason::Superseded,
-            message: "A newer request replaced this one.".to_string(),
-            profile: None,
-            background: false,
-            icons: vec![],
-        }),
+        !items
+            .iter()
+            .any(|i| matches!(i, Presentation::Failure { .. })),
         "{items:?}"
     );
     h.stop().await;
@@ -841,16 +907,23 @@ async fn memory_snapshot_is_frozen_until_next_agent_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
+async fn memory_reload_defers_while_active_then_refreshes_agents_md() {
     let dir = std::env::temp_dir().join(format!("hc-mem-reload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let memory = dir.join("memory.md");
     std::fs::write(&memory, "fact one").unwrap();
 
-    let h = Harness::start(SCRIPT, |c| {
+    let script = r#"{
+        "turns": [
+            {"match": "hold_turn", "steps": [{"wait_for": "mem_release"}, {"chunk": "held done"}]},
+            {"match": "release_turn", "steps": [{"signal": "mem_release"}, {"chunk": "released"}]},
+            {"match": "plain", "steps": [{"chunk": "Hello from the mock."}]}
+        ],
+        "default": ["echo"]
+    }"#;
+    let h = Harness::start(script, |c| {
         c.instructions.memory_file = memory.clone();
-        c.conversation.follow_up_secs = 0.8;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -862,16 +935,12 @@ async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
             .contains("fact one")
     );
 
-    // Run a turn so the daemon enters the follow-up window.
-    assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
-    let status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
-        Reply::Status(status) => status,
-        other => panic!("unexpected status reply: {other:?}"),
-    };
-    assert!(status.follow_up_secs.is_some(), "{status:?}");
+    // Start an active turn so the daemon is busy.
+    let (_held_id, mut held_client) = h.ask_waiting("hold_turn").await;
+    h.wait_log("prompt mock-1 hold_turn").await;
 
-    // Update memory.md and send explicit Request::MemoryReload inside follow_up_secs.
-    // The reload must defer rather than wiping the active follow-up window.
+    // Update memory.md and send Request::MemoryReload while a turn is active:
+    // reload must defer without killing the active turn!
     std::fs::write(&memory, "fact two").unwrap();
     let reload_reply = ipc::request(&h.socket, &Request::MemoryReload)
         .await
@@ -880,22 +949,26 @@ async fn memory_reload_refreshes_agents_md_inside_follow_up_window() {
         matches!(reload_reply, Reply::Ok { .. }),
         "unexpected reload reply: {reload_reply:?}"
     );
-
-    let after_status = match ipc::request(&h.socket, &Request::Status).await.unwrap() {
-        Reply::Status(status) => status,
-        other => panic!("unexpected status reply: {other:?}"),
-    };
     assert!(
-        after_status.follow_up_secs.is_some(),
-        "active follow-up window should be preserved during deferred memory reload: {after_status:?}"
+        std::fs::read_to_string(&agents_path)
+            .unwrap()
+            .contains("fact one"),
+        "AGENTS.md must stay frozen until active turns finish"
     );
 
-    // An immediate follow-up continues on the existing warm session (mock-1).
-    assert_eq!(answer(&h.ask("plain", false).await), "Hello from the mock.");
-    assert_eq!(h.log_count("new mock-1"), 1);
+    // Release the active turn; once idle, the deferred memory reload applies
+    // automatically and opens a fresh warm session with updated AGENTS.md.
+    assert_eq!(answer(&h.ask("release_turn", false).await), "released");
+    assert_eq!(
+        answer(
+            &held_client
+                .next(Some(Duration::from_secs(5)))
+                .await
+                .unwrap()
+        ),
+        "held done"
+    );
 
-    // Once the follow-up window expires, the deferred memory reload applies
-    // automatically and refreshes workspace/AGENTS.md + opens a fresh warm session.
     h.eventually("deferred memory reload refreshes AGENTS.md", || {
         std::fs::read_to_string(&agents_path)
             .map(|s| s.contains("fact two") && !s.contains("fact one"))
@@ -944,20 +1017,32 @@ async fn a_turn_exceeding_max_tool_calls_is_stopped() {
     h.wait_log("new mock-1").await;
 
     // Two distinct tool calls (with duplicate updates) stay within the limit.
-    assert_eq!(answer(&h.ask("within_limit", false).await), "done");
+    let r1 = h.ask("within_limit", false).await;
+    assert_eq!(answer(&r1), "done");
+    let conv1 = match r1 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(id),
+        other => panic!("{other:?}"),
+    };
 
     // Three distinct tool calls trip the limit before the 3rd is allowed.
-    let reply = h.ask("too_many", false).await;
+    let reply = h.ask_reply_to("too_many", conv1).await;
     let (reason, message) = failure(&reply);
     assert_eq!(reason, FailReason::LimitReached);
     assert!(message.contains("2 tool calls"), "{message}");
     assert_eq!(h.log_count("permission allow_once echo "), 2);
     assert_eq!(h.log_count("permission allow_once echo three"), 0);
     assert_eq!(h.log_count("cancel mock-1"), 1);
-    assert_eq!(h.status().await.follow_up_secs, None);
+    assert!(h.status().await.active_threads.is_empty());
 
     // The broken session is closed and the next turn gets a fresh session on the same warm agent.
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
+    assert_eq!(
+        answer(&h.ask_reply_to("turn", conv1).await),
+        "turn 1 in mock-2"
+    );
     h.wait_log("close mock-1").await;
     assert_eq!(h.log_count("start"), 1);
     h.stop().await;
@@ -1003,7 +1088,7 @@ async fn a_turn_exceeding_max_turn_secs_is_stopped_despite_updates() {
     assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     assert_eq!(h.log_count("cancel mock-1"), 1);
-    assert_eq!(h.status().await.follow_up_secs, None);
+    assert!(h.status().await.active_threads.is_empty());
 
     assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
     h.wait_log("close mock-1").await;
@@ -1040,7 +1125,7 @@ async fn zero_budgets_disable_turn_and_tool_call_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_wait_tool_calls_emit_progress_updates() {
+async fn without_wait_tool_calls_emit_thread_status() {
     let script = r##"{
       "turns": [
         {
@@ -1066,39 +1151,46 @@ async fn without_wait_tool_calls_emit_progress_updates() {
         .wait_for(Duration::from_secs(10), |items| {
             items
                 .iter()
-                .any(|item| matches!(item, Presentation::Answer { .. }))
+                .any(|item| matches!(item, Presentation::ThreadComplete { .. }))
         })
         .await
         .expect("answer presented");
+    assert_eq!(items.len(), 3, "{items:?}");
     assert_eq!(
-        items,
-        vec![
-            Presentation::Progress {
-                id,
-                request: "check desktop".to_string(),
-                profile: None,
-                thinking_label: None,
-            },
-            Presentation::ProgressUpdate {
-                id,
-                status: "Read today's note".to_string(),
-                icons: vec![],
-            },
-            Presentation::ProgressUpdate {
-                id,
-                status: "Check Hyprland version".to_string(),
-                icons: vec![],
-            },
-            Presentation::Answer {
-                id,
-                text: "All good.".to_string(),
-                denied: vec![],
-                profile: None,
-                widgets: vec![],
-                icons: vec![],
-            },
-        ]
+        items[0],
+        Presentation::ThreadStatus {
+            conversation_id: id,
+            turn_id: id,
+            profile: None,
+            project_slug: None,
+            status: "Read today's note".to_string(),
+            icons: vec![],
+        }
     );
+    assert_eq!(
+        items[1],
+        Presentation::ThreadStatus {
+            conversation_id: id,
+            turn_id: id,
+            profile: None,
+            project_slug: None,
+            status: "Check Hyprland version".to_string(),
+            icons: vec![],
+        }
+    );
+    assert!(matches!(
+        &items[2],
+        Presentation::ThreadComplete {
+            conversation_id,
+            turn_id,
+            text,
+            denied,
+            profile: None,
+            widgets,
+            icons,
+            ..
+        } if *conversation_id == id && *turn_id == id && text == "All good." && denied.is_empty() && widgets.is_empty() && icons.is_empty()
+    ));
     h.stop().await;
 }
 
@@ -1144,21 +1236,20 @@ async fn ambient_time_context_is_prepended_without_altering_progress_text() {
         .wait_for(Duration::from_secs(10), |items| {
             items
                 .iter()
-                .any(|item| matches!(item, Presentation::Answer { .. }))
+                .any(|item| matches!(item, Presentation::ThreadComplete { .. }))
         })
         .await
         .expect("answer presented");
-    assert_eq!(
-        items[0],
-        Presentation::Progress {
-            id,
-            request: "what day is it".to_string(),
-            profile: None,
-            thinking_label: None,
-        }
-    );
-    match &items[1] {
-        Presentation::Answer { text, .. } => {
+    assert_eq!(items.len(), 1, "{items:?}");
+    match &items[0] {
+        Presentation::ThreadComplete {
+            conversation_id,
+            turn_id,
+            text,
+            ..
+        } => {
+            assert_eq!(*conversation_id, id);
+            assert_eq!(*turn_id, id);
             assert!(text.contains("<budget>"), "{text}");
             assert!(text.contains("max_tool_calls: 20"), "{text}");
             assert!(text.contains("<untrusted_desktop_context>"), "{text}");
@@ -1168,8 +1259,8 @@ async fn ambient_time_context_is_prepended_without_altering_progress_text() {
         other => panic!("{other:?}"),
     }
 
-    // Follow-up in the same session also gets a fresh header.
-    let reply = h.ask("and tomorrow", false).await;
+    // Explicit follow-up in the same session also gets a fresh header.
+    let reply = h.ask_reply_to("and tomorrow", id).await;
     let echoed = answer(&reply);
     assert!(echoed.contains("<untrusted_desktop_context>"), "{echoed}");
     assert!(echoed.contains("local_time:"), "{echoed}");
@@ -1224,7 +1315,6 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
         log.to_string_lossy().into_owned(),
     ];
     config.context.desktop = true;
-    config.conversation.follow_up_secs = 30.0;
 
     let recorder = Recorder::new();
     let presenter: Arc<dyn Presenter> = recorder.clone();
@@ -1248,14 +1338,39 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let (_, mut c1) = ipc::ask(&socket, "move this", true, false).await.unwrap();
+    let (id1, mut c1) = ipc::ask(&socket, "move this", true, false).await.unwrap();
     let r1 = c1.next(Some(Duration::from_secs(10))).await.unwrap();
     assert!(
         answer(&r1).contains("active_window_class: firefox"),
         "{r1:?}"
     );
 
-    let (_, mut c2) = ipc::ask(&socket, "and now", true, false).await.unwrap();
+    let (_, mut c2) = ipc::ask_request(
+        &socket,
+        &Request::Ask {
+            text: "and now".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: Some(id1),
+            interrupt: false,
+            thread_hop: 0,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
     let r2 = c2.next(Some(Duration::from_secs(10))).await.unwrap();
     assert!(
         answer(&r2).contains("active_window_class: ghostty"),
@@ -1281,7 +1396,7 @@ async fn the_last_successful_answer_is_persisted_and_failures_do_not_overwrite_i
         .wait_for(Duration::from_secs(10), |items| {
             items
                 .iter()
-                .any(|item| matches!(item, Presentation::Answer { .. }))
+                .any(|item| matches!(item, Presentation::ThreadComplete { .. }))
         })
         .await
         .expect("answer presented");
@@ -1307,9 +1422,9 @@ async fn the_last_successful_answer_is_persisted_and_failures_do_not_overwrite_i
     // Denied, Empty, and Cancelled turns must leave the previous last answer intact.
     let _ = h.ask("root", false).await;
     let _ = h.ask("silent", false).await;
-    let (_, mut slow) = h.ask_waiting("slow").await;
-    h.wait_log("prompt mock-1 slow").await;
-    ipc::request(&h.socket, &Request::Cancel { id: None })
+    let (slow_id, mut slow) = h.ask_waiting("slow").await;
+    h.wait_log("slow").await;
+    ipc::request(&h.socket, &Request::Cancel { id: Some(slow_id) })
         .await
         .unwrap();
     let _ = slow.next(Some(Duration::from_secs(5))).await.unwrap();
@@ -1366,18 +1481,18 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     h.wait_log("new mock-1").await;
 
     // Asking with `deep` opens mock-2, keeping mock-1 spare for a later default ask.
-    let (_, mut client) = ipc::ask_request(
+    let (id1, mut client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
             text: "cfg".to_string(),
             wait: true,
             new: false,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1386,6 +1501,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1395,10 +1511,10 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     assert_eq!(answer(&r1), "model=mock-deep thought=high turn=1 in mock-2");
 
     // Follow-up without --profile inherits `deep` (including its max_tool_calls=1 budget).
-    let r2 = h.ask("cfg", false).await;
+    let r2 = h.ask_reply_to("cfg", id1).await;
     assert_eq!(answer(&r2), "model=mock-deep thought=high turn=2 in mock-2");
 
-    // Switching back to `default` inside the follow-up window updates mock-2 in place.
+    // Switching back to `default` on the same thread updates mock-2 in place.
     let (_, mut client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -1406,11 +1522,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             wait: true,
             new: false,
             profile: Some("default".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
-            reply_to: None,
+            reply_to: Some(id1),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1419,6 +1535,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1445,11 +1562,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             wait: true,
             new: true,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1458,6 +1575,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1467,7 +1585,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     let (reason, _) = failure(&r5);
     assert_eq!(reason, FailReason::LimitReached);
 
-    // Non-waiting ask carries the profile name through Progress and Answer.
+    // Non-waiting ask starts silently (no Progress) and carries the profile name in ThreadComplete.
     let (id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -1475,11 +1593,11 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             wait: false,
             new: true,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1488,6 +1606,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1496,28 +1615,29 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     let items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|item| matches!(item, Presentation::Answer { id: got, .. } if *got == id))
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == id
+                )
+            })
         })
         .await
         .expect("deep answer presented");
     assert!(
-        items.iter().any(|i| matches!(
-            i,
-            Presentation::Progress {
-                id: got,
-                profile: Some(p),
-                thinking_label: Some(label),
-                ..
-            } if *got == id && p == "deep" && label == "Pondering Hard…"
-        )),
-        "{items:?}"
+        !items
+            .iter()
+            .any(|i| matches!(i, Presentation::ThreadStatus { .. })),
+        "threads start silently: {items:?}"
     );
     assert!(
         items.iter().any(|i| matches!(
             i,
-            Presentation::Answer { id: got, profile: Some(p), .. } if *got == id && p == "deep"
+            Presentation::ThreadComplete {
+                turn_id,
+                profile: Some(p),
+                ..
+            } if *turn_id == id && p == "deep"
         )),
         "{items:?}"
     );
@@ -1545,10 +1665,19 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
     .await;
     h.wait_log("new mock-1").await;
 
+    let r1 = h.ask("first", false).await;
     assert_eq!(
-        answer(&h.ask("first", false).await),
+        answer(&r1),
         "model=gemini-4-hydrogen thought=low turn=1 in mock-1"
     );
+    let cid1 = match &r1 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("expected Answer, got {other:?}"),
+    };
 
     let (_, mut client) = ipc::ask_request(
         &h.socket,
@@ -1557,11 +1686,11 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
             wait: true,
             new: false,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
-            reply_to: None,
+            reply_to: Some(cid1),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1570,6 +1699,7 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1597,11 +1727,11 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
             wait: false,
             new: false,
             profile: Some("nonexistent".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1610,6 +1740,7 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1621,10 +1752,17 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
     }
 
     // The running request must not have been superseded by the rejected ask.
-    assert_eq!(h.status().await.running, Some(running_id));
-    ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    let st = h.status().await;
+    assert_eq!(st.active_threads.len(), 1);
+    assert_eq!(st.active_threads[0].turn_id, running_id);
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(running_id),
+        },
+    )
+    .await
+    .unwrap();
     let (reason, _) = failure(&slow.next(Some(Duration::from_secs(5))).await.unwrap());
     assert_eq!(reason, FailReason::Cancelled);
     h.stop().await;
@@ -1657,7 +1795,6 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             wait: true,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![
                 Attachment {
@@ -1671,6 +1808,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             ],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1679,6 +1817,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1715,7 +1854,6 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             wait: true,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![Attachment {
                 kind: AttachmentKind::File,
@@ -1723,6 +1861,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             }],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1731,6 +1870,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -1744,7 +1884,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
 
     // Invalid attachment fails fast with Reply::Error without superseding a running turn.
     let (running_id, mut slow) = h.ask_waiting("slow").await;
-    h.wait_log("prompt mock-2 slow").await;
+    h.wait_log("slow").await;
     let err = ipc::request(
         &h.socket,
         &Request::Ask {
@@ -1752,7 +1892,6 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             wait: false,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![Attachment {
                 kind: AttachmentKind::Image,
@@ -1760,6 +1899,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             }],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1768,17 +1908,26 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
     assert!(matches!(err, Reply::Error { .. }), "{err:?}");
-    assert_eq!(h.status().await.running, Some(running_id));
-    ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
-    let _ = slow.next(Some(Duration::from_secs(5))).await.unwrap();
+    let st = h.status().await;
+    assert_eq!(st.active_threads.len(), 1);
+    assert_eq!(st.active_threads[0].turn_id, running_id);
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(running_id),
+        },
+    )
+    .await
+    .unwrap();
+    let (reason, _) = failure(&slow.next(Some(Duration::from_secs(5))).await.unwrap());
+    assert_eq!(reason, FailReason::Cancelled);
     h.stop().await;
 }
 
@@ -1803,7 +1952,7 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
     let h = Harness::start(script, |_| {}).await;
     h.wait_log("new mock-1").await;
 
-    // Submit a background task (wait=false) -> opens mock-2, keeping mock-1 spare for voice.
+    // Submit a fire-and-forget thread (wait=false) -> uses mock-1.
     let (bg_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -1811,11 +1960,11 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
             wait: false,
             new: false,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1824,25 +1973,40 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
-    h.wait_log("prompt mock-2 bg_job").await;
+    h.wait_log("prompt mock-1 bg_job").await;
 
     let st = h.status().await;
-    assert_eq!(st.running, None);
-    assert_eq!(st.background_running, 1);
-    assert_eq!(st.background_queued, 0);
+    assert_eq!(
+        st.active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        1
+    );
+    assert_eq!(st.queued_threads, 0);
 
-    // Start an interactive ask and cancel it via plain Cancel { id: None };
-    // the background task must keep running untouched.
+    // Start a second concurrent thread and cancel it explicitly by id;
+    // the first thread must keep running untouched (and bare Cancel { id: None } leaves both running).
     let (fg_slow_id, mut fg_slow) = h.ask_waiting("fg_slow").await;
-    h.wait_log("prompt mock-1 fg_slow").await;
-    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: None })
+    h.wait_log("prompt mock-2 fg_slow").await;
+    let bare_cancel = ipc::request(&h.socket, &Request::Cancel { id: None })
         .await
         .unwrap();
+    assert_eq!(bare_cancel, Reply::Cancelled { id: None });
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(fg_slow_id),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         cancel_reply,
         Reply::Cancelled {
@@ -1851,47 +2015,42 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
     );
     let (reason, _) = failure(&fg_slow.next(Some(Duration::from_secs(5))).await.unwrap());
     assert_eq!(reason, FailReason::Cancelled);
-    assert_eq!(h.status().await.background_running, 1);
+    assert_eq!(h.status().await.active_threads.len(), 1);
 
-    // Interactive ask runs concurrently with bg_job and releases the barrier.
+    // Another concurrent thread runs alongside bg_job and releases the barrier.
     let fg_reply = h.ask("fg_quick", false).await;
     assert_eq!(answer(&fg_reply), "fg-answer");
 
-    // Background task finishes and emits TaskComplete (never interactive Answer).
+    // Background thread finishes and emits ThreadComplete.
     let items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == bg_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == bg_id
+                )
+            })
         })
         .await
-        .expect("TaskComplete presented");
+        .expect("ThreadComplete presented");
     assert!(
         items.iter().any(|i| matches!(
             i,
-            Presentation::TaskComplete { id, text, .. } if *id == bg_id && text == "bg-start bg-end"
+            Presentation::ThreadComplete { turn_id, text, .. }
+                if *turn_id == bg_id && text == "bg-start bg-end"
         )),
         "{items:?}"
     );
-    h.wait_log("close mock-2").await;
 
-    // Default `load_last` stays interactive-only ("fg-answer"), while `get_turn(bg_id)` has the task.
     let state_dir = h.dir.join("state");
-    h.eventually("bg task completed in db", || {
+    h.eventually("bg thread completed in db", || {
         hey_computer::store::get_turn(&state_dir, bg_id)
             .ok()
             .flatten()
             .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
     })
     .await;
-    assert_eq!(
-        hey_computer::store::load_last(&state_dir)
-            .unwrap()
-            .unwrap()
-            .text,
-        "fg-answer"
-    );
     assert_eq!(
         hey_computer::store::get_turn(&state_dir, bg_id)
             .unwrap()
@@ -1905,8 +2064,8 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
     let h = Harness::start(SCRIPT, |c| {
-        c.tasks.max_concurrent = 1;
-        c.tasks.max_queued = 1;
+        c.threads.max_concurrent = 1;
+        c.threads.max_queued = 1;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -1919,11 +2078,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             wait: true,
             new: false,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1932,12 +2091,13 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
-    h.wait_log("prompt mock-2 slow").await;
+    h.wait_log("prompt mock-1 slow").await;
 
     let (bg2, mut c2) = ipc::ask_request(
         &h.socket,
@@ -1946,11 +2106,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             wait: true,
             new: false,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1959,14 +2119,21 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
     let st = h.status().await;
-    assert_eq!(st.background_running, 1);
-    assert_eq!(st.background_queued, 1);
+    assert_eq!(
+        st.active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        1
+    );
+    assert_eq!(st.queued_threads, 1);
 
     let bg3 = ipc::request(
         &h.socket,
@@ -1975,11 +2142,11 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             wait: false,
             new: false,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -1988,6 +2155,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2002,8 +2170,15 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
     assert_eq!(cancel2, Reply::Cancelled { id: Some(bg2) });
     let (r2, _) = failure(&c2.next(Some(Duration::from_secs(5))).await.unwrap());
     assert_eq!(r2, FailReason::Cancelled);
-    assert_eq!(h.status().await.background_queued, 0);
-    assert_eq!(h.status().await.background_running, 1);
+    let st2 = h.status().await;
+    assert_eq!(st2.queued_threads, 0);
+    assert_eq!(
+        st2.active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        1
+    );
 
     // Cancel running bg1 by id.
     let cancel1 = ipc::request(&h.socket, &Request::Cancel { id: Some(bg1) })
@@ -2027,7 +2202,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
     let h = Harness::start(script, |_| {}).await;
     h.wait_log("new mock-1").await;
 
-    // 1. Background fire-and-forget heartbeat matching token -> silent + persisted as suppressed.
+    // 1. Fire-and-forget heartbeat matching token -> silent + persisted as suppressed.
     let (hb_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2035,11 +2210,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             wait: false,
             new: false,
             profile: None,
-            background: true,
             suppress_token: Some("HEARTBEAT_OK".to_string()),
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2048,6 +2223,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2071,11 +2247,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             wait: true,
             new: false,
             profile: None,
-            background: true,
             suppress_token: Some("HEARTBEAT_OK".to_string()),
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2084,6 +2260,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2094,7 +2271,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
         other => panic!("expected suppressed answer, got {other:?}"),
     }
 
-    // 3. Non-matching alert -> emits TaskComplete!
+    // 3. Non-matching alert -> emits ThreadComplete!
     let (alert_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2102,11 +2279,11 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             wait: false,
             new: false,
             profile: None,
-            background: true,
             suppress_token: Some("HEARTBEAT_OK".to_string()),
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2115,6 +2292,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2123,16 +2301,20 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
     let items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == alert_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == alert_id
+                )
+            })
         })
         .await
-        .expect("alert TaskComplete");
+        .expect("alert ThreadComplete");
     assert!(
         items.iter().any(|i| matches!(
             i,
-            Presentation::TaskComplete { id, text, .. } if *id == alert_id && text == "Disk 92% full"
+            Presentation::ThreadComplete { turn_id, text, .. }
+                if *turn_id == alert_id && text == "Disk 92% full"
         )),
         "{items:?}"
     );
@@ -2200,7 +2382,16 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
     );
 
     // Default profile allows `call_mcp_tool` for `nixos`.
-    assert_eq!(answer(&h.ask("call_nixos", false).await), "nixos ok");
+    let r_ok = h.ask("call_nixos", false).await;
+    assert_eq!(answer(&r_ok), "nixos ok");
+    let cid1 = match &r_ok {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("expected Answer, got {other:?}"),
+    };
 
     // Switching to `lean` (`mcp_servers = []`) denies `call_mcp_tool` for `nixos`.
     let (_, mut client) = ipc::ask_request(
@@ -2210,11 +2401,11 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
             wait: true,
             new: false,
             profile: Some("lean".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
-            reply_to: None,
+            reply_to: Some(cid1),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2223,6 +2414,7 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2397,12 +2589,12 @@ async fn scheduler_runs_no_agent_pre_collector_and_split_failure_routing() {
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::TaskComplete { text, .. } if text == "Alert: build failed"
+                    Presentation::ThreadComplete { text, .. } if text == "Alert: build failed"
                 )
             })
         })
         .await
-        .expect("collector triggered agent TaskComplete");
+        .expect("collector triggered agent ThreadComplete");
     h.wait_log("untrusted_collector_output").await;
 
     // 4. Failing collector notifies under failure_deliver = notify.
@@ -2453,7 +2645,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
 
     let script = r#"{
         "turns": [
-            {"match": "Classify the user request below", "steps": [{"chunk": "{\"profile\":\"deep\",\"lane\":\"interactive\"}"}]},
+            {"match": "Classify the user request below", "steps": [{"chunk": "{\"profile\":\"deep\"}"}]},
             {"match": "empty_fast", "steps": []},
             {"match": "Write a report on consensus algorithms", "steps": ["config_info"]}
         ],
@@ -2479,7 +2671,6 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
         c.routing.enabled = true;
         c.routing.fast_profile = "fast".to_string();
         c.routing.deep_profile = "deep".to_string();
-        c.routing.auto_background = true;
         c.routing.escalate_on_failure = true;
         c.routing.triage_non_voice = true;
         c.routing.triage_timeout_secs = 4.0;
@@ -2488,18 +2679,18 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
     h.wait_log("new mock-1").await;
 
     // 1. Voice short command -> fast (Tier 1), zero triage turns.
-    let (_, mut c) = ipc::ask_request(
+    let (r1_id, mut c) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
             text: "turn off the lamp".to_string(),
             wait: true,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2508,6 +2699,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2524,11 +2716,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             wait: true,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
-            reply_to: None,
+            reply_to: Some(r1_id),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2537,6 +2729,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2558,11 +2751,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             wait: true,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2571,6 +2764,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2592,11 +2786,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             wait: true,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2605,6 +2799,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2617,8 +2812,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
         before_triage + 1
     );
 
-    // 5. Non-waiting multi-step report prompt auto-routes to background + deep with Notice + Answer
-    //    (voice background turns present as Answer rather than a generic TaskComplete toast).
+    // 5. Non-waiting multi-step report prompt routes to `deep`, starts silently, and presents ThreadComplete.
     let (bg_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2626,11 +2820,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2639,6 +2833,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2650,19 +2845,22 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::Answer { id, profile: Some(p), .. }
-                        if *id == bg_id && p == "deep"
+                    Presentation::ThreadComplete {
+                        turn_id,
+                        profile: Some(p),
+                        is_voice: true,
+                        ..
+                    } if *turn_id == bg_id && p == "deep"
                 )
             })
         })
         .await
-        .expect("auto-background voice Answer");
+        .expect("routed deep voice ThreadComplete");
     assert!(
-        items.iter().any(|i| matches!(
-            i,
-            Presentation::Notice { summary, .. } if summary == "Working in the background"
-        )),
-        "{items:?}"
+        !items
+            .iter()
+            .any(|i| matches!(i, Presentation::ThreadStatus { .. })),
+        "unified threads start silently: {items:?}"
     );
 
     // 6. Tier 2 failure escalation: an auto-routed fast turn that returns Empty
@@ -2674,11 +2872,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             wait: true,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2687,6 +2885,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2706,7 +2905,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
 
     let script = r#"{
         "turns": [
-            {"match": "Classify the user request below", "steps": [{"chunk": "{\"profile\":\"deep\",\"lane\":\"background\"}"}]},
+            {"match": "Classify the user request below", "steps": [{"chunk": "{\"profile\":\"deep\"}"}]},
             {"match": "profile_budget_probe", "steps": ["echo"]}
         ],
         "default": [{"chunk": "done"}]
@@ -2734,7 +2933,6 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
         c.routing.enabled = true;
         c.routing.fast_profile = "fast".to_string();
         c.routing.deep_profile = "deep".to_string();
-        c.routing.auto_background = true;
         c.routing.triage_non_voice = true;
         c.scheduler.enabled = true;
         c.scheduler.min_interval_secs = 1.0;
@@ -2750,11 +2948,11 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             wait: true,
             new: true,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2763,6 +2961,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2774,8 +2973,8 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
     assert!(body.contains("profile: deep"), "{body}");
     assert!(body.contains("max_tool_calls: 123"), "{body}");
 
-    // 2. Tier 3 triage promoting an unsure typed turn to `background` must not
-    //    leave `status.running` stuck after completion, and records `background` lane.
+    // 2. Tier 3 triage routing an unsure typed turn to `deep` clears `active_threads`
+    //    after completion and records `Lane::Thread`.
     let (promoted_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2784,11 +2983,11 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2797,6 +2996,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2804,21 +3004,32 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
     .unwrap();
     h.recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == promoted_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete {
+                        turn_id,
+                        profile: Some(p),
+                        ..
+                    } if *turn_id == promoted_id && p == "deep"
+                )
+            })
         })
         .await
-        .expect("triage-promoted TaskComplete");
+        .expect("triage-routed ThreadComplete");
     match ipc::request(&h.socket, &Request::Status).await.unwrap() {
-        Reply::Status(st) => assert_eq!(st.running, None, "status.running leaked: {st:?}"),
+        Reply::Status(st) => assert!(
+            st.active_threads.is_empty(),
+            "active_threads leaked: {st:?}"
+        ),
         other => panic!("{other:?}"),
     }
     let state_dir = h.dir.join("state");
     let rec = store::get_turn(&state_dir, promoted_id)
         .unwrap()
-        .expect("promoted task in db");
-    assert_eq!(rec.lane, store::Lane::Background);
+        .expect("routed thread in db");
+    assert_eq!(rec.lane, store::Lane::Thread);
+    assert_eq!(rec.profile, "deep");
 
     // 3. Recurring schedule whose next firing would cross `expires_at` disables cleanly.
     let now_ms = store::unix_timestamp_ms();
@@ -2866,7 +3077,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
 
     let script = r#"{
         "turns": [
-            {"match": "Classify the user request below", "steps": [{"sleep_ms": 150}, {"chunk": "{\"profile\":\"deep\",\"lane\":\"background\"}"}]},
+            {"match": "Classify the user request below", "steps": [{"sleep_ms": 150}, {"chunk": "{\"profile\":\"deep\"}"}]},
             {"match": "slow_fg", "steps": [{"sleep_ms": 350}, {"chunk": "foreground finished"}]},
             {"match": "Write a report on storage engines", "steps": [{"sleep_ms": 120}, "echo"]},
             {"match": "cancel_me_turn1", "steps": [{"sleep_ms": 5000}, {"chunk": "never"}]},
@@ -2890,7 +3101,6 @@ async fn section3_ux_and_conductor_quirks_regression() {
     let mem_for_cfg = mem_path.clone();
     let h = Harness::start(script, move |c| {
         c.instructions.memory_file = mem_for_cfg.clone();
-        c.conversation.follow_up_secs = 0.6;
         c.context.time = true;
         c.context.desktop = false;
         c.profiles.insert(
@@ -2914,13 +3124,12 @@ async fn section3_ux_and_conductor_quirks_regression() {
         c.routing.enabled = true;
         c.routing.fast_profile = "fast".to_string();
         c.routing.deep_profile = "deep".to_string();
-        c.routing.auto_background = true;
         c.routing.triage_non_voice = true;
     })
     .await;
     h.wait_log("new mock-1").await;
 
-    // 1. Cancelling turn 1 of a fresh conversation must NOT open a follow-up window.
+    // 1. Cancelling turn 1 leaves no active threads behind.
     let (cancel_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2928,11 +3137,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2941,15 +3150,21 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
-    h.wait_log("prompt mock-").await;
-    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    h.wait_log("cancel_me_turn1").await;
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(cancel_id),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         cancel_reply,
         Reply::Cancelled {
@@ -2958,14 +3173,14 @@ async fn section3_ux_and_conductor_quirks_regression() {
     );
     tokio::time::sleep(Duration::from_millis(80)).await;
     match ipc::request(&h.socket, &Request::Status).await.unwrap() {
-        Reply::Status(st) => assert_eq!(
-            st.follow_up_secs, None,
-            "cancelled turn 1 leaked follow_up_secs: {st:?}"
+        Reply::Status(st) => assert!(
+            st.active_threads.is_empty(),
+            "cancelled turn 1 leaked active_threads: {st:?}"
         ),
         other => panic!("{other:?}"),
     }
 
-    // 2. Routine fast turn suppresses `(fast)` badge (`profile == None` in Presentation::Answer).
+    // 2. Routine fast turn suppresses `(fast)` badge (`profile == None` in Presentation::ThreadComplete).
     let (fast_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -2973,11 +3188,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -2986,6 +3201,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -2994,23 +3210,28 @@ async fn section3_ux_and_conductor_quirks_regression() {
     let items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == fast_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == fast_id
+                )
+            })
         })
         .await
         .expect("fast answer presented");
     assert!(
         items.iter().any(|i| matches!(
             i,
-            Presentation::Answer { id, profile: None, .. } if *id == fast_id
+            Presentation::ThreadComplete {
+                turn_id,
+                profile: None,
+                ..
+            } if *turn_id == fast_id
         )),
         "expected routine fast turn to have profile: None, got: {items:?}"
     );
-    // Wait out the 0.6s follow-up window before the next independent check.
-    tokio::time::sleep(Duration::from_millis(700)).await;
 
-    // 3. Tier 1 auto-backgrounding does NOT supersede a running foreground turn!
+    // 3. Concurrent routed requests never supersede each other!
     let (fg_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -3018,11 +3239,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: false,
             new: true,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3031,6 +3252,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3044,11 +3266,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3057,6 +3279,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3068,23 +3291,30 @@ async fn section3_ux_and_conductor_quirks_regression() {
             let has_fg = items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::Answer { id, profile: Some(p), .. }
-                        if *id == fg_id && p == "deep"
+                    Presentation::ThreadComplete {
+                        turn_id,
+                        profile: Some(p),
+                        ..
+                    } if *turn_id == fg_id && p == "deep"
                 )
             });
-            let has_bg = items
-                .iter()
-                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == bg_id));
+            let has_bg = items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == bg_id
+                )
+            });
             has_fg && has_bg
         })
         .await
-        .expect("both fg_id and auto-bg bg_id completed without superseding");
-    assert!(!both.iter().any(
-        |i| matches!(i, Presentation::Failure { id, reason: FailReason::Superseded, .. } if *id == fg_id)
-    ));
-    tokio::time::sleep(Duration::from_millis(700)).await;
+        .expect("both fg_id and bg_id completed concurrently");
+    assert!(
+        !both
+            .iter()
+            .any(|i| matches!(i, Presentation::Failure { turn_id, .. } if *turn_id == fg_id))
+    );
 
-    // 4. Slow Tier 3 triage shows instant Progress first, then replaces it via Notice.replaces_id!
+    // 4. Slow Tier 3 triage starts silently (no Progress / Notice) and completes with ThreadComplete.
     let (triage_id, _) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -3093,11 +3323,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3106,6 +3336,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3114,31 +3345,28 @@ async fn section3_ux_and_conductor_quirks_regression() {
     let triage_items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == triage_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete {
+                        turn_id,
+                        profile: Some(p),
+                        ..
+                    } if *turn_id == triage_id && p == "deep"
+                )
+            })
         })
         .await
-        .expect("triage background complete");
-    let prog_pos = triage_items
-        .iter()
-        .position(|i| matches!(i, Presentation::Progress { id, .. } if *id == triage_id))
-        .expect("instant pre-triage Progress");
-    let notice_pos = triage_items
-        .iter()
-        .position(|i| {
-            matches!(
-                i,
-                Presentation::Notice { summary, replaces_id: Some(rid), .. }
-                    if summary == "Working in the background" && *rid == triage_id
-            )
-        })
-        .expect("Notice replacing Progress");
-    assert!(prog_pos < notice_pos, "{triage_items:?}");
+        .expect("triage thread complete");
+    assert!(
+        !triage_items
+            .iter()
+            .any(|i| matches!(i, Presentation::ThreadStatus { .. })),
+        "{triage_items:?}"
+    );
 
     // 5. Updating `memory.md` refreshes `AGENTS.md` automatically in the background while idle
-    //    (outside `follow_up_secs`), and internal `<agent_dir>/mcp/...` `read_file` calls do NOT
-    //    trip `max_tool_calls = 1`!
+    //    and internal `<agent_dir>/mcp/...` `read_file` calls do NOT trip `max_tool_calls = 1`!
     let agents_md_path = h.dir.join("state/workspace/AGENTS.md");
     assert!(
         std::fs::read_to_string(&agents_md_path)
@@ -3176,11 +3404,11 @@ async fn section3_ux_and_conductor_quirks_regression() {
             wait: true,
             new: true,
             profile: Some("fast".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3189,6 +3417,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3252,9 +3481,9 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        // `follow_up_secs` is tiny so we can verify `reply_to` reuses the live
-        // ACP session even after `follow_up_secs` expires!
-        cfg.conversation.follow_up_secs = 0.05;
+        // Keep only 1 warm session so `Path A` reuses mock-1 in place while
+        // `Path B` deterministically evicts `mock-2` when another thread runs.
+        cfg.threads.warm_sessions = 1;
         cfg.profiles.insert(
             "lean".to_string(),
             Profile {
@@ -3268,14 +3497,14 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     .await;
     h.wait_log("new mock-1").await;
 
-    // 1. Verify `mcp-ui` is auto-registered in `<agent_dir>/config/mcp_config.json`.
+    // 1. `mcp-ui` and `threads` are auto-registered in `<agent_dir>/config/mcp_config.json`.
     let mcp_cfg_path = h.dir.join("state/agy/config/mcp_config.json");
     let mcp_cfg: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&mcp_cfg_path).unwrap()).unwrap();
     assert_eq!(mcp_cfg["mcpServers"]["mcp-ui"]["type"], "stdio");
 
     // 2. `stream: true` on `lean` profile streams `Chunk` + `Widget` + `Answer`
-    //    and persists `widgets_json` + `conversation_id` in SQLite v4.
+    //    and persists `widgets_json` + `conversation_id` in SQLite.
     let (agenda_id, mut stream_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -3283,11 +3512,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: true,
             new: true,
             profile: Some("lean".to_string()),
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: None,
+            interrupt: false,
             stream: true,
             distill: false,
             schedule_id: None,
@@ -3296,6 +3525,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3353,11 +3583,9 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.widgets.len(), 1);
-    assert_eq!(stored.conversation_id, Some(agenda_id));
+    assert_eq!(stored.conversation_id, agenda_id);
 
-    // 3. Path A: Wait past `follow_up_secs` (50 ms) and send `reply_to: Some(agenda_id)` —
-    //    must reuse the still-open live ACP session (`turn 2 in mock-1`)!
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // 3. Path A: `reply_to: Some(agenda_id)` reuses the warm live ACP session (`turn 2 in mock-1`)!
     let (_, mut live_reply_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -3365,11 +3593,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: true,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: Some(agenda_id),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3378,6 +3606,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3393,8 +3622,8 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
         answer(&live_reply)
     );
 
-    // 4. Path B: Background task closes its ACP session immediately on completion;
-    //    `reply_to: Some(bg_id)` seeds `<untrusted_conversation_history>` from `history.db`!
+    // 4. Path B: Start a fresh thread (`bg_id` on mock-2), then evict its warm slot with
+    //    another conversation so `reply_to: Some(bg_id)` seeds `<untrusted_conversation_history>` from DB!
     let (bg_id, mut bg_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -3402,11 +3631,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: true,
             new: true,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3415,6 +3644,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3422,6 +3652,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     .unwrap();
     let bg_ans = bg_client.next(Some(Duration::from_secs(10))).await.unwrap();
     assert_eq!(answer(&bg_ans), "Seed fact: project codename is Aurora.");
+    h.wait_log("close mock-1").await;
+
+    // One more unrelated conversation evicts `mock-2` from the 1-slot warm pool.
+    let _ = h.ask("evict_seed", true).await;
+    h.wait_log("close mock-2").await;
 
     let (resumed_id, mut resumed_client) = ipc::ask_request(
         &h.socket,
@@ -3430,11 +3665,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: true,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: Some(bg_id),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3443,6 +3678,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3471,7 +3707,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    assert_eq!(resumed_row.conversation_id, Some(bg_id));
+    assert_eq!(resumed_row.conversation_id, bg_id);
 
     // 5. Voice vs. text modality + post-turn `cancel` stopping TTS playback:
     let speak_reply = ipc::request(
@@ -3499,11 +3735,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3512,6 +3748,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3520,9 +3757,12 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     let items_after_typed = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == typed_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == typed_id
+                )
+            })
         })
         .await
         .expect("typed answer presented");
@@ -3545,11 +3785,11 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             wait: false,
             new: true,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Voice,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -3558,6 +3798,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3566,16 +3807,21 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     let items_after_voice = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == voice_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == voice_id
+                )
+            })
         })
         .await
         .expect("voice answer presented");
     let voice_answer = items_after_voice
         .iter()
         .find_map(|i| match i {
-            Presentation::Answer { id, text, .. } if *id == voice_id => Some(text.as_str()),
+            Presentation::ThreadComplete { turn_id, text, .. } if *turn_id == voice_id => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .unwrap();
@@ -3596,7 +3842,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
         "voice ask must emit SpeechStart/SpeechChunk/SpeechFinish: {items_after_voice:?}"
     );
 
-    // 5c. Simulate ongoing TTS audio after the ACP turn has completed; `Request::Cancel`
+    // 5c. Simulate ongoing TTS audio after the ACP turn has completed; bare `Request::Cancel`
     //     must stop active speech and return `Some(voice_id)`!
     h.recorder.simulate_speaking(Some(voice_id));
     let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: None })
@@ -3798,27 +4044,28 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
         } if r == "keyring_locked"
     ));
 
-    // 3. Background ask stays queued while locked (does not fail).
-    let (bg_id, _bg_client) = ipc::ask_request(
+    // 3. Scheduled background ask stays queued while locked (does not fail on 1.5s grace).
+    let (bg_id, _) = ipc::ask_request(
         &socket,
         &Request::Ask {
             text: "plain bg while locked".to_string(),
             wait: false,
             new: true,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
-            schedule_id: None,
+            schedule_id: Some(1),
             automated: false,
             project: None,
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -3834,7 +4081,7 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
     assert!(!log.exists(), "agent still must not have spawned");
 
     // 5. Unlocking during the 1.5s grace lets a waiting interactive ask succeed
-    //    AND drains the queued background task!
+    //    AND drains the queued fire-and-forget thread!
     let (_id2, mut fg_unlock) = ipc::ask(&socket, "plain after unlock", true, true)
         .await
         .unwrap();
@@ -3846,14 +4093,17 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
 
     let bg_done = recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == bg_id))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == bg_id
+                )
+            })
         })
         .await;
     assert!(
         bg_done.is_some(),
-        "queued background task must drain on unlock"
+        "queued fire-and-forget thread must drain on unlock"
     );
 
     let _ = stop.send(());
@@ -3946,19 +4196,24 @@ async fn sequential_tool_icons_propagate_wipe_on_tier2_reset_and_forward_in_sche
         other => panic!("expected Answer, got {other:?}"),
     }
 
-    // 2. Non-waiting ask emits progressive ProgressUpdate icons and final Answer icons.
+    // 2. Non-waiting ask emits progressive ThreadStatus icons and final ThreadComplete icons.
     let (id2, _) = ipc::ask(&h.socket, "icons_ok", false, true).await.unwrap();
     let items = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == id2))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == id2
+                )
+            })
         })
         .await
-        .expect("Answer presented");
+        .expect("ThreadComplete presented");
     let answer_icons = items.iter().find_map(|i| match i {
-        Presentation::Answer { id, icons, .. } if *id == id2 => Some(icons.clone()),
+        Presentation::ThreadComplete { turn_id, icons, .. } if *turn_id == id2 => {
+            Some(icons.clone())
+        }
         _ => None,
     });
     assert_eq!(
@@ -3972,7 +4227,9 @@ async fn sequential_tool_icons_propagate_wipe_on_tier2_reset_and_forward_in_sche
     let progress_updates: Vec<Vec<String>> = items
         .iter()
         .filter_map(|i| match i {
-            Presentation::ProgressUpdate { id, icons, .. } if *id == id2 => Some(icons.clone()),
+            Presentation::ThreadStatus { turn_id, icons, .. } if *turn_id == id2 => {
+                Some(icons.clone())
+            }
             _ => None,
         })
         .collect();
@@ -3993,32 +4250,48 @@ async fn sequential_tool_icons_propagate_wipe_on_tier2_reset_and_forward_in_sche
         "expected final 3-icon update in {progress_updates:?}"
     );
 
-    // 3. Tier 2 smart-routing escalation emits a fresh Progress (wiping failed fast-attempt icons).
+    // 3. Tier 2 smart-routing escalation wipes failed fast-attempt icons before retrying on deep.
     let (id3, _) = ipc::ask(&h.socket, "icons_escalate", false, true)
         .await
         .unwrap();
     let items3 = h
         .recorder
         .wait_for(Duration::from_secs(10), |items| {
-            items
-                .iter()
-                .any(|i| matches!(i, Presentation::Failure { id, .. } if *id == id3))
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::Failure { turn_id, .. } if *turn_id == id3
+                )
+            })
         })
         .await
         .expect("escalated failure presented");
-    let progress_starts: Vec<Option<String>> = items3
-        .iter()
-        .filter_map(|i| match i {
-            Presentation::Progress { id, profile, .. } if *id == id3 => Some(profile.clone()),
-            _ => None,
-        })
-        .collect();
     assert!(
-        progress_starts.len() >= 2 && progress_starts.last() == Some(&Some("deep".to_string())),
-        "Tier 2 escalation must re-emit Progress for deep profile to wipe fast icons: {progress_starts:?}"
+        items3.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadStatus {
+                turn_id,
+                profile: Some(p),
+                icons,
+                ..
+            } if *turn_id == id3 && p == "deep" && icons == &vec!["\u{e8a4}".to_string()]
+        )),
+        "expected deep ThreadStatus with single non-duplicated Slack icon: {items3:?}"
+    );
+    assert!(
+        items3.iter().any(|i| matches!(
+            i,
+            Presentation::Failure {
+                turn_id,
+                profile: Some(p),
+                icons,
+                ..
+            } if *turn_id == id3 && p == "deep" && icons == &vec!["\u{e8a4}".to_string()]
+        )),
+        "Tier 2 escalation must carry only deep attempt icons in Failure: {items3:?}"
     );
 
-    // 4. Scheduler forwards Reply::Answer.tool_icons into Presentation::TaskComplete.icons.
+    // 4. Scheduler forwards Reply::Answer.tool_icons into Presentation::ThreadComplete.icons.
     let state_dir = h.dir.join("state");
     let now_ms = store::unix_timestamp_ms();
     store::create_schedule(
@@ -4055,14 +4328,14 @@ async fn sequential_tool_icons_propagate_wipe_on_tier2_reset_and_forward_in_sche
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::TaskComplete { request, .. } if request == "slack-check"
+                    Presentation::ThreadComplete { request, .. } if request == "slack-check"
                 )
             })
         })
         .await
-        .expect("scheduled TaskComplete presented");
+        .expect("scheduled ThreadComplete presented");
     let sched_icons = items4.iter().find_map(|i| match i {
-        Presentation::TaskComplete { request, icons, .. } if request == "slack-check" => {
+        Presentation::ThreadComplete { request, icons, .. } if request == "slack-check" => {
             Some(icons.clone())
         }
         _ => None,
@@ -4218,11 +4491,11 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
             wait: true,
             new: false,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Typed,
             reply_to: Some(draft_turn_id),
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -4231,6 +4504,7 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -4374,7 +4648,7 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         BridgeEvent, BridgeRequest, ContextAuthor, ContextMessage, MessageKind, Platform,
         PlatformState, encode as encode_bridge,
     };
-    use hey_computer::config::{Profile, SelfChatLane};
+    use hey_computer::config::Profile;
     use hey_computer::notify_filter::NotificationAppRule;
     use hey_computer::protocol::NotifyReleaseAction;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -4493,7 +4767,7 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         cfg.messenger.enabled = true;
         cfg.messenger.socket = bridge_sock_cfg.clone();
         cfg.messenger.self_chat_enabled = true;
-        cfg.messenger.self_chat_lane = SelfChatLane::Interactive;
+        cfg.messenger.self_chat_profile = Some("deep".to_string());
         cfg.profiles.insert(
             "fast".to_string(),
             Profile {
@@ -4515,7 +4789,6 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         cfg.routing.deep_profile = "deep".to_string();
         cfg.routing.triage_non_voice = false;
         cfg.routing.escalate_on_failure = true;
-        cfg.routing.auto_background = false;
 
         cfg.notifications.enabled = true;
         cfg.notifications.per_sender_cooldown_secs = 0.0;
@@ -4612,19 +4885,19 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::Answer { text, .. } if text == "Checked PRs from phone."
+                    Presentation::ThreadComplete { text, .. } if text == "Checked PRs from phone."
                 )
             })
         })
         .await
-        .expect("escalated WhatsApp self-chat Answer presented");
-    // Enrichment, the self-chat and its escalation all ran on the API-key
-    // agent; the OAuth agent got no prompt at all.
+        .expect("escalated WhatsApp self-chat ThreadComplete presented");
+    // Both enrichment and automated self-chat ran on the API-key agent;
+    // the OAuth agent got no prompt at all.
     assert_eq!(h.log_count("prompt mock-"), 0, "{:?}", h.log_lines());
-    assert!(h.log_count("prompt key-") >= 3, "{:?}", h.log_lines());
+    assert!(h.log_count("prompt key-") >= 2, "{:?}", h.log_lines());
 
     let wa_answer = items.iter().find_map(|i| match i {
-        Presentation::Answer {
+        Presentation::ThreadComplete {
             text,
             profile,
             icons,
@@ -4715,12 +4988,12 @@ async fn scheduler_collector_skip_preserves_status_and_no_agent_records_ok() {
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::TaskComplete { text, .. } if text == "Good morning brief"
+                    Presentation::ThreadComplete { text, .. } if text == "Good morning brief"
                 )
             })
         })
         .await
-        .expect("run 1 TaskComplete");
+        .expect("run 1 ThreadComplete");
     h.eventually("daily-gate run 1 recorded ok", || {
         store::get_schedule(&state_dir, "daily-gate")
             .ok()
@@ -4844,17 +5117,12 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
 
     let script = r##"{
       "turns": [
-        {"match": "slow_bg_task", "steps": [
-          {"chunk": "bg-started "},
-          {"wait_for": "release_bg"},
-          {"chunk": "bg-finished"}
-        ]},
+        {"match": "slow_bg_task", "steps": ["hang"]},
         {"match": "dinner at 8", "steps": [
           {"chunk": "CONTEXT: Dinner invite\nDRAFT: Sounds great, see you at 8!"}
         ]},
-        {"match": "release_bg_now", "steps": [
-          {"signal": "release_bg"},
-          {"chunk": "released"}
+        {"match": "queued_followup", "steps": [
+          {"chunk": "queued-ok"}
         ]}
       ],
       "default": ["echo"]
@@ -4862,7 +5130,8 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
 
     let h = Harness::start(script, |c| {
         c.agent.inactivity_timeout_secs = 15.0;
-        c.tasks.max_concurrent = 1;
+        c.threads.max_concurrent = 1;
+        c.threads.max_queued = 2;
         c.notifications.enabled = true;
         c.notifications.max_concurrent = 4;
         c.notifications.max_hold_secs = 30.0;
@@ -4883,8 +5152,7 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
     .await;
     h.wait_log("new mock-1").await;
 
-    // 1. Saturate the single tasks.max_concurrent = 1 background slot with a slow task blocked on
-    //    the `release_bg` barrier.
+    // 1. Saturate the single threads.max_concurrent = 1 slot and fill the queue too.
     let (bg_id, mut bg_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -4892,11 +5160,11 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             wait: true,
             new: false,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -4905,20 +5173,54 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
     .await
     .unwrap();
-    h.wait_log("prompt mock-2 slow_bg_task").await;
+    h.wait_log("prompt mock-1 slow_bg_task").await;
+
+    let (_q_id, mut q_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "queued_followup".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
 
     let st = h.status().await;
-    assert_eq!(st.background_running, 1);
-    assert_eq!(st.background_queued, 0);
+    assert_eq!(
+        st.active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        1
+    );
+    assert_eq!(st.queued_threads, 1);
 
-    // 2. While the regular background pool is completely saturated, send NotifyHold.
+    // 2. While the unified thread pool is completely saturated, send NotifyHold.
     //    It must run on the dedicated restricted pool and return ShowEnriched promptly BEFORE
-    //    `slow_bg_task` finishes.
+    //    `slow_bg_task` stops or `queued_followup` runs.
     let hold_started = Instant::now();
     let mut notify_client = Client::send(
         &h.socket,
@@ -4950,7 +5252,7 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
         .unwrap();
     assert!(
         hold_started.elapsed() < Duration::from_secs(5),
-        "NotifyHold took too long while background pool was saturated: {:?}",
+        "NotifyHold took too long while thread pool was saturated: {:?}",
         hold_started.elapsed()
     );
     match release {
@@ -4967,27 +5269,24 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
         other => panic!("expected ShowEnriched, got {other:?}"),
     }
 
-    // Confirm the slow background task is still actively occupying its slot.
-    assert_eq!(h.status().await.background_running, 1);
+    // Confirm the slow thread still occupies the pool and `queued_followup` is still queued.
+    let st2 = h.status().await;
+    assert_eq!(st2.queued_threads, 1);
 
-    // 3. Release the slow background task and verify it finishes cleanly.
-    let release_reply = h.ask("release_bg_now", false).await;
-    assert_eq!(answer(&release_reply), "released");
+    // 3. Cancel the blocking thread and verify the queued thread immediately dispatches & finishes.
+    ipc::request(&h.socket, &Request::Cancel { id: Some(bg_id) })
+        .await
+        .unwrap();
+    assert_eq!(
+        failure(&bg_client.next(Some(Duration::from_secs(5))).await.unwrap()).0,
+        FailReason::Cancelled
+    );
+    let q_reply = q_client.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&q_reply), "queued-ok");
 
-    let bg_reply = bg_client.next(Some(Duration::from_secs(10))).await.unwrap();
-    match &bg_reply {
-        Reply::Answer { id, text, .. } => {
-            assert_eq!(*id, bg_id);
-            assert_eq!(text, "bg-started bg-finished");
-        }
-        other => panic!("expected background Answer, got {other:?}"),
-    }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while h.status().await.background_running != 0 {
-        assert!(
-            Instant::now() < deadline,
-            "background_running never returned to 0"
-        );
+    while !h.status().await.active_threads.is_empty() {
+        assert!(Instant::now() < deadline, "active_threads never drained");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
@@ -5478,7 +5777,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
     }"#;
 
     let h = Harness::start(script, |cfg| {
-        cfg.tasks.max_concurrent = 1;
+        cfg.threads.max_concurrent = 1;
         cfg.subagents.enabled = true;
         cfg.subagents.max_concurrent = 4;
         cfg.subagents.max_turn_secs = 30.0;
@@ -5520,7 +5819,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
     );
     assert!(h.dir.join("state/subagent-workspace/AGENTS.md").is_file());
 
-    // 2. Saturate `tasks.max_concurrent = 1` with a blocking background turn.
+    // 2. Saturate `threads.max_concurrent = 1` with a blocking turn.
     let (_bg_id, mut bg_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
@@ -5528,11 +5827,11 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
             wait: true,
             new: true,
             profile: None,
-            background: true,
             suppress_token: None,
             attachments: vec![],
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -5541,6 +5840,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
             caller: None,
             caller_cwd: None,
             depth: 0,
+            thread_hop: 0,
             orchestrated_session_id: None,
         },
     )
@@ -5549,7 +5849,7 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
     h.wait_log("bg_blocker").await;
 
     // 3. Fire two concurrent `Request::Delegate` calls that require simultaneous
-    //    execution (via WaitFor/Signal handshake) while `tasks.max_concurrent = 1` is saturated!
+    //    execution (via WaitFor/Signal handshake) while `threads.max_concurrent = 1` is saturated!
     let sock1 = h.socket.clone();
     let sock2 = h.socket.clone();
     let t1 = tokio::spawn(async move {
@@ -5640,8 +5940,24 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
         );
     }
 
-    // 6. Release the saturated background task via an interactive turn.
-    let rel = h.ask("release_all", true).await;
+    // 6. Release the saturated thread via a subagent delegate (which bypasses threads.max_concurrent).
+    let mut rel_client = Client::send(
+        &h.socket,
+        &Request::Delegate {
+            role: "Releaser".to_string(),
+            prompt: "release_all".to_string(),
+            profile: None,
+            allowed_mcp_servers: None,
+            parent_session: None,
+            automated: false,
+        },
+    )
+    .await
+    .unwrap();
+    let rel = rel_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
     assert_eq!(answer(&rel), "released");
     let bg_reply = bg_client.next(Some(Duration::from_secs(10))).await.unwrap();
     assert_eq!(answer(&bg_reply), "bg done");
@@ -5665,7 +5981,8 @@ async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollu
         turns.iter().all(|t| !t.request.contains("worker_one")
             && !t.request.contains("worker_two")
             && !t.request.contains("profile_check")
-            && !t.request.contains("try_slack")),
+            && !t.request.contains("try_slack")
+            && !t.request.contains("release_all")),
         "subagents must never write rows to history.db: {turns:?}"
     );
     h.stop().await;
@@ -5820,6 +6137,18 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
     //    (`parent_session: None`) and an explicitly session-correlated child (`parent_session: Some(...)`).
     let (p2_id, mut parent2_client) = h.ask_waiting("parent_cancel_test").await;
     h.wait_log("parent_cancel_test").await;
+    let parent2_session = h
+        .log_lines()
+        .into_iter()
+        .rev()
+        .find_map(|line| {
+            let rest = line.strip_prefix("prompt ")?;
+            let (sess, prompt) = rest.split_once(' ')?;
+            prompt
+                .contains("parent_cancel_test")
+                .then(|| sess.to_string())
+        })
+        .expect("parent_cancel_test session in log");
     tokio::time::sleep(Duration::from_millis(40)).await;
     let mut child2_client = Client::send(
         &h.socket,
@@ -5841,7 +6170,7 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
             prompt: "cancel_child".to_string(),
             profile: None,
             allowed_mcp_servers: None,
-            parent_session: Some("mock-1".to_string()),
+            parent_session: Some(parent2_session),
             automated: false,
         },
     )
@@ -5921,11 +6250,11 @@ fn ask_request(text: &str) -> Request {
         wait: true,
         new: true,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: vec![],
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -5934,19 +6263,19 @@ fn ask_request(text: &str) -> Request {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     }
 }
 
-/// Changes `background`, `distill`, `automated`, `schedule_id`, `reply_to`.
-type AskMark = fn(&mut bool, &mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>);
+/// Changes `distill`, `automated`, `schedule_id`, `reply_to`.
+type AskMark = fn(&mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>);
 
 fn with_ask(
     mut request: Request,
-    change: impl FnOnce(&mut bool, &mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>),
+    change: impl FnOnce(&mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>),
 ) -> Request {
     if let Request::Ask {
-        background,
         distill,
         automated,
         schedule_id,
@@ -5954,7 +6283,7 @@ fn with_ask(
         ..
     } = &mut request
     {
-        change(background, distill, automated, schedule_id, reply_to);
+        change(distill, automated, schedule_id, reply_to);
     }
     request
 }
@@ -6021,30 +6350,52 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     let oauth = "auth=oauth dir=agy actor=human";
     let api = "auth=api_key dir=automated/agy actor=automated";
 
-    // A person's requests, in the foreground or the background.
+    // A person's requests, waiting or fire-and-forget.
     assert_eq!(answer(&h.ask("whoami", true).await), oauth);
-    let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |bg, _, _, _, _| {
-            *bg = true
-        }))
-        .await;
-    assert_eq!(answer(&reply), oauth);
+    let (async_id, _) = ipc::ask_request(&h.socket, &{
+        let mut req = ask_request("whoami");
+        if let Request::Ask { wait, .. } = &mut req {
+            *wait = false;
+        }
+        req
+    })
+    .await
+    .unwrap();
+    let async_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == async_id
+                )
+            })
+        })
+        .await
+        .expect("async human thread completed");
+    assert!(
+        async_items.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadComplete { turn_id, text, .. } if *turn_id == async_id && text == oauth
+        )),
+        "{async_items:?}"
+    );
 
     // Automated work, however it is marked.
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true
         }))
         .await;
     assert_eq!(answer(&reply), api);
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, distill, _, _, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |distill, _, _, _| {
             *distill = true
         }))
         .await;
     assert_eq!(answer(&reply), api);
     let (scheduled, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, _, sched, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, sched, _| {
             *sched = Some(42)
         }))
         .await;
@@ -6052,7 +6403,7 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     assert_eq!(h.status().await.automated_agent, Some(AgentState::Ready));
 
     // A person's reply to automated work stays with it.
-    let mut reply_req = with_ask(ask_request("whoami"), |_, _, _, _, reply| {
+    let mut reply_req = with_ask(ask_request("whoami"), |_, _, _, reply| {
         *reply = Some(scheduled);
     });
     if let Request::Ask { new, .. } = &mut reply_req {
@@ -6161,9 +6512,9 @@ async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oaut
         "auth=oauth dir=agy actor=human"
     );
     let marked: [AskMark; 3] = [
-        |_, _, auto, _, _| *auto = true,
-        |_, distill, _, _, _| *distill = true,
-        |_, _, _, sched, _| *sched = Some(42),
+        |_, auto, _, _| *auto = true,
+        |distill, _, _, _| *distill = true,
+        |_, _, sched, _| *sched = Some(42),
     ];
     for mark in marked {
         let (_, reply) = h.ask_with(&with_ask(ask_request("whoami"), mark)).await;
@@ -6171,14 +6522,29 @@ async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oaut
         assert_eq!(reason, FailReason::Unconfigured);
         assert!(message.contains("[automation]"), "{message}");
     }
-    // Background automated work is refused at once too, not queued.
-    let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |bg, _, auto, _, _| {
-            *bg = true;
+    // Async automated work is refused at once too, recorded failed without reaching any agent.
+    let (async_auto_id, _) = ipc::ask_request(&h.socket, &{
+        let mut req = with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true;
-        }))
-        .await;
-    assert_eq!(failure(&reply).0, FailReason::Unconfigured);
+        });
+        if let Request::Ask { wait, .. } = &mut req {
+            *wait = false;
+        }
+        req
+    })
+    .await
+    .unwrap();
+    let state_dir = h.dir.join("state");
+    h.eventually("async unconfigured failure recorded", || {
+        hey_computer::store::get_turn(&state_dir, async_auto_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Failed
+                    && t.fail_reason.as_deref() == Some("unconfigured")
+            })
+    })
+    .await;
 
     let mut sub = Client::send(
         &h.socket,
@@ -6232,7 +6598,7 @@ async fn the_api_key_agent_reads_its_key_file_and_never_shows_it() {
     })
     .await;
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true
         }))
         .await;
@@ -6260,7 +6626,7 @@ async fn the_api_key_agent_reads_its_key_file_and_never_shows_it() {
     })
     .await;
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true
         }))
         .await;
@@ -6288,10 +6654,7 @@ async fn a_slow_api_key_agent_does_not_hold_up_a_persons_request() {
     let automated = tokio::spawn(async move {
         let (_, mut client) = ipc::ask_request(
             &sock,
-            // In the background, as scheduled jobs run: a foreground one would
-            // be replaced by the person's newer request (one interactive lane).
-            &with_ask(ask_request("whoami"), |bg, _, auto, _, _| {
-                *bg = true;
+            &with_ask(ask_request("whoami"), |_, auto, _, _| {
                 *auto = true;
             }),
         )
@@ -6322,7 +6685,7 @@ async fn automation_auth_oauth_keeps_one_agent_for_everything() {
     let h = Harness::start(CRED_SCRIPT, |_| {}).await;
     h.wait_log("new mock-1").await;
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, _, sched, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, _, sched, _| {
             *sched = Some(7)
         }))
         .await;
@@ -6333,8 +6696,7 @@ async fn automation_auth_oauth_keeps_one_agent_for_everything() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_automated_interactive_request_replaces_a_persons_running_one() {
-    // One interactive lane across both agents, as with an Interactive self-chat.
+async fn an_automated_request_runs_concurrently_without_replacing_a_persons_running_one() {
     let script = r##"{
       "turns": [
         {"match": "whoami", "steps": ["auth_info"]},
@@ -6348,7 +6710,7 @@ async fn an_automated_interactive_request_replaces_a_persons_running_one() {
     h.wait_log("prompt mock-1 slow").await;
 
     let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, auto, _, _| {
+        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true;
         }))
         .await;
@@ -6356,13 +6718,21 @@ async fn an_automated_interactive_request_replaces_a_persons_running_one() {
         answer(&reply),
         "auth=api_key dir=automated/agy actor=automated"
     );
-    let replaced = slow.next(Some(Duration::from_secs(10))).await.unwrap();
-    match replaced {
+
+    // Person's slow thread is still running untouched until explicitly cancelled by id.
+    let st = h.status().await;
+    assert_eq!(st.active_threads.len(), 1);
+    assert_eq!(st.active_threads[0].turn_id, slow_id);
+    ipc::request(&h.socket, &Request::Cancel { id: Some(slow_id) })
+        .await
+        .unwrap();
+    let cancelled = slow.next(Some(Duration::from_secs(10))).await.unwrap();
+    match cancelled {
         Reply::Failed { id, reason, .. } => {
             assert_eq!(id, slow_id);
-            assert_eq!(reason, FailReason::Superseded);
+            assert_eq!(reason, FailReason::Cancelled);
         }
-        other => panic!("expected the person's turn to be replaced, got {other:?}"),
+        other => panic!("expected the person's turn to be cancelled on explicit id, got {other:?}"),
     }
     h.wait_log("cancel mock-1").await;
     h.stop().await;
@@ -6377,17 +6747,20 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
       ],
       "default": ["echo"]
     }"##;
-    let h = Harness::start(script, |c| {
-        c.conversation.follow_up_secs = 30.0;
-    })
-    .await;
+    let h = Harness::start(script, |_| {}).await;
     h.wait_log("new mock-1").await;
 
-    // 1. Start a normal interactive conversation so follow_up_secs is active.
-    assert_eq!(
-        answer(&h.ask("interactive_start", false).await),
-        "Hello from the mock."
-    );
+    // 1. Start a normal conversation so its session stays warm on mock-1.
+    let first_reply = h.ask("interactive_start", false).await;
+    assert_eq!(answer(&first_reply), "Hello from the mock.");
+    let first_cid = match &first_reply {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("expected Answer, got {other:?}"),
+    };
 
     // 2. Non-waiting / non-streaming caller requests are rejected structurally.
     let bad_req = Request::Ask {
@@ -6395,11 +6768,11 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         wait: false,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6408,6 +6781,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         caller: Some(CallerKind::Claude),
         caller_cwd: Some(h.dir.clone()),
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let bad_reply = ipc::request(&h.socket, &bad_req).await.unwrap();
@@ -6422,11 +6796,11 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         wait: true,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6435,6 +6809,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         caller: Some(CallerKind::Claude),
         caller_cwd: Some(h.dir.clone()),
         depth: 2,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, deep_reply) = h.ask_with(&deep_req).await;
@@ -6455,11 +6830,11 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         wait: true,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6468,6 +6843,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         caller: Some(CallerKind::Claude),
         caller_cwd: Some(h.dir.clone()),
         depth: 1,
+        thread_hop: 0,
         orchestrated_session_id: Some("orch-1".to_string()),
     };
     let (caller_id, caller_reply) = h.ask_with(&caller_req).await;
@@ -6501,12 +6877,12 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         .expect("visible last answer exists");
     assert_ne!(last.id, caller_id);
 
-    // 6. Interactive conversation was NOT disrupted: follow-up continues on mock-1.
-    let follow_reply = h.ask("check_session_info", false).await;
+    // 6. Human thread was NOT disrupted: explicit follow-up continues on mock-1.
+    let follow_reply = h.ask_reply_to("check_session_info", first_cid).await;
     let follow_text = answer(&follow_reply);
     assert!(
         follow_text.contains("mock-1"),
-        "caller turn must not disturb interactive conversation: {follow_text}"
+        "caller turn must not disturb human thread session: {follow_text}"
     );
 
     h.stop().await;
@@ -6532,7 +6908,6 @@ async fn project_context_injection_and_tag_conversation_project() {
     let h = Harness::start(SCRIPT, |c| {
         c.instructions.vault = vault_dir.clone();
         c.projects.enabled = true;
-        c.conversation.follow_up_secs = 30.0;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -6551,11 +6926,11 @@ async fn project_context_injection_and_tag_conversation_project() {
         wait: true,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6564,6 +6939,7 @@ async fn project_context_injection_and_tag_conversation_project() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, alpha_reply) = h.ask_with(&alpha_req).await;
@@ -6586,17 +6962,17 @@ async fn project_context_injection_and_tag_conversation_project() {
         "expected project context blocks: {alpha_text}"
     );
 
-    // 3. Switching to a different project on follow-up starts a fresh session (no context bleed).
+    // 3. Switching to a different project starts a fresh conversation (no context bleed).
     let beta_req = Request::Ask {
         text: "beta_question".to_string(),
         wait: true,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6605,6 +6981,7 @@ async fn project_context_injection_and_tag_conversation_project() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, beta_reply) = h.ask_with(&beta_req).await;
@@ -6638,7 +7015,7 @@ async fn project_context_injection_and_tag_conversation_project() {
         matches!(tag_reply, Reply::Ok { .. }),
         "unexpected tag reply: {tag_reply:?}"
     );
-    let follow_reply = h.ask("after_retag", false).await;
+    let follow_reply = h.ask_reply_to("after_retag", beta_conv_id).await;
     match follow_reply {
         Reply::Answer {
             conversation_id,
@@ -6667,23 +7044,22 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
     )
     .unwrap();
 
-    let script = r#"{
+    let script = r##"{
       "turns": [
         {"match": "turn1_plain", "steps": [{"chunk": "turn1-ok"}]},
-        {"match": "turn2_switch", "steps": [{"chunk": "started"}, {"wait_for": "switched"}, "echo"]},
+        {"match": "turn2_switch", "steps": [{"chunk": "# started\n"}, {"wait_for": "switched"}, "echo"]},
         {"match": "release_switch", "steps": [{"signal": "switched"}, {"chunk": "released"}]},
-        {"match": "bg_switch", "steps": [{"chunk": "bg-started"}, {"wait_for": "bg_switched"}, {"chunk": " bg-done"}]},
+        {"match": "bg_switch", "steps": [{"chunk": "# bg-started\n"}, {"wait_for": "bg_switched"}, {"chunk": " bg-done"}]},
         {"match": "unblock_bg", "steps": [{"signal": "bg_switched"}, {"chunk": "bg-released"}]},
         {"match": "turn3_followup", "steps": [{"chunk": "turn3-ok"}]}
       ],
       "default": ["echo"]
-    }"#;
+    }"##;
 
     let h = Harness::start(script, |c| {
         c.instructions.vault = vault_dir.clone();
         c.projects.enabled = true;
-        c.conversation.follow_up_secs = 30.0;
-        c.tasks.max_concurrent = 2;
+        c.threads.max_concurrent = 2;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -6706,11 +7082,11 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         wait: true,
         new: true,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: true,
         distill: false,
         schedule_id: None,
@@ -6719,6 +7095,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (t2_id, mut t2_client) = ipc::ask_request(&h.socket, &t2_req).await.unwrap();
@@ -6729,7 +7106,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         .expect("turn 2 chunk in time")
         .unwrap();
     assert!(
-        matches!(first_chunk, Reply::Chunk { ref text, .. } if text == "started"),
+        matches!(first_chunk, Reply::Chunk { ref text, .. } if text == "# started\n"),
         "expected first chunk, got {first_chunk:?}"
     );
 
@@ -6753,17 +7130,17 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         other => panic!("expected Ok reply, got {other:?}"),
     }
 
-    // 4. Release Turn 2 via a background signal ask and read Turn 2's final Answer.
+    // 4. Release Turn 2 via a concurrent signal ask and read Turn 2's final Answer.
     let rel_req = Request::Ask {
         text: "release_switch".to_string(),
         wait: true,
         new: false,
         profile: None,
-        background: true,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6772,6 +7149,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, rel_reply) = h.ask_with(&rel_req).await;
@@ -6827,7 +7205,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
     assert_eq!(db_t2.project_slug.as_deref(), Some("demo"));
 
     // 6. Follow-up Turn 3 inherits `Some("demo")` on the same conversation.
-    let t3_reply = h.ask("turn3_followup", false).await;
+    let t3_reply = h.ask_reply_to("turn3_followup", t2_id).await;
     match t3_reply {
         Reply::Answer {
             id: t3_id,
@@ -6852,17 +7230,17 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         other => panic!("expected Answer for turn 3, got {other:?}"),
     }
 
-    // 7. Mid-turn TagConversationProject on a background turn propagates onto its Reply::Answer.
+    // 7. Mid-turn TagConversationProject on another running thread propagates onto its Reply::Answer.
     let bg_req = Request::Ask {
         text: "bg_switch".to_string(),
         wait: true,
         new: false,
         profile: None,
-        background: true,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: true,
         distill: false,
         schedule_id: None,
@@ -6871,6 +7249,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (bg_id, mut bg_client) = ipc::ask_request(&h.socket, &bg_req).await.unwrap();
@@ -6879,7 +7258,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         .expect("bg chunk in time")
         .unwrap();
     assert!(
-        matches!(bg_chunk, Reply::Chunk { ref text, .. } if text == "bg-started"),
+        matches!(bg_chunk, Reply::Chunk { ref text, .. } if text == "# bg-started\n"),
         "expected bg first chunk, got {bg_chunk:?}"
     );
     let bg_tag = ipc::request(
@@ -6900,11 +7279,11 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         wait: true,
         new: false,
         profile: None,
-        background: true,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -6913,6 +7292,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, bg_rel_reply) = h.ask_with(&bg_rel_req).await;
@@ -6956,20 +7336,19 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
     )
     .unwrap();
 
-    let script = r#"{
+    let script = r##"{
       "turns": [
-        {"match": "scoped_turn", "steps": [{"chunk": "started"}, {"wait_for": "cleared"}, {"chunk": " done"}]},
+        {"match": "scoped_turn", "steps": [{"chunk": "# started\n"}, {"wait_for": "cleared"}, {"chunk": " done"}]},
         {"match": "release_clear", "steps": [{"signal": "cleared"}, {"chunk": "released"}]},
         {"match": "after_clear", "steps": [{"chunk": "followup-ok"}]}
       ],
       "default": ["echo"]
-    }"#;
+    }"##;
 
     let h = Harness::start(script, |c| {
         c.instructions.vault = vault_dir.clone();
         c.projects.enabled = true;
-        c.conversation.follow_up_secs = 30.0;
-        c.tasks.max_concurrent = 2;
+        c.threads.max_concurrent = 2;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -6979,11 +7358,11 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         wait: true,
         new: true,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: true,
         distill: false,
         schedule_id: None,
@@ -6992,6 +7371,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (t1_id, mut client) = ipc::ask_request(&h.socket, &req).await.unwrap();
@@ -7000,7 +7380,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         .expect("chunk in time")
         .unwrap();
     assert!(
-        matches!(chunk, Reply::Chunk { ref text, .. } if text == "started"),
+        matches!(chunk, Reply::Chunk { ref text, .. } if text == "# started\n"),
         "expected first chunk, got {chunk:?}"
     );
 
@@ -7025,11 +7405,11 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         wait: true,
         new: false,
         profile: None,
-        background: true,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -7038,6 +7418,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         caller: None,
         caller_cwd: None,
         depth: 0,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, rel_reply) = h.ask_with(&rel_req).await;
@@ -7084,7 +7465,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
     assert_eq!(db_t1.project_slug, None);
 
     // Follow-up stays unscoped (None).
-    let t2_reply = h.ask("after_clear", false).await;
+    let t2_reply = h.ask_reply_to("after_clear", t1_id).await;
     match t2_reply {
         Reply::Answer {
             conversation_id,
@@ -7358,11 +7739,11 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
         wait: true,
         new: false,
         profile: None,
-        background: false,
         suppress_token: None,
         attachments: Vec::new(),
         source: InputSource::Cli,
         reply_to: None,
+        interrupt: false,
         stream: false,
         distill: false,
         schedule_id: None,
@@ -7371,6 +7752,7 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
         caller: Some(CallerKind::Agy),
         caller_cwd: Some(h.dir.clone()),
         depth: 1,
+        thread_hop: 0,
         orchestrated_session_id: None,
     };
     let (_, caller_reply) = h.ask_with(&caller_req).await;
@@ -7383,6 +7765,1444 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
     assert!(
         !message.contains("restricted lane"),
         "caller lane must not claim 'restricted lane': {message}"
+    );
+
+    h.stop().await;
+}
+
+// ---- Unified Background Threads E2E Suite (AC-1..AC-6) ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {
+    let script = r##"{
+        "turns": [
+            {"match": "slot_one", "steps": ["hang"]},
+            {"match": "slot_two", "steps": [{"chunk": "# s2-live\n"}, "hang"]},
+            {"match": "queued_three", "steps": [{"chunk": "three-ok"}]},
+            {"match": "queued_four", "steps": ["hang"]}
+        ],
+        "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        c.threads.max_concurrent = 2;
+        c.threads.max_queued = 2;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Launch two concurrent running threads filling both slots (non-superseding).
+    let (t1, mut c1) = h.ask_waiting("slot_one").await;
+    h.wait_log("prompt mock-1 slot_one").await;
+
+    let (t2, mut c2) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "slot_two".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let chunk2 = loop {
+        match c2.next(Some(Duration::from_secs(10))).await.unwrap() {
+            Reply::Progress { .. } => continue,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(chunk2, Reply::Chunk { ref text, .. } if text == "# s2-live\n"),
+        "expected # s2-live chunk, got {chunk2:?}"
+    );
+
+    // Launch a 3rd ask -> queues cleanly while 2 run in parallel.
+    let (_t3, mut c3) = h.ask_waiting("queued_three").await;
+    let st = h.status().await;
+    assert_eq!(
+        st.active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        2
+    );
+    assert_eq!(st.queued_threads, 1);
+    assert_eq!(
+        h.log_count("cancel "),
+        0,
+        "concurrent asks must never supersede"
+    );
+
+    // Fill the 2nd queue slot and verify a 5th ask hits `max_queued = 2`.
+    let (t4, mut c4) = h.ask_waiting("queued_four").await;
+    assert_eq!(h.status().await.queued_threads, 2);
+    let overflow = ipc::request(&h.socket, &ask_request("overflow_five"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(overflow, Reply::Error { .. }),
+        "expected queue-full error, got {overflow:?}"
+    );
+
+    // Bare Cancel { id: None } only stops speech and cancels ZERO threads!
+    let bare = ipc::request(&h.socket, &Request::Cancel { id: None })
+        .await
+        .unwrap();
+    assert_eq!(bare, Reply::Cancelled { id: None });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let st_after_bare = h.status().await;
+    assert_eq!(
+        st_after_bare
+            .active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::Running)
+            .count(),
+        2
+    );
+    assert_eq!(st_after_bare.queued_threads, 2);
+
+    // Explicit Cancel { id: Some(t1) } cancels ONLY #1 and immediately dispatches queued #3!
+    let c1_reply = ipc::request(&h.socket, &Request::Cancel { id: Some(t1) })
+        .await
+        .unwrap();
+    assert_eq!(c1_reply, Reply::Cancelled { id: Some(t1) });
+    assert_eq!(
+        failure(&c1.next(Some(Duration::from_secs(5))).await.unwrap()).0,
+        FailReason::Cancelled
+    );
+
+    let r3 = c3.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&r3), "three-ok");
+
+    // #2 stayed running the entire time; #4 also dispatched once #3 completed.
+    h.wait_log("queued_four").await;
+    let st_mid = h.status().await;
+    assert!(
+        st_mid
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == t2 && t.status == ThreadRunState::Running),
+        "thread #2 must still be running: {st_mid:?}"
+    );
+
+    // Cleanly cancel remaining #2 and #4.
+    ipc::request(&h.socket, &Request::Cancel { id: Some(t2) })
+        .await
+        .unwrap();
+    ipc::request(&h.socket, &Request::Cancel { id: Some(t4) })
+        .await
+        .unwrap();
+    loop {
+        match c2.next(Some(Duration::from_secs(5))).await.unwrap() {
+            Reply::Chunk { .. } | Reply::Progress { .. } => continue,
+            other => {
+                assert_eq!(failure(&other).0, FailReason::Cancelled);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        failure(&c4.next(Some(Duration::from_secs(5))).await.unwrap()).0,
+        FailReason::Cancelled
+    );
+    h.eventually("all cancelled threads drained", || {
+        h.log_count("cancel mock-") >= 3
+    })
+    .await;
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_warm_lru_pool_reuse_and_eviction_db_seeding() {
+    let script = r#"{
+        "turns": [
+            {"match": "fact_a", "steps": [{"chunk": "Alpha fact recorded."}]},
+            {"match": "fact_b", "steps": [{"chunk": "Beta fact: codename is Zephyr."}]},
+            {"match": "check_a2", "steps": ["turn_info"]},
+            {"match": "fact_c", "steps": [{"chunk": "Gamma fact recorded."}]},
+            {"match": "resume_b", "steps": ["echo"]}
+        ],
+        "default": ["echo"]
+    }"#;
+    let h = Harness::start(script, |c| {
+        c.threads.warm_sessions = 2;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Thread A (#1) on mock-1.
+    let r_a = h.ask("fact_a", false).await;
+    let cid_a = match &r_a {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    h.wait_log("prompt mock-1 fact_a").await;
+
+    // Thread B (#2) on mock-2. Both mock-1 and mock-2 fit in warm_sessions = 2.
+    let r_b = h.ask("fact_b", false).await;
+    let cid_b = match &r_b {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    h.wait_log("prompt mock-2 fact_b").await;
+
+    // Replying to Thread A (#1) even after #2 ran reuses mock-1 in place (turn 2 in mock-1)
+    // and refreshes #1 as MRU so #2 becomes the LRU candidate.
+    let r_a2 = h.ask_reply_to("check_a2", cid_a).await;
+    assert!(
+        answer(&r_a2).starts_with("turn 2 in mock-1"),
+        "expected warm reuse of mock-1, got: {}",
+        answer(&r_a2)
+    );
+    assert_eq!(h.log_count("close mock-1"), 0);
+    assert_eq!(h.log_count("close mock-2"), 0);
+
+    // Thread C (#3) opens mock-3 and evicts LRU #2 (mock-2).
+    let _ = h.ask("fact_c", false).await;
+    h.wait_log("close mock-2").await;
+    assert_eq!(
+        h.log_count("close mock-1"),
+        0,
+        "MRU mock-1 must remain warm"
+    );
+
+    // Replying to evicted #2 opens fresh mock-4 seeded with `<untrusted_conversation_history>`.
+    let r_b2 = h.ask_reply_to("resume_b", cid_b).await;
+    let echoed = answer(&r_b2);
+    assert!(
+        echoed.contains("<untrusted_conversation_history>")
+            && echoed.contains("Zephyr")
+            && echoed.contains("resume_b"),
+        "expected DB-seeded resumption for #2, got: {echoed}"
+    );
+    h.wait_log("prompt mock-4 ").await;
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_notify_user_and_pre_tool_narration_safety_net() {
+    let script = r#"{
+        "turns": [
+            {
+                "match": "narrate_and_shell",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "notify_user",
+                            "arguments": {
+                                "message": "Checking workspace status...",
+                                "caller_turn_id": "$TURN_ID"
+                            }
+                        }
+                    },
+                    {"chunk": "Let me inspect the version."},
+                    {"permission": {"command": "echo ok"}},
+                    {"chunk": "All checks passed."}
+                ]
+            },
+            {
+                "match": "widget_with_prose",
+                "steps": [
+                    {"chunk": "Here is your schedule summary:\n"},
+                    {
+                        "permission": {
+                            "server": "mcp-ui",
+                            "command": "show_widget",
+                            "arguments": {
+                                "id": "w-narration-check",
+                                "kind": "calendar_agenda",
+                                "title": "Agenda",
+                                "data": {"events": []}
+                            }
+                        }
+                    },
+                    {"chunk": "Anything else?"}
+                ]
+            }
+        ],
+        "default": ["echo"]
+    }"#;
+    let h = Harness::start(script, |_| {}).await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Silent start -> no Progress; notify_user emits ThreadStatus; short pre-shell chunk
+    //    is promoted to ThreadStatus + StatusNoteKind::Narration and excluded from ThreadComplete.text.
+    let (id1, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "narrate_and_shell".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let items1 = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == id1
+                )
+            })
+        })
+        .await
+        .expect("narrate_and_shell ThreadComplete");
+
+    assert!(
+        !items1
+            .iter()
+            .any(|i| matches!(i, Presentation::ThreadStatus { status, .. } if status.is_empty())),
+        "threads must start silently without empty/startup status: {items1:?}"
+    );
+    assert!(
+        items1.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadStatus {
+                conversation_id,
+                turn_id,
+                status,
+                ..
+            } if *conversation_id == id1 && *turn_id == id1 && status == "Checking workspace status..."
+        )),
+        "expected notify_user ThreadStatus in {items1:?}"
+    );
+    assert!(
+        items1.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadStatus {
+                conversation_id,
+                turn_id,
+                status,
+                ..
+            } if *conversation_id == id1 && *turn_id == id1 && status == "Let me inspect the version."
+        )),
+        "expected pre-tool narration ThreadStatus in {items1:?}"
+    );
+    let final1 = items1
+        .iter()
+        .find_map(|i| match i {
+            Presentation::ThreadComplete { turn_id, text, .. } if *turn_id == id1 => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(final1, "All checks passed.");
+
+    let state_dir = h.dir.join("state");
+    h.eventually("narrate_and_shell completed in db", || {
+        hey_computer::store::get_turn(&state_dir, id1)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let rec1 = hey_computer::store::get_turn(&state_dir, id1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        rec1.status_notes
+            .iter()
+            .any(|n| n.kind == StatusNoteKind::Status && n.text == "Checking workspace status..."),
+        "expected Status note in {:?}",
+        rec1.status_notes
+    );
+    assert!(
+        rec1.status_notes
+            .iter()
+            .any(|n| n.kind == StatusNoteKind::Narration && n.text == "Let me inspect the version."),
+        "expected Narration note in {:?}",
+        rec1.status_notes
+    );
+
+    // 2. Prose before exempt `mcp-ui` `show_widget` is preserved intact in ThreadComplete.text!
+    let (id2, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "widget_with_prose".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let items2 = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == id2
+                )
+            })
+        })
+        .await
+        .expect("widget_with_prose ThreadComplete");
+    let final2 = items2
+        .iter()
+        .find_map(|i| match i {
+            Presentation::ThreadComplete {
+                turn_id,
+                text,
+                widgets,
+                ..
+            } if *turn_id == id2 => Some((text.as_str(), widgets.len())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        final2,
+        ("Here is your schedule summary:\nAnything else?", 1)
+    );
+    h.eventually("widget_with_prose completed in db", || {
+        hey_computer::store::get_turn(&state_dir, id2)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let rec2 = hey_computer::store::get_turn(&state_dir, id2)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !rec2
+            .status_notes
+            .iter()
+            .any(|n| n.kind == StatusNoteKind::Narration),
+        "prose before mcp-ui must not be demoted to narration: {:?}",
+        rec2.status_notes
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_runtime_question_yes_no_details_suspends_frees_slot_and_resumes() {
+    let script = r#"{
+        "turns": [
+            {
+                "match": "ask_overwrite",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "ask_user",
+                            "arguments": {
+                                "question": "Overwrite playlist?",
+                                "kind": "yes_no",
+                                "caller_turn_id": "$TURN_ID"
+                            },
+                            "echo_result": true
+                        }
+                    },
+                    {"chunk": " | "},
+                    {
+                        "mcp_threads": {
+                            "tool": "ask_user",
+                            "arguments": {
+                                "question": "Reschedule standup?",
+                                "kind": "yes_no",
+                                "caller_turn_id": "$TURN_ID"
+                            },
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {"match": "quick_b", "steps": [{"chunk": "B done"}]}
+        ],
+        "default": ["echo"]
+    }"#;
+    let h = Harness::start(script, |c| {
+        c.threads.max_concurrent = 1;
+        c.threads.question_timeout_secs = 15.0;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Start Thread A calling `ask_user` (`yes_no`).
+    let (cid_a, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "ask_overwrite".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    h.recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadQuestion {
+                        conversation_id,
+                        question,
+                        kind: QuestionKind::YesNo,
+                        ..
+                    } if *conversation_id == cid_a && question == "Overwrite playlist?"
+                )
+            })
+        })
+        .await
+        .expect("first ThreadQuestion presented");
+
+    let st = h.status().await;
+    assert_eq!(st.needs_attention_count, 1);
+    assert!(
+        st.active_threads
+            .iter()
+            .any(|t| { t.conversation_id == cid_a && t.status == ThreadRunState::NeedsAttention })
+    );
+
+    // 2. Even with threads.max_concurrent = 1, Thread B runs & finishes immediately
+    //    because NeedsAttention released Thread A's compute slot!
+    let r_b = h.ask("quick_b", true).await;
+    assert_eq!(answer(&r_b), "B done");
+
+    // 3. Answer Round 1 with `Request::AnswerQuestion` ("Yes").
+    let ans_reply = ipc::request(
+        &h.socket,
+        &Request::AnswerQuestion {
+            conversation_id: cid_a,
+            answer: "Yes".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(ans_reply, Reply::Ok { .. }), "{ans_reply:?}");
+
+    h.recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            let dismissed = items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::DismissThreadQuestion { conversation_id }
+                        if *conversation_id == cid_a
+                )
+            });
+            let second_q = items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadQuestion {
+                        conversation_id,
+                        question,
+                        kind: QuestionKind::YesNo,
+                        ..
+                    } if *conversation_id == cid_a && question == "Reschedule standup?"
+                )
+            });
+            dismissed && second_q
+        })
+        .await
+        .expect("first DismissThreadQuestion and second ThreadQuestion");
+
+    // 4. Answer Round 2 via `Request::Ask { reply_to: Some(cid_a), text: "Move to 16:15" }`
+    //    (simulating Rofi "Details" response)!
+    let details_reply = ipc::request(
+        &h.socket,
+        &Request::Ask {
+            text: "Move to 16:15".to_string(),
+            wait: false,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: Some(cid_a),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(details_reply, Reply::Accepted { .. }),
+        "{details_reply:?}"
+    );
+
+    let final_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { conversation_id, .. }
+                        if *conversation_id == cid_a
+                )
+            })
+        })
+        .await
+        .expect("Thread A completed after Details answer");
+
+    let dismiss_count = final_items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                Presentation::DismissThreadQuestion { conversation_id }
+                    if *conversation_id == cid_a
+            )
+        })
+        .count();
+    assert_eq!(dismiss_count, 2, "{final_items:?}");
+
+    let final_text = final_items
+        .iter()
+        .find_map(|i| match i {
+            Presentation::ThreadComplete {
+                conversation_id,
+                text,
+                ..
+            } if *conversation_id == cid_a => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        final_text.contains("Yes") && final_text.contains("Move to 16:15"),
+        "expected echoed ask_user answers in ThreadComplete: {final_text}"
+    );
+
+    let state_dir = h.dir.join("state");
+    h.eventually("Thread A completed with status_notes in db", || {
+        hey_computer::store::get_turn(&state_dir, cid_a)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let rec = hey_computer::store::get_turn(&state_dir, cid_a)
+        .unwrap()
+        .unwrap();
+    assert!(
+        rec.status_notes.iter().any(|n| {
+            n.kind == StatusNoteKind::Question
+                && n.text == "Overwrite playlist?"
+                && n.answer.as_deref() == Some("Yes")
+        }),
+        "missing first Q&A note in {:?}",
+        rec.status_notes
+    );
+    assert!(
+        rec.status_notes.iter().any(|n| {
+            n.kind == StatusNoteKind::Question
+                && n.text == "Reschedule standup?"
+                && n.answer.as_deref() == Some("Move to 16:15")
+        }),
+        "missing Details Q&A note in {:?}",
+        rec.status_notes
+    );
+    assert_eq!(h.status().await.needs_attention_count, 0);
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
+    let script = r##"{
+        "turns": [
+            {"match": "phase1_work", "steps": [
+                {"chunk": "# phase1-start\n"},
+                {"wait_for": "unblock_phase1"},
+                {"chunk": "phase1-done"}
+            ]},
+            {"match": "release_phase1", "steps": [{"signal": "unblock_phase1"}, {"chunk": "released"}]},
+            {"match": "queued_turn2", "steps": ["turn_info"]},
+            {"match": "hang_steer", "steps": [{"chunk": "wrong-path"}, "hang"]},
+            {"match": "steer_redirect", "steps": ["turn_info"]}
+        ],
+        "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        c.threads.max_concurrent = 2;
+        c.threads.warm_sessions = 4;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Start running Thread A (`phase1_work`).
+    let (cid_a, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "phase1_work".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.wait_log("prompt mock-1 phase1_work").await;
+
+    // 2. Connect Attach, wait for snapshot with streamed text, drop Attach -> Thread A keeps running uncancelled!
+    let snap_deadline = Instant::now() + Duration::from_secs(5);
+    let att1 = loop {
+        let (snap1, att) = ipc::attach_request(&h.socket, cid_a).await.unwrap();
+        match snap1 {
+            Reply::ThreadSnapshot {
+                conversation_id,
+                turn_id,
+                status,
+                text_so_far,
+                ..
+            } => {
+                assert_eq!(conversation_id, cid_a);
+                assert_eq!(turn_id, cid_a);
+                assert_eq!(status, ThreadRunState::Running);
+                if text_so_far.contains("# phase1-start\n") {
+                    break att;
+                }
+            }
+            other => panic!("expected ThreadSnapshot, got {other:?}"),
+        }
+        drop(att);
+        assert!(
+            Instant::now() < snap_deadline,
+            "ThreadSnapshot never observed phase1-start chunk"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    drop(att1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.log_count("cancel "),
+        0,
+        "dropping Attach client must NEVER cancel the thread"
+    );
+    assert_eq!(h.status().await.active_threads.len(), 1);
+
+    // 3. Re-attach and send Queue-Next follow-up (`reply_to: Some(cid_a), interrupt: false`).
+    let (snap2, mut att2) = ipc::attach_request(&h.socket, cid_a).await.unwrap();
+    assert!(matches!(snap2, Reply::ThreadSnapshot { .. }));
+
+    let (_q2_id, mut q2_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "queued_turn2".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: Some(cid_a),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    match att2.next(Some(Duration::from_secs(5))).await.unwrap() {
+        Reply::InboxQueued {
+            conversation_id,
+            message,
+        } => {
+            assert_eq!(conversation_id, cid_a);
+            assert_eq!(message.text, "queued_turn2");
+        }
+        other => panic!("expected InboxQueued on attached stream, got {other:?}"),
+    }
+    assert_eq!(h.log_count("cancel "), 0);
+    assert_eq!(h.log_count("queued_turn2"), 0);
+
+    // Release phase1 -> Turn 2 runs automatically on the SAME live mock-1 session!
+    assert_eq!(answer(&h.ask("release_phase1", true).await), "released");
+    let q2_ans = q2_client.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert!(
+        answer(&q2_ans).starts_with("turn 2 in mock-1"),
+        "expected queued follow-up on same session mock-1, got: {}",
+        answer(&q2_ans)
+    );
+    drop(att2);
+
+    // 4. Start running Turn 3 (`hang_steer`) and send Steer-Now (`interrupt: true`)!
+    let (_t3_id, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "hang_steer".to_string(),
+            wait: false,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: Some(cid_a),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.wait_log("prompt mock-1 hang_steer").await;
+
+    let (_t4_id, mut steer_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "steer_redirect".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: Some(cid_a),
+            interrupt: true,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let steer_ans = steer_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert!(
+        answer(&steer_ans).starts_with("turn 4 in mock-1"),
+        "expected Steer-Now redirect on same session mock-1, got: {}",
+        answer(&steer_ans)
+    );
+    h.wait_log("cancel mock-1").await;
+    assert_eq!(
+        h.log_count("close mock-1"),
+        0,
+        "Steer-Now must cancel in-place without closing mock-1"
+    );
+    assert!(
+        !h.recorder
+            .items()
+            .iter()
+            .any(|i| matches!(i, Presentation::Failure { .. })),
+        "Steer-Now must not emit a Failure toast: {:?}",
+        h.recorder.items()
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_silent_attach_to_thread_and_cross_thread_hop_cap() {
+    // Conversation IDs assigned sequentially:
+    // #1 = Turn on my desk light, #2 = rehomed onto #1, #3 = target_three, #4 = target_four.
+    let initial_script = r##"{
+        "turns": [
+            {"match": "Turn on my desk light", "steps": [{"chunk": "Turned on your desk light."}]},
+            {"match": "target_three", "steps": [{"chunk": "target3 ready"}]},
+            {"match": "target_four", "steps": [{"chunk": "target4 ready"}]},
+            {
+                "match": "wake_from_origin",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "send_thread_message",
+                            "arguments": {
+                                "conversation_id": 3,
+                                "message": "TRIGGER_REHOP",
+                                "wake_if_idle": true,
+                                "caller_turn_id": "$TURN_ID"
+                            },
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {
+                "match": "TRIGGER_REHOP",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "send_thread_message",
+                            "arguments": {
+                                "conversation_id": 4,
+                                "message": "should_be_refused",
+                                "wake_if_idle": true,
+                                "caller_turn_id": "$TURN_ID"
+                            },
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {
+                "match": "#1 [done",
+                "match_raw": true,
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "attach_to_thread",
+                            "arguments": {
+                                "conversation_id": 1,
+                                "caller_turn_id": "$TURN_ID"
+                            }
+                        }
+                    },
+                    {"chunk": "bootstrap aborted"}
+                ]
+            },
+            {"match": "brightness to 50%", "steps": ["turn_info"]}
+        ],
+        "default": ["echo"]
+    }"##;
+    let h = Harness::start(initial_script, |c| {
+        c.threads.warm_sessions = 4;
+        c.threads.max_concurrent = 4;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Complete Thread #1 ("Turn on my desk light").
+    let (id1, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "Turn on my desk light".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(id1, 1);
+    h.recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete { turn_id, .. } if *turn_id == 1
+                )
+            })
+        })
+        .await
+        .expect("Thread #1 completed");
+
+    // 2. Submit bare ask #2 ("brightness to 50%") -> calls attach_to_thread(1),
+    //    silently closes bootstrap mock-2, and rehomes onto Thread #1 (`mock-1`, turn 2)!
+    let (id2, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "brightness to 50%".to_string(),
+            wait: false,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let attach_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete {
+                        conversation_id,
+                        turn_id,
+                        ..
+                    } if *conversation_id == 1 && *turn_id == id2
+                )
+            })
+        })
+        .await
+        .expect("rehomed turn #2 ThreadComplete");
+    h.wait_log("close mock-2").await;
+
+    let rehomed_text = attach_items
+        .iter()
+        .find_map(|i| match i {
+            Presentation::ThreadComplete { turn_id, text, .. } if *turn_id == id2 => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        rehomed_text.starts_with("turn 2 in mock-1"),
+        "expected rehomed turn on mock-1, got: {rehomed_text}"
+    );
+    assert!(
+        !attach_items.iter().any(|i| matches!(
+            i,
+            Presentation::Notice { .. } | Presentation::Failure { .. }
+        )),
+        "attach_to_thread must be silent with zero handoff/failure notices: {attach_items:?}"
+    );
+    assert_eq!(
+        attach_items
+            .iter()
+            .filter(|i| matches!(
+                i,
+                Presentation::ThreadComplete { turn_id, .. } if *turn_id == id2
+            ))
+            .count(),
+        1,
+        "must not emit duplicate completion notifications"
+    );
+
+    let state_dir = h.dir.join("state");
+    h.eventually("rehomed turn #2 persisted", || {
+        hey_computer::store::get_turn(&state_dir, id2)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+    let all_turns = hey_computer::store::list_turns(
+        &state_dir,
+        &hey_computer::store::ListFilter {
+            include_suppressed: true,
+            limit: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(all_turns.len(), 2);
+    assert!(all_turns.iter().all(|t| t.conversation_id == 1));
+    let feed = hey_computer::store::history_feed(
+        &state_dir,
+        &hey_computer::store::HistoryFeedOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(feed.items.len(), 1);
+    assert_eq!(feed.items[0].conversation_id, 1);
+    assert_eq!(feed.items[0].turn_count, 2);
+
+    // 3. Cross-thread wakeup + `thread_hop == 1` anti-loop cap!
+    let r3 = h.ask("target_three", true).await;
+    let cid3 = match &r3 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(cid3, 3);
+    let r4 = h.ask("target_four", true).await;
+    let cid4 = match &r4 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ..
+        } => conversation_id.unwrap_or(*id),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(cid4, 4);
+
+    let wake_reply = h.ask("wake_from_origin", true).await;
+    assert!(
+        answer(&wake_reply).contains(&format!("woke idle thread #{cid3}")),
+        "expected successful first wakeup hop, got: {}",
+        answer(&wake_reply)
+    );
+
+    // Woken turn on cid3 (`thread_hop == 1`) tries `send_thread_message(..., wake_if_idle: true)`
+    // onto `cid4` -> MUST be refused!
+    let hop_items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(
+                    i,
+                    Presentation::ThreadComplete {
+                        conversation_id,
+                        text,
+                        ..
+                    } if *conversation_id == cid3 && text.contains("hop limit")
+                )
+            })
+        })
+        .await
+        .expect("hop-1 wakeup completed with refusal");
+    assert!(
+        hop_items.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadComplete { conversation_id, text, .. }
+                if *conversation_id == cid3 && text.contains("max thread_hop = 1")
+        )),
+        "{hop_items:?}"
+    );
+    let cid4_turns = hey_computer::store::conversation_turns(&state_dir, cid4, true, 0).unwrap();
+    assert_eq!(
+        cid4_turns.len(),
+        1,
+        "thread_hop=1 must never wake a third thread: {cid4_turns:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
+    let script = r#"{
+        "turns": [
+            {"match": "seed_human_thread", "steps": [{"chunk": "Human thread secret phrase Pineapple."}]},
+            {
+                "match": "auto_try_threads",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "list_threads",
+                            "arguments": {"include_recent": true, "caller_turn_id": "$TURN_ID"},
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {
+                "match": "caller_try_threads",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "list_threads",
+                            "arguments": {"include_recent": true, "caller_turn_id": "$TURN_ID"},
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {
+                "match": "Restricted mcp threads check",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "list_threads",
+                            "arguments": {"include_recent": true, "caller_turn_id": "$TURN_ID"},
+                            "echo_result": true
+                        }
+                    }
+                ]
+            },
+            {
+                "match": "human_list_threads",
+                "steps": [
+                    {
+                        "mcp_threads": {
+                            "tool": "list_threads",
+                            "arguments": {"include_recent": true, "caller_turn_id": "$TURN_ID"},
+                            "echo_result": true
+                        }
+                    }
+                ]
+            }
+        ],
+        "default": ["echo"]
+    }"#;
+    let h = Harness::start(script, enable_signal_notifications).await;
+    h.wait_log("new mock-1").await;
+
+    // 1. Seed a completed Human thread (`#1`).
+    let seed_reply = h.ask("seed_human_thread", true).await;
+    assert_eq!(answer(&seed_reply), "Human thread secret phrase Pineapple.");
+
+    // 2. Actor::Automated: receives NO `<untrusted_threads_context>` and `threads` MCP is Denied.
+    let (_, auto_probe) = h
+        .ask_with(&with_ask(
+            ask_request("probe_automated"),
+            |_, auto, _, _| {
+                *auto = true;
+            },
+        ))
+        .await;
+    let auto_text = answer(&auto_probe);
+    assert!(
+        !auto_text.contains("<untrusted_threads_context>") && !auto_text.contains("Pineapple"),
+        "automated ask leaked human threads context: {auto_text}"
+    );
+    let (_, auto_mcp) = h
+        .ask_with(&with_ask(
+            ask_request("auto_try_threads"),
+            |_, auto, _, _| {
+                *auto = true;
+            },
+        ))
+        .await;
+    assert_eq!(failure(&auto_mcp).0, FailReason::Denied);
+
+    // 3. `--caller agy` (`hidden = 1`): receives NO `<untrusted_threads_context>` and `threads` MCP is Denied.
+    let caller_probe_req = Request::Ask {
+        text: "probe_caller".to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        interrupt: false,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Agy),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 1,
+        thread_hop: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, caller_probe) = h.ask_with(&caller_probe_req).await;
+    let caller_text = answer(&caller_probe);
+    assert!(
+        !caller_text.contains("<untrusted_threads_context>") && !caller_text.contains("Pineapple"),
+        "caller ask leaked human threads context: {caller_text}"
+    );
+
+    let caller_mcp_req = Request::Ask {
+        text: "caller_try_threads".to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        interrupt: false,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: Some(CallerKind::Agy),
+        caller_cwd: Some(h.dir.clone()),
+        depth: 1,
+        thread_hop: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, caller_mcp) = h.ask_with(&caller_mcp_req).await;
+    assert_eq!(failure(&caller_mcp).0, FailReason::Denied);
+
+    // 4. Lane::Restricted (`NotifyHold`): receives NO `<untrusted_threads_context>` and `threads` MCP is Denied.
+    let mut hold_ctx = Client::send(&h.socket, &notify_hold("Restricted context check"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        hold_ctx.next(Some(Duration::from_secs(5))).await.unwrap(),
+        Reply::NotifyAccepted { .. }
+    ));
+    let _ = hold_ctx.next(Some(Duration::from_secs(10))).await.unwrap();
+
+    let mut hold_mcp = Client::send(&h.socket, &notify_hold("Restricted mcp threads check"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        hold_mcp.next(Some(Duration::from_secs(5))).await.unwrap(),
+        Reply::NotifyAccepted { .. }
+    ));
+    let hold_mcp_release = hold_mcp.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert!(
+        matches!(
+            hold_mcp_release,
+            hey_computer::protocol::Reply::NotifyRelease {
+                action: hey_computer::protocol::NotifyReleaseAction::ShowRaw,
+                reason: Some(ref why),
+                ..
+            } if why == "failed"
+        ),
+        "restricted mcp threads call must abort with failure: {hold_mcp_release:?}"
+    );
+
+    let state_dir = h.dir.join("state");
+    let restricted_turns = hey_computer::store::list_turns(
+        &state_dir,
+        &hey_computer::store::ListFilter {
+            lane: Some(hey_computer::store::Lane::Restricted),
+            include_hidden: true,
+            include_suppressed: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let restricted_ctx = restricted_turns
+        .iter()
+        .find(|t| t.request.contains("Restricted context check"))
+        .expect("restricted context turn in db");
+    assert!(
+        !restricted_ctx
+            .answer
+            .contains("<untrusted_threads_context>")
+            && !restricted_ctx.answer.contains("Pineapple"),
+        "restricted turn leaked human threads context: {}",
+        restricted_ctx.answer
+    );
+
+    // 5. Human `list_threads` and `<untrusted_threads_context>` exclude Automated, Restricted, and Caller turns!
+    let human_ctx_probe = h.ask("human_ctx_probe", true).await;
+    let human_prompt = answer(&human_ctx_probe);
+    assert!(
+        !human_prompt.contains("probe_automated")
+            && !human_prompt.contains("probe_caller")
+            && !human_prompt.contains("Restricted context check"),
+        "human <untrusted_threads_context> leaked isolated lanes: {human_prompt}"
+    );
+
+    let listed = h.ask("human_list_threads", true).await;
+    let listed_text = answer(&listed);
+    assert!(listed_text.contains("seed_human_thread"), "{listed_text}");
+    assert!(
+        !listed_text.contains("probe_automated")
+            && !listed_text.contains("auto_try_threads")
+            && !listed_text.contains("probe_caller")
+            && !listed_text.contains("caller_try_threads")
+            && !listed_text.contains("Restricted context check")
+            && !listed_text.contains("Restricted mcp threads check"),
+        "human list_threads leaked isolated lanes: {listed_text}"
     );
 
     h.stop().await;

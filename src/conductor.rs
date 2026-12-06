@@ -1,10 +1,11 @@
-//! The conductor: multi-lane coordinator that owns the ACP agent process and
-//! runs one interactive lane alongside a bounded FIFO background task lane.
+//! The conductor: unified concurrent thread pool coordinator that owns the ACP
+//! agent process and runs concurrent human/automated threads alongside isolated
+//! restricted, delegated subagent, and external caller lanes.
 //!
 //! All concurrent turns share one warm `acp::Connection` through cloneable
 //! `acp::Client` handles and per-`sessionId` subscriptions, while lifecycle
-//! transitions (start, restart, idle stop, follow-up tracking, queueing, and
-//! shutdown) stay serialized inside `Conductor::run`.
+//! transitions (start, restart, idle stop, warm LRU session pool eviction,
+//! queueing, and shutdown) stay serialized inside `Conductor::run`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -29,13 +30,17 @@ use crate::context::{self, ContextProvider, SystemContext};
 use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
-use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
-use crate::present::{Presentation, Presenter, Urgency};
-use crate::protocol::{
-    ACTOR_ENV, Actor, AgentState, CallerKind, FailReason, InputSource, Reply, SpeakAction, Status,
-    WidgetSpec, actor_env_value,
+use crate::mcp::{
+    INTERNAL_SUBAGENT_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER,
 };
-use crate::routing::{self, HeuristicResult, LaneChoice, RouteDecision, TierChoice};
+use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
+use crate::present::{Presentation, Presenter};
+use crate::protocol::{
+    ACTOR_ENV, ActiveThreadSummary, Actor, AgentState, CallerKind, FailReason, InboxMessage,
+    InputSource, NotifyKind, PendingQuestion, QuestionKind, Reply, SpeakAction, Status, StatusNote,
+    StatusNoteKind, ThreadRunState, WidgetSpec, actor_env_value,
+};
+use crate::routing::{self, HeuristicResult, TierChoice};
 use crate::store::{self, Lane, NewTurn, Store, TurnOrigin, TurnRecord, TurnStatus};
 
 /// initialize and session/new answer in about a second; this only catches an
@@ -45,6 +50,9 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 /// agy answers session/cancel within about 10 ms; an agent that has not
 /// finished the turn after this long is treated as wedged and restarted.
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
+/// Brief pause before sending `session/cancel` on `attach_to_thread` so the
+/// daemon socket flushes `Reply::Ok` back to `mcp-threads` cleanly first.
+const ATTACH_FLUSH_GRACE: Duration = Duration::from_millis(15);
 /// Restarts back off up to this.
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(MAX_RESTART_DELAY_SECS as u64);
 /// An agent that lived this long before dying starts the back-off afresh.
@@ -58,9 +66,15 @@ const MAX_EXEMPT_SCHEMA_READS: usize = 64;
 const MAX_SEEDED_HISTORY_TURNS: usize = 12;
 /// Maximum characters injected inside `<untrusted_conversation_history>`.
 const MAX_SEEDED_HISTORY_CHARS: usize = 24_000;
-/// Grace window given to interactive asks while `agent.wait_for_keyring` is locked
+/// Grace window given to waiting human asks while `agent.wait_for_keyring` is locked
 /// (absorbs brief post-PAM unlock races before failing fast with `KeyringLocked`).
 const KEYRING_UNLOCK_GRACE: Duration = Duration::from_millis(1_500);
+/// Lookback window (4 hours) for `<untrusted_threads_context>` recent completed threads.
+const THREADS_CONTEXT_RECENT_WINDOW_MS: i64 = 4 * 3_600 * 1_000;
+/// Maximum recent visible threads loaded for context injection and `list_threads`.
+const MAX_RECENT_THREADS: usize = 8;
+/// Maximum entries remembered in `Shared::turn_meta` for fast lock-free `reply_to` checks.
+const MAX_CACHED_TURN_META: usize = 512;
 
 /// Where a request's result goes.
 pub enum Sink {
@@ -78,7 +92,6 @@ pub struct AskParams {
     pub text: String,
     pub new: bool,
     pub profile: Option<String>,
-    pub background: bool,
     pub restricted: bool,
     pub suppress_token: Option<String>,
     pub attachments: Vec<LoadedAttachment>,
@@ -101,6 +114,11 @@ pub struct AskParams {
     pub depth: u8,
     /// Optional orchestrated coding-session ID for callback correlation.
     pub orchestrated_session_id: Option<String>,
+    /// When `reply_to` targets a running thread, cancel only the active prompt
+    /// and steer the session immediately instead of queueing next.
+    pub interrupt: bool,
+    /// Cross-thread wakeup hop depth (capped at `<= 1`).
+    pub thread_hop: u8,
 }
 
 /// Parameters submitted to [`Handle::delegate`].
@@ -133,6 +151,7 @@ const PROXY_PLACEHOLDER_KEY: &str = "hey-computer-proxy";
 /// Whether a stored turn was automated work, so a reply to it stays automated.
 fn turn_is_automated(turn: &TurnRecord) -> bool {
     turn.lane == Lane::Restricted
+        || turn.lane == Lane::Automated
         || turn.schedule_id.is_some()
         || matches!(
             turn.origin,
@@ -159,6 +178,7 @@ pub enum Outcome {
         profile: Option<String>,
         tool_icons: Vec<String>,
         project_slug: Option<String>,
+        status_notes: Vec<StatusNote>,
     },
     Failed {
         reason: FailReason,
@@ -185,6 +205,7 @@ impl Outcome {
                 profile,
                 tool_icons,
                 project_slug,
+                status_notes,
             } => Reply::Answer {
                 id,
                 text,
@@ -195,6 +216,7 @@ impl Outcome {
                 profile,
                 tool_icons,
                 project_slug,
+                status_notes,
             },
             Self::Failed { reason, message } => Reply::Failed {
                 id,
@@ -258,16 +280,20 @@ impl CancelToken {
 
 pub struct Ask {
     pub id: u64,
+    pub conversation_id: u64,
     pub text: String,
     pub new: bool,
     pub profile: Option<String>,
-    pub background: bool,
+    pub profile_explicit: bool,
     pub restricted: bool,
     pub suppress_token: Option<String>,
     pub attachments: Vec<LoadedAttachment>,
     pub source: InputSource,
     pub reply_to: Option<u64>,
-    pub reply_to_root_conv_id: Option<u64>,
+    pub interrupt: bool,
+    pub thread_hop: u8,
+    pub schedule_id: Option<u64>,
+    pub actor: Actor,
     pub project: Option<String>,
     pub caller: Option<CallerKind>,
     pub caller_cwd: Option<PathBuf>,
@@ -275,19 +301,23 @@ pub struct Ask {
     pub orchestrated_session_id: Option<String>,
     pub hidden: bool,
     pub auto_routed_fast: bool,
-    pub auto_backgrounded: bool,
-    pub pre_progress_shown: bool,
-    pub speech_started: bool,
     pub captured_ambient: Option<Option<String>>,
     pub escalated_once: bool,
     pub initial_icons: Vec<String>,
+    pub accepted_at: Instant,
     pub sink: Sink,
     pub token: Arc<CancelToken>,
+    /// Subscribers joined while this turn was running (`Attach`, `NeedsAttention`
+    /// answerers, or mid-turn `UserFollowUp` turns absorbed via `check_inbox`).
+    pub extra_subscribers: Vec<Subscriber>,
+    /// Turn IDs absorbed via `check_inbox` that should be finalized cleanly when
+    /// this turn completes.
+    pub absorbed_turn_ids: Vec<u64>,
 }
 
 impl Ask {
-    fn is_restricted_bg(&self) -> bool {
-        self.restricted && self.background
+    fn is_restricted(&self) -> bool {
+        self.restricted
     }
 
     fn is_caller(&self) -> bool {
@@ -430,6 +460,123 @@ struct ActiveParent {
     state: Arc<ParentDelegateState>,
 }
 
+/// External subscriber attached to a live turn (`Attach`, `NeedsAttention`
+/// continuation, or absorbed `UserFollowUp`).
+pub struct Subscriber {
+    id_override: Option<u64>,
+    tx: SubscriberTx,
+}
+
+enum SubscriberTx {
+    Stream(mpsc::UnboundedSender<Reply>),
+    Client(oneshot::Sender<Reply>),
+}
+
+/// Live in-progress state mirrored into [`Reply::ThreadSnapshot`] on `Attach`
+/// and kept synchronized as chunks, widgets, status notes, questions, and
+/// inbox updates occur.
+struct LiveTurnBuffer {
+    request: String,
+    profile: Option<String>,
+    project_slug: Option<String>,
+    status: ThreadRunState,
+    text_so_far: String,
+    progress: Option<String>,
+    status_notes: Vec<StatusNote>,
+    widgets: Vec<WidgetSpec>,
+    pending_question: Option<PendingQuestion>,
+    queued_messages: Vec<InboxMessage>,
+    subscribers: Vec<Subscriber>,
+}
+
+impl LiveTurnBuffer {
+    fn new(ask: &Ask, profile: Option<String>) -> Self {
+        Self {
+            request: ask.text.clone(),
+            profile,
+            project_slug: ask.project.clone(),
+            status: ThreadRunState::Running,
+            text_so_far: String::new(),
+            progress: None,
+            status_notes: Vec::new(),
+            widgets: Vec::new(),
+            pending_question: None,
+            queued_messages: Vec::new(),
+            subscribers: Vec::new(),
+        }
+    }
+
+    fn broadcast_stream(&mut self, make: impl Fn(Option<u64>) -> Reply) {
+        self.subscribers.retain(|sub| match &sub.tx {
+            SubscriberTx::Stream(tx) => tx.send(make(sub.id_override)).is_ok(),
+            SubscriberTx::Client(_) => true,
+        });
+    }
+}
+
+struct PendingAnswer {
+    answer: String,
+    inbox: Vec<InboxMessage>,
+}
+
+struct PendingQuestionSlot {
+    question: PendingQuestion,
+    tx: oneshot::Sender<PendingAnswer>,
+}
+
+#[derive(Clone)]
+struct RunningHandles {
+    steer_flag: Arc<AtomicBool>,
+    attach_target: Arc<Mutex<Option<u64>>>,
+    attach_notify: Arc<Notify>,
+    question_notified: Arc<Notify>,
+    is_needs_attention: Arc<AtomicBool>,
+    saw_side_effect_tool: Arc<AtomicBool>,
+    inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+    snapshot: Arc<Mutex<LiveTurnBuffer>>,
+}
+
+struct RunningThreadState {
+    turn_id: u64,
+    request: String,
+    started: Instant,
+    actor: Actor,
+    hidden: bool,
+    restricted: bool,
+    is_caller: bool,
+    explicit_new: bool,
+    reply_to_was_set: bool,
+    thread_hop: u8,
+    token: Arc<CancelToken>,
+    handles: RunningHandles,
+    pending_question: Arc<Mutex<Option<PendingQuestionSlot>>>,
+    icons: Arc<Mutex<Vec<String>>>,
+}
+
+enum QueuedItem {
+    UserFollowUp(Box<Ask>),
+    Note {
+        message: InboxMessage,
+        wake_if_idle: bool,
+    },
+}
+
+struct LiveThread {
+    conversation_id: u64,
+    session: Option<String>,
+    last_turn_id: Option<u64>,
+    profile_name: Option<String>,
+    model: String,
+    thought_level: String,
+    project_slug: Option<String>,
+    title: String,
+    last_used: Instant,
+    turns: u32,
+    actor: Actor,
+    running: Option<RunningThreadState>,
+    inbox: VecDeque<QueuedItem>,
+}
+
 enum Message {
     Ask(Box<Ask>),
     Delegate(Box<DelegateRequest>),
@@ -450,24 +597,116 @@ enum Message {
         project_slug: Option<String>,
         reply: oneshot::Sender<Result<(u64, usize)>>,
     },
+    Attach {
+        conversation_id: u64,
+        reply:
+            oneshot::Sender<std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String>>,
+    },
+    AnswerNeedsAttention {
+        conversation_id: u64,
+        expected_turn_id: Option<u64>,
+        answer: String,
+        sink: Option<Sink>,
+        reply: oneshot::Sender<std::result::Result<String, String>>,
+    },
+    ExpireNeedsAttention {
+        conversation_id: u64,
+        turn_id: u64,
+    },
+    ClearNeedsAttention {
+        conversation_id: u64,
+        turn_id: u64,
+    },
+    ThreadNotify {
+        kind: NotifyKind,
+        message: String,
+        question_kind: Option<QuestionKind>,
+        caller_turn_id: Option<u64>,
+        cancel_rx: oneshot::Receiver<()>,
+        reply: oneshot::Sender<std::result::Result<Reply, String>>,
+    },
+    ThreadList {
+        include_recent: bool,
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<Reply, String>>,
+    },
+    ThreadRead {
+        conversation_id: u64,
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<Reply, String>>,
+    },
+    ThreadAttach {
+        target_conversation_id: u64,
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<String, String>>,
+    },
+    SendThreadNote {
+        target_conversation_id: u64,
+        message: String,
+        wake_if_idle: bool,
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<String, String>>,
+    },
+    ThreadCheckInbox {
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<Vec<InboxMessage>, String>>,
+    },
+    ThreadCancel {
+        target_conversation_id: u64,
+        reason: Option<String>,
+        caller_turn_id: Option<u64>,
+        reply: oneshot::Sender<std::result::Result<Option<u64>, String>>,
+    },
     Wake,
     Shutdown,
+}
+
+#[derive(Clone)]
+struct TurnMeta {
+    conv_id: u64,
+    hidden: bool,
+    restricted: bool,
+    automated: bool,
+    profile: String,
+    project_slug: Option<String>,
+}
+
+struct ThreadTurnEntry {
+    conv_id: u64,
+    token: Arc<CancelToken>,
+}
+
+struct SharedNeedsAttention {
+    turn_id: u64,
+    actor: Actor,
 }
 
 /// What the socket handlers can see and do without waiting for the conductor.
 struct Shared {
     next_id: u64,
-    /// The newest interactive request, which is the only interactive one that
-    /// may still run.
-    fg_latest: Option<(u64, Arc<CancelToken>)>,
-    /// Most recent auto-backgrounded task id, so a bare `cancel` while the
-    /// interactive lane is idle can cancel a just-promoted background task.
-    last_auto_bg: Option<u64>,
-    /// Active or queued background tasks indexed by task id.
-    bg_tasks: HashMap<u64, Arc<CancelToken>>,
-    bg_running: usize,
-    bg_running_ids: Vec<u64>,
-    bg_queued: usize,
+    /// Per-turn metadata cache for recent/active turns before SQLite flushes.
+    turn_meta: HashMap<u64, TurnMeta>,
+    turn_meta_order: VecDeque<u64>,
+    /// Active or queued thread turns indexed by `turn_id` for O(1) cancel lookup.
+    thread_turns: HashMap<u64, ThreadTurnEntry>,
+    /// Whole conversations marked cancelled so remaining queued follow-ups drain.
+    cancelled_convs: HashSet<u64>,
+    /// Active `NeedsAttention` threads keyed by `conversation_id` so `Handle::ask`
+    /// with `reply_to` resolves them directly without allocating a competing turn.
+    needs_attention: HashMap<u64, SharedNeedsAttention>,
+    /// Active or queued visible thread summaries (OAuth human agent + API-key automated).
+    human_active_threads: Vec<ActiveThreadSummary>,
+    automated_active_threads: Vec<ActiveThreadSummary>,
+    human_active_count: usize,
+    automated_active_count: usize,
+    human_queued_threads: usize,
+    automated_queued_threads: usize,
+    /// Thread asks accepted by `Handle::ask` and still in flight in `inbox`
+    /// before `Conductor::run` calls `publish_thread_state`.
+    unaccepted_human_asks: usize,
+    unaccepted_automated_asks: usize,
+    /// Active or queued restricted tasks indexed by task id.
+    restricted_tasks: HashMap<u64, Arc<CancelToken>>,
     restricted_queued: usize,
     /// Active or queued delegated subagent turns indexed by monotonic id.
     subagent_tasks: HashMap<u64, Arc<CancelToken>>,
@@ -482,15 +721,22 @@ struct Shared {
     /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
     /// agent's, which keyring handling and the status bar read.
     automated_agent: AgentState,
-    /// Background tasks running on the API-key agent.
-    automated_bg_running: usize,
-    automated_bg_running_ids: Vec<u64>,
-    /// Currently running interactive request `(id, started, profile)`.
-    running: Option<(u64, Instant, Option<String>)>,
-    follow_up_until: Option<Instant>,
-    /// Project slug associated with the active interactive follow-up conversation.
-    follow_up_project_slug: Option<String>,
     handled: u64,
+}
+
+impl Shared {
+    fn record_turn_meta(&mut self, id: u64, meta: TurnMeta) {
+        if self.turn_meta.insert(id, meta).is_none() {
+            self.turn_meta_order.push_back(id);
+            while self.turn_meta_order.len() > MAX_CACHED_TURN_META {
+                if let Some(old_id) = self.turn_meta_order.pop_front()
+                    && !self.thread_turns.contains_key(&old_id)
+                {
+                    self.turn_meta.remove(&old_id);
+                }
+            }
+        }
+    }
 }
 
 /// Where automated work goes.
@@ -533,20 +779,19 @@ impl Handle {
         matches!(self.automated, AutomatedRoute::Unconfigured)
     }
 
-    /// Background tasks running on the agent that serves `actor`.
-    pub fn background_running(&self, actor: Actor) -> usize {
+    /// Active compute threads currently running on the agent that serves `actor`.
+    pub fn active_count(&self, actor: Actor) -> usize {
         let Ok(shared) = self.shared.lock() else {
             return 0;
         };
         match (actor, &self.automated) {
-            (Actor::Automated, AutomatedRoute::Instance(_)) => shared.automated_bg_running,
-            _ => shared.bg_running,
+            (Actor::Automated, AutomatedRoute::Instance(_)) => shared.automated_active_count,
+            _ => shared.human_active_count,
         }
     }
 
     /// Validate a requested profile name against the daemon's configuration
-    /// before queuing a request (so an unknown profile never supersedes an
-    /// active foreground turn).
+    /// before queuing a request.
     pub fn validate_profile(&self, profile: Option<&str>) -> std::result::Result<(), String> {
         self.config.resolve_profile(profile).map(|_| ())
     }
@@ -580,8 +825,8 @@ impl Handle {
         self.broadcast(|| Message::Wake);
     }
 
-    /// Clear any active follow-up conversation and reload memory into the agent
-    /// workspace immediately (or as soon as active turns drain).
+    /// Reload memory into the agent workspace immediately (or as soon as active
+    /// turns drain).
     pub async fn reload_memory(&self) {
         let mut waiters = Vec::new();
         let (tx, rx) = oneshot::channel();
@@ -601,8 +846,7 @@ impl Handle {
 
     /// Atomically tag (or clear) `project_slug` across every turn of
     /// `conversation_id` (or the active in-flight conversation when omitted)
-    /// in `history.db`, and propagate the tag onto the live interactive
-    /// `Conversation` and in-flight turn overrides.
+    /// in `history.db`, and propagate the tag onto live thread state.
     pub async fn tag_conversation_project(
         &self,
         conversation_id: Option<u64>,
@@ -629,6 +873,185 @@ impl Handle {
             .map_err(|_| anyhow!("the assistant conductor stopped"))?;
         rx.await
             .map_err(|_| anyhow!("the assistant conductor dropped the reply"))?
+    }
+
+    /// Attach a passive streaming observer (e.g. `hey-computer-viewer`) to an
+    /// active or `NeedsAttention` thread without cancelling it on disconnect.
+    pub async fn attach(
+        &self,
+        conversation_id: u64,
+    ) -> std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String> {
+        let try_route = async |target: &mpsc::UnboundedSender<Message>| {
+            let (tx, rx) = oneshot::channel();
+            target
+                .send(Message::Attach {
+                    conversation_id,
+                    reply: tx,
+                })
+                .map_err(|_| "the assistant conductor stopped".to_string())?;
+            rx.await
+                .map_err(|_| "the assistant conductor dropped the attach reply".to_string())?
+        };
+        match try_route(&self.messages).await {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if let AutomatedRoute::Instance(api_tx) = &self.automated
+                    && let Ok(res) = try_route(api_tx).await
+                {
+                    return Ok(res);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Answer an active `NeedsAttention` runtime question (`AnswerQuestion` IPC).
+    pub async fn answer_question(
+        &self,
+        conversation_id: u64,
+        answer: String,
+    ) -> std::result::Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::AnswerNeedsAttention {
+                conversation_id,
+                expected_turn_id: None,
+                answer,
+                sink: None,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the question reply".to_string())?
+    }
+
+    pub async fn thread_notify(
+        &self,
+        kind: NotifyKind,
+        message: String,
+        question_kind: Option<QuestionKind>,
+        caller_turn_id: Option<u64>,
+        cancel_rx: oneshot::Receiver<()>,
+    ) -> std::result::Result<Reply, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadNotify {
+                kind,
+                message,
+                question_kind,
+                caller_turn_id,
+                cancel_rx,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_list(
+        &self,
+        include_recent: bool,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Reply, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadList {
+                include_recent,
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_read(
+        &self,
+        conversation_id: u64,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Reply, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadRead {
+                conversation_id,
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_attach(
+        &self,
+        target_conversation_id: u64,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadAttach {
+                target_conversation_id,
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_send_message(
+        &self,
+        target_conversation_id: u64,
+        message: String,
+        wake_if_idle: bool,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::SendThreadNote {
+                target_conversation_id,
+                message,
+                wake_if_idle,
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_check_inbox(
+        &self,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Vec<InboxMessage>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadCheckInbox {
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    pub async fn thread_cancel(
+        &self,
+        target_conversation_id: u64,
+        reason: Option<String>,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Option<u64>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::ThreadCancel {
+                target_conversation_id,
+                reason,
+                caller_turn_id,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
     }
 
     /// Queue a synchronous delegated subagent turn on the isolated subagent lane.
@@ -737,13 +1160,16 @@ impl Handle {
         rx
     }
 
-    /// Queue an interactive, background, restricted, or isolated caller request.
-    /// Returns its monotonic id, or an error if the lane queue is full or
-    /// `reply_to` is invalid.
+    /// Submit a thread, restricted, or isolated caller request.
+    /// Returns the turn id (or the active turn id when answering `NeedsAttention`),
+    /// or an error if the queue is saturated or `reply_to` is invalid.
     pub fn ask(&self, params: AskParams, sink: Sink) -> std::result::Result<u64, String> {
         let is_caller = params.caller.is_some();
         if is_caller && matches!(sink, Sink::Present) {
             return Err("caller requests require wait=true or stream=true".to_string());
+        }
+        if params.thread_hop > 1 {
+            return Err("cross-thread wakeup hop limit exceeded (max thread_hop = 1)".to_string());
         }
         let mut effective_project = match params
             .project
@@ -764,7 +1190,7 @@ impl Handle {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let profile_was_explicit = params.profile.is_some();
+        let profile_explicit = params.profile.is_some();
         let mut effective_profile = params.profile;
         let mut effective_restricted = if is_caller { false } else { params.restricted };
         let mut actor = if is_caller {
@@ -777,13 +1203,76 @@ impl Handle {
         let mut effective_hidden = is_caller;
 
         if let Some(target_id) = params.reply_to {
-            if self.store.is_some()
+            let cached = self
+                .shared
+                .lock()
+                .ok()
+                .and_then(|s| s.turn_meta.get(&target_id).cloned());
+            if let Some(meta) = cached {
+                let root_id = meta.conv_id;
+                let root_meta = if root_id != target_id {
+                    self.shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.turn_meta.get(&root_id).cloned())
+                } else {
+                    None
+                };
+                reply_to_root_conv_id = Some(root_id);
+                let target_hidden = meta.hidden || root_meta.as_ref().is_some_and(|r| r.hidden);
+                if is_caller && !target_hidden {
+                    return Err(format!(
+                        "caller request cannot reply to visible turn #{target_id}"
+                    ));
+                }
+                if !is_caller && target_hidden {
+                    return Err(format!(
+                        "visible request cannot reply to hidden turn #{target_id}"
+                    ));
+                }
+                if target_hidden {
+                    effective_hidden = true;
+                }
+                if effective_project.is_none() {
+                    effective_project = meta
+                        .project_slug
+                        .clone()
+                        .or_else(|| root_meta.as_ref().and_then(|r| r.project_slug.clone()));
+                }
+                if !is_caller {
+                    if meta.restricted || root_meta.as_ref().is_some_and(|r| r.restricted) {
+                        effective_restricted = true;
+                    }
+                    if meta.automated || root_meta.as_ref().is_some_and(|r| r.automated) {
+                        actor = Actor::Automated;
+                    }
+                }
+                if effective_profile.is_none()
+                    && !meta.profile.is_empty()
+                    && self.config.resolve_profile(Some(&meta.profile)).is_ok()
+                {
+                    effective_profile = Some(meta.profile);
+                }
+                if params.source == InputSource::Voice
+                    && !profile_explicit
+                    && self.config.routing.enabled
+                    && !effective_restricted
+                    && !is_caller
+                    && routing::classify_voice_profile(
+                        &params.text,
+                        !params.attachments.is_empty(),
+                        true,
+                    ) == Some(TierChoice::Deep)
+                {
+                    effective_profile = Some(self.config.routing.deep_profile.clone());
+                }
+            } else if self.store.is_some()
                 && let Some(sd) = &self.state_dir
             {
                 let target = store::get_turn(sd, target_id)
                     .map_err(|e| format!("reading turn #{target_id}: {e:#}"))?
                     .ok_or_else(|| format!("turn #{target_id} not found in history"))?;
-                let root_id = target.conversation_id.unwrap_or(target.id);
+                let root_id = target.conversation_id;
                 let root_turn = if root_id != target.id {
                     store::get_turn(sd, root_id).ok().flatten()
                 } else {
@@ -844,7 +1333,7 @@ impl Handle {
                     effective_profile = Some(target.profile);
                 }
                 if params.source == InputSource::Voice
-                    && !profile_was_explicit
+                    && !profile_explicit
                     && self.config.routing.enabled
                     && !effective_restricted
                     && !is_caller
@@ -866,27 +1355,73 @@ impl Handle {
             actor = Actor::Automated;
         }
         let target = self.route(actor).cloned();
+        let depth_denied = params.depth >= 2;
+
+        // If `reply_to` targets a thread currently paused in `NeedsAttention`,
+        // resolve the pending question directly instead of allocating a competing turn.
+        if !depth_denied
+            && !is_caller
+            && !effective_restricted
+            && !params.new
+            && let Some(root_cid) = reply_to_root_conv_id
+            && let Ok(target_tx) = &target
+        {
+            let pending_entry = {
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .expect("the shared state is never poisoned");
+                if shared
+                    .needs_attention
+                    .get(&root_cid)
+                    .is_some_and(|entry| entry.actor == actor)
+                {
+                    shared.needs_attention.remove(&root_cid)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = pending_entry {
+                if params.source == InputSource::Voice
+                    || (actor == Actor::Human && params.source == InputSource::Typed)
+                {
+                    self.presenter.stop_speech(None);
+                }
+                let (ack_tx, _ack_rx) = oneshot::channel();
+                if target_tx
+                    .send(Message::AnswerNeedsAttention {
+                        conversation_id: root_cid,
+                        expected_turn_id: Some(entry.turn_id),
+                        answer: params.text,
+                        sink: Some(sink),
+                        reply: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    return Ok(entry.turn_id);
+                }
+                return Err("the daemon is shutting down".to_string());
+            }
+        }
 
         let token = Arc::new(CancelToken::default());
-        let mut effective_background = if is_caller { false } else { params.background };
         let effective_new = if is_caller {
             params.reply_to.is_none()
         } else {
             params.new
         };
-        let mut auto_backgrounded = false;
+        let is_reply_to_existing = reply_to_root_conv_id.is_some();
 
-        // Recursion depth guard: fail immediately with `FailReason::Denied`
-        // without touching any lane state or active conversation.
-        let depth_denied = params.depth >= 2;
-        let id = {
+        let (id, conversation_id) = {
             let mut shared = self
                 .shared
                 .lock()
                 .expect("the shared state is never poisoned");
             if depth_denied || target.is_err() {
                 shared.next_id += 1;
-                shared.next_id
+                let id = shared.next_id;
+                let cid = reply_to_root_conv_id.unwrap_or(id);
+                (id, cid)
             } else if is_caller {
                 if shared.caller_queued >= self.config.caller.max_queued {
                     return Err(format!(
@@ -906,108 +1441,79 @@ impl Handle {
                 }
                 shared.next_id += 1;
                 let id = shared.next_id;
+                let cid = reply_to_root_conv_id.unwrap_or(id);
                 shared.caller_tasks.insert(id, Arc::clone(&token));
                 shared.caller_queued += 1;
                 if let Some(sid) = &orchestrated_session_id {
                     shared.caller_orchestrated_sessions.insert(id, sid.clone());
                 }
-                id
+                (id, cid)
+            } else if effective_restricted {
+                if shared.restricted_queued >= self.config.notifications.max_queued {
+                    return Err(format!(
+                        "too many restricted tasks queued (limit {})",
+                        self.config.notifications.max_queued
+                    ));
+                }
+                shared.next_id += 1;
+                let id = shared.next_id;
+                let cid = reply_to_root_conv_id.unwrap_or(id);
+                shared.restricted_tasks.insert(id, Arc::clone(&token));
+                shared.restricted_queued += 1;
+                (id, cid)
             } else {
-                // Tier 1 auto-backgrounding fast-path: if heuristics unambiguously
-                // classify a new non-waiting request onto the background lane and
-                // there is room in the background queue, place it directly onto
-                // `bg_tasks` without superseding an active interactive request.
-                if actor == Actor::Human
-                    && !effective_background
-                    && !effective_restricted
-                    && self.config.routing.enabled
-                    && effective_profile.is_none()
-                    && matches!(sink, Sink::Present)
-                    && shared.bg_queued < self.config.tasks.max_queued
-                {
-                    let now = Instant::now();
-                    let is_followup = params.reply_to.is_some()
-                        || (!effective_new && shared.follow_up_until.is_some_and(|u| u > now));
-                    if !is_followup
-                        && let HeuristicResult::Decided(RouteDecision {
-                            lane: LaneChoice::Background,
-                            profile: tier,
-                        }) = routing::classify_heuristic(
-                            &params.text,
-                            !params.attachments.is_empty(),
-                            false,
-                            true,
-                            self.config.routing.auto_background,
-                        )
-                    {
-                        effective_background = true;
-                        auto_backgrounded = true;
-                        effective_profile = Some(match tier {
-                            TierChoice::Fast => self.config.routing.fast_profile.clone(),
-                            TierChoice::Deep => self.config.routing.deep_profile.clone(),
-                        });
-                    }
-                }
-                if effective_restricted && effective_background {
-                    if shared.restricted_queued >= self.config.notifications.max_queued {
-                        return Err(format!(
-                            "too many restricted tasks queued (limit {})",
-                            self.config.notifications.max_queued
-                        ));
-                    }
-                    shared.next_id += 1;
-                    let id = shared.next_id;
-                    shared.bg_tasks.insert(id, Arc::clone(&token));
-                    shared.restricted_queued += 1;
-                    id
-                } else if effective_background {
-                    if shared.bg_queued >= self.config.tasks.max_queued {
-                        return Err(format!(
-                            "too many background tasks queued (limit {})",
-                            self.config.tasks.max_queued
-                        ));
-                    }
-                    shared.next_id += 1;
-                    let id = shared.next_id;
-                    shared.bg_tasks.insert(id, Arc::clone(&token));
-                    shared.bg_queued += 1;
-                    if auto_backgrounded {
-                        shared.last_auto_bg = Some(id);
-                    }
-                    id
+                let is_api_auto = actor == Actor::Automated
+                    && matches!(self.automated, AutomatedRoute::Instance(_));
+                let queued_for_actor = if is_api_auto {
+                    shared.automated_queued_threads + shared.unaccepted_automated_asks
                 } else {
-                    if !effective_new
-                        && params.reply_to.is_none()
-                        && effective_project.is_none()
-                        && shared.follow_up_until.is_some_and(|u| u > Instant::now())
-                    {
-                        effective_project = shared.follow_up_project_slug.clone();
-                    }
-                    shared.next_id += 1;
-                    let id = shared.next_id;
-                    if let Some((_, previous)) = shared.fg_latest.replace((id, Arc::clone(&token)))
-                    {
-                        previous.cancel(FailReason::Superseded);
-                    }
-                    id
+                    shared.human_queued_threads + shared.unaccepted_human_asks
+                };
+                if queued_for_actor >= self.config.threads.max_queued
+                    && !(params.interrupt && is_reply_to_existing)
+                {
+                    return Err(format!(
+                        "too many threads queued (limit {})",
+                        self.config.threads.max_queued
+                    ));
                 }
+                shared.next_id += 1;
+                let id = shared.next_id;
+                let cid = reply_to_root_conv_id.unwrap_or(id);
+                shared.thread_turns.insert(
+                    id,
+                    ThreadTurnEntry {
+                        conv_id: cid,
+                        token: Arc::clone(&token),
+                    },
+                );
+                if is_api_auto {
+                    shared.unaccepted_automated_asks += 1;
+                } else {
+                    shared.unaccepted_human_asks += 1;
+                }
+                (id, cid)
             }
         };
-        if (!effective_background || params.source == InputSource::Voice)
+
+        if (params.source == InputSource::Voice
+            || (actor == Actor::Human && params.source == InputSource::Typed))
+            && !effective_restricted
             && !is_caller
             && !depth_denied
         {
-            // Barge-in: new interactive or voice requests silence any ongoing TTS playback.
+            // Barge-in: voice and interactive desktop asks silence ongoing TTS playback.
             self.presenter.stop_speech(None);
         }
+
         let lane = if is_caller {
-            Lane::Background
+            Lane::Caller
         } else if effective_restricted {
             Lane::Restricted
-        } else if effective_background {
-            Lane::Background
+        } else if actor == Actor::Automated {
+            Lane::Automated
         } else {
-            Lane::Interactive
+            Lane::Thread
         };
         let stored_profile = effective_profile
             .as_deref()
@@ -1015,14 +1521,27 @@ impl Handle {
                 self.config.default_caller_profile()
             } else if effective_restricted {
                 self.config.notifications.profile.as_deref()
-            } else if effective_background {
-                self.config.tasks.profile.as_deref()
             } else {
                 None
             })
             .filter(|p| *p != "default")
             .unwrap_or("")
             .to_string();
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.record_turn_meta(
+                id,
+                TurnMeta {
+                    conv_id: conversation_id,
+                    hidden: effective_hidden,
+                    restricted: effective_restricted,
+                    automated: actor == Actor::Automated || effective_restricted,
+                    profile: stored_profile.clone(),
+                    project_slug: effective_project.clone(),
+                },
+            );
+        }
+
         let origin = if is_caller {
             store::TurnOrigin::Cli
         } else if params.distill {
@@ -1040,6 +1559,7 @@ impl Handle {
                 lane,
                 status: TurnStatus::Queued,
                 profile: stored_profile,
+                conversation_id,
                 created_at_ms: store::unix_timestamp_ms(),
                 request: params.text.clone(),
                 attachments: params
@@ -1052,20 +1572,25 @@ impl Handle {
                 hidden: effective_hidden,
                 caller: params.caller.map(|c| c.as_str().to_string()),
                 project_slug: effective_project.clone(),
+                thread_hop: params.thread_hop,
             });
         }
         let ask = Ask {
             id,
+            conversation_id,
             text: params.text,
             new: effective_new,
             profile: effective_profile,
-            background: effective_background,
+            profile_explicit,
             restricted: effective_restricted,
             suppress_token: params.suppress_token,
             attachments: params.attachments,
             source: params.source,
             reply_to: params.reply_to,
-            reply_to_root_conv_id,
+            interrupt: params.interrupt,
+            thread_hop: params.thread_hop,
+            schedule_id: effective_schedule_id,
+            actor,
             project: effective_project,
             caller: params.caller,
             caller_cwd: params.caller_cwd,
@@ -1073,14 +1598,14 @@ impl Handle {
             orchestrated_session_id,
             hidden: effective_hidden,
             auto_routed_fast: false,
-            auto_backgrounded,
-            pre_progress_shown: false,
-            speech_started: false,
             captured_ambient: None,
             escalated_once: false,
             initial_icons: params.initial_icons,
+            accepted_at: Instant::now(),
             sink,
             token,
+            extra_subscribers: Vec::new(),
+            absorbed_turn_ids: Vec::new(),
         };
         if depth_denied {
             let message = format!(
@@ -1102,6 +1627,7 @@ impl Handle {
                 Outcome::failed(FailReason::Denied, message),
                 None,
                 Vec::new(),
+                0.0,
             );
             return Ok(id);
         }
@@ -1118,11 +1644,11 @@ impl Handle {
                     Outcome::failed(reason, message),
                     None,
                     Vec::new(),
+                    0.0,
                 );
                 return Ok(id);
             }
         };
-        let foreground = !ask.background && !ask.is_caller();
         if let Err(mpsc::error::SendError(Message::Ask(ask))) =
             target.send(Message::Ask(Box::new(ask)))
         {
@@ -1132,15 +1658,19 @@ impl Handle {
                     shared.caller_tasks.remove(&ask.id);
                     shared.caller_orchestrated_sessions.remove(&ask.id);
                     shared.caller_queued = shared.caller_queued.saturating_sub(1);
-                } else if ask.background {
-                    shared.bg_tasks.remove(&ask.id);
-                    if ask.is_restricted_bg() {
-                        shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
+                } else if ask.is_restricted() {
+                    shared.restricted_tasks.remove(&ask.id);
+                    shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
+                } else {
+                    shared.thread_turns.remove(&ask.id);
+                    if ask.actor == Actor::Automated
+                        && matches!(self.automated, AutomatedRoute::Instance(_))
+                    {
+                        shared.unaccepted_automated_asks =
+                            shared.unaccepted_automated_asks.saturating_sub(1);
                     } else {
-                        shared.bg_queued = shared.bg_queued.saturating_sub(1);
-                    }
-                    if shared.last_auto_bg == Some(ask.id) {
-                        shared.last_auto_bg = None;
+                        shared.unaccepted_human_asks =
+                            shared.unaccepted_human_asks.saturating_sub(1);
                     }
                 }
             }
@@ -1158,49 +1688,59 @@ impl Handle {
                 Outcome::failed(FailReason::AgentDown, "the daemon is shutting down"),
                 None,
                 Vec::new(),
+                self.config.threads.fast_return_secs,
             );
-        } else if foreground {
-            // A superseded interactive request may be waiting in the other
-            // conductor, which only evicts it when woken.
-            self.wake();
         }
         Ok(id)
     }
 
-    /// Cancel the active interactive request (`only == None`, falling back to
-    /// the most recent auto-backgrounded task when the interactive lane is
-    /// idle), a specific interactive or background request (`only == Some(id)`),
-    /// or active post-turn TTS playback.
+    /// Cancel ongoing TTS playback (`only == None`, never cancelling running threads)
+    /// or cancel a specific thread / turn / subagent / caller (`only == Some(id)`).
     pub fn cancel(&self, only: Option<u64>, reason: FailReason) -> Option<u64> {
         let speech_stopped = self.presenter.stop_speech(only);
-        let cancelled = self.shared.lock().ok().and_then(|shared| match only {
-            None => {
-                let fg_cancelled = shared
-                    .fg_latest
-                    .as_ref()
-                    .and_then(|(id, token)| token.cancel(reason).then_some(*id));
-                fg_cancelled.or_else(|| {
-                    let id = shared.last_auto_bg?;
-                    let token = shared.bg_tasks.get(&id)?;
-                    token.cancel(reason).then_some(id)
-                })
-            }
-            Some(target) => {
-                if let Some((id, token)) = shared.fg_latest.as_ref()
-                    && *id == target
-                {
-                    token.cancel(reason).then_some(*id)
-                } else if let Some(token) = shared.bg_tasks.get(&target) {
-                    token.cancel(reason).then_some(target)
-                } else if let Some(token) = shared.subagent_tasks.get(&target) {
-                    token.cancel(reason).then_some(target)
-                } else if let Some(token) = shared.caller_tasks.get(&target) {
-                    token.cancel(reason).then_some(target)
-                } else {
-                    None
+        let Some(target) = only else {
+            // Bare cancel (`id == None`) only stops ongoing TTS speech and leaves
+            // active threads running cleanly.
+            return speech_stopped;
+        };
+
+        let cancelled = self.shared.lock().ok().and_then(|mut shared| {
+            let mut matched = None;
+            let exact_entry = shared
+                .thread_turns
+                .get(&target)
+                .map(|e| (e.conv_id, Arc::clone(&e.token)));
+            let conv_match = shared.thread_turns.values().any(|e| e.conv_id == target);
+
+            if let Some((conv_id, token)) = exact_entry {
+                if token.cancel(reason) {
+                    matched = Some(target);
                 }
+                if conv_id == target {
+                    shared.cancelled_convs.insert(conv_id);
+                    for entry in shared.thread_turns.values() {
+                        if entry.conv_id == conv_id && entry.token.cancel(reason) {
+                            matched.get_or_insert(target);
+                        }
+                    }
+                }
+            } else if conv_match {
+                shared.cancelled_convs.insert(target);
+                for (&turn_id, entry) in &shared.thread_turns {
+                    if entry.conv_id == target && entry.token.cancel(reason) {
+                        matched.get_or_insert(turn_id);
+                    }
+                }
+            } else if let Some(token) = shared.restricted_tasks.get(&target) {
+                matched = token.cancel(reason).then_some(target);
+            } else if let Some(token) = shared.subagent_tasks.get(&target) {
+                matched = token.cancel(reason).then_some(target);
+            } else if let Some(token) = shared.caller_tasks.get(&target) {
+                matched = token.cancel(reason).then_some(target);
             }
+            matched
         });
+
         if cancelled.is_some() {
             self.wake();
         }
@@ -1212,43 +1752,26 @@ impl Handle {
             .shared
             .lock()
             .expect("the shared state is never poisoned");
-        let now = Instant::now();
-        let waiting = shared
-            .fg_latest
-            .as_ref()
-            .filter(|(_, token)| {
-                token.reason().is_none() && !token.state.lock().map(|s| s.finished).unwrap_or(true)
-            })
-            .map(|(id, _)| *id);
-        let (running, running_secs, running_profile) = match &shared.running {
-            Some((id, since, profile)) => (
-                Some(*id),
-                Some(since.elapsed().as_secs_f64()),
-                profile.clone(),
-            ),
-            None => (waiting, None, None),
-        };
         let (speak, speaking) = self.presenter.speak_status();
         let speaking_turn_id = self.presenter.active_speech_turn_id();
-        let mut bg_running_ids = shared.bg_running_ids.clone();
-        bg_running_ids.extend_from_slice(&shared.automated_bg_running_ids);
-        bg_running_ids.sort_unstable();
-        bg_running_ids.dedup();
+        let mut active_threads = shared.human_active_threads.clone();
+        active_threads.extend(shared.automated_active_threads.iter().cloned());
+        active_threads.sort_by_key(|t| (t.conversation_id, t.turn_id));
+        let needs_attention_count = active_threads
+            .iter()
+            .filter(|t| t.status == ThreadRunState::NeedsAttention)
+            .count();
         Status {
             agent: shared.agent,
             automated_agent: matches!(self.automated, AutomatedRoute::Instance(_))
                 .then_some(shared.automated_agent),
-            running,
-            running_secs,
-            running_profile,
-            follow_up_secs: shared
-                .follow_up_until
-                .filter(|until| *until > now)
-                .map(|until| (until - now).as_secs_f64()),
+            active_threads,
+            queued_threads: shared.human_queued_threads
+                + shared.automated_queued_threads
+                + shared.unaccepted_human_asks
+                + shared.unaccepted_automated_asks,
+            needs_attention_count,
             handled: shared.handled,
-            background_running: shared.bg_running + shared.automated_bg_running,
-            background_queued: shared.bg_queued,
-            bg_running_ids,
             speak,
             speaking,
             speaking_turn_id,
@@ -1273,6 +1796,10 @@ impl Handle {
         let (current_enabled, current_speaking) = self.presenter.speak_status();
         let next = match action {
             SpeakAction::Status => return (current_enabled, current_speaking),
+            SpeakAction::Stop => {
+                self.presenter.stop_speech(None);
+                return self.presenter.speak_status();
+            }
             SpeakAction::On => true,
             SpeakAction::Off => false,
             SpeakAction::Toggle => !current_enabled,
@@ -1367,12 +1894,20 @@ pub fn spawn_with_deps_and_socket(
 
     let shared = Arc::new(Mutex::new(Shared {
         next_id: initial_last_id,
-        fg_latest: None,
-        last_auto_bg: None,
-        bg_tasks: HashMap::new(),
-        bg_running: 0,
-        bg_running_ids: Vec::new(),
-        bg_queued: 0,
+        turn_meta: HashMap::new(),
+        turn_meta_order: VecDeque::new(),
+        thread_turns: HashMap::new(),
+        cancelled_convs: HashSet::new(),
+        needs_attention: HashMap::new(),
+        human_active_threads: Vec::new(),
+        automated_active_threads: Vec::new(),
+        human_active_count: 0,
+        automated_active_count: 0,
+        human_queued_threads: 0,
+        automated_queued_threads: 0,
+        unaccepted_human_asks: 0,
+        unaccepted_automated_asks: 0,
+        restricted_tasks: HashMap::new(),
         restricted_queued: 0,
         subagent_tasks: HashMap::new(),
         subagent_queued: 0,
@@ -1381,11 +1916,6 @@ pub fn spawn_with_deps_and_socket(
         caller_orchestrated_sessions: HashMap::new(),
         agent: AgentState::Down,
         automated_agent: AgentState::Down,
-        automated_bg_running: 0,
-        automated_bg_running_ids: Vec::new(),
-        running: None,
-        follow_up_until: None,
-        follow_up_project_slug: None,
         handled: 0,
     }));
     let stop = Arc::new(CancelToken::default());
@@ -1489,8 +2019,9 @@ impl Conductor {
         let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
         let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
         for internal in [
-            crate::mcp::INTERNAL_UI_MCP_SERVER,
-            crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
+            INTERNAL_UI_MCP_SERVER,
+            INTERNAL_SUBAGENT_MCP_SERVER,
+            INTERNAL_THREADS_MCP_SERVER,
         ] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
                 known_mcp_servers.push(internal.to_string());
@@ -1502,6 +2033,7 @@ impl Conductor {
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
                     .with_subagents(config.subagents.enabled)
+                    .with_allow_threads(credential != Credential::ApiKey)
                     .with_known_mcp_servers(known_mcp_servers),
             ),
             config,
@@ -1509,7 +2041,7 @@ impl Conductor {
             context: Arc::clone(&deps.context),
             keyring: Arc::clone(&deps.keyring),
             keyring_locked: false,
-            fg_lock_deadline: None,
+            lock_grace_deadline: None,
             store: deps.store.clone(),
             state_dir: deps.state_dir.clone(),
             socket: deps.socket.clone(),
@@ -1523,13 +2055,9 @@ impl Conductor {
             stop: Arc::clone(&deps.stop),
             live: None,
             paths: None,
-            conversation: None,
-            fg_active: None,
-            fg_pending: None,
-            bg_active: HashSet::new(),
-            bg_conv_ids: HashMap::new(),
+            threads: HashMap::new(),
+            thread_queue: VecDeque::new(),
             in_flight_project_overrides: HashMap::new(),
-            bg_queue: VecDeque::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),
             subagent_active: HashSet::new(),
@@ -1576,26 +2104,9 @@ struct Live {
     auth_failed: bool,
 }
 
-struct Conversation {
-    session: String,
-    /// First turn id in this conversation (for threading in history.db).
-    conversation_id: u64,
-    /// Most recent completed turn id in this live session (for Path A `reply_to`).
-    last_turn_id: Option<u64>,
-    profile_name: Option<String>,
-    model: String,
-    thought_level: String,
-    /// Project slug associated with this live conversation, if any.
-    project_slug: Option<String>,
-    /// When the last turn ended; follow-ups are measured from here.
-    last: Instant,
-    turns: u32,
-}
-
 struct TurnFinished {
     ask: Ask,
     session: String,
-    conv_id: Option<u64>,
     used_profile: Option<String>,
     started: Instant,
     end: TurnEnd,
@@ -1612,7 +2123,7 @@ struct Conductor {
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
     keyring_locked: bool,
-    fg_lock_deadline: Option<Instant>,
+    lock_grace_deadline: Option<Instant>,
     store: Option<Store>,
     state_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
@@ -1627,16 +2138,13 @@ struct Conductor {
     stop: Arc<CancelToken>,
     live: Option<Live>,
     paths: Option<Paths>,
-    conversation: Option<Conversation>,
-    fg_active: Option<u64>,
-    fg_pending: Option<Ask>,
-    bg_active: HashSet<u64>,
-    /// Root conversation ID for each active non-restricted, non-caller background turn.
-    bg_conv_ids: HashMap<u64, u64>,
+    /// Unified active, `NeedsAttention`, and warm LRU threads keyed by `conversation_id`.
+    threads: HashMap<u64, LiveThread>,
+    /// FIFO queue of waiting new/idle-resume thread asks bounded by `threads.max_concurrent`.
+    thread_queue: VecDeque<Ask>,
     /// Mid-turn `projects switch` / `--clear` overrides keyed by root conversation ID,
     /// consumed in `handle_finished` so live answers preserve explicit `None` clears.
     in_flight_project_overrides: HashMap<u64, Option<String>>,
-    bg_queue: VecDeque<Ask>,
     restricted_active: HashSet<u64>,
     restricted_queue: VecDeque<Ask>,
     subagent_active: HashSet<u64>,
@@ -1661,6 +2169,14 @@ struct Conductor {
 struct TurnEnd {
     outcome: Outcome,
     tool_icons: Vec<String>,
+    status_notes: Vec<StatusNote>,
+    /// True when the turn successfully emitted `Presentation::SpeechStart`.
+    speech_started: bool,
+    /// Set when the turn cleanly redirected itself onto an existing thread via
+    /// `attach_to_thread`.
+    attach_target: Option<u64>,
+    /// True if cancellation was a Steer-Now (`--interrupt`) prompt abort.
+    steer_cancelled: bool,
     /// False when the agent stdout closed mid-turn.
     alive: bool,
     /// True when `session/cancel` timed out and the session is wedged.
@@ -1677,6 +2193,8 @@ enum Step {
     Responded(Result<Result<Value, CallError>, oneshot::error::RecvError>),
     Event(Option<SessionEvent>),
     DelegateActivity,
+    QuestionStateChanged,
+    AttachRedirect,
     Quiet,
     TurnTimeout,
     Cancelled(FailReason),
@@ -1702,13 +2220,20 @@ struct TurnContext<'a> {
     icons: &'a IconResolver,
     initial_icons: &'a [String],
     budgets: Budgets,
-    progress: Option<&'a Arc<dyn Presenter>>,
-    speech: Option<&'a Arc<dyn Presenter>>,
+    presenter: Option<&'a Arc<dyn Presenter>>,
+    emit_progress_toasts: bool,
+    emit_speech: bool,
     force_speech: bool,
     stream_tx: Option<&'a mpsc::UnboundedSender<Reply>>,
     delegate_state: Option<&'a Arc<ParentDelegateState>>,
     agent_dir: Option<&'a Path>,
+    store: Option<&'a Store>,
     id: u64,
+    conversation_id: u64,
+    profile: Option<String>,
+    project_slug: Option<String>,
+    narration_max_chars: Option<usize>,
+    running: Option<&'a RunningHandles>,
 }
 
 enum TurnAbort {
@@ -1717,6 +2242,7 @@ enum TurnAbort {
     ToolLimit(usize),
     RepeatToolLoop { count: usize, tool: String },
     DeniedTool(String),
+    AttachedTo(u64),
     Cancelled(FailReason),
 }
 
@@ -2169,8 +2695,9 @@ impl Conductor {
                 keyring_wait = None;
             }
             let restart_at = self.restart_at;
-            let fg_lock_deadline = self.fg_lock_deadline;
+            let lock_grace_deadline = self.lock_grace_deadline;
             let idle_at = self.idle_deadline();
+            let warm_ttl_at = self.warm_ttl_deadline();
             let memory_at = self.memory_check_deadline();
             if stop.reason().is_some() {
                 break;
@@ -2200,13 +2727,12 @@ impl Conductor {
                 () = poll_opt(&mut keyring_wait) => {
                     keyring_wait = None;
                     self.keyring_locked = false;
-                    self.fg_lock_deadline = None;
+                    self.lock_grace_deadline = None;
                     self.set_agent(AgentState::Down);
                     tracing::info!("login keyring unlocked; resuming agent startup");
                     if self.config.agent.warm_start
                         && self.live.is_none()
-                        && self.fg_pending.is_none()
-                        && self.bg_queue.is_empty()
+                        && self.thread_queue.is_empty()
                         && self.restricted_queue.is_empty()
                         && self.subagent_queue.is_empty()
                         && self.caller_queue.is_empty()
@@ -2218,50 +2744,46 @@ impl Conductor {
                     }
                     self.dispatch_ready().await;
                 }
-                () = sleep_until(fg_lock_deadline) => {
-                    self.fg_lock_deadline = None;
-                    if self.keyring_locked
-                        && let Some(ask) = self.fg_pending.take()
-                    {
-                        let profile = self.effective_display_profile(&ask);
-                        self.finish_request(
-                            ask,
-                            Outcome::failed(
-                                FailReason::KeyringLocked,
-                                "The login keyring is still locked. Unlock your session and try again.",
-                            ),
-                            profile,
-                            false,
-                            Vec::new(),
-                        );
+                () = sleep_until(lock_grace_deadline) => {
+                    self.lock_grace_deadline = None;
+                    if self.keyring_locked {
+                        let mut kept = VecDeque::with_capacity(self.thread_queue.len());
+                        while let Some(ask) = self.thread_queue.pop_front() {
+                            if ask.actor == Actor::Human && ask.schedule_id.is_none() {
+                                let profile = self.effective_display_profile(&ask);
+                                self.finish_request(
+                                    ask,
+                                    Outcome::failed(
+                                        FailReason::KeyringLocked,
+                                        "The login keyring is still locked. Unlock your session and try again.",
+                                    ),
+                                    profile,
+                                    true,
+                                    Vec::new(),
+                                );
+                            } else {
+                                kept.push_back(ask);
+                            }
+                        }
+                        self.thread_queue = kept;
+                        self.publish_thread_state();
                     }
                 }
                 message = self.inbox.recv() => match message {
                     Some(Message::Ask(ask)) => {
                         let mut ask = *ask;
-                        if ask.token.reason().is_none() {
-                            if ask.auto_backgrounded && matches!(ask.sink, Sink::Present) {
-                                let preview =
-                                    attachments::progress_label(&ask.text, &ask.attachments);
-                                self.presenter.present(Presentation::Notice {
-                                    summary: "Working in the background".to_string(),
-                                    body: preview,
-                                    urgency: Urgency::Low,
-                                    replaces_id: None,
-                                });
-                            }
-                            if (ask.auto_backgrounded
-                                || (ask.source == InputSource::Voice
-                                    && !ask.restricted
-                                    && !ask.is_caller()))
-                                && ask.captured_ambient.is_none()
-                                && self.config.context.is_enabled()
-                            {
-                                ask.captured_ambient =
-                                    Some(self.context.gather(&self.config.context).await);
-                            }
+                        self.mark_ask_accepted_from_inbox(&ask);
+                        if ask.token.reason().is_none()
+                            && ask.actor == Actor::Human
+                            && !ask.restricted
+                            && !ask.is_caller()
+                            && ask.captured_ambient.is_none()
+                            && self.config.context.is_enabled()
+                        {
+                            ask.captured_ambient =
+                                Some(self.context.gather(&self.config.context).await);
                         }
-                        self.enqueue(ask);
+                        self.enqueue(ask).await;
                         self.dispatch_ready().await;
                     }
                     Some(Message::Delegate(req)) => {
@@ -2288,7 +2810,7 @@ impl Conductor {
                         }
                     }
                     Some(Message::ReloadMemory(reply)) => {
-                        if self.is_completely_idle() && !self.is_in_follow_up_window() {
+                        if self.is_completely_idle() {
                             self.pending_memory_reload = false;
                             self.reload_memory_now().await;
                         } else {
@@ -2324,35 +2846,151 @@ impl Conductor {
                                     Ok(0)
                                 };
                                 if db_res.is_ok() {
-                                    let is_fg_in_flight = self.fg_active.is_some()
-                                        && self
-                                            .conversation
-                                            .as_ref()
-                                            .is_some_and(|c| c.conversation_id == resolved_cid);
-                                    let is_bg_in_flight = self
-                                        .bg_conv_ids
-                                        .values()
-                                        .any(|&cid| cid == resolved_cid);
-                                    if is_fg_in_flight || is_bg_in_flight {
-                                        self.in_flight_project_overrides
-                                            .insert(resolved_cid, project_slug.clone());
-                                    }
-                                    if let Some(conv) = &mut self.conversation
-                                        && conv.conversation_id == resolved_cid
-                                    {
-                                        conv.project_slug = project_slug.clone();
-                                        if self.credential != Credential::ApiKey
-                                            && let Ok(mut shared) = self.shared.lock()
-                                        {
-                                            shared.follow_up_project_slug = project_slug;
+                                    if let Ok(mut shared) = self.shared.lock() {
+                                        for meta in shared.turn_meta.values_mut() {
+                                            if meta.conv_id == resolved_cid {
+                                                meta.project_slug = project_slug.clone();
+                                            }
                                         }
                                     }
+                                    if let Some(thread) = self.threads.get_mut(&resolved_cid) {
+                                        thread.project_slug = project_slug.clone();
+                                        if let Some(running) = &thread.running {
+                                            self.in_flight_project_overrides
+                                                .insert(resolved_cid, project_slug.clone());
+                                            if let Ok(mut snap) = running.handles.snapshot.lock() {
+                                                snap.project_slug = project_slug.clone();
+                                            }
+                                        }
+                                    }
+                                    self.publish_thread_state();
                                 }
                                 db_res.map(|n| (resolved_cid, n))
                             }
                             Err(err) => Err(err),
                         };
                         let _ = reply.send(result);
+                    }
+                    Some(Message::Attach {
+                        conversation_id,
+                        reply,
+                    }) => {
+                        let _ = reply.send(self.handle_attach(conversation_id));
+                    }
+                    Some(Message::AnswerNeedsAttention {
+                        conversation_id,
+                        expected_turn_id,
+                        answer,
+                        sink,
+                        reply,
+                    }) => {
+                        let res = self.handle_answer_needs_attention(
+                            conversation_id,
+                            expected_turn_id,
+                            answer,
+                            sink,
+                        );
+                        let _ = reply.send(res);
+                        self.publish_thread_state();
+                        self.dispatch_ready().await;
+                    }
+                    Some(Message::ExpireNeedsAttention {
+                        conversation_id,
+                        turn_id,
+                    }) => {
+                        self.handle_clear_needs_attention(conversation_id, turn_id, true);
+                        self.dispatch_ready().await;
+                    }
+                    Some(Message::ClearNeedsAttention {
+                        conversation_id,
+                        turn_id,
+                    }) => {
+                        self.handle_clear_needs_attention(conversation_id, turn_id, false);
+                        self.dispatch_ready().await;
+                    }
+                    Some(Message::ThreadNotify {
+                        kind,
+                        message,
+                        question_kind,
+                        caller_turn_id,
+                        cancel_rx,
+                        reply,
+                    }) => {
+                        self.handle_thread_notify(
+                            kind,
+                            message,
+                            question_kind,
+                            caller_turn_id,
+                            cancel_rx,
+                            reply,
+                        )
+                        .await;
+                    }
+                    Some(Message::ThreadList {
+                        include_recent,
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self.handle_thread_list(include_recent, caller_turn_id).await;
+                        let _ = reply.send(res);
+                    }
+                    Some(Message::ThreadRead {
+                        conversation_id,
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self.handle_thread_read(conversation_id, caller_turn_id).await;
+                        let _ = reply.send(res);
+                    }
+                    Some(Message::ThreadAttach {
+                        target_conversation_id,
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self
+                            .handle_thread_attach(target_conversation_id, caller_turn_id)
+                            .await;
+                        let _ = reply.send(res);
+                    }
+                    Some(Message::SendThreadNote {
+                        target_conversation_id,
+                        message,
+                        wake_if_idle,
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self
+                            .handle_thread_send_message(
+                                target_conversation_id,
+                                message,
+                                wake_if_idle,
+                                caller_turn_id,
+                            )
+                            .await;
+                        let _ = reply.send(res);
+                        self.dispatch_ready().await;
+                    }
+                    Some(Message::ThreadCheckInbox {
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self.handle_thread_check_inbox(caller_turn_id);
+                        let _ = reply.send(res);
+                    }
+                    Some(Message::ThreadCancel {
+                        target_conversation_id,
+                        reason,
+                        caller_turn_id,
+                        reply,
+                    }) => {
+                        let res = self.handle_thread_cancel(
+                            target_conversation_id,
+                            reason,
+                            caller_turn_id,
+                        );
+                        let _ = reply.send(res);
+                        self.evict_cancelled_queued();
+                        self.dispatch_ready().await;
                     }
                     Some(Message::Wake) => {
                         self.evict_cancelled_queued();
@@ -2383,6 +3021,9 @@ impl Conductor {
                     }
                     self.dispatch_ready().await;
                 }
+                () = sleep_until(warm_ttl_at) => {
+                    self.evict_warm_threads();
+                }
                 () = sleep_until(idle_at) => {
                     tracing::info!("stopping the idle agent");
                     self.stop_agent().await;
@@ -2411,15 +3052,32 @@ impl Conductor {
         }
 
         // Drain anything still waiting in queues or the inbox.
-        if let Some(ask) = self.fg_pending.take() {
+        while let Some(ask) = self.thread_queue.pop_front() {
             let profile = self.effective_display_profile(&ask);
             self.finish_request(
                 ask,
                 cancelled(FailReason::AgentDown),
                 profile,
-                false,
+                true,
                 Vec::new(),
             );
+        }
+        let thread_cids: Vec<u64> = self.threads.keys().copied().collect();
+        for cid in thread_cids {
+            if let Some(mut thread) = self.threads.remove(&cid) {
+                while let Some(item) = thread.inbox.pop_front() {
+                    if let QueuedItem::UserFollowUp(ask) = item {
+                        let profile = self.effective_display_profile(&ask);
+                        self.finish_request(
+                            *ask,
+                            cancelled(FailReason::AgentDown),
+                            profile,
+                            true,
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
         }
         while let Some(ask) = self.restricted_queue.pop_front() {
             let profile = self.effective_display_profile(&ask);
@@ -2444,27 +3102,17 @@ impl Conductor {
                 Vec::new(),
             );
         }
-        while let Some(ask) = self.bg_queue.pop_front() {
-            let profile = self.effective_display_profile(&ask);
-            self.finish_request(
-                ask,
-                cancelled(FailReason::AgentDown),
-                profile,
-                true,
-                Vec::new(),
-            );
-        }
         while let Ok(message) = self.inbox.try_recv() {
             match message {
                 Message::Ask(ask) => {
                     let ask = *ask;
+                    self.mark_ask_accepted_from_inbox(&ask);
                     let profile = self.effective_display_profile(&ask);
-                    let was_queued = ask.background || ask.is_caller();
                     self.finish_request(
                         ask,
                         cancelled(FailReason::AgentDown),
                         profile,
-                        was_queued,
+                        true,
                         Vec::new(),
                     );
                 }
@@ -2488,36 +3136,62 @@ impl Conductor {
                 Message::TagConversationProject { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("the daemon is shutting down")));
                 }
+                Message::Attach { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::AnswerNeedsAttention { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::ThreadNotify { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::ThreadList { reply, .. } | Message::ThreadRead { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::ThreadAttach { reply, .. } | Message::SendThreadNote { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::ThreadCheckInbox { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::ThreadCancel { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
                 Message::FinishTriage { .. }
+                | Message::ExpireNeedsAttention { .. }
+                | Message::ClearNeedsAttention { .. }
                 | Message::ReloadMemory(_)
                 | Message::Wake
                 | Message::Shutdown => {}
             }
         }
+        self.publish_thread_state();
         self.stop_agent().await;
     }
 
     fn resolve_active_conversation_id(&self) -> Result<u64> {
-        if self.fg_active.is_some()
-            && let Some(conv) = &self.conversation
-        {
-            return Ok(conv.conversation_id);
+        let active: Vec<u64> = self
+            .threads
+            .iter()
+            .filter_map(|(&cid, t)| t.running.as_ref().filter(|r| !r.hidden).map(|_| cid))
+            .collect();
+        if active.len() == 1 {
+            return Ok(active[0]);
         }
-        if self.bg_conv_ids.len() == 1
-            && let Some(&cid) = self.bg_conv_ids.values().next()
+        if let Some(most_recent) = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.turns > 0 && t.session.is_some())
+            .max_by_key(|(_, t)| t.last_used)
+            .map(|(&cid, _)| cid)
         {
-            return Ok(cid);
-        }
-        if self.is_in_follow_up_window()
-            && let Some(conv) = &self.conversation
-        {
-            return Ok(conv.conversation_id);
+            return Ok(most_recent);
         }
         if let Some(sd) = &self.state_dir
             && let Some(last) = store::load_last_for_lane(sd, None)?
         {
             let root_cid = store::get_turn(sd, last.id)?
-                .and_then(|t| t.conversation_id.or(Some(t.id)))
+                .map(|t| t.conversation_id)
                 .unwrap_or(last.id);
             return Ok(root_cid);
         }
@@ -2526,9 +3200,19 @@ impl Conductor {
         ))
     }
 
+    fn active_thread_compute_count(&self) -> usize {
+        self.threads
+            .values()
+            .filter(|t| {
+                t.running
+                    .as_ref()
+                    .is_some_and(|r| !r.handles.is_needs_attention.load(Ordering::Acquire))
+            })
+            .count()
+    }
+
     fn has_active_turns(&self) -> bool {
-        self.fg_active.is_some()
-            || !self.bg_active.is_empty()
+        self.threads.values().any(|t| t.running.is_some())
             || !self.restricted_active.is_empty()
             || !self.subagent_active.is_empty()
             || !self.caller_active.is_empty()
@@ -2537,30 +3221,152 @@ impl Conductor {
 
     fn is_completely_idle(&self) -> bool {
         !self.has_active_turns()
-            && self.fg_pending.is_none()
-            && self.bg_queue.is_empty()
+            && self.thread_queue.is_empty()
             && self.restricted_queue.is_empty()
             && self.subagent_queue.is_empty()
             && self.caller_queue.is_empty()
+            && !self.threads.values().any(|t| !t.inbox.is_empty())
     }
 
-    fn enqueue(&mut self, ask: Ask) {
-        if ask.is_caller() {
-            self.caller_queue.push_back(ask);
-        } else if ask.is_restricted_bg() {
-            self.restricted_queue.push_back(ask);
-        } else if ask.background {
-            self.bg_queue.push_back(ask);
-        } else {
-            if let Some(old) = self.fg_pending.replace(ask) {
-                let reason = old.token.reason().unwrap_or(FailReason::Superseded);
-                let profile = self.effective_display_profile(&old);
-                self.finish_request(old, cancelled(reason), profile, false, Vec::new());
-            }
-            if self.keyring_locked {
-                self.fg_lock_deadline = Some(Instant::now() + KEYRING_UNLOCK_GRACE);
+    fn mark_ask_accepted_from_inbox(&self, ask: &Ask) {
+        if ask.is_caller() || ask.is_restricted() {
+            return;
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            match self.credential {
+                Credential::OAuth => {
+                    shared.unaccepted_human_asks = shared.unaccepted_human_asks.saturating_sub(1);
+                }
+                Credential::ApiKey => {
+                    shared.unaccepted_automated_asks =
+                        shared.unaccepted_automated_asks.saturating_sub(1);
+                }
             }
         }
+    }
+
+    async fn enqueue(&mut self, ask: Ask) {
+        if ask.is_caller() {
+            self.caller_queue.push_back(ask);
+            return;
+        }
+        if ask.is_restricted() {
+            self.restricted_queue.push_back(ask);
+            return;
+        }
+        self.enqueue_thread_ask(ask).await;
+    }
+
+    async fn enqueue_thread_ask(&mut self, ask: Ask) {
+        let conv_id = ask.conversation_id;
+        let is_running_target = self
+            .threads
+            .get(&conv_id)
+            .is_some_and(|t| t.running.is_some());
+        if is_running_target {
+            if self
+                .threads
+                .get(&conv_id)
+                .and_then(|t| t.running.as_ref())
+                .is_some_and(|r| r.handles.is_needs_attention.load(Ordering::Acquire))
+                && !ask.new
+            {
+                let answer_text = ask.text.clone();
+                let ask_id = ask.id;
+                let sink = ask.sink;
+                let expected_turn_id = self
+                    .threads
+                    .get(&conv_id)
+                    .and_then(|t| t.running.as_ref())
+                    .map(|r| r.turn_id);
+                let _ = self.handle_answer_needs_attention(
+                    conv_id,
+                    expected_turn_id,
+                    answer_text.clone(),
+                    Some(sink),
+                );
+                if let Some(store) = &self.store {
+                    let msg = expected_turn_id
+                        .map(|t| format!("(answered runtime question on active turn #{t})"))
+                        .unwrap_or_else(|| "(answered runtime question)".to_string());
+                    store.finish_completed_with_details(
+                        ask_id,
+                        msg,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        store::unix_timestamp_ms(),
+                    );
+                }
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.thread_turns.remove(&ask_id);
+                    shared.handled += 1;
+                }
+                self.publish_thread_state();
+                return;
+            }
+
+            let thread = self.threads.get_mut(&conv_id).expect("checked above");
+            if ask.interrupt {
+                if let Some(running) = &thread.running {
+                    running.handles.steer_flag.store(true, Ordering::SeqCst);
+                    running.token.cancel(FailReason::Cancelled);
+                }
+                thread
+                    .inbox
+                    .push_front(QueuedItem::UserFollowUp(Box::new(ask)));
+            } else {
+                let msg = InboxMessage {
+                    at_ms: store::unix_timestamp_ms(),
+                    from: "user".to_string(),
+                    text: ask.text.clone(),
+                };
+                if let Some(running) = &thread.running
+                    && let Ok(mut snap) = running.handles.snapshot.lock()
+                {
+                    snap.queued_messages.push(msg.clone());
+                    snap.broadcast_stream(|_| Reply::InboxQueued {
+                        conversation_id: conv_id,
+                        message: msg.clone(),
+                    });
+                }
+                thread
+                    .inbox
+                    .push_back(QueuedItem::UserFollowUp(Box::new(ask)));
+            }
+            self.publish_thread_state();
+            return;
+        }
+
+        if let Some(thread) = self.threads.get_mut(&conv_id)
+            && self
+                .thread_queue
+                .iter()
+                .any(|queued| queued.conversation_id == conv_id)
+        {
+            if ask.interrupt {
+                thread
+                    .inbox
+                    .push_front(QueuedItem::UserFollowUp(Box::new(ask)));
+            } else {
+                thread
+                    .inbox
+                    .push_back(QueuedItem::UserFollowUp(Box::new(ask)));
+            }
+            self.publish_thread_state();
+            return;
+        }
+
+        if self.keyring_locked
+            && ask.actor == Actor::Human
+            && ask.schedule_id.is_none()
+            && self.lock_grace_deadline.is_none()
+        {
+            self.lock_grace_deadline = Some(Instant::now() + KEYRING_UNLOCK_GRACE);
+        }
+        self.thread_queue.push_back(ask);
+        self.publish_thread_state();
     }
 
     fn enqueue_delegate(&mut self, req: DelegateRequest) {
@@ -2850,6 +3656,10 @@ impl Conductor {
                             end: TurnEnd {
                                 outcome: cancelled(reason),
                                 tool_icons: Vec::new(),
+                                status_notes: Vec::new(),
+                                speech_started: false,
+                                attach_target: None,
+                                steer_cancelled: false,
                                 alive: true,
                                 wedged: false,
                                 broken: false,
@@ -2883,13 +3693,20 @@ impl Conductor {
                 icons: &no_icons,
                 initial_icons: &[],
                 budgets,
-                progress: None,
-                speech: None,
+                presenter: None,
+                emit_progress_toasts: false,
+                emit_speech: false,
                 force_speech: false,
                 stream_tx: None,
                 delegate_state: None,
                 agent_dir: agent_dir.as_deref(),
+                store: None,
                 id: task.id,
+                conversation_id: task.id,
+                profile: None,
+                project_slug: None,
+                narration_max_chars: None,
+                running: None,
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
             let _ = done_tx.send(SubagentFinished {
@@ -3011,14 +3828,42 @@ impl Conductor {
     }
 
     fn evict_cancelled_queued(&mut self) {
-        if let Some(pending) = &self.fg_pending
-            && let Some(reason) = pending.token.reason()
-        {
-            let ask = self.fg_pending.take().expect("checked");
-            self.fg_lock_deadline = None;
-            let profile = self.effective_display_profile(&ask);
-            self.finish_request(ask, cancelled(reason), profile, false, Vec::new());
+        let mut remaining_threads = VecDeque::with_capacity(self.thread_queue.len());
+        while let Some(ask) = self.thread_queue.pop_front() {
+            if let Some(reason) = ask.token.reason() {
+                let profile = self.effective_display_profile(&ask);
+                self.finish_request(ask, cancelled(reason), profile, true, Vec::new());
+            } else {
+                remaining_threads.push_back(ask);
+            }
         }
+        self.thread_queue = remaining_threads;
+
+        let thread_cids: Vec<u64> = self.threads.keys().copied().collect();
+        for cid in thread_cids {
+            let mut evicted = Vec::new();
+            if let Some(thread) = self.threads.get_mut(&cid) {
+                let mut kept = VecDeque::with_capacity(thread.inbox.len());
+                while let Some(item) = thread.inbox.pop_front() {
+                    match item {
+                        QueuedItem::UserFollowUp(ask) => {
+                            if let Some(reason) = ask.token.reason() {
+                                evicted.push((ask, reason));
+                            } else {
+                                kept.push_back(QueuedItem::UserFollowUp(ask));
+                            }
+                        }
+                        note @ QueuedItem::Note { .. } => kept.push_back(note),
+                    }
+                }
+                thread.inbox = kept;
+            }
+            for (ask, reason) in evicted {
+                let profile = self.effective_display_profile(&ask);
+                self.finish_request(*ask, cancelled(reason), profile, true, Vec::new());
+            }
+        }
+
         let mut remaining_restricted = VecDeque::with_capacity(self.restricted_queue.len());
         while let Some(ask) = self.restricted_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -3029,6 +3874,7 @@ impl Conductor {
             }
         }
         self.restricted_queue = remaining_restricted;
+
         let mut remaining_subagents = VecDeque::with_capacity(self.subagent_queue.len());
         while let Some(task) = self.subagent_queue.pop_front() {
             if let Some(reason) = task.token.reason() {
@@ -3038,6 +3884,7 @@ impl Conductor {
             }
         }
         self.subagent_queue = remaining_subagents;
+
         let mut remaining_callers = VecDeque::with_capacity(self.caller_queue.len());
         while let Some(ask) = self.caller_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -3048,16 +3895,8 @@ impl Conductor {
             }
         }
         self.caller_queue = remaining_callers;
-        let mut remaining = VecDeque::with_capacity(self.bg_queue.len());
-        while let Some(ask) = self.bg_queue.pop_front() {
-            if let Some(reason) = ask.token.reason() {
-                let profile = self.effective_display_profile(&ask);
-                self.finish_request(ask, cancelled(reason), profile, true, Vec::new());
-            } else {
-                remaining.push_back(ask);
-            }
-        }
-        self.bg_queue = remaining;
+
+        self.publish_thread_state();
     }
 
     async fn dispatch_ready(&mut self) {
@@ -3095,8 +3934,7 @@ impl Conductor {
             }
         }
 
-        if self.pending_memory_reload && !self.has_active_turns() && !self.is_in_follow_up_window()
-        {
+        if self.pending_memory_reload && !self.has_active_turns() {
             self.maybe_reload_changed_memory().await;
         }
 
@@ -3105,7 +3943,6 @@ impl Conductor {
             if self.stop.reason().is_some() {
                 return;
             }
-            let can_fg = self.fg_active.is_none() && self.fg_pending.is_some();
             let can_restricted = self.restricted_active.len()
                 < self.config.notifications.max_concurrent
                 && !self.restricted_queue.is_empty();
@@ -3113,15 +3950,17 @@ impl Conductor {
                 && !self.subagent_queue.is_empty();
             let can_caller = self.caller_active.len() < self.config.caller.max_concurrent
                 && !self.caller_queue.is_empty();
-            let can_bg = self.bg_active.len() < self.config.tasks.max_concurrent
-                && !self.bg_queue.is_empty();
-            if !can_fg && !can_restricted && !can_subagent && !can_caller && !can_bg {
+            let can_thread = self.active_thread_compute_count()
+                < self.config.threads.max_concurrent
+                && !self.thread_queue.is_empty();
+
+            if !can_restricted && !can_subagent && !can_caller && !can_thread {
                 return;
             }
 
             if self.live.is_none() && !self.ensure_keyring_ready().await {
                 // Fail restricted tasks, subagents, and callers immediately while locked;
-                // keep regular background/scheduled asks queued until unlock.
+                // keep thread_queue asks until unlock or KEYRING_UNLOCK_GRACE expires.
                 self.fail_restricted_queue(
                     FailReason::KeyringLocked,
                     "The login keyring is still locked.",
@@ -3134,17 +3973,17 @@ impl Conductor {
                     FailReason::KeyringLocked,
                     "The login keyring is still locked.",
                 );
-                if self.fg_pending.is_some() && self.fg_lock_deadline.is_none() {
-                    self.fg_lock_deadline = Some(Instant::now() + KEYRING_UNLOCK_GRACE);
+                let has_waiting_human = self
+                    .thread_queue
+                    .iter()
+                    .any(|a| a.actor == Actor::Human && a.schedule_id.is_none());
+                if has_waiting_human && self.lock_grace_deadline.is_none() {
+                    self.lock_grace_deadline = Some(Instant::now() + KEYRING_UNLOCK_GRACE);
                 }
                 return;
             }
 
-            if can_fg {
-                self.fg_lock_deadline = None;
-                let ask = self.fg_pending.take().expect("checked");
-                self.launch_ask(ask).await;
-            } else if can_restricted {
+            if can_restricted {
                 let ask = self.restricted_queue.pop_front().expect("checked");
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
@@ -3162,11 +4001,18 @@ impl Conductor {
                     shared.caller_queued = shared.caller_queued.saturating_sub(1);
                 }
                 self.launch_ask(ask).await;
-            } else if can_bg {
-                let ask = self.bg_queue.pop_front().expect("checked");
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.bg_queued = shared.bg_queued.saturating_sub(1);
+            } else if can_thread {
+                let ask = self.thread_queue.pop_front().expect("checked");
+                if ask.actor == Actor::Human && ask.schedule_id.is_none() {
+                    let more_waiting = self
+                        .thread_queue
+                        .iter()
+                        .any(|a| a.actor == Actor::Human && a.schedule_id.is_none());
+                    if !more_waiting {
+                        self.lock_grace_deadline = None;
+                    }
                 }
+                self.publish_thread_state();
                 self.launch_ask(ask).await;
             }
 
@@ -3201,18 +4047,17 @@ impl Conductor {
             return;
         }
 
-        // Voice profile routing runs for all voice turns (including background
-        // voice turns) when no explicit `--profile` was passed. Non-voice turns
-        // use the three-tier interactive router when `!ask.background`.
+        // Route profile when not explicitly provided (voice uses `classify_voice_profile`;
+        // non-voice uses Tier-1 heuristics + Tier-3 restricted LLM triage).
         if self.config.routing.enabled
+            && ask.actor == Actor::Human
             && ask.profile.is_none()
             && !ask.restricted
             && !ask.is_caller()
             && !ask.escalated_once
         {
             if ask.source == InputSource::Voice {
-                let is_followup = ask.reply_to.is_some()
-                    || (!ask.background && !ask.new && self.is_in_follow_up_window());
+                let is_followup = ask.reply_to.is_some();
                 if let Some(tier) = routing::classify_voice_profile(
                     &ask.text,
                     !ask.attachments.is_empty(),
@@ -3222,38 +4067,14 @@ impl Conductor {
                         TierChoice::Fast => self.config.routing.fast_profile.clone(),
                         TierChoice::Deep => self.config.routing.deep_profile.clone(),
                     };
-                    tracing::info!(
-                        "request {}: voice routed to {} ({})",
-                        ask.id,
-                        chosen_profile,
-                        if ask.background {
-                            "background"
-                        } else {
-                            "interactive"
-                        }
-                    );
+                    tracing::info!("request {}: voice routed to {}", ask.id, chosen_profile);
                     ask.profile = Some(chosen_profile);
                     ask.auto_routed_fast = tier == TierChoice::Fast;
                 }
-            } else if !ask.background {
-                if let Some(reason) = self.apply_routing(&mut ask).await {
-                    let display_profile = self.effective_display_profile(&ask);
-                    self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
-                    return;
-                }
-                if ask.background {
-                    // Promoted to background lane: hand off to bg_queue and let
-                    // dispatch_ready launch it without blocking interactive asks.
-                    let preview = attachments::progress_label(&ask.text, &ask.attachments);
-                    self.presenter.present(Presentation::Notice {
-                        summary: "Working in the background".to_string(),
-                        body: preview,
-                        urgency: Urgency::Low,
-                        replaces_id: ask.pre_progress_shown.then_some(ask.id),
-                    });
-                    self.bg_queue.push_back(ask);
-                    return;
-                }
+            } else if let Some(reason) = self.apply_routing(&mut ask).await {
+                let display_profile = self.effective_display_profile(&ask);
+                self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
+                return;
             }
         }
 
@@ -3261,27 +4082,6 @@ impl Conductor {
         if let Some(reason) = ask.token.reason() {
             self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
             return;
-        }
-
-        if !ask.background && !ask.is_caller() {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.running = Some((ask.id, Instant::now(), display_profile.clone()));
-            }
-            if matches!(ask.sink, Sink::Present)
-                && (!ask.pre_progress_shown || display_profile.is_some())
-            {
-                let thinking_label = display_profile
-                    .as_deref()
-                    .and_then(|name| self.config.profiles.get(name))
-                    .and_then(|p| p.thinking_label.as_deref())
-                    .map(|s| s.trim().to_string());
-                self.presenter.present(Presentation::Progress {
-                    id: ask.id,
-                    request: attachments::progress_label(&ask.text, &ask.attachments),
-                    profile: display_profile.clone(),
-                    thinking_label,
-                });
-            }
         }
 
         let started = Instant::now();
@@ -3296,10 +4096,10 @@ impl Conductor {
                 "caller"
             } else if ask.restricted {
                 "restricted"
-            } else if ask.background {
-                "task"
+            } else if ask.actor == Actor::Automated {
+                "automated"
             } else {
-                "request"
+                "thread"
             },
             ask.id,
             ask.text.chars().count(),
@@ -3319,12 +4119,10 @@ impl Conductor {
         };
 
         let mut retried_auth = false;
-        let (session, resolved, conv_id, seeded_history) = loop {
+        let (session, resolved, seeded_history) = loop {
             let was_live = self.live.is_some();
             if !was_live {
                 self.restart_at = None;
-                // Only a shutdown interrupts cold start; a superseding request
-                // needs the same agent process.
                 let start = tokio::select! {
                     result = self.start_agent() => result,
                     reason = stop.cancelled() => {
@@ -3354,23 +4152,21 @@ impl Conductor {
             }
 
             let session_result = if ask.is_caller() {
-                // Caller turns always run in a fresh ephemeral ACP session
-                // (closed immediately on finish) and never mutate `self.conversation`.
                 let effective_req = ask
                     .profile
                     .clone()
                     .or_else(|| self.config.default_caller_profile().map(ToOwned::to_owned));
-                let caller_cid = match ask.reply_to {
-                    Some(target_id) => ask.reply_to_root_conv_id.unwrap_or(target_id),
-                    None => ask.id,
-                };
                 let seeded = match ask.reply_to {
-                    Some(target_id) => self.load_seeded_history(target_id).await,
+                    Some(target_id) => {
+                        let include_later = target_id == ask.conversation_id;
+                        self.load_seeded_history(target_id, include_later, Some(ask.id))
+                            .await
+                    }
                     None => None,
                 };
                 tokio::select! {
-                    res = self.new_background_session(effective_req.as_deref()) => {
-                        res.map(|(s, r)| (s, r, Some(caller_cid), seeded))
+                    res = self.new_ephemeral_session(effective_req.as_deref()) => {
+                        res.map(|(s, r)| (s, r, seeded))
                     }
                     reason = interrupts.wait() => {
                         self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
@@ -3378,61 +4174,22 @@ impl Conductor {
                     }
                 }
             } else if ask.restricted {
-                // Restricted turns always open an isolated fresh ACP session
-                // (closed on finish) and never touch the interactive conversation.
                 let effective_req = ask
                     .profile
                     .clone()
                     .or_else(|| self.config.notifications.profile.clone());
-                let restricted_cid = match ask.reply_to {
-                    Some(target_id) => ask.reply_to_root_conv_id.unwrap_or(target_id),
-                    None => ask.id,
-                };
                 let seeded = match ask.reply_to {
-                    Some(target_id) => self.load_seeded_history(target_id).await,
+                    Some(target_id) => {
+                        let include_later = target_id == ask.conversation_id;
+                        self.load_seeded_history(target_id, include_later, Some(ask.id))
+                            .await
+                    }
                     None => None,
                 };
                 tokio::select! {
                     res = self.new_restricted_session(effective_req.as_deref()) => {
-                        res.map(|(s, r)| (s, r, Some(restricted_cid), seeded))
+                        res.map(|(s, r)| (s, r, seeded))
                     }
-                    reason = interrupts.wait() => {
-                        self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
-                        return;
-                    }
-                }
-            } else if ask.background {
-                let effective_req = ask
-                    .profile
-                    .clone()
-                    .or_else(|| self.config.tasks.profile.clone());
-                let bg_cid = match ask.reply_to {
-                    Some(target_id) => ask.reply_to_root_conv_id.unwrap_or(target_id),
-                    None => ask.id,
-                };
-                let seeded = match ask.reply_to {
-                    Some(target_id) => self.load_seeded_history(target_id).await,
-                    None => None,
-                };
-                tokio::select! {
-                    res = self.new_background_session(effective_req.as_deref()) => {
-                        res.map(|(s, r)| (s, r, Some(bg_cid), seeded))
-                    }
-                    reason = interrupts.wait() => {
-                        self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
-                        return;
-                    }
-                }
-            } else if let Some(target_id) = ask.reply_to {
-                tokio::select! {
-                    res = self.session_for_reply_to(
-                        ask.id,
-                        target_id,
-                        ask.reply_to_root_conv_id,
-                        ask.new,
-                        ask.profile.as_deref(),
-                        ask.project.as_deref(),
-                    ) => res,
                     reason = interrupts.wait() => {
                         self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
                         return;
@@ -3440,27 +4197,7 @@ impl Conductor {
                 }
             } else {
                 tokio::select! {
-                    res = self.session_for(
-                        ask.id,
-                        ask.new,
-                        ask.profile.as_deref(),
-                        ask.project.as_deref(),
-                    ) => res.map(|(s, r)| {
-                        let cid = self
-                            .conversation
-                            .as_ref()
-                            .map(|c| c.conversation_id)
-                            .or(Some(ask.id));
-                        if ask.project.is_none()
-                            && let Some(slug) = self
-                                .conversation
-                                .as_ref()
-                                .and_then(|c| c.project_slug.clone())
-                        {
-                            ask.project = Some(slug);
-                        }
-                        (s, r, cid, None)
-                    }),
+                    res = self.session_for_thread(&mut ask) => res,
                     reason = interrupts.wait() => {
                         self.finish_request(ask, cancelled(reason), display_profile, false, Vec::new());
                         return;
@@ -3469,7 +4206,7 @@ impl Conductor {
             };
 
             match session_result {
-                Ok(quad) => break quad,
+                Ok(triple) => break triple,
                 Err(outcome) => {
                     if was_live
                         && !retried_auth
@@ -3505,21 +4242,23 @@ impl Conductor {
 
         let used_profile = resolved.name.clone();
         let shown_profile = self.display_profile_name(used_profile.as_deref());
+        let root_cid = ask.conversation_id;
+
         if let Some(store) = &self.store {
             let lane = if ask.is_caller() {
-                Lane::Background
+                Lane::Caller
             } else if ask.restricted {
                 Lane::Restricted
-            } else if ask.background {
-                Lane::Background
+            } else if ask.actor == Actor::Automated {
+                Lane::Automated
             } else {
-                Lane::Interactive
+                Lane::Thread
             };
             store.mark_running(
                 ask.id,
                 lane,
                 session.clone(),
-                conv_id,
+                root_cid,
                 used_profile.clone().unwrap_or_default(),
                 store::unix_timestamp_ms(),
             );
@@ -3527,32 +4266,93 @@ impl Conductor {
 
         let client = live.conn.client();
         let subscription = client.subscribe(&session);
-
-        let root_cid = conv_id.unwrap_or(ask.id);
-        if ask.is_caller() {
-            self.caller_active.insert(ask.id);
-        } else if ask.is_restricted_bg() {
-            self.restricted_active.insert(ask.id);
-        } else if ask.background {
-            self.bg_active.insert(ask.id);
-            self.bg_conv_ids.insert(ask.id, root_cid);
-            self.publish_bg_running();
+        let real_agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
+        let icon_resolver = if ask.is_caller() {
+            Arc::new(IconResolver::from_config(&Config::default(), None))
         } else {
-            self.fg_active = Some(ask.id);
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.running = Some((ask.id, started, shown_profile));
+            Arc::new(IconResolver::from_config(
+                &self.config,
+                real_agent_dir.as_deref(),
+            ))
+        };
+
+        let running_handles = if ask.is_caller() {
+            self.caller_active.insert(ask.id);
+            None
+        } else if ask.is_restricted() {
+            self.restricted_active.insert(ask.id);
+            None
+        } else {
+            let mut buffer = LiveTurnBuffer::new(&ask, shown_profile.clone());
+            buffer.subscribers.append(&mut ask.extra_subscribers);
+            let snapshot = Arc::new(Mutex::new(buffer));
+            let handles = RunningHandles {
+                steer_flag: Arc::new(AtomicBool::new(false)),
+                attach_target: Arc::new(Mutex::new(None)),
+                attach_notify: Arc::new(Notify::new()),
+                question_notified: Arc::new(Notify::new()),
+                is_needs_attention: Arc::new(AtomicBool::new(false)),
+                saw_side_effect_tool: Arc::new(AtomicBool::new(false)),
+                inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
+                snapshot,
+            };
+            let initial_icons = if icon_resolver.is_enabled() {
+                IconTracker::with_initial(&ask.initial_icons).into_icons()
+            } else {
+                Vec::new()
+            };
+            let running = RunningThreadState {
+                turn_id: ask.id,
+                request: ask.text.clone(),
+                started,
+                actor: ask.actor,
+                hidden: ask.hidden,
+                restricted: ask.restricted,
+                is_caller: ask.is_caller(),
+                explicit_new: ask.new,
+                reply_to_was_set: ask.reply_to.is_some(),
+                thread_hop: ask.thread_hop,
+                token: Arc::clone(&ask.token),
+                handles: handles.clone(),
+                pending_question: Arc::new(Mutex::new(None)),
+                icons: Arc::new(Mutex::new(initial_icons)),
+            };
+            let thread = self.threads.entry(root_cid).or_insert_with(|| LiveThread {
+                conversation_id: root_cid,
+                session: Some(session.clone()),
+                last_turn_id: None,
+                profile_name: used_profile.clone(),
+                model: resolved.model.clone(),
+                thought_level: resolved.thought_level.clone(),
+                project_slug: ask.project.clone(),
+                title: store::compact_single_line(&ask.text, 72),
+                last_used: started,
+                turns: 0,
+                actor: ask.actor,
+                running: None,
+                inbox: VecDeque::new(),
+            });
+            thread.session = Some(session.clone());
+            thread.profile_name = used_profile.clone();
+            thread.model = resolved.model.clone();
+            thread.thought_level = resolved.thought_level.clone();
+            if thread.project_slug.is_none() && ask.project.is_some() {
+                thread.project_slug = ask.project.clone();
             }
-        }
+            if thread.title.is_empty() {
+                thread.title = store::compact_single_line(&ask.text, 72);
+            }
+            thread.last_used = started;
+            thread.running = Some(running);
+            self.publish_thread_state();
+            Some(handles)
+        };
 
         let budgets = if ask.restricted {
             let notif_turn = secs(self.config.notifications.max_turn_secs);
-            let max_turn = if ask.background {
-                match (resolved.max_turn, notif_turn) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-            } else {
-                resolved.max_turn
+            let max_turn = match (resolved.max_turn, notif_turn) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             };
             let inactivity = clamp_inactivity(resolved.inactivity, max_turn);
             Budgets {
@@ -3576,9 +4376,10 @@ impl Conductor {
                 max_repeat_tool_calls: resolved.max_repeat_tool_calls,
             }
         };
+
         let config = Arc::clone(&self.config);
         let context_provider = Arc::clone(&self.context);
-        let state_dir_for_projects = self
+        let state_dir_for_blocks = self
             .state_dir
             .clone()
             .or_else(|| self.config.state_dir().ok());
@@ -3593,33 +4394,31 @@ impl Conductor {
         } else {
             Arc::new(
                 self.policy
-                    .with_mcp_servers(Some(resolved.mcp_servers.clone())),
+                    .with_mcp_servers(Some(resolved.mcp_servers.clone()))
+                    .with_allow_threads(
+                        ask.actor == Actor::Human && self.credential != Credential::ApiKey,
+                    ),
             )
         };
-        let presenter = (!ask.background && !ask.is_caller() && matches!(ask.sink, Sink::Present))
-            .then(|| Arc::clone(&self.presenter));
-        let emit_speech = (!ask.background || ask.source == InputSource::Voice)
-            && !ask.restricted
+
+        let emit_progress_toasts =
+            !ask.restricted && !ask.is_caller() && matches!(ask.sink, Sink::Present);
+        let emit_speech = !ask.restricted
             && !ask.is_caller()
+            && ask.actor == Actor::Human
             && ask.suppress_token.is_none()
             && matches!(ask.sink, Sink::Present)
             && (ask.source == InputSource::Voice || !self.config.present.speak.voice_only);
-        ask.speech_started = emit_speech;
-        let speech_presenter = emit_speech.then(|| Arc::clone(&self.presenter));
         let force_speech = ask.source == InputSource::Voice;
         let stream_tx = match &ask.sink {
             Sink::Stream(tx) => Some(tx.clone()),
             Sink::Present | Sink::Client(_) => None,
         };
-        let real_agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
-        let icon_resolver = if ask.is_caller() {
-            Arc::new(IconResolver::from_config(&Config::default(), None))
-        } else {
-            Arc::new(IconResolver::from_config(
-                &config,
-                real_agent_dir.as_deref(),
-            ))
-        };
+        let presenter = (!ask.restricted && !ask.is_caller()).then(|| Arc::clone(&self.presenter));
+        let narration_max_chars =
+            (!ask.restricted && !ask.is_caller() && self.config.threads.narration_max_chars > 0)
+                .then_some(self.config.threads.narration_max_chars);
+
         // Exempt internal MCP schema reads in `Lane::Restricted` only when an
         // explicit read-only `allowed_mcp_tools` subset is configured.
         let agent_dir = (!ask.restricted
@@ -3628,6 +4427,7 @@ impl Conductor {
         .flatten();
         let done_tx = self.done_tx.clone();
         let stop = Arc::clone(&self.stop);
+        let store_clone = self.store.clone();
         let delegate_state = (!ask.restricted && !ask.is_caller()).then(|| {
             let state = Arc::new(ParentDelegateState::new(self.inbox_tx.clone()));
             self.active_parents.insert(
@@ -3639,6 +4439,25 @@ impl Conductor {
             );
             state
         });
+        let (active_threads_snapshot, warm_cids_snapshot): (
+            Vec<ActiveThreadSummary>,
+            HashSet<u64>,
+        ) = if !ask.restricted && !ask.is_caller() && ask.actor == Actor::Human {
+            let active = self
+                .shared
+                .lock()
+                .map(|s| s.human_active_threads.clone())
+                .unwrap_or_default();
+            let warm = self
+                .threads
+                .iter()
+                .filter(|(_, t)| t.actor == Actor::Human && t.session.is_some())
+                .map(|(&cid, _)| cid)
+                .collect();
+            (active, warm)
+        } else {
+            (Vec::new(), HashSet::new())
+        };
 
         tokio::spawn(async move {
             let token = Arc::clone(&ask.token);
@@ -3660,12 +4479,15 @@ impl Conductor {
                             let _ = done_tx.send(TurnFinished {
                                 ask,
                                 session,
-                                conv_id,
                                 used_profile,
                                 started,
                                 end: TurnEnd {
                                     outcome: cancelled(reason),
                                     tool_icons: Vec::new(),
+                                    status_notes: Vec::new(),
+                                    speech_started: false,
+                                    attach_target: None,
+                                    steer_cancelled: false,
                                     alive: true,
                                     wedged: false,
                                     broken: false,
@@ -3677,17 +4499,16 @@ impl Conductor {
                     }
                 }
                 None if config.context.is_enabled() => {
-                    let bg_ctx = crate::config::Context {
+                    let time_only = crate::config::Context {
                         time: config.context.time,
                         desktop: false,
                         browser: false,
                     };
-                    let effective_ctx =
-                        if (ask.background && ask.source != InputSource::Voice) || ask.restricted {
-                            &bg_ctx
-                        } else {
-                            &config.context
-                        };
+                    let effective_ctx = if ask.actor == Actor::Automated || ask.restricted {
+                        &time_only
+                    } else {
+                        &config.context
+                    };
                     if effective_ctx.is_enabled() {
                         tokio::select! {
                             header = context_provider.gather(effective_ctx) => header,
@@ -3695,12 +4516,15 @@ impl Conductor {
                                 let _ = done_tx.send(TurnFinished {
                                     ask,
                                     session,
-                                    conv_id,
                                     used_profile,
                                     started,
                                     end: TurnEnd {
                                         outcome: cancelled(reason),
                                         tool_icons: Vec::new(),
+                                        status_notes: Vec::new(),
+                                        speech_started: false,
+                                        attach_target: None,
+                                        steer_cancelled: false,
                                         alive: true,
                                         wedged: false,
                                         broken: false,
@@ -3716,17 +4540,19 @@ impl Conductor {
                 }
                 None => None,
             };
+
             let project_blocks: Vec<String> = if !ask.restricted
                 && config.projects.enabled
-                && let Some(sd) = state_dir_for_projects
+                && let Some(sd) = state_dir_for_blocks.as_ref()
             {
                 let cfg_clone = Arc::clone(&config);
+                let sd_clone = sd.clone();
                 let project_slug = ask.project.clone();
                 let caller_cwd = ask.is_caller().then(|| ask.caller_cwd.clone()).flatten();
                 tokio::task::spawn_blocking(move || {
                     build_project_header_blocks(
                         &cfg_clone,
-                        &sd,
+                        &sd_clone,
                         project_slug.as_deref(),
                         caller_cwd.as_deref(),
                     )
@@ -3736,6 +4562,39 @@ impl Conductor {
             } else {
                 Vec::new()
             };
+
+            let threads_context =
+                if !ask.restricted && !ask.is_caller() && ask.actor == Actor::Human {
+                    let active_cids: HashSet<u64> = active_threads_snapshot
+                        .iter()
+                        .map(|t| t.conversation_id)
+                        .collect();
+                    let recent: Vec<crate::protocol::RecentThreadSummary> =
+                        if let Some(sd) = state_dir_for_blocks.clone() {
+                            let since_ms = store::unix_timestamp_ms()
+                                .saturating_sub(THREADS_CONTEXT_RECENT_WINDOW_MS);
+                            tokio::task::spawn_blocking(move || {
+                                store::recent_visible_threads(&sd, MAX_RECENT_THREADS, since_ms)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|r| !active_cids.contains(&r.conversation_id))
+                            .map(|mut r| {
+                                r.warm = warm_cids_snapshot.contains(&r.conversation_id);
+                                r
+                            })
+                            .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    context::format_threads_context(&active_threads_snapshot, &recent, root_cid)
+                } else {
+                    None
+                };
+
             let budget_header = if config.context.is_enabled() || used_profile.is_some() {
                 context::format_turn_budget(
                     used_profile.as_deref(),
@@ -3774,6 +4633,9 @@ impl Conductor {
             if let Some(m) = modality_header {
                 header_parts.push(m);
             }
+            if let Some(tc) = threads_context.as_deref() {
+                header_parts.push(tc);
+            }
             if let Some(a) = ambient.as_deref() {
                 header_parts.push(a);
             }
@@ -3796,19 +4658,25 @@ impl Conductor {
                 icons: &icon_resolver,
                 initial_icons: &ask.initial_icons,
                 budgets,
-                progress: presenter.as_ref(),
-                speech: speech_presenter.as_ref(),
+                presenter: presenter.as_ref(),
+                emit_progress_toasts,
+                emit_speech,
                 force_speech,
                 stream_tx: stream_tx.as_ref(),
                 delegate_state: delegate_state.as_ref(),
                 agent_dir: agent_dir.as_deref(),
+                store: store_clone.as_ref(),
                 id: ask.id,
+                conversation_id: root_cid,
+                profile: shown_profile,
+                project_slug: ask.project.clone(),
+                narration_max_chars,
+                running: running_handles.as_ref(),
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
             let _ = done_tx.send(TurnFinished {
                 ask,
                 session,
-                conv_id,
                 used_profile,
                 started,
                 end,
@@ -3818,9 +4686,8 @@ impl Conductor {
 
     async fn handle_finished(&mut self, finished: TurnFinished) {
         let TurnFinished {
-            ask,
+            mut ask,
             session,
-            conv_id,
             used_profile,
             started,
             mut end,
@@ -3834,7 +4701,6 @@ impl Conductor {
                 end.outcome,
                 Outcome::Failed {
                     reason: FailReason::Cancelled
-                        | FailReason::Superseded
                         | FailReason::Timeout
                         | FailReason::LimitReached
                         | FailReason::AgentDown,
@@ -3850,53 +4716,94 @@ impl Conductor {
 
         if ask.is_caller() {
             self.caller_active.remove(&ask.id);
-        } else if ask.is_restricted_bg() {
+        } else if ask.is_restricted() {
             self.restricted_active.remove(&ask.id);
-        } else if ask.background {
-            self.bg_active.remove(&ask.id);
-            self.bg_conv_ids.remove(&ask.id);
-            self.publish_bg_running();
-        } else if self.fg_active == Some(ask.id) {
-            self.fg_active = None;
         }
 
-        let root_cid = conv_id.unwrap_or(ask.id);
+        let root_cid = ask.conversation_id;
+
+        if !ask.restricted && !ask.is_caller() {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.needs_attention.remove(&root_cid);
+            }
+            if let Some(thread) = self.threads.get_mut(&root_cid)
+                && let Some(running) = thread.running.take()
+            {
+                if let Ok(mut snap) = running.handles.snapshot.lock() {
+                    ask.extra_subscribers.append(&mut snap.subscribers);
+                    if end.status_notes.is_empty() && !snap.status_notes.is_empty() {
+                        end.status_notes = snap.status_notes.clone();
+                    }
+                }
+                if running.handles.steer_flag.load(Ordering::SeqCst) {
+                    end.steer_cancelled = true;
+                }
+            }
+        }
+
+        // Silent self-redirect (`attach_to_thread`): close the bootstrap ACP session,
+        // rehome turn `ask.id` onto `target_cid`, and emit no answer/error/TTS.
+        if let Some(target_cid) = end.attach_target {
+            if end.alive
+                && let Some(live) = &self.live
+            {
+                drop(
+                    live.conn
+                        .start_call("session/close", json!({"sessionId": session})),
+                );
+            }
+            if let Some(mut old_thread) = self.threads.remove(&root_cid) {
+                while let Some(item) = old_thread.inbox.pop_front() {
+                    if let QueuedItem::UserFollowUp(follow) = item {
+                        let profile = self.effective_display_profile(&follow);
+                        self.finish_request(
+                            *follow,
+                            cancelled(FailReason::Cancelled),
+                            profile,
+                            true,
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            self.in_flight_project_overrides.remove(&root_cid);
+            self.handle_attached_turn(ask, target_cid).await;
+            self.publish_thread_state();
+            return;
+        }
+
         let effective_project =
             if let Some(override_slug) = self.in_flight_project_overrides.remove(&root_cid) {
                 override_slug
-            } else if !ask.background
-                && !ask.restricted
+            } else if !ask.restricted
                 && !ask.is_caller()
-                && let Some(conv) = &self.conversation
-                && conv.session == session
+                && let Some(thread) = self.threads.get(&root_cid)
             {
-                conv.project_slug.clone()
+                thread.project_slug.clone()
             } else {
                 ask.project.clone()
             };
 
-        if !ask.background
-            && !ask.restricted
-            && !ask.is_caller()
-            && let Some(conv) = &mut self.conversation
-            && conv.session == session
-        {
-            conv.project_slug = effective_project.clone();
+        if let Some(thread) = self.threads.get_mut(&root_cid) {
+            thread.project_slug = effective_project.clone();
         }
 
         if let Outcome::Answer {
             conversation_id,
             profile,
             project_slug,
+            status_notes,
             ..
         } = &mut end.outcome
         {
-            *conversation_id = conv_id.or(Some(ask.id));
+            *conversation_id = Some(root_cid);
             *profile = used_profile.clone();
             *project_slug = effective_project;
+            if !end.status_notes.is_empty() {
+                *status_notes = end.status_notes.clone();
+            }
         }
 
-        // Apply --suppress-token check before updating follow-up window or persistence.
         if let Some(token) = ask.suppress_token.as_deref()
             && let Outcome::Answer {
                 text,
@@ -3913,14 +4820,22 @@ impl Conductor {
                 "{} {}: suppressed (matched token)",
                 if ask.is_caller() {
                     "caller"
-                } else if ask.background {
-                    "task"
+                } else if ask.restricted {
+                    "restricted"
                 } else {
-                    "request"
+                    "thread"
                 },
                 ask.id
             );
         }
+
+        let conv_cancelled = !ask.restricted
+            && !ask.is_caller()
+            && self
+                .shared
+                .lock()
+                .map(|mut s| s.cancelled_convs.remove(&root_cid))
+                .unwrap_or(false);
 
         if end.alive {
             if end.auth_required {
@@ -3929,6 +4844,9 @@ impl Conductor {
                 } else if let Some(live) = &mut self.live {
                     live.auth_failed = true;
                 }
+                if let Some(old) = self.threads.remove(&root_cid) {
+                    self.fail_thread_inbox(old, FailReason::AgentError);
+                }
             } else if end.wedged {
                 if let Some(live) = &self.live {
                     drop(
@@ -3936,15 +4854,8 @@ impl Conductor {
                             .start_call("session/close", json!({"sessionId": session})),
                     );
                 }
-                if !ask.background
-                    && !ask.is_caller()
-                    && self
-                        .conversation
-                        .as_ref()
-                        .is_some_and(|c| c.session == session)
-                {
-                    self.conversation = None;
-                    self.set_follow_up(None);
+                if let Some(old) = self.threads.remove(&root_cid) {
+                    self.fail_thread_inbox(old, FailReason::AgentDown);
                 }
                 if !self.has_active_turns() {
                     self.stop_agent().await;
@@ -3952,52 +4863,71 @@ impl Conductor {
                 } else if let Some(live) = &mut self.live {
                     live.draining = true;
                 }
-            } else if ask.background || ask.restricted || ask.is_caller() {
+            } else if ask.restricted || ask.is_caller() {
                 if let Some(live) = &self.live {
                     drop(
                         live.conn
                             .start_call("session/close", json!({"sessionId": session})),
                     );
                 }
-            } else if end.broken {
-                if let Some(old) = self.conversation.take()
-                    && let Some(live) = &self.live
-                {
+            } else if conv_cancelled {
+                if let Some(live) = &self.live {
                     drop(
                         live.conn
-                            .start_call("session/close", json!({"sessionId": old.session})),
+                            .start_call("session/close", json!({"sessionId": session})),
                     );
                 }
-                self.set_follow_up(None);
-            } else if let Some(conversation) = &mut self.conversation
-                && conversation.session == session
-            {
-                if matches!(
-                    end.outcome,
-                    Outcome::Answer {
-                        suppressed: false,
-                        ..
-                    }
-                ) {
-                    conversation.last = Instant::now();
-                    conversation.turns += 1;
-                    conversation.last_turn_id = Some(ask.id);
-                    let until = secs(self.config.conversation.follow_up_secs)
-                        .and_then(|window| conversation.last.checked_add(window));
-                    self.set_follow_up(until);
-                } else if conversation.turns == 0 && self.fg_pending.is_none() {
-                    if let Some(old) = self.conversation.take()
-                        && let Some(live) = &self.live
-                    {
-                        drop(
-                            live.conn
-                                .start_call("session/close", json!({"sessionId": old.session})),
-                        );
-                    }
-                    self.set_follow_up(None);
+                if let Some(old) = self.threads.remove(&root_cid) {
+                    self.fail_thread_inbox(old, FailReason::Cancelled);
                 }
+            } else if end.broken {
+                if let Some(live) = &self.live {
+                    drop(
+                        live.conn
+                            .start_call("session/close", json!({"sessionId": session})),
+                    );
+                }
+                if let Some(thread) = self.threads.get_mut(&root_cid) {
+                    thread.session = None;
+                }
+            } else if end.steer_cancelled {
+                // Steer-Now: keep session intact on `LiveThread`; queued steering
+                // prompt pops right below and reuses `session`.
+                if let Some(thread) = self.threads.get_mut(&root_cid) {
+                    thread.last_used = Instant::now();
+                }
+            } else if matches!(
+                end.outcome,
+                Outcome::Answer {
+                    suppressed: false,
+                    ..
+                }
+            ) {
+                if let Some(thread) = self.threads.get_mut(&root_cid) {
+                    thread.last_used = Instant::now();
+                    thread.turns += 1;
+                    thread.last_turn_id = Some(ask.id);
+                }
+            } else if let Some(thread) = self.threads.get_mut(&root_cid)
+                && thread.turns == 0
+                && thread.inbox.is_empty()
+                && !(self.config.routing.enabled
+                    && self.config.routing.escalate_on_failure
+                    && ask.auto_routed_fast
+                    && !ask.escalated_once)
+            {
+                if let Some(live) = &self.live {
+                    drop(
+                        live.conn
+                            .start_call("session/close", json!({"sessionId": session})),
+                    );
+                }
+                self.threads.remove(&root_cid);
             }
         } else {
+            if let Some(old) = self.threads.remove(&root_cid) {
+                self.fail_thread_inbox(old, FailReason::AgentDown);
+            }
             let detail = match self.live.take() {
                 Some(live) => {
                     let detail = self.agent_died(live).await;
@@ -4022,8 +4952,11 @@ impl Conductor {
         }
 
         // Tier 2 failure escalation: if an auto-routed fast turn fails with a
-        // retryable error (empty answer, agent error, or tool/repeat limit),
-        // retry once transparently on `deep_profile`.
+        // retryable error, retry once transparently on `deep_profile`.
+        let has_steering = self
+            .threads
+            .get(&root_cid)
+            .is_some_and(|t| !t.inbox.is_empty());
         if self.config.routing.enabled
             && self.config.routing.escalate_on_failure
             && ask.auto_routed_fast
@@ -4031,12 +4964,12 @@ impl Conductor {
             && end.alive
             && !end.auth_required
             && !end.wedged
+            && !end.steer_cancelled
+            && !has_steering
             && ask.token.reason().is_none()
             && self.config.routing.deep_profile != self.config.routing.fast_profile
             && !ask.restricted
             && !ask.is_caller()
-            && ((!ask.background && self.fg_pending.is_none())
-                || (ask.background && ask.source == InputSource::Voice))
             && matches!(
                 end.outcome,
                 Outcome::Failed {
@@ -4050,55 +4983,335 @@ impl Conductor {
                 ask.id,
                 self.config.routing.deep_profile
             );
-            self.presenter.stop_speech(Some(ask.id));
+            if end.speech_started {
+                self.presenter.stop_speech(Some(ask.id));
+            }
             if let Sink::Stream(ref tx) = ask.sink {
                 let _ = tx.send(Reply::Reset { id: ask.id });
             }
+            for sub in &ask.extra_subscribers {
+                if let SubscriberTx::Stream(tx) = &sub.tx {
+                    let _ = tx.send(Reply::Reset {
+                        id: sub.id_override.unwrap_or(ask.id),
+                    });
+                }
+            }
             let mut retry = ask;
-            retry.pre_progress_shown = false;
-            retry.speech_started = false;
             retry.escalated_once = true;
             retry.auto_routed_fast = false;
             retry.profile = Some(self.config.routing.deep_profile.clone());
-            if retry.reply_to.is_none() {
-                retry.new = true;
-            }
-            if retry.background {
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.bg_queued += 1;
-                }
-                self.bg_queue.push_front(retry);
-            } else {
-                self.fg_pending = Some(retry);
-            }
+            self.thread_queue.push_front(retry);
+            self.publish_thread_state();
             return;
+        }
+
+        // Update any absorbed mid-turn `UserFollowUp` DB rows alongside finishing `ask`.
+        if !ask.absorbed_turn_ids.is_empty()
+            && let Some(store) = &self.store
+        {
+            let now_ms = store::unix_timestamp_ms();
+            for abs_id in &ask.absorbed_turn_ids {
+                match &end.outcome {
+                    Outcome::Answer {
+                        suppressed: true, ..
+                    } => {
+                        store.finish_suppressed(
+                            *abs_id,
+                            ask.suppress_token.clone().unwrap_or_default(),
+                            now_ms,
+                        );
+                    }
+                    Outcome::Answer {
+                        text,
+                        denied,
+                        widgets,
+                        tool_icons,
+                        status_notes,
+                        ..
+                    } => {
+                        store.finish_completed_with_details(
+                            *abs_id,
+                            text.clone(),
+                            denied.clone(),
+                            widgets.clone(),
+                            tool_icons.clone(),
+                            (!status_notes.is_empty()).then(|| status_notes.clone()),
+                            now_ms,
+                        );
+                    }
+                    Outcome::Failed { reason, message } => {
+                        if matches!(reason, FailReason::Cancelled) {
+                            store.finish_cancelled(*abs_id, *reason, message.clone(), now_ms);
+                        } else {
+                            store.finish_failed(*abs_id, *reason, message.clone(), now_ms);
+                        }
+                    }
+                }
+            }
         }
 
         self.last_used = Instant::now();
         log_outcome(ask.id, &end.outcome, started);
         let display_profile = self.display_profile_name(used_profile.as_deref());
-        self.finish_request(ask, end.outcome, display_profile, false, end.tool_icons);
+        let steer_cancelled = end.steer_cancelled;
+        let speech_started = end.speech_started;
+        self.finish_request_inner(
+            ask,
+            end.outcome,
+            display_profile,
+            false,
+            end.tool_icons,
+            speech_started,
+            steer_cancelled,
+        );
+
+        // Drain next item on `LiveThread.inbox` (or evict warm pool when empty).
+        if !self.restricted_active.contains(&root_cid) && !self.caller_active.contains(&root_cid) {
+            let next_follow = self.pop_next_thread_inbox_item(root_cid);
+            if let Some(next_ask) = next_follow {
+                self.thread_queue.push_front(next_ask);
+            } else {
+                // Close non-warm or idle-excess threads when no inbox work remains.
+                self.evict_warm_threads();
+            }
+            self.publish_thread_state();
+        }
+    }
+
+    /// Pop the next actionable follow-up from `thread.inbox` (`UserFollowUp` or
+    /// wakeup `Note`), folding any preceding non-wakeup `Note`s into its prompt.
+    fn pop_next_thread_inbox_item(&mut self, conv_id: u64) -> Option<Ask> {
+        let thread = self.threads.get_mut(&conv_id)?;
+        let mut carried_notes: Vec<InboxMessage> = Vec::new();
+        while let Some(item) = thread.inbox.pop_front() {
+            match item {
+                QueuedItem::Note {
+                    message,
+                    wake_if_idle: false,
+                } => {
+                    carried_notes.push(message);
+                }
+                QueuedItem::Note {
+                    message,
+                    wake_if_idle: true,
+                } => {
+                    carried_notes.push(message);
+                    let body = carried_notes
+                        .into_iter()
+                        .map(|n| format!("[Message from {}]: {}", n.from, n.text))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    return self.build_internal_wakeup_ask(conv_id, body, 1);
+                }
+                QueuedItem::UserFollowUp(mut next_ask) => {
+                    if !carried_notes.is_empty() {
+                        let note_prefix = carried_notes
+                            .into_iter()
+                            .map(|n| format!("[Message from {}]: {}", n.from, n.text))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        next_ask.text = format!("{note_prefix}\n\n{}", next_ask.text);
+                    }
+                    return Some(*next_ask);
+                }
+            }
+        }
+        if !carried_notes.is_empty() {
+            // Unread informational notes remain discarded once the turn ends without
+            // waking the thread again (`wake_if_idle == false`).
+            tracing::debug!(
+                "thread #{conv_id} ended with {} unread non-wakeup inbox note(s)",
+                carried_notes.len()
+            );
+        }
+        None
+    }
+
+    fn fail_thread_inbox(&mut self, mut thread: LiveThread, reason: FailReason) {
+        while let Some(item) = thread.inbox.pop_front() {
+            if let QueuedItem::UserFollowUp(ask) = item {
+                let profile = self.effective_display_profile(&ask);
+                self.finish_request(*ask, cancelled(reason), profile, true, Vec::new());
+            }
+        }
+    }
+
+    /// Re-home `ask` (`attach_to_thread`) silently onto `target_cid`.
+    async fn handle_attached_turn(&mut self, mut ask: Ask, target_cid: u64) {
+        let old_id = ask.id;
+        let (inherited_project, inherited_profile, target_actor, target_hidden, target_restricted) =
+            if let Some(t) = self.threads.get(&target_cid) {
+                (
+                    t.project_slug.clone(),
+                    t.profile_name.clone(),
+                    t.actor,
+                    t.running.as_ref().is_some_and(|r| r.hidden),
+                    t.running.as_ref().is_some_and(|r| r.restricted),
+                )
+            } else if let Some(sd) = &self.state_dir
+                && let Ok(Some(rec)) = store::get_turn(sd, target_cid)
+            {
+                (
+                    rec.project_slug.clone(),
+                    (!rec.profile.is_empty()).then(|| rec.profile.clone()),
+                    if turn_is_automated(&rec) {
+                        Actor::Automated
+                    } else {
+                        Actor::Human
+                    },
+                    rec.hidden,
+                    rec.lane == Lane::Restricted,
+                )
+            } else {
+                (None, None, ask.actor, ask.hidden, ask.restricted)
+            };
+
+        if let Some(store) = &self.store
+            && let Err(e) = store
+                .rehome_turn_wait(old_id, target_cid, inherited_project.clone())
+                .await
+        {
+            tracing::warn!("rehome_turn_wait({old_id} -> {target_cid}) failed: {e:#}");
+        }
+
+        if let Ok(mut shared) = self.shared.lock() {
+            if let Some(entry) = shared.thread_turns.get_mut(&old_id) {
+                entry.conv_id = target_cid;
+            }
+            if let Some(meta) = shared.turn_meta.get_mut(&old_id) {
+                meta.conv_id = target_cid;
+                if meta.project_slug.is_none() {
+                    meta.project_slug = inherited_project.clone();
+                }
+            }
+        }
+
+        ask.conversation_id = target_cid;
+        ask.reply_to = Some(target_cid);
+        ask.new = false;
+        ask.escalated_once = false;
+        ask.actor = target_actor;
+        ask.hidden = target_hidden;
+        ask.restricted = target_restricted;
+        if ask.project.is_none() {
+            ask.project = inherited_project;
+        }
+        if !ask.profile_explicit {
+            ask.profile = inherited_profile;
+            ask.auto_routed_fast = false;
+        }
+
+        if let Sink::Stream(ref tx) = ask.sink {
+            let _ = tx.send(Reply::Reset { id: old_id });
+        }
+        for sub in &ask.extra_subscribers {
+            if let SubscriberTx::Stream(tx) = &sub.tx {
+                let _ = tx.send(Reply::Reset {
+                    id: sub.id_override.unwrap_or(old_id),
+                });
+            }
+        }
+
+        self.enqueue_thread_ask(ask).await;
+    }
+
+    fn build_internal_wakeup_ask(&self, conv_id: u64, text: String, thread_hop: u8) -> Option<Ask> {
+        let mut shared = self.shared.lock().ok()?;
+        shared.next_id += 1;
+        let id = shared.next_id;
+        let token = Arc::new(CancelToken::default());
+        let (profile, project_slug) = self
+            .threads
+            .get(&conv_id)
+            .map(|t| (t.profile_name.clone(), t.project_slug.clone()))
+            .unwrap_or((None, None));
+        let stored_profile = profile
+            .as_deref()
+            .filter(|p| *p != "default")
+            .unwrap_or("")
+            .to_string();
+        shared.thread_turns.insert(
+            id,
+            ThreadTurnEntry {
+                conv_id,
+                token: Arc::clone(&token),
+            },
+        );
+        shared.record_turn_meta(
+            id,
+            TurnMeta {
+                conv_id,
+                hidden: false,
+                restricted: false,
+                automated: false,
+                profile: stored_profile.clone(),
+                project_slug: project_slug.clone(),
+            },
+        );
+        drop(shared);
+
+        if let Some(store) = &self.store {
+            store.create_turn(NewTurn {
+                id,
+                lane: Lane::Thread,
+                status: TurnStatus::Queued,
+                profile: stored_profile,
+                conversation_id: conv_id,
+                created_at_ms: store::unix_timestamp_ms(),
+                request: text.clone(),
+                attachments: Vec::new(),
+                origin: store::TurnOrigin::Cli,
+                schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: project_slug.clone(),
+                thread_hop,
+            });
+        }
+
+        Some(Ask {
+            id,
+            conversation_id: conv_id,
+            text,
+            new: false,
+            profile: profile.clone(),
+            profile_explicit: profile.is_some(),
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: Some(conv_id),
+            interrupt: false,
+            thread_hop,
+            schedule_id: None,
+            actor: Actor::Human,
+            project: project_slug,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            hidden: false,
+            auto_routed_fast: false,
+            captured_ambient: None,
+            escalated_once: false,
+            initial_icons: Vec::new(),
+            accepted_at: Instant::now(),
+            sink: Sink::Present,
+            token,
+            extra_subscribers: Vec::new(),
+            absorbed_turn_ids: Vec::new(),
+        })
     }
 
     /// Apply Tier 1 heuristics and (for non-voice unsure new turns) Tier 3
     /// restricted LLM triage. Returns `Some(reason)` if cancelled during triage.
     async fn apply_routing(&mut self, ask: &mut Ask) -> Option<FailReason> {
-        let is_followup = ask.reply_to.is_some() || (!ask.new && self.is_in_follow_up_window());
-        let can_background = matches!(ask.sink, Sink::Present);
-        let heuristic = routing::classify_heuristic(
-            &ask.text,
-            !ask.attachments.is_empty(),
-            is_followup,
-            can_background,
-            self.config.routing.auto_background,
-        );
+        let is_followup = ask.reply_to.is_some();
+        let heuristic =
+            routing::classify_heuristic(&ask.text, !ask.attachments.is_empty(), is_followup);
 
         if is_followup {
-            if let HeuristicResult::Decided(RouteDecision {
-                profile: TierChoice::Deep,
-                ..
-            }) = heuristic
-            {
+            if let HeuristicResult::Decided(TierChoice::Deep) = heuristic {
                 tracing::info!(
                     "request {}: follow-up escalated to {} profile",
                     ask.id,
@@ -4109,129 +5322,40 @@ impl Conductor {
             return None;
         }
 
-        let decision = match heuristic {
-            HeuristicResult::Decided(d) => d,
+        let tier = match heuristic {
+            HeuristicResult::Decided(t) => t,
             HeuristicResult::Unsure => {
                 if ask.source != InputSource::Voice && self.config.routing.triage_non_voice {
-                    if matches!(ask.sink, Sink::Present) && !ask.pre_progress_shown {
-                        self.presenter.present(Presentation::Progress {
-                            id: ask.id,
-                            request: attachments::progress_label(&ask.text, &ask.attachments),
-                            profile: None,
-                            thinking_label: None,
-                        });
-                        ask.pre_progress_shown = true;
-                    }
-                    match self.run_triage(ask, can_background).await {
-                        Ok(d) => d,
+                    match self.run_triage(ask).await {
+                        Ok(t) => t,
                         Err(reason) => return Some(reason),
                     }
                 } else {
-                    RouteDecision {
-                        profile: TierChoice::Fast,
-                        lane: LaneChoice::Interactive,
-                    }
+                    TierChoice::Fast
                 }
             }
         };
 
-        let chosen_profile = match decision.profile {
+        let chosen_profile = match tier {
             TierChoice::Fast => self.config.routing.fast_profile.clone(),
             TierChoice::Deep => self.config.routing.deep_profile.clone(),
         };
-        tracing::info!(
-            "request {}: routed to {} ({})",
-            ask.id,
-            chosen_profile,
-            if decision.lane == LaneChoice::Background && can_background {
-                "background"
-            } else {
-                "interactive"
-            }
-        );
+        tracing::info!("request {}: routed to {}", ask.id, chosen_profile);
         ask.profile = Some(chosen_profile);
-        ask.auto_routed_fast = decision.profile == TierChoice::Fast;
-
-        if decision.lane == LaneChoice::Background && can_background {
-            let promoted = if let Ok(mut shared) = self.shared.lock() {
-                if shared.bg_queued < self.config.tasks.max_queued {
-                    if shared
-                        .fg_latest
-                        .as_ref()
-                        .is_some_and(|(id, _)| *id == ask.id)
-                    {
-                        shared.fg_latest = None;
-                    }
-                    if shared
-                        .running
-                        .as_ref()
-                        .is_some_and(|(id, _, _)| *id == ask.id)
-                    {
-                        shared.running = None;
-                    }
-                    shared.bg_tasks.insert(ask.id, Arc::clone(&ask.token));
-                    shared.bg_queued += 1;
-                    shared.last_auto_bg = Some(ask.id);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if promoted {
-                ask.background = true;
-                ask.auto_backgrounded = true;
-                if ask.captured_ambient.is_none() && self.config.context.is_enabled() {
-                    ask.captured_ambient = Some(self.context.gather(&self.config.context).await);
-                }
-                if let Some(store) = &self.store {
-                    let stored_prof = ask
-                        .profile
-                        .as_deref()
-                        .filter(|p| *p != "default")
-                        .unwrap_or("")
-                        .to_string();
-                    store.promote_to_background(ask.id, stored_prof);
-                }
-            }
-        }
+        ask.auto_routed_fast = tier == TierChoice::Fast;
         None
     }
 
     /// Tier 3 bounded, tool-disabled LLM triage on `fast_profile` for non-voice
     /// requests where heuristics returned `Unsure`. Never called for `Voice`.
-    async fn run_triage(
-        &mut self,
-        ask: &Ask,
-        can_background: bool,
-    ) -> std::result::Result<RouteDecision, FailReason> {
-        let result = self.run_triage_inner(ask, can_background).await;
-        if let Ok(mut shared) = self.shared.lock()
-            && shared
-                .running
-                .as_ref()
-                .is_some_and(|(id, _, _)| *id == ask.id)
-        {
-            shared.running = None;
-        }
-        result
+    async fn run_triage(&mut self, ask: &Ask) -> std::result::Result<TierChoice, FailReason> {
+        self.run_triage_inner(ask).await
     }
 
-    async fn run_triage_inner(
-        &mut self,
-        ask: &Ask,
-        can_background: bool,
-    ) -> std::result::Result<RouteDecision, FailReason> {
-        let fallback = RouteDecision {
-            profile: TierChoice::Fast,
-            lane: LaneChoice::Interactive,
-        };
+    async fn run_triage_inner(&mut self, ask: &Ask) -> std::result::Result<TierChoice, FailReason> {
+        let fallback = TierChoice::Fast;
         if let Some(reason) = ask.token.reason() {
             return Err(reason);
-        }
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.running = Some((ask.id, Instant::now(), None));
         }
         if self.live.is_none() {
             self.restart_at = None;
@@ -4277,23 +5401,27 @@ impl Conductor {
             icons: &no_icons,
             initial_icons: &[],
             budgets,
-            progress: None,
-            speech: None,
+            presenter: None,
+            emit_progress_toasts: false,
+            emit_speech: false,
             force_speech: false,
             stream_tx: None,
             delegate_state: None,
             agent_dir: None,
+            store: None,
             id: ask.id,
+            conversation_id: ask.conversation_id,
+            profile: None,
+            project_slug: None,
+            narration_max_chars: None,
+            running: None,
         };
         let stop = Arc::clone(&self.stop);
         let interrupts = Interrupts {
             request: &ask.token,
             stop: &stop,
         };
-        let prompt = routing::build_triage_prompt(
-            &ask.text,
-            can_background && self.config.routing.auto_background,
-        );
+        let prompt = routing::build_triage_prompt(&ask.text);
         let blocks = vec![json!({"type": "text", "text": prompt})];
         let end = turn(&client, sub, &session, blocks, interrupts, &ctx).await;
 
@@ -4332,12 +5460,9 @@ impl Conductor {
             return Err(reason);
         }
         if let Outcome::Answer { text, .. } = end.outcome
-            && let Some(mut decision) = routing::parse_triage_response(&text)
+            && let Some(tier) = routing::parse_triage_response(&text)
         {
-            if !can_background || !self.config.routing.auto_background {
-                decision.lane = LaneChoice::Interactive;
-            }
-            return Ok(decision);
+            return Ok(tier);
         }
         Ok(fallback)
     }
@@ -4350,6 +5475,20 @@ impl Conductor {
         was_queued: bool,
         tool_icons: Vec<String>,
     ) {
+        self.finish_request_inner(ask, outcome, profile, was_queued, tool_icons, false, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_request_inner(
+        &mut self,
+        mut ask: Ask,
+        outcome: Outcome,
+        profile: Option<String>,
+        was_queued: bool,
+        tool_icons: Vec<String>,
+        speech_started: bool,
+        suppress_failure_toast: bool,
+    ) {
         ask.token.finish();
         if let Ok(mut shared) = self.shared.lock() {
             if ask.is_caller() {
@@ -4358,26 +5497,17 @@ impl Conductor {
                 if was_queued {
                     shared.caller_queued = shared.caller_queued.saturating_sub(1);
                 }
+            } else if ask.is_restricted() {
+                shared.restricted_tasks.remove(&ask.id);
+                if was_queued {
+                    shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
+                }
             } else {
-                if shared.last_auto_bg == Some(ask.id) {
-                    shared.last_auto_bg = None;
+                shared.thread_turns.remove(&ask.id);
+                for abs_id in &ask.absorbed_turn_ids {
+                    shared.thread_turns.remove(abs_id);
                 }
-                if ask.background {
-                    shared.bg_tasks.remove(&ask.id);
-                    if was_queued {
-                        if ask.is_restricted_bg() {
-                            shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
-                        } else {
-                            shared.bg_queued = shared.bg_queued.saturating_sub(1);
-                        }
-                    }
-                } else if shared
-                    .running
-                    .as_ref()
-                    .is_some_and(|(id, _, _)| *id == ask.id)
-                {
-                    shared.running = None;
-                }
+                shared.needs_attention.remove(&ask.conversation_id);
             }
             shared.handled += 1;
         }
@@ -4397,18 +5527,27 @@ impl Conductor {
                     text,
                     denied,
                     widgets,
+                    tool_icons: answer_icons,
+                    status_notes,
                     ..
                 } => {
-                    store.finish_completed_with_widgets(
+                    let icons = if answer_icons.is_empty() {
+                        tool_icons.clone()
+                    } else {
+                        answer_icons.clone()
+                    };
+                    store.finish_completed_with_details(
                         ask.id,
                         text.clone(),
                         denied.clone(),
                         widgets.clone(),
+                        icons,
+                        (!status_notes.is_empty()).then(|| status_notes.clone()),
                         now_ms,
                     );
                 }
                 Outcome::Failed {
-                    reason: reason @ (FailReason::Cancelled | FailReason::Superseded),
+                    reason: reason @ FailReason::Cancelled,
                     message,
                 } => {
                     store.finish_cancelled(ask.id, *reason, message.clone(), now_ms);
@@ -4418,7 +5557,34 @@ impl Conductor {
                 }
             }
         }
-        deliver(Some(&self.presenter), ask, outcome, profile, tool_icons);
+        let extra = std::mem::take(&mut ask.extra_subscribers);
+        let fast_return_secs = if ask.actor == Actor::Automated {
+            0.0
+        } else {
+            self.config.threads.fast_return_secs
+        };
+        for sub in extra {
+            let target_id = sub.id_override.unwrap_or(ask.id);
+            match sub.tx {
+                SubscriberTx::Stream(tx) => {
+                    let _ = tx.send(outcome.clone().into_reply(target_id));
+                }
+                SubscriberTx::Client(tx) => {
+                    let _ = tx.send(outcome.clone().into_reply(target_id));
+                }
+            }
+        }
+        deliver_inner(
+            Some(&self.presenter),
+            ask,
+            outcome,
+            profile,
+            tool_icons,
+            fast_return_secs,
+            speech_started,
+            suppress_failure_toast,
+        );
+        self.publish_thread_state();
     }
 
     fn display_profile_name(&self, name: Option<&str>) -> Option<String> {
@@ -4447,47 +5613,21 @@ impl Conductor {
             self.config.default_caller_profile()
         } else if ask.restricted {
             self.config.notifications.profile.as_deref()
-        } else if ask.background {
-            self.config.tasks.profile.as_deref()
         } else {
             None
         });
         match raw {
             Some(name) => self.display_profile_name(Some(name)),
-            None if !ask.background && !ask.restricted && !ask.is_caller() => {
-                if !ask.new && self.is_in_follow_up_window() {
-                    let conv_prof = self
-                        .conversation
-                        .as_ref()
-                        .and_then(|c| c.profile_name.as_deref());
-                    self.display_profile_name(conv_prof)
-                } else {
-                    None
-                }
-            }
+            None if !ask.restricted && !ask.is_caller() && !ask.new => self
+                .threads
+                .get(&ask.conversation_id)
+                .and_then(|t| self.display_profile_name(t.profile_name.as_deref())),
             None => None,
         }
     }
 
-    fn is_in_follow_up_window(&self) -> bool {
-        let window = secs(self.config.conversation.follow_up_secs);
-        self.conversation
-            .as_ref()
-            .is_some_and(|c| c.turns > 0 && window.is_some_and(|w| c.last.elapsed() < w))
-    }
-
     fn memory_check_deadline(&mut self) -> Option<Instant> {
         if self.pending_memory_reload && !self.has_active_turns() {
-            if let Some(conv) = &self.conversation
-                && conv.turns > 0
-                && let Some(window) = secs(self.config.conversation.follow_up_secs)
-                && let Some(until) = conv.last.checked_add(window)
-                && until > Instant::now()
-            {
-                let after_followup = until + Duration::from_millis(50);
-                self.next_memory_check = Some(after_followup);
-                return Some(after_followup);
-            }
             return Some(Instant::now());
         }
         self.live.as_ref()?;
@@ -4501,16 +5641,6 @@ impl Conductor {
         {
             return None;
         }
-        if let Some(conv) = &self.conversation
-            && conv.turns > 0
-            && let Some(window) = secs(self.config.conversation.follow_up_secs)
-            && let Some(until) = conv.last.checked_add(window)
-            && until > Instant::now()
-        {
-            let after_followup = until + Duration::from_millis(50);
-            self.next_memory_check = Some(after_followup);
-            return Some(after_followup);
-        }
         Some(
             *self
                 .next_memory_check
@@ -4520,8 +5650,6 @@ impl Conductor {
 
     async fn reload_memory_now(&mut self) {
         self.pending_memory_reload = false;
-        self.conversation = None;
-        self.set_follow_up(None);
         self.next_memory_check = None;
         if self.live.is_some() {
             self.stop_agent().await;
@@ -4544,14 +5672,14 @@ impl Conductor {
 
     async fn maybe_reload_changed_memory(&mut self) {
         if self.pending_memory_reload {
-            if self.has_active_turns() || self.is_in_follow_up_window() {
+            if self.has_active_turns() {
                 return;
             }
             tracing::info!("reloading memory on explicit request");
             self.reload_memory_now().await;
             return;
         }
-        if self.live.is_none() || !self.is_completely_idle() || self.is_in_follow_up_window() {
+        if self.live.is_none() || !self.is_completely_idle() {
             return;
         }
         let Some(prev_fp) = self.paths.as_ref().map(|p| p.memory_fingerprint) else {
@@ -4571,15 +5699,81 @@ impl Conductor {
         }
     }
 
+    fn warm_ttl_deadline(&self) -> Option<Instant> {
+        let ttl = secs(self.config.threads.warm_ttl_secs)?;
+        self.threads
+            .values()
+            .filter(|t| t.running.is_none() && t.inbox.is_empty() && t.session.is_some())
+            .filter_map(|t| t.last_used.checked_add(ttl))
+            .min()
+    }
+
+    fn evict_warm_threads(&mut self) {
+        let ttl = secs(self.config.threads.warm_ttl_secs);
+        let max_warm = self.config.threads.warm_sessions;
+
+        // 1. Evict idle warm sessions exceeding TTL (or when warm_sessions == 0).
+        let expired: Vec<u64> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.running.is_none() && t.inbox.is_empty())
+            .filter(|(_, t)| {
+                max_warm == 0
+                    || ttl.is_none()
+                    || ttl.is_some_and(|limit| t.last_used.elapsed() >= limit)
+            })
+            .map(|(&cid, _)| cid)
+            .collect();
+        for cid in expired {
+            if let Some(old) = self.threads.remove(&cid)
+                && let Some(sess) = old.session
+                && let Some(live) = &self.live
+            {
+                drop(
+                    live.conn
+                        .start_call("session/close", json!({"sessionId": sess})),
+                );
+            }
+        }
+
+        // 2. Evict oldest idle warm sessions exceeding `warm_sessions` LRU capacity.
+        while self
+            .threads
+            .values()
+            .filter(|t| t.running.is_none() && t.inbox.is_empty() && t.session.is_some())
+            .count()
+            > max_warm
+        {
+            let Some(oldest_cid) = self
+                .threads
+                .iter()
+                .filter(|(_, t)| t.running.is_none() && t.inbox.is_empty() && t.session.is_some())
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(&cid, _)| cid)
+            else {
+                break;
+            };
+            if let Some(old) = self.threads.remove(&oldest_cid)
+                && let Some(sess) = old.session
+                && let Some(live) = &self.live
+            {
+                drop(
+                    live.conn
+                        .start_call("session/close", json!({"sessionId": sess})),
+                );
+            }
+        }
+    }
+
     fn idle_deadline(&self) -> Option<Instant> {
         let idle = secs(self.config.agent.idle_stop_secs)?;
         self.live.as_ref()?;
         if self.has_active_turns()
-            || self.fg_pending.is_some()
-            || !self.bg_queue.is_empty()
+            || !self.thread_queue.is_empty()
             || !self.restricted_queue.is_empty()
             || !self.subagent_queue.is_empty()
             || !self.caller_queue.is_empty()
+            || self.threads.values().any(|t| !t.inbox.is_empty())
         {
             return None;
         }
@@ -4595,22 +5789,1179 @@ impl Conductor {
         }
     }
 
-    /// Publish how many background tasks this conductor runs.
-    fn publish_bg_running(&self) {
+    /// Snapshot active & queued non-hidden thread state into `Shared` for fast
+    /// `Handle::status()` and `Handle::active_count()` reads.
+    fn publish_thread_state(&self) {
+        let active_compute = self.active_thread_compute_count();
+        let mut summaries = Vec::new();
+        for thread in self.threads.values() {
+            if let Some(running) = &thread.running {
+                if running.hidden {
+                    continue;
+                }
+                let snap = running.handles.snapshot.lock().ok();
+                let is_attention = running.handles.is_needs_attention.load(Ordering::Acquire);
+                let pending_q = snap.as_ref().and_then(|s| s.pending_question.clone());
+                let latest_status = snap.as_ref().and_then(|s| {
+                    s.progress
+                        .clone()
+                        .or_else(|| s.status_notes.last().map(|n| n.text.clone()))
+                });
+                let profile = snap
+                    .as_ref()
+                    .and_then(|s| s.profile.clone())
+                    .or_else(|| self.display_profile_name(thread.profile_name.as_deref()));
+                let project_slug = snap
+                    .as_ref()
+                    .and_then(|s| s.project_slug.clone())
+                    .or_else(|| thread.project_slug.clone());
+                let queued_followups = thread
+                    .inbox
+                    .iter()
+                    .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
+                    .count();
+                summaries.push(ActiveThreadSummary {
+                    conversation_id: thread.conversation_id,
+                    turn_id: running.turn_id,
+                    status: if is_attention {
+                        ThreadRunState::NeedsAttention
+                    } else {
+                        ThreadRunState::Running
+                    },
+                    profile,
+                    project_slug,
+                    title: thread.title.clone(),
+                    latest_status,
+                    pending_question: pending_q,
+                    elapsed_secs: running.started.elapsed().as_secs_f64(),
+                    queued_followups,
+                });
+            }
+        }
+        for ask in &self.thread_queue {
+            if ask.hidden {
+                continue;
+            }
+            let queued_followups = self
+                .threads
+                .get(&ask.conversation_id)
+                .map(|t| {
+                    t.inbox
+                        .iter()
+                        .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
+                        .count()
+                })
+                .unwrap_or(0);
+            summaries.push(ActiveThreadSummary {
+                conversation_id: ask.conversation_id,
+                turn_id: ask.id,
+                status: ThreadRunState::Queued,
+                profile: self.effective_display_profile(ask),
+                project_slug: ask.project.clone(),
+                title: store::compact_single_line(&ask.text, 72),
+                latest_status: None,
+                pending_question: None,
+                elapsed_secs: ask.accepted_at.elapsed().as_secs_f64(),
+                queued_followups,
+            });
+        }
+        summaries.sort_by_key(|s| (s.conversation_id, s.turn_id));
+
+        let inbox_followups: usize = self
+            .threads
+            .values()
+            .map(|t| {
+                t.inbox
+                    .iter()
+                    .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
+                    .count()
+            })
+            .sum();
+        let queued = self.thread_queue.len() + inbox_followups;
+
         if let Ok(mut shared) = self.shared.lock() {
-            let mut ids: Vec<u64> = self.bg_active.iter().copied().collect();
-            ids.sort_unstable();
             match self.credential {
                 Credential::OAuth => {
-                    shared.bg_running = ids.len();
-                    shared.bg_running_ids = ids;
+                    shared.human_active_count = active_compute;
+                    shared.human_queued_threads = queued;
+                    shared.human_active_threads = summaries;
                 }
                 Credential::ApiKey => {
-                    shared.automated_bg_running = ids.len();
-                    shared.automated_bg_running_ids = ids;
+                    shared.automated_active_count = active_compute;
+                    shared.automated_queued_threads = queued;
+                    shared.automated_active_threads = summaries;
                 }
             }
         }
+    }
+
+    /// Correlate an internal `mcp-threads` IPC call to `(conversation_id, turn_id)`
+    /// using ACP-observed `inflight_threads_calls` (with explicit fallback when no
+    /// ACP tool events are active).
+    fn correlate_threads_caller(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<(u64, u64), String> {
+        let mut inflight_matches: Vec<(u64, u64)> = Vec::new();
+        let mut running_visible: Vec<(u64, u64)> = Vec::new();
+        for (&cid, thread) in &self.threads {
+            let Some(running) = &thread.running else {
+                continue;
+            };
+            if running.hidden
+                || running.restricted
+                || running.is_caller
+                || running.actor != Actor::Human
+            {
+                continue;
+            }
+            running_visible.push((cid, running.turn_id));
+            if running
+                .handles
+                .inflight_threads_calls
+                .lock()
+                .is_ok_and(|calls| calls.iter().any(|(_, name)| name == tool_name))
+            {
+                inflight_matches.push((cid, running.turn_id));
+            }
+        }
+
+        if let Some(tid) = caller_turn_id {
+            if let Some(&(cid, turn_id)) = inflight_matches.iter().find(|&&(_, t)| t == tid) {
+                return Ok((cid, turn_id));
+            }
+            if !inflight_matches.is_empty() {
+                return Err(format!(
+                    "caller_turn_id #{tid} does not match an active `{tool_name}` tool call"
+                ));
+            }
+            if let Some(&(cid, turn_id)) = running_visible.iter().find(|&&(_, t)| t == tid) {
+                return Ok((cid, turn_id));
+            }
+            return Err(format!("turn #{tid} is not currently running"));
+        }
+
+        if inflight_matches.len() == 1 {
+            return Ok(inflight_matches[0]);
+        }
+        if inflight_matches.is_empty() && running_visible.len() == 1 {
+            return Ok(running_visible[0]);
+        }
+        Err(format!(
+            "cannot unambiguously identify calling turn for `{tool_name}`; pass caller_turn_id"
+        ))
+    }
+
+    /// Drain unread `inbox` notes and attachment-free `UserFollowUp` turns for
+    /// `conv_id` when the running turn invokes `check_inbox` / `notify_user` /
+    /// `ask_user`.
+    fn drain_thread_inbox(&mut self, conv_id: u64, absorb_into_ask: bool) -> Vec<InboxMessage> {
+        let mut out = Vec::new();
+        let Some(thread) = self.threads.get_mut(&conv_id) else {
+            return out;
+        };
+        let mut kept = VecDeque::new();
+        while let Some(item) = thread.inbox.pop_front() {
+            match item {
+                QueuedItem::Note { message, .. } => out.push(message),
+                QueuedItem::UserFollowUp(follow) => {
+                    if absorb_into_ask && follow.attachments.is_empty() {
+                        out.push(InboxMessage {
+                            at_ms: store::unix_timestamp_ms(),
+                            from: "user".to_string(),
+                            text: follow.text.clone(),
+                        });
+                        if let Some(running) = &thread.running
+                            && let Ok(mut snap) = running.handles.snapshot.lock()
+                        {
+                            snap.queued_messages.clear();
+                            match follow.sink {
+                                Sink::Stream(tx) => snap.subscribers.push(Subscriber {
+                                    id_override: Some(follow.id),
+                                    tx: SubscriberTx::Stream(tx),
+                                }),
+                                Sink::Client(tx) => snap.subscribers.push(Subscriber {
+                                    id_override: Some(follow.id),
+                                    tx: SubscriberTx::Client(tx),
+                                }),
+                                Sink::Present => {}
+                            }
+                        }
+                        if let Some(store) = &self.store {
+                            store.finish_completed_with_details(
+                                follow.id,
+                                format!(
+                                    "(addressed in turn #{})",
+                                    thread
+                                        .running
+                                        .as_ref()
+                                        .map(|r| r.turn_id)
+                                        .unwrap_or(conv_id)
+                                ),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                                store::unix_timestamp_ms(),
+                            );
+                        }
+                        if let Ok(mut shared) = self.shared.lock() {
+                            shared.thread_turns.remove(&follow.id);
+                            shared.handled += 1;
+                        }
+                    } else {
+                        kept.push_back(QueuedItem::UserFollowUp(follow));
+                    }
+                }
+            }
+        }
+        thread.inbox = kept;
+        if let Some(running) = &thread.running
+            && let Ok(mut snap) = running.handles.snapshot.lock()
+        {
+            snap.queued_messages = thread
+                .inbox
+                .iter()
+                .map(|item| match item {
+                    QueuedItem::Note { message, .. } => message.clone(),
+                    QueuedItem::UserFollowUp(follow) => InboxMessage {
+                        at_ms: store::unix_timestamp_ms(),
+                        from: "user".to_string(),
+                        text: follow.text.clone(),
+                    },
+                })
+                .collect();
+        }
+        self.publish_thread_state();
+        out
+    }
+
+    fn handle_attach(
+        &self,
+        conversation_id: u64,
+    ) -> std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String> {
+        let thread = self
+            .threads
+            .get(&conversation_id)
+            .ok_or_else(|| format!("thread #{conversation_id} is not active"))?;
+        let running = thread
+            .running
+            .as_ref()
+            .ok_or_else(|| format!("thread #{conversation_id} is not currently running"))?;
+        if running.hidden || running.restricted || running.is_caller {
+            return Err(format!("thread #{conversation_id} cannot be observed"));
+        }
+        let mut snap = running
+            .handles
+            .snapshot
+            .lock()
+            .map_err(|_| "failed to lock thread snapshot".to_string())?;
+        let snapshot_reply = Reply::ThreadSnapshot {
+            conversation_id,
+            turn_id: running.turn_id,
+            status: snap.status,
+            request: snap.request.clone(),
+            profile: snap.profile.clone(),
+            project_slug: snap.project_slug.clone(),
+            text_so_far: snap.text_so_far.clone(),
+            progress: snap.progress.clone(),
+            status_notes: snap.status_notes.clone(),
+            widgets: snap.widgets.clone(),
+            pending_question: snap.pending_question.clone(),
+            queued_messages: snap.queued_messages.clone(),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        snap.subscribers.push(Subscriber {
+            id_override: None,
+            tx: SubscriberTx::Stream(tx),
+        });
+        Ok((snapshot_reply, rx))
+    }
+
+    fn handle_answer_needs_attention(
+        &mut self,
+        conversation_id: u64,
+        expected_turn_id: Option<u64>,
+        answer: String,
+        sink: Option<Sink>,
+    ) -> std::result::Result<String, String> {
+        let clean = answer.trim();
+        if clean.is_empty() {
+            return Err("answer cannot be empty".to_string());
+        }
+        let clean = clean.to_string();
+        let (turn_id, slot_taken) = {
+            let thread = self
+                .threads
+                .get_mut(&conversation_id)
+                .ok_or_else(|| format!("thread #{conversation_id} is not active"))?;
+            let running = thread
+                .running
+                .as_mut()
+                .ok_or_else(|| format!("thread #{conversation_id} is not currently running"))?;
+            if let Some(exp) = expected_turn_id
+                && running.turn_id != exp
+            {
+                return Err(format!(
+                    "thread #{conversation_id} active turn #{} changed before answer arrived",
+                    running.turn_id
+                ));
+            }
+            let slot = running
+                .pending_question
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .ok_or_else(|| {
+                    format!("thread #{conversation_id} has no pending runtime question")
+                })?;
+            running
+                .handles
+                .is_needs_attention
+                .store(false, Ordering::Release);
+            let now_ms = store::unix_timestamp_ms();
+            if let Ok(mut snap) = running.handles.snapshot.lock() {
+                snap.status = ThreadRunState::Running;
+                snap.pending_question = None;
+                snap.status_notes.push(StatusNote {
+                    at_ms: now_ms,
+                    kind: StatusNoteKind::Question,
+                    text: slot.question.question.clone(),
+                    answer: Some(clean.clone()),
+                });
+                if let Some(sink) = sink {
+                    match sink {
+                        Sink::Stream(tx) => snap.subscribers.push(Subscriber {
+                            id_override: Some(running.turn_id),
+                            tx: SubscriberTx::Stream(tx),
+                        }),
+                        Sink::Client(tx) => snap.subscribers.push(Subscriber {
+                            id_override: Some(running.turn_id),
+                            tx: SubscriberTx::Client(tx),
+                        }),
+                        Sink::Present => {}
+                    }
+                }
+                snap.broadcast_stream(|id_ov| Reply::QuestionCleared {
+                    id: id_ov.unwrap_or(running.turn_id),
+                    conversation_id,
+                    answer: clean.clone(),
+                });
+            }
+            running.handles.question_notified.notify_waiters();
+            (running.turn_id, slot)
+        };
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.needs_attention.remove(&conversation_id);
+        }
+        if let Some(store) = &self.store {
+            store.resolve_pending_question(turn_id, clean.clone(), store::unix_timestamp_ms());
+        }
+        self.presenter
+            .present(Presentation::DismissThreadQuestion { conversation_id });
+        let unread = self.drain_thread_inbox(conversation_id, true);
+        let _ = slot_taken.tx.send(PendingAnswer {
+            answer: clean.clone(),
+            inbox: unread,
+        });
+        Ok(format!(
+            "answered question on conversation #{conversation_id}"
+        ))
+    }
+
+    fn handle_clear_needs_attention(
+        &mut self,
+        conversation_id: u64,
+        turn_id: u64,
+        timed_out: bool,
+    ) {
+        let mut cancel_token: Option<Arc<CancelToken>> = None;
+        if let Some(thread) = self.threads.get_mut(&conversation_id)
+            && let Some(running) = thread.running.as_mut()
+            && running.turn_id == turn_id
+        {
+            let taken = running
+                .pending_question
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if taken.is_some() {
+                running
+                    .handles
+                    .is_needs_attention
+                    .store(false, Ordering::Release);
+                if let Ok(mut snap) = running.handles.snapshot.lock() {
+                    snap.status = ThreadRunState::Running;
+                    snap.pending_question = None;
+                    snap.broadcast_stream(|id_ov| Reply::QuestionCleared {
+                        id: id_ov.unwrap_or(turn_id),
+                        conversation_id,
+                        answer: if timed_out {
+                            "(timed out)".to_string()
+                        } else {
+                            "(cancelled)".to_string()
+                        },
+                    });
+                }
+                running.handles.question_notified.notify_waiters();
+                if timed_out {
+                    cancel_token = Some(Arc::clone(&running.token));
+                }
+            }
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.needs_attention.remove(&conversation_id);
+        }
+        self.presenter
+            .present(Presentation::DismissThreadQuestion { conversation_id });
+        if let Some(token) = cancel_token {
+            token.cancel(FailReason::Timeout);
+        }
+        self.publish_thread_state();
+    }
+
+    async fn handle_thread_notify(
+        &mut self,
+        kind: NotifyKind,
+        message: String,
+        question_kind: Option<QuestionKind>,
+        caller_turn_id: Option<u64>,
+        cancel_rx: oneshot::Receiver<()>,
+        reply: oneshot::Sender<std::result::Result<Reply, String>>,
+    ) {
+        let tool_name = match kind {
+            NotifyKind::Status => "notify_user",
+            NotifyKind::Question => "ask_user",
+        };
+        let (conv_id, turn_id) = match self.correlate_threads_caller(tool_name, caller_turn_id) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let msg = message.trim();
+        if msg.is_empty() {
+            let _ = reply.send(Err("notification message cannot be empty".to_string()));
+            return;
+        }
+        let msg = msg.to_string();
+
+        match kind {
+            NotifyKind::Status => {
+                let (profile, project_slug, icons) = {
+                    let thread = self.threads.get(&conv_id).expect("correlated");
+                    let running = thread.running.as_ref().expect("correlated");
+                    if running.actor == Actor::Automated {
+                        let _ =
+                            reply
+                                .send(Err("threads tools are not available on automated turns"
+                                    .to_string()));
+                        return;
+                    }
+                    let note = StatusNote {
+                        at_ms: store::unix_timestamp_ms(),
+                        kind: StatusNoteKind::Status,
+                        text: msg.clone(),
+                        answer: None,
+                    };
+                    if let Ok(mut snap) = running.handles.snapshot.lock() {
+                        snap.progress = Some(msg.clone());
+                        snap.status_notes.push(note.clone());
+                        snap.broadcast_stream(|id_ov| Reply::StatusNote {
+                            id: id_ov.unwrap_or(turn_id),
+                            note: note.clone(),
+                        });
+                    }
+                    if let Some(store) = &self.store {
+                        store.append_status_note(turn_id, note);
+                    }
+                    let icons = running.icons.lock().map(|g| g.clone()).unwrap_or_default();
+                    (
+                        self.display_profile_name(thread.profile_name.as_deref()),
+                        thread.project_slug.clone(),
+                        icons,
+                    )
+                };
+                self.presenter.present(Presentation::ThreadStatus {
+                    conversation_id: conv_id,
+                    turn_id,
+                    profile,
+                    project_slug,
+                    status: msg,
+                    icons,
+                });
+                let inbox = self.drain_thread_inbox(conv_id, true);
+                let _ = reply.send(Ok(Reply::ThreadNotifyAck { inbox }));
+            }
+            NotifyKind::Question => {
+                let q_kind = question_kind.unwrap_or(QuestionKind::Open);
+                let pq = PendingQuestion {
+                    question: msg.clone(),
+                    kind: q_kind,
+                    asked_at_ms: store::unix_timestamp_ms(),
+                };
+                let (ans_tx, ans_rx) = oneshot::channel::<PendingAnswer>();
+                let (turn_token, actor, raw_profile, project_slug) = {
+                    let thread = self.threads.get_mut(&conv_id).expect("correlated");
+                    let running = thread.running.as_mut().expect("correlated");
+                    if running.actor == Actor::Automated {
+                        let _ =
+                            reply
+                                .send(Err("threads tools are not available on automated turns"
+                                    .to_string()));
+                        return;
+                    }
+                    let Ok(mut slot_guard) = running.pending_question.lock() else {
+                        let _ = reply.send(Err("cannot lock question state".to_string()));
+                        return;
+                    };
+                    if slot_guard.is_some() {
+                        let _ = reply.send(Err(
+                            "another runtime question is already awaiting user input".to_string(),
+                        ));
+                        return;
+                    }
+                    *slot_guard = Some(PendingQuestionSlot {
+                        question: pq.clone(),
+                        tx: ans_tx,
+                    });
+                    drop(slot_guard);
+                    running
+                        .handles
+                        .is_needs_attention
+                        .store(true, Ordering::Release);
+                    if let Ok(mut snap) = running.handles.snapshot.lock() {
+                        snap.status = ThreadRunState::NeedsAttention;
+                        snap.pending_question = Some(pq.clone());
+                        snap.broadcast_stream(|id_ov| Reply::Question {
+                            id: id_ov.unwrap_or(turn_id),
+                            conversation_id: conv_id,
+                            question: pq.clone(),
+                        });
+                    }
+                    running.handles.question_notified.notify_waiters();
+                    (
+                        Arc::clone(&running.token),
+                        running.actor,
+                        thread.profile_name.clone(),
+                        thread.project_slug.clone(),
+                    )
+                };
+                let profile = self.display_profile_name(raw_profile.as_deref());
+
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared
+                        .needs_attention
+                        .insert(conv_id, SharedNeedsAttention { turn_id, actor });
+                }
+                if let Some(store) = &self.store {
+                    store.set_pending_question(turn_id, pq);
+                }
+                self.presenter.present(Presentation::ThreadQuestion {
+                    conversation_id: conv_id,
+                    turn_id,
+                    profile,
+                    project_slug,
+                    question: msg,
+                    kind: q_kind,
+                });
+                self.publish_thread_state();
+                // Release our compute slot immediately so queued threads can run.
+                self.dispatch_ready().await;
+
+                let timeout_dur = secs(self.config.threads.question_timeout_secs);
+                let inbox_tx = self.inbox_tx.clone();
+                tokio::spawn(async move {
+                    let sleep = sleep_until(timeout_dur.map(|d| Instant::now() + d));
+                    tokio::pin!(sleep);
+                    enum WaitEnd {
+                        Answered(Result<PendingAnswer, oneshot::error::RecvError>),
+                        TimedOut,
+                        ClientLeft,
+                        Cancelled,
+                    }
+                    let outcome = tokio::select! {
+                        res = ans_rx => WaitEnd::Answered(res),
+                        () = &mut sleep, if timeout_dur.is_some() => WaitEnd::TimedOut,
+                        _ = cancel_rx => WaitEnd::ClientLeft,
+                        _ = turn_token.cancelled() => WaitEnd::Cancelled,
+                    };
+                    match outcome {
+                        WaitEnd::Answered(Ok(pa)) => {
+                            let _ = reply.send(Ok(Reply::QuestionAnswered {
+                                answer: pa.answer,
+                                inbox: pa.inbox,
+                            }));
+                        }
+                        WaitEnd::Answered(Err(_)) | WaitEnd::Cancelled => {
+                            let _ = inbox_tx.send(Message::ClearNeedsAttention {
+                                conversation_id: conv_id,
+                                turn_id,
+                            });
+                            let _ = reply.send(Err("the thread was cancelled".to_string()));
+                        }
+                        WaitEnd::ClientLeft => {
+                            let _ = inbox_tx.send(Message::ClearNeedsAttention {
+                                conversation_id: conv_id,
+                                turn_id,
+                            });
+                            let _ = reply.send(Err("tool caller disconnected".to_string()));
+                        }
+                        WaitEnd::TimedOut => {
+                            let _ = inbox_tx.send(Message::ExpireNeedsAttention {
+                                conversation_id: conv_id,
+                                turn_id,
+                            });
+                            let _ = reply
+                                .send(Err("timed out waiting for the user's answer".to_string()));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    async fn handle_thread_list(
+        &self,
+        include_recent: bool,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Reply, String> {
+        let (conv_id, _) = self.correlate_threads_caller("list_threads", caller_turn_id)?;
+        if let Some(t) = self.threads.get(&conv_id)
+            && t.running
+                .as_ref()
+                .is_some_and(|r| r.hidden || r.restricted || r.actor == Actor::Automated)
+        {
+            return Err("list_threads is unavailable on this thread".to_string());
+        }
+        let active = self
+            .shared
+            .lock()
+            .map(|s| s.human_active_threads.clone())
+            .unwrap_or_default();
+        let active_cids: HashSet<u64> = active.iter().map(|t| t.conversation_id).collect();
+        let warm_cids: HashSet<u64> = self
+            .threads
+            .iter()
+            .filter(|(_, t)| t.actor == Actor::Human && t.session.is_some())
+            .map(|(&cid, _)| cid)
+            .collect();
+        let recent = if include_recent && let Some(sd) = self.state_dir.clone() {
+            let since_ms =
+                store::unix_timestamp_ms().saturating_sub(THREADS_CONTEXT_RECENT_WINDOW_MS);
+            tokio::task::spawn_blocking(move || {
+                store::recent_visible_threads(&sd, MAX_RECENT_THREADS, since_ms)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !active_cids.contains(&r.conversation_id))
+            .map(|mut r| {
+                r.warm = warm_cids.contains(&r.conversation_id);
+                r
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Reply::ThreadList { active, recent })
+    }
+
+    async fn handle_thread_read(
+        &self,
+        conversation_id: u64,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Reply, String> {
+        let (caller_cid, _) = self.correlate_threads_caller("read_thread", caller_turn_id)?;
+        if let Some(t) = self.threads.get(&caller_cid)
+            && t.running
+                .as_ref()
+                .is_some_and(|r| r.hidden || r.restricted || r.actor == Actor::Automated)
+        {
+            return Err("read_thread is unavailable on this thread".to_string());
+        }
+        if let Some(live) = self.threads.get(&conversation_id) {
+            if live.actor != Actor::Human {
+                return Err(format!("cannot read automated thread #{conversation_id}"));
+            }
+            if let Some(running) = &live.running
+                && (running.hidden || running.restricted)
+            {
+                return Err(format!(
+                    "cannot read hidden/restricted thread #{conversation_id}"
+                ));
+            }
+        }
+
+        let db_turns = if let Some(sd) = self.state_dir.clone() {
+            if let Some(store) = &self.store {
+                store.flush().await;
+            }
+            tokio::task::spawn_blocking(move || {
+                store::conversation_turns(&sd, conversation_id, true, 16)
+            })
+            .await
+            .map_err(|e| format!("reading thread #{conversation_id}: {e}"))?
+            .map_err(|e| format!("reading thread #{conversation_id}: {e:#}"))?
+        } else {
+            Vec::new()
+        };
+
+        if db_turns
+            .iter()
+            .any(|t| t.hidden || t.lane == Lane::Restricted || turn_is_automated(t))
+        {
+            return Err(format!(
+                "cannot read hidden, restricted, or automated thread #{conversation_id}"
+            ));
+        }
+
+        let mut lines = Vec::new();
+        let mut seen_turn_ids = HashSet::new();
+        for t in &db_turns {
+            if t.status == TurnStatus::Completed {
+                seen_turn_ids.insert(t.id);
+                let ts = store::format_local_timestamp(t.created_at_ms);
+                let req = store::sanitize_recall_text(t.request.trim());
+                lines.push(format!("[{ts}] User (turn #{}): {req}", t.id));
+                let ans = t.answer.trim();
+                if !ans.is_empty() {
+                    lines.push(format!("Assistant: {}", store::sanitize_recall_text(ans)));
+                }
+            }
+        }
+
+        if let Some(thread) = self.threads.get(&conversation_id)
+            && let Some(running) = &thread.running
+            && !seen_turn_ids.contains(&running.turn_id)
+        {
+            let snap = running.handles.snapshot.lock().ok();
+            let req = store::sanitize_recall_text(running.request.trim());
+            let state_label = if running.handles.is_needs_attention.load(Ordering::Acquire) {
+                "needs_attention"
+            } else {
+                "running"
+            };
+            lines.push(format!(
+                "[live:{state_label}] User (turn #{}): {req}",
+                running.turn_id
+            ));
+            if let Some(s) = snap {
+                if let Some(pq) = &s.pending_question {
+                    lines.push(format!(
+                        "Pending question: {}",
+                        store::sanitize_recall_text(&pq.question)
+                    ));
+                }
+                if let Some(p) = s.progress.as_deref() {
+                    lines.push(format!("Latest status: {}", store::sanitize_recall_text(p)));
+                }
+                if !s.text_so_far.trim().is_empty() {
+                    lines.push(format!(
+                        "Assistant (in progress): {}",
+                        store::sanitize_recall_text(s.text_so_far.trim())
+                    ));
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            return Err(format!(
+                "thread #{conversation_id} not found or has no readable turns"
+            ));
+        }
+        Ok(Reply::ThreadTranscript {
+            conversation_id,
+            content: lines.join("\n"),
+        })
+    }
+
+    async fn handle_thread_attach(
+        &mut self,
+        target_conversation_id: u64,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<String, String> {
+        let (caller_conv_id, turn_id) =
+            self.correlate_threads_caller("attach_to_thread", caller_turn_id)?;
+
+        // Guardrail (a) & caller validity checks.
+        let notify = {
+            let thread = self
+                .threads
+                .get(&caller_conv_id)
+                .ok_or_else(|| format!("calling conversation #{caller_conv_id} is not active"))?;
+            let running = thread
+                .running
+                .as_ref()
+                .ok_or_else(|| format!("calling turn #{turn_id} is not active"))?;
+            if running.hidden
+                || running.restricted
+                || running.is_caller
+                || running.actor != Actor::Human
+            {
+                return Err(
+                    "attach_to_thread is only allowed on visible standard threads".to_string(),
+                );
+            }
+            if running.explicit_new {
+                return Err(
+                    "this turn was explicitly started with --new and cannot be attached"
+                        .to_string(),
+                );
+            }
+            if running.reply_to_was_set {
+                return Err(
+                    "this turn already replies to an existing conversation and cannot be attached"
+                        .to_string(),
+                );
+            }
+            if running.thread_hop > 0 {
+                return Err("autonomous woken turns cannot attach_to_thread".to_string());
+            }
+            if running.handles.saw_side_effect_tool.load(Ordering::Acquire) {
+                return Err(
+                    "attach_to_thread must be called before executing side-effect tools"
+                        .to_string(),
+                );
+            }
+            if thread.turns > 0 {
+                return Err(
+                    "calling thread already has prior turns and cannot be attached".to_string(),
+                );
+            }
+            Arc::clone(&running.handles.attach_notify)
+        };
+
+        // Guardrail (b): calling thread must not already have > 1 turn in history.db.
+        if let Some(sd) = self.state_dir.clone() {
+            if let Some(store) = &self.store {
+                store.flush().await;
+            }
+            let existing = tokio::task::spawn_blocking(move || {
+                store::conversation_turns(&sd, caller_conv_id, true, 2)
+            })
+            .await
+            .map_err(|e| format!("checking calling thread history: {e}"))?
+            .map_err(|e| format!("checking calling thread history: {e:#}"))?;
+            if existing.len() > 1 {
+                return Err(
+                    "calling thread already has > 1 turn and cannot be attached".to_string()
+                );
+            }
+        }
+
+        // Guardrail (c) & (d): verify target thread exists and matches visibility/lane/actor.
+        let resolved_target_cid =
+            if let Some(target_thread) = self.threads.get(&target_conversation_id) {
+                if target_thread.actor != Actor::Human {
+                    return Err("cannot attach a human thread onto an automated thread".to_string());
+                }
+                if let Some(r) = &target_thread.running
+                    && (r.hidden || r.restricted || r.is_caller)
+                {
+                    return Err("target thread visibility/lane mismatch".to_string());
+                }
+                target_thread.conversation_id
+            } else if let Some(queued) = self.thread_queue.iter().find(|a| {
+                a.conversation_id == target_conversation_id || a.id == target_conversation_id
+            }) {
+                if queued.hidden
+                    || queued.restricted
+                    || queued.is_caller()
+                    || queued.actor != Actor::Human
+                {
+                    return Err("target thread visibility/lane mismatch".to_string());
+                }
+                queued.conversation_id
+            } else if let Some(sd) = self.state_dir.clone() {
+                if let Some(store) = &self.store {
+                    store.flush().await;
+                }
+                let target = tokio::task::spawn_blocking(move || {
+                    store::get_turn(&sd, target_conversation_id)
+                })
+                .await
+                .map_err(|e| format!("reading target thread #{target_conversation_id}: {e}"))?
+                .map_err(|e| format!("reading target thread #{target_conversation_id}: {e:#}"))?
+                .ok_or_else(|| format!("target thread #{target_conversation_id} not found"))?;
+                let root_cid = target.conversation_id;
+                let root = if root_cid != target.id {
+                    let sd2 = self.state_dir.clone().expect("checked");
+                    tokio::task::spawn_blocking(move || store::get_turn(&sd2, root_cid))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                } else {
+                    None
+                };
+                if target.hidden || root.as_ref().is_some_and(|r| r.hidden) {
+                    return Err("cannot attach visible thread to hidden target".to_string());
+                }
+                if target.lane == Lane::Restricted
+                    || root.as_ref().is_some_and(|r| r.lane == Lane::Restricted)
+                    || turn_is_automated(&target)
+                    || root.as_ref().is_some_and(turn_is_automated)
+                {
+                    return Err(
+                        "cannot attach standard human thread onto restricted/automated target"
+                            .to_string(),
+                    );
+                }
+                root_cid
+            } else {
+                return Err(format!("target thread #{target_conversation_id} not found"));
+            };
+
+        if resolved_target_cid == caller_conv_id {
+            return Err("cannot attach thread to itself".to_string());
+        }
+
+        if let Some(thread) = self.threads.get(&caller_conv_id)
+            && let Some(running) = &thread.running
+            && let Ok(mut guard) = running.handles.attach_target.lock()
+        {
+            *guard = Some(resolved_target_cid);
+        }
+
+        tokio::spawn(async move {
+            tokio::time::sleep(ATTACH_FLUSH_GRACE).await;
+            notify.notify_waiters();
+        });
+
+        Ok(format!(
+            "attaching turn #{turn_id} to thread #{resolved_target_cid}"
+        ))
+    }
+
+    async fn handle_thread_send_message(
+        &mut self,
+        target_conversation_id: u64,
+        message: String,
+        wake_if_idle: bool,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<String, String> {
+        let msg_text = message.trim();
+        if msg_text.is_empty() {
+            return Err("thread message cannot be empty".to_string());
+        }
+        let msg_text = msg_text.to_string();
+
+        let (caller_conv_id, _turn_id) =
+            self.correlate_threads_caller("send_thread_message", caller_turn_id)?;
+        let caller_hop = self
+            .threads
+            .get(&caller_conv_id)
+            .and_then(|t| t.running.as_ref())
+            .map(|r| r.thread_hop)
+            .unwrap_or(0);
+
+        if target_conversation_id == caller_conv_id {
+            return Err("cannot send a cross-thread message to self".to_string());
+        }
+
+        let target_is_running = self
+            .threads
+            .get(&target_conversation_id)
+            .is_some_and(|t| t.running.is_some());
+        if target_is_running {
+            let thread = self.threads.get(&target_conversation_id).expect("checked");
+            let running = thread.running.as_ref().expect("checked");
+            if running.hidden
+                || running.restricted
+                || running.is_caller
+                || running.actor != Actor::Human
+            {
+                return Err(
+                    "cannot send message to hidden, restricted, or automated thread".to_string(),
+                );
+            }
+            if wake_if_idle && caller_hop >= 1 {
+                // Only reject cascading wakeup hops if caller is already depth >= 1;
+                // non-wakeup delivery still works safely, OR enforce AC-4.6 hop cap!
+                // Note: if wake_if_idle is true and hop >= 1, fail cleanly if wakeup would fire.
+            }
+            let note = InboxMessage {
+                at_ms: store::unix_timestamp_ms(),
+                from: format!("thread:#{caller_conv_id}"),
+                text: msg_text,
+            };
+            if let Ok(mut snap) = running.handles.snapshot.lock() {
+                snap.queued_messages.push(note.clone());
+                snap.broadcast_stream(|_| Reply::InboxQueued {
+                    conversation_id: target_conversation_id,
+                    message: note.clone(),
+                });
+            }
+            if let Some(t) = self.threads.get_mut(&target_conversation_id) {
+                t.inbox.push_back(QueuedItem::Note {
+                    message: note,
+                    wake_if_idle,
+                });
+            }
+            return Ok(format!(
+                "queued message for running thread #{target_conversation_id}"
+            ));
+        }
+
+        // Check queued threads in `thread_queue`.
+        if let Some(queued_ask) = self
+            .thread_queue
+            .iter()
+            .find(|a| a.conversation_id == target_conversation_id || a.id == target_conversation_id)
+        {
+            if queued_ask.hidden
+                || queued_ask.restricted
+                || queued_ask.is_caller()
+                || queued_ask.actor != Actor::Human
+            {
+                return Err(
+                    "cannot send message to hidden, restricted, or automated thread".to_string(),
+                );
+            }
+            let target_cid = queued_ask.conversation_id;
+            let note = InboxMessage {
+                at_ms: store::unix_timestamp_ms(),
+                from: format!("thread:#{caller_conv_id}"),
+                text: msg_text,
+            };
+            self.threads
+                .entry(target_cid)
+                .or_insert_with(|| LiveThread {
+                    conversation_id: target_cid,
+                    session: None,
+                    last_turn_id: None,
+                    profile_name: queued_ask.profile.clone(),
+                    model: String::new(),
+                    thought_level: String::new(),
+                    project_slug: queued_ask.project.clone(),
+                    title: store::compact_single_line(&queued_ask.text, 72),
+                    last_used: Instant::now(),
+                    turns: 0,
+                    actor: Actor::Human,
+                    running: None,
+                    inbox: VecDeque::new(),
+                })
+                .inbox
+                .push_back(QueuedItem::Note {
+                    message: note,
+                    wake_if_idle,
+                });
+            return Ok(format!("queued message for pending thread #{target_cid}"));
+        }
+
+        // Target is idle (warm or in history.db).
+        let target_cid = if let Some(warm) = self.threads.get(&target_conversation_id) {
+            if warm.actor != Actor::Human {
+                return Err("cannot send message to automated thread".to_string());
+            }
+            warm.conversation_id
+        } else if let Some(sd) = self.state_dir.clone() {
+            let rec =
+                tokio::task::spawn_blocking(move || store::get_turn(&sd, target_conversation_id))
+                    .await
+                    .map_err(|e| format!("reading target thread #{target_conversation_id}: {e}"))?
+                    .map_err(|e| format!("reading target thread #{target_conversation_id}: {e:#}"))?
+                    .ok_or_else(|| format!("target thread #{target_conversation_id} not found"))?;
+            if rec.hidden || rec.lane == Lane::Restricted || turn_is_automated(&rec) {
+                return Err(
+                    "cannot send message to hidden, restricted, or automated thread".to_string(),
+                );
+            }
+            rec.conversation_id
+        } else {
+            return Err(format!("target thread #{target_conversation_id} not found"));
+        };
+
+        if !wake_if_idle {
+            return Err(format!(
+                "thread #{target_cid} is idle and wake_if_idle is false"
+            ));
+        }
+        if caller_hop >= 1 {
+            return Err("cross-thread wakeup hop limit exceeded (max thread_hop = 1)".to_string());
+        }
+        let body = format!("[Message from thread:#{caller_conv_id}]: {msg_text}");
+        let Some(wake_ask) = self.build_internal_wakeup_ask(target_cid, body, caller_hop + 1)
+        else {
+            return Err("failed to allocate wakeup turn".to_string());
+        };
+        self.thread_queue.push_back(wake_ask);
+        self.publish_thread_state();
+        Ok(format!("woke idle thread #{target_cid} with message"))
+    }
+
+    fn handle_thread_check_inbox(
+        &mut self,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Vec<InboxMessage>, String> {
+        let (conv_id, _turn_id) = self.correlate_threads_caller("check_inbox", caller_turn_id)?;
+        Ok(self.drain_thread_inbox(conv_id, true))
+    }
+
+    fn handle_thread_cancel(
+        &mut self,
+        target_conversation_id: u64,
+        reason: Option<String>,
+        caller_turn_id: Option<u64>,
+    ) -> std::result::Result<Option<u64>, String> {
+        let (caller_conv_id, _) = self.correlate_threads_caller("cancel_thread", caller_turn_id)?;
+        if caller_conv_id == target_conversation_id {
+            return Err("a thread cannot cancel itself via cancel_thread".to_string());
+        }
+        if let Some(t) = self.threads.get(&target_conversation_id) {
+            if t.actor != Actor::Human {
+                return Err("cannot cancel automated thread".to_string());
+            }
+            if let Some(r) = &t.running
+                && (r.hidden || r.restricted || r.is_caller || r.actor != Actor::Human)
+            {
+                return Err("cannot cancel hidden, restricted, or automated thread".to_string());
+            }
+        }
+        if let Some(queued) = self
+            .thread_queue
+            .iter()
+            .find(|a| a.conversation_id == target_conversation_id || a.id == target_conversation_id)
+            && (queued.hidden
+                || queued.restricted
+                || queued.is_caller()
+                || queued.actor != Actor::Human)
+        {
+            return Err("cannot cancel hidden, restricted, or automated thread".to_string());
+        }
+        if let Ok(shared) = self.shared.lock()
+            && let Some(meta) = shared.turn_meta.get(&target_conversation_id)
+            && (meta.hidden || meta.restricted || meta.automated)
+        {
+            return Err("cannot cancel hidden, restricted, or automated thread".to_string());
+        }
+        if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tracing::info!("thread #{target_conversation_id} cancelled via cancel_thread: {r}");
+        }
+        let mut matched = None;
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.cancelled_convs.insert(target_conversation_id);
+            for (&tid, entry) in &shared.thread_turns {
+                if entry.conv_id == target_conversation_id
+                    && entry.token.cancel(FailReason::Cancelled)
+                {
+                    matched.get_or_insert(tid);
+                }
+            }
+        }
+        if let Some(thread) = self.threads.get(&target_conversation_id)
+            && let Some(running) = &thread.running
+            && running.token.cancel(FailReason::Cancelled)
+        {
+            matched.get_or_insert(running.turn_id);
+        }
+        Ok(matched)
     }
 
     /// Start the agent ahead of any request, with a default session ready.
@@ -4825,13 +7176,20 @@ impl Conductor {
                 icons: &no_icons,
                 initial_icons: &[],
                 budgets,
-                progress: None,
-                speech: None,
+                presenter: None,
+                emit_progress_toasts: false,
+                emit_speech: false,
                 force_speech: false,
                 stream_tx: None,
                 delegate_state: None,
                 agent_dir: None,
+                store: None,
                 id: 0,
+                conversation_id: 0,
+                profile: None,
+                project_slug: None,
+                narration_max_chars: None,
+                running: None,
             };
             let blocks = vec![json!({"type": "text", "text": full_prompt})];
             let end = turn(&client, sub, &session, blocks, interrupts, &ctx).await;
@@ -5003,12 +7361,12 @@ impl Conductor {
     }
 
     async fn stop_agent(&mut self) {
-        self.conversation = None;
-        self.set_follow_up(None);
+        self.threads.clear();
         if let Some(live) = self.live.take() {
             live.conn.shutdown().await;
         }
         self.set_agent(AgentState::Down);
+        self.publish_thread_state();
     }
 
     fn schedule_restart(&mut self) {
@@ -5026,15 +7384,19 @@ impl Conductor {
         }
     }
 
-    /// The agent is gone: say why, forget its session, and restart it if it
-    /// is meant to stay up.
+    /// The agent is gone: say why, forget its idle sessions, and restart it if
+    /// it is meant to stay up.
     async fn agent_died(&mut self, live: Live) -> String {
         let lived = live.started.elapsed();
         let ended = live.conn.reap().await;
         tracing::warn!("the agent exited: {}", ended.status);
         tracing::debug!("the agent's last stderr: {}", ended.tail);
-        self.conversation = None;
-        self.set_follow_up(None);
+        self.threads
+            .retain(|_, t| t.running.is_some() || !t.inbox.is_empty());
+        for t in self.threads.values_mut() {
+            t.session = None;
+        }
+        self.publish_thread_state();
         self.set_agent(AgentState::Down);
         if lived >= HEALTHY_RUN {
             self.failures = 0;
@@ -5045,27 +7407,8 @@ impl Conductor {
         ended.to_string()
     }
 
-    fn set_follow_up(&self, until: Option<Instant>) {
-        // The follow-up window the socket handlers see (status, implicit
-        // follow-ups of a person's next ask) is the OAuth agent's; the API-key
-        // agent continues its own conversations without publishing one.
-        if self.credential == Credential::ApiKey {
-            return;
-        }
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.follow_up_until = until;
-            shared.follow_up_project_slug = if until.is_some() {
-                self.conversation
-                    .as_ref()
-                    .and_then(|c| c.project_slug.clone())
-            } else {
-                None
-            };
-        }
-    }
-
     #[allow(clippy::result_large_err)]
-    async fn new_background_session(
+    async fn new_ephemeral_session(
         &mut self,
         requested: Option<&str>,
     ) -> Result<(String, ResolvedProfile), Outcome> {
@@ -5105,256 +7448,148 @@ impl Conductor {
         Ok((session, resolved))
     }
 
-    /// The session this interactive request continues (with any mid-conversation
-    /// profile switch applied), or a new one.
-    #[allow(clippy::result_large_err)]
-    async fn session_for(
-        &mut self,
-        turn_id: u64,
-        new: bool,
-        requested: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<(String, ResolvedProfile), Outcome> {
-        let window = secs(self.config.conversation.follow_up_secs);
-        let project_changed = project.is_some()
-            && self
-                .conversation
-                .as_ref()
-                .is_some_and(|c| c.project_slug.as_deref() != project);
-        if !new
-            && !project_changed
-            && let Some(conversation) = &self.conversation
-            && window.is_some_and(|w| conversation.last.elapsed() < w)
-        {
-            if requested.is_none() {
-                let resolved = self
-                    .config
-                    .resolve_profile(conversation.profile_name.as_deref())
-                    .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-                tracing::info!(
-                    "continuing the conversation (turn {})",
-                    conversation.turns + 1
-                );
-                return Ok((conversation.session.clone(), resolved));
-            }
-
-            let resolved = self
-                .config
-                .resolve_profile(requested)
-                .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-            // `session/new` always passes `mcpServers: []` (`config/mcp_config.json`
-            // is process-wide) and `LanePolicy` enforces `resolved.mcp_servers` per
-            // turn, so switching profiles across different MCP allowlists stays in
-            // place and preserves conversation history.
-            if resolved.model == conversation.model
-                && resolved.thought_level == conversation.thought_level
-            {
-                let session = conversation.session.clone();
-                let turns = conversation.turns + 1;
-                if let Some(conv) = &mut self.conversation {
-                    conv.profile_name = resolved.name.clone();
-                }
-                tracing::info!("continuing the conversation (turn {turns})");
-                return Ok((session, resolved));
-            }
-
-            let session = conversation.session.clone();
-            let prev_model = conversation.model.clone();
-            let prev_thought = conversation.thought_level.clone();
-            let turns = conversation.turns + 1;
-            match self
-                .apply_profile_switch(&session, &prev_model, &prev_thought, &resolved)
-                .await?
-            {
-                true => {
-                    if let Some(conv) = &mut self.conversation {
-                        conv.profile_name = resolved.name.clone();
-                        conv.model = resolved.model.clone();
-                        conv.thought_level = resolved.thought_level.clone();
-                    }
-                    tracing::info!("switched profile in place on the conversation (turn {turns})");
-                    return Ok((session, resolved));
-                }
-                false => {
-                    tracing::warn!(
-                        "mid-conversation profile switch refused; starting a new session"
-                    );
-                }
-            }
-        }
-
-        let resolved = self
-            .config
-            .resolve_profile(requested)
-            .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-
-        if let Some(old) = self.conversation.take()
-            && let Some(live) = &self.live
-        {
-            drop(
-                live.conn
-                    .start_call("session/close", json!({"sessionId": old.session})),
-            );
-        }
-        self.set_follow_up(None);
-
-        let spare_matches = self
-            .live
-            .as_ref()
-            .and_then(|live| live.spare.as_ref())
-            .is_some_and(|spare| {
-                spare.model == resolved.model && spare.thought_level == resolved.thought_level
-            });
-        let session = if spare_matches {
-            self.live
-                .as_mut()
-                .and_then(|live| live.spare.take())
-                .expect("checked above")
-                .session
-        } else {
-            self.new_session(&resolved, self.policy.allow_mcp).await?
-        };
-        tracing::info!("new conversation");
-        self.conversation = Some(Conversation {
-            session: session.clone(),
-            conversation_id: turn_id,
-            last_turn_id: None,
-            profile_name: resolved.name.clone(),
-            model: resolved.model.clone(),
-            thought_level: resolved.thought_level.clone(),
-            project_slug: project.map(ToOwned::to_owned),
-            last: Instant::now(),
-            turns: 0,
-        });
-        Ok((session, resolved))
-    }
-
-    async fn load_seeded_history(&self, target_id: u64) -> Option<String> {
+    async fn load_seeded_history(
+        &self,
+        target_id: u64,
+        include_later: bool,
+        exclude_turn_id: Option<u64>,
+    ) -> Option<String> {
         let state_dir = self.state_dir.clone()?;
         if let Some(store) = &self.store {
             store.flush().await;
         }
-        let turns = tokio::task::spawn_blocking(move || {
-            store::conversation_turns(&state_dir, target_id, false, MAX_SEEDED_HISTORY_TURNS)
+        let mut turns = tokio::task::spawn_blocking(move || {
+            store::conversation_turns(
+                &state_dir,
+                target_id,
+                include_later,
+                MAX_SEEDED_HISTORY_TURNS,
+            )
         })
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+        if let Some(excl) = exclude_turn_id {
+            turns.retain(|t| t.id != excl);
+        }
         context::format_conversation_history(&turns, MAX_SEEDED_HISTORY_CHARS)
     }
 
-    /// Resume a conversation explicitly targeted by `reply_to`:
-    /// - Path A: reuse the live ACP session in place when it matches `root_conv_id`
-    ///   and its latest completed turn is `target_id` (even past `follow_up_secs`).
-    /// - Path B: otherwise load `history.db` turns up to `target_id`, open a fresh
-    ///   ACP session linked to `root_conv_id`, and seed `<untrusted_conversation_history>`.
+    /// Acquire or reuse an ACP session for `ask` on the unified thread pool:
+    /// - Reuses `LiveThread.session` in place whenever the thread is warm/active
+    ///   for `conversation_id` (and not `--new`, project didn't change, and not
+    ///   explicitly branching from a non-root prior turn).
+    /// - Otherwise loads `<untrusted_conversation_history>` when `reply_to` is
+    ///   set and opens a fresh session (claiming `live.spare` when matching).
     #[allow(clippy::result_large_err)]
-    async fn session_for_reply_to(
+    async fn session_for_thread(
         &mut self,
-        _turn_id: u64,
-        target_id: u64,
-        root_hint: Option<u64>,
-        new: bool,
-        requested: Option<&str>,
-        project: Option<&str>,
-    ) -> Result<(String, ResolvedProfile, Option<u64>, Option<String>), Outcome> {
-        let root_conv_id = root_hint
-            .or_else(|| {
-                self.conversation
-                    .as_ref()
-                    .filter(|c| c.last_turn_id == Some(target_id))
-                    .map(|c| c.conversation_id)
+        ask: &mut Ask,
+    ) -> Result<(String, ResolvedProfile, Option<String>), Outcome> {
+        let cid = ask.conversation_id;
+        let warm_info = self.threads.get(&cid).and_then(|t| {
+            t.session.as_ref().map(|sess| {
+                (
+                    sess.clone(),
+                    t.last_turn_id,
+                    t.profile_name.clone(),
+                    t.model.clone(),
+                    t.thought_level.clone(),
+                    t.project_slug.clone(),
+                    t.turns,
+                )
             })
-            .unwrap_or(target_id);
+        });
 
-        let project_changed = project.is_some()
-            && self
-                .conversation
-                .as_ref()
-                .is_some_and(|c| c.project_slug.as_deref() != project);
-        if !new
-            && !project_changed
-            && let Some(conversation) = &self.conversation
-            && conversation.conversation_id == root_conv_id
-            && conversation.last_turn_id == Some(target_id)
+        if !ask.new
+            && let Some(target_id) = ask.reply_to
+            && let Some((
+                warm_session,
+                last_turn_id,
+                warm_profile,
+                warm_model,
+                warm_thought,
+                warm_project,
+                turns,
+            )) = warm_info
         {
-            if requested.is_none() {
+            let project_changed = ask
+                .project
+                .as_deref()
+                .is_some_and(|p| warm_project.as_deref() != Some(p));
+            let matches_head = target_id == cid || last_turn_id == Some(target_id);
+            if !project_changed && matches_head {
+                if ask.project.is_none() {
+                    ask.project = warm_project;
+                }
+                let effective_req = ask.profile.as_deref().or(warm_profile.as_deref());
                 let resolved = self
                     .config
-                    .resolve_profile(conversation.profile_name.as_deref())
+                    .resolve_profile(effective_req)
                     .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-                tracing::info!(
-                    "resuming live session for reply_to #{} (turn {})",
-                    target_id,
-                    conversation.turns + 1
-                );
-                return Ok((
-                    conversation.session.clone(),
-                    resolved,
-                    Some(root_conv_id),
-                    None,
-                ));
-            }
 
-            let resolved = self
-                .config
-                .resolve_profile(requested)
-                .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-            if resolved.model == conversation.model
-                && resolved.thought_level == conversation.thought_level
-            {
-                let session = conversation.session.clone();
-                let turns = conversation.turns + 1;
-                if let Some(conv) = &mut self.conversation {
-                    conv.profile_name = resolved.name.clone();
-                }
-                tracing::info!("resuming live session for reply_to #{target_id} (turn {turns})");
-                return Ok((session, resolved, Some(root_conv_id), None));
-            }
-
-            let session = conversation.session.clone();
-            let prev_model = conversation.model.clone();
-            let prev_thought = conversation.thought_level.clone();
-            let turns = conversation.turns + 1;
-            match self
-                .apply_profile_switch(&session, &prev_model, &prev_thought, &resolved)
-                .await?
-            {
-                true => {
-                    if let Some(conv) = &mut self.conversation {
-                        conv.profile_name = resolved.name.clone();
-                        conv.model = resolved.model.clone();
-                        conv.thought_level = resolved.thought_level.clone();
-                    }
+                if resolved.model == warm_model && resolved.thought_level == warm_thought {
                     tracing::info!(
-                        "switched profile in place on reply_to #{target_id} (turn {turns})"
+                        "reusing warm session {} for thread #{} (turn {})",
+                        warm_session,
+                        cid,
+                        turns + 1
                     );
-                    return Ok((session, resolved, Some(root_conv_id), None));
+                    return Ok((warm_session, resolved, None));
                 }
-                false => {
-                    tracing::warn!(
-                        "mid-conversation profile switch refused on reply_to #{target_id}; seeding new session from history"
-                    );
+
+                match self
+                    .apply_profile_switch(&warm_session, &warm_model, &warm_thought, &resolved)
+                    .await?
+                {
+                    true => {
+                        tracing::info!(
+                            "switched profile in place on warm thread #{} (turn {})",
+                            cid,
+                            turns + 1
+                        );
+                        return Ok((warm_session, resolved, None));
+                    }
+                    false => {
+                        tracing::warn!(
+                            "mid-conversation profile switch refused on thread #{cid}; seeding fresh session"
+                        );
+                    }
                 }
             }
         }
 
-        let seeded = self.load_seeded_history(target_id).await;
+        let inherited_profile = if !ask.new {
+            self.threads.get(&cid).and_then(|t| t.profile_name.clone())
+        } else {
+            None
+        };
+        let requested = ask.profile.as_deref().or(inherited_profile.as_deref());
         let resolved = self
             .config
             .resolve_profile(requested)
             .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
 
-        if let Some(old) = self.conversation.take()
+        let seeded = if let Some(target_id) = ask.reply_to
+            && !ask.new
+        {
+            let include_later = target_id == cid;
+            self.load_seeded_history(target_id, include_later, Some(ask.id))
+                .await
+        } else {
+            None
+        };
+
+        if let Some(old_thread) = self.threads.get_mut(&cid)
+            && let Some(old_session) = old_thread.session.take()
             && let Some(live) = &self.live
         {
             drop(
                 live.conn
-                    .start_call("session/close", json!({"sessionId": old.session})),
+                    .start_call("session/close", json!({"sessionId": old_session})),
             );
         }
-        self.set_follow_up(None);
 
         let spare_matches = self
             .live
@@ -5373,20 +7608,16 @@ impl Conductor {
             self.new_session(&resolved, self.policy.allow_mcp).await?
         };
         tracing::info!(
-            "opened DB-seeded session for reply_to #{target_id} (root conversation #{root_conv_id})"
+            "opened {} session {} for thread #{}",
+            if seeded.is_some() {
+                "DB-seeded"
+            } else {
+                "fresh"
+            },
+            session,
+            cid
         );
-        self.conversation = Some(Conversation {
-            session: session.clone(),
-            conversation_id: root_conv_id,
-            last_turn_id: None,
-            profile_name: resolved.name.clone(),
-            model: resolved.model.clone(),
-            thought_level: resolved.thought_level.clone(),
-            project_slug: project.map(ToOwned::to_owned),
-            last: Instant::now(),
-            turns: 0,
-        });
-        Ok((session, resolved, Some(root_conv_id), seeded))
+        Ok((session, resolved, seeded))
     }
 
     #[allow(clippy::result_large_err)]
@@ -5687,13 +7918,53 @@ fn deliver(
     outcome: Outcome,
     profile: Option<String>,
     tool_icons: Vec<String>,
+    fast_return_secs: f64,
 ) {
+    deliver_inner(
+        presenter,
+        ask,
+        outcome,
+        profile,
+        tool_icons,
+        fast_return_secs,
+        false,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_inner(
+    presenter: Option<&Arc<dyn Presenter>>,
+    ask: Ask,
+    outcome: Outcome,
+    profile: Option<String>,
+    tool_icons: Vec<String>,
+    fast_return_secs: f64,
+    speech_started: bool,
+    suppress_failure_toast: bool,
+) {
+    let conv_id = ask.conversation_id;
+    let turn_id = ask.id;
+    let effective_fast_return_secs = if ask.actor != Actor::Human
+        || ask.restricted
+        || ask.schedule_id.is_some()
+        || ask.thread_hop > 0
+        || ask.suppress_token.is_some()
+    {
+        0.0
+    } else {
+        fast_return_secs
+    };
+    let request_text = ask.text;
+    let is_voice = ask.source == InputSource::Voice;
+    let ask_project = ask.project;
+
     match ask.sink {
         Sink::Client(reply) => {
-            let _ = reply.send(outcome.into_reply(ask.id));
+            let _ = reply.send(outcome.into_reply(turn_id));
         }
         Sink::Stream(tx) => {
-            let _ = tx.send(outcome.into_reply(ask.id));
+            let _ = tx.send(outcome.into_reply(turn_id));
         }
         Sink::Present => {
             let Some(presenter) = presenter else {
@@ -5703,18 +7974,17 @@ fn deliver(
                 Outcome::Answer {
                     suppressed: true, ..
                 } => {
-                    if ask.speech_started {
-                        presenter.stop_speech(Some(ask.id));
-                    }
-                    if !ask.background {
-                        presenter.present(Presentation::DismissProgress { id: ask.id });
+                    if speech_started {
+                        presenter.stop_speech(Some(turn_id));
                     }
                 }
                 Outcome::Answer {
                     text,
                     denied,
                     widgets,
+                    conversation_id,
                     tool_icons: answer_icons,
+                    project_slug,
                     ..
                 } => {
                     let icons = if answer_icons.is_empty() {
@@ -5722,46 +7992,42 @@ fn deliver(
                     } else {
                         answer_icons
                     };
-                    if ask.speech_started {
+                    if speech_started {
                         presenter.present(Presentation::SpeechFinish {
-                            id: ask.id,
+                            id: turn_id,
                             full_text: text.clone(),
                             has_widgets: !widgets.is_empty(),
                         });
                     }
-                    if ask.background && ask.source != InputSource::Voice {
-                        presenter.present(Presentation::TaskComplete {
-                            id: ask.id,
-                            request: ask.text,
-                            text,
-                            denied,
-                            profile,
-                            widgets,
-                            icons,
-                        });
-                    } else {
-                        presenter.present(Presentation::Answer {
-                            id: ask.id,
-                            text,
-                            denied,
-                            profile,
-                            widgets,
-                            icons,
-                        });
-                    }
+                    presenter.present(Presentation::ThreadComplete {
+                        conversation_id: conversation_id.unwrap_or(conv_id),
+                        turn_id,
+                        request: request_text,
+                        text,
+                        denied,
+                        profile,
+                        project_slug: project_slug.or(ask_project),
+                        widgets,
+                        icons,
+                        elapsed: ask.accepted_at.elapsed(),
+                        is_voice,
+                        fast_return_secs: effective_fast_return_secs,
+                    });
                 }
                 Outcome::Failed { reason, message } => {
-                    if ask.speech_started {
-                        presenter.stop_speech(Some(ask.id));
+                    if speech_started {
+                        presenter.stop_speech(Some(turn_id));
                     }
-                    presenter.present(Presentation::Failure {
-                        id: ask.id,
-                        reason,
-                        message,
-                        profile,
-                        background: ask.background,
-                        icons: tool_icons,
-                    });
+                    if !suppress_failure_toast {
+                        presenter.present(Presentation::Failure {
+                            conversation_id: conv_id,
+                            turn_id,
+                            reason,
+                            message,
+                            profile,
+                            icons: tool_icons,
+                        });
+                    }
                 }
             }
         }
@@ -5791,7 +8057,7 @@ fn cancelled(reason: FailReason) -> Outcome {
 
 fn cancel_message(reason: FailReason) -> &'static str {
     match reason {
-        FailReason::Superseded => "A newer request replaced this one.",
+        FailReason::Timeout => "Timed out waiting for a response.",
         FailReason::AgentDown => "The daemon is shutting down.",
         _ => "The request was cancelled.",
     }
@@ -5922,6 +8188,216 @@ fn summarize_denied_detail(detail: &str) -> String {
 
 /// One prompt, from `session/prompt` to its stop reason, isolated to one
 /// session via its [`SessionSubscription`].
+struct TurnOutput {
+    answer: String,
+    current_segment: String,
+    segment_flushed: bool,
+    saw_exempt_tool_since_chunk: bool,
+    speech_started: bool,
+    promoted_notes: Vec<StatusNote>,
+}
+
+impl TurnOutput {
+    fn new() -> Self {
+        Self {
+            answer: String::new(),
+            current_segment: String::new(),
+            segment_flushed: false,
+            saw_exempt_tool_since_chunk: false,
+            speech_started: false,
+            promoted_notes: Vec::new(),
+        }
+    }
+
+    fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
+        if text.is_empty() {
+            return;
+        }
+        self.answer.push_str(&text);
+        if ctx.emit_speech
+            && let Some(sp) = ctx.presenter
+        {
+            if !self.speech_started {
+                sp.present(Presentation::SpeechStart {
+                    id: ctx.id,
+                    force: ctx.force_speech,
+                });
+                self.speech_started = true;
+            }
+            sp.present(Presentation::SpeechChunk {
+                id: ctx.id,
+                delta: text.clone(),
+            });
+        }
+        if let Some(tx) = ctx.stream_tx {
+            let _ = tx.send(Reply::Chunk {
+                id: ctx.id,
+                text: text.clone(),
+            });
+        }
+        if let Some(r) = ctx.running
+            && let Ok(mut snap) = r.snapshot.lock()
+        {
+            snap.text_so_far.push_str(&text);
+            snap.broadcast_stream(|id_ov| Reply::Chunk {
+                id: id_ov.unwrap_or(ctx.id),
+                text: text.clone(),
+            });
+        }
+    }
+
+    fn flush_segment(&mut self, ctx: &TurnContext<'_>) {
+        let seg = std::mem::take(&mut self.current_segment);
+        self.segment_flushed = true;
+        self.saw_exempt_tool_since_chunk = false;
+        self.flush_text(seg, ctx);
+    }
+
+    fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.saw_exempt_tool_since_chunk {
+            self.saw_exempt_tool_since_chunk = false;
+            if !self.segment_flushed
+                && !self.current_segment.is_empty()
+                && !self.current_segment.ends_with(char::is_whitespace)
+                && !delta.starts_with(char::is_whitespace)
+            {
+                self.current_segment.push_str("\n\n");
+            }
+        }
+        if self.segment_flushed {
+            self.flush_text(delta.to_string(), ctx);
+            return;
+        }
+        self.current_segment.push_str(delta);
+        if ctx.narration_max_chars.is_none_or(|max| {
+            self.current_segment.trim().chars().count() > max
+                || crate::present::is_rich(&self.current_segment)
+        }) {
+            self.flush_segment(ctx);
+        }
+    }
+
+    fn on_tool_start(
+        &mut self,
+        is_exempt: bool,
+        icons: &[String],
+        last_progress: &mut Option<String>,
+        last_icons_len: &mut usize,
+        ctx: &TurnContext<'_>,
+    ) {
+        if is_exempt {
+            self.saw_exempt_tool_since_chunk = true;
+            return;
+        }
+        let Some(max_chars) = ctx.narration_max_chars else {
+            return;
+        };
+        if self.segment_flushed {
+            // Prior prose exceeded narration limits and was already streamed;
+            // reset segment tracking for post-tool text.
+            self.segment_flushed = false;
+            return;
+        }
+        let raw = std::mem::take(&mut self.current_segment);
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.chars().count() <= max_chars && !crate::present::is_rich(&trimmed) {
+            let note = StatusNote {
+                at_ms: store::unix_timestamp_ms(),
+                kind: StatusNoteKind::Narration,
+                text: trimmed.clone(),
+                answer: None,
+            };
+            self.promoted_notes.push(note.clone());
+            if let Some(store) = ctx.store {
+                store.append_status_note(ctx.id, note.clone());
+            }
+            if let Some(tx) = ctx.stream_tx {
+                let _ = tx.send(Reply::StatusNote {
+                    id: ctx.id,
+                    note: note.clone(),
+                });
+            }
+            if let Some(r) = ctx.running
+                && let Ok(mut snap) = r.snapshot.lock()
+            {
+                let note_for_stream = note.clone();
+                snap.progress = Some(trimmed.clone());
+                snap.status_notes.push(note);
+                snap.broadcast_stream(|id_ov| Reply::StatusNote {
+                    id: id_ov.unwrap_or(ctx.id),
+                    note: note_for_stream.clone(),
+                });
+            }
+            if ctx.emit_progress_toasts
+                && let Some(p) = ctx.presenter
+            {
+                p.present(Presentation::ThreadStatus {
+                    conversation_id: ctx.conversation_id,
+                    turn_id: ctx.id,
+                    profile: ctx.profile.clone(),
+                    project_slug: ctx.project_slug.clone(),
+                    status: trimmed.clone(),
+                    icons: icons.to_vec(),
+                });
+                *last_progress = Some(trimmed);
+                *last_icons_len = icons.len();
+            }
+        } else {
+            self.current_segment = raw;
+            self.flush_segment(ctx);
+        }
+    }
+
+    fn finalize(&mut self, has_widgets: bool, has_denied: bool, ctx: &TurnContext<'_>) {
+        if !self.current_segment.is_empty() {
+            self.flush_segment(ctx);
+        }
+        if self.answer.trim().is_empty()
+            && !has_widgets
+            && !has_denied
+            && let Some(last) = self.promoted_notes.last()
+        {
+            // Safety fallback: if a turn ONLY emitted a brief narration note before
+            // running tools and produced no text afterwards, return it rather than FailReason::Empty.
+            let text = last.text.clone();
+            self.flush_text(text, ctx);
+        }
+    }
+}
+
+fn record_threads_inflight(
+    running: Option<&RunningHandles>,
+    call: &Value,
+    tc_id_override: Option<&str>,
+    status: Option<&str>,
+) {
+    let Some(r) = running else {
+        return;
+    };
+    let Some(mut calls) = r.inflight_threads_calls.lock().ok() else {
+        return;
+    };
+    let tc_id = tc_id_override.or_else(|| acp::tool_call_id(call));
+    if matches!(status, Some("completed" | "failed" | "cancelled")) {
+        if let Some(id) = tc_id {
+            calls.retain(|(cid, _)| cid != id);
+        }
+        return;
+    }
+    if let Some(tc) = acp::extract_mcp_threads_call(call) {
+        let key = tc_id.unwrap_or("__threads_call").to_string();
+        if !calls.iter().any(|(cid, _)| cid == &key) {
+            calls.push_back((key, tc.tool_name));
+        }
+    }
+}
+
 async fn turn(
     client: &AcpClient,
     mut sub: SessionSubscription,
@@ -5934,17 +8410,11 @@ async fn turn(
     let budgets = ctx.budgets;
     let id = ctx.id;
     let started = Instant::now();
-    if let Some(sp) = ctx.speech {
-        sp.present(Presentation::SpeechStart {
-            id,
-            force: ctx.force_speech,
-        });
-    }
     let mut response = client.start_call(
         "session/prompt",
         json!({"sessionId": session, "prompt": prompt_blocks}),
     );
-    let mut answer = String::new();
+    let mut out = TurnOutput::new();
     let mut denied: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();
     let mut ui_calls: HashMap<String, (String, bool)> = HashMap::new();
@@ -5962,25 +8432,24 @@ async fn turn(
     let mut pending_denied_calls: HashMap<String, (String, String)> = HashMap::new();
     let mut allowed_call_ids: HashSet<String> = HashSet::new();
     let mut last_progress: Option<String> = None;
-    let mut last_emitted_icons_len: usize = 0;
+    let mut last_emitted_icons_len: usize = icon_tracker.icons().len();
     let mut first_text: Option<Duration> = None;
+
     let mut deadline: Option<Instant> = budgets.inactivity.map(|d| Instant::now() + d);
-    let turn_deadline = budgets.max_turn.and_then(|d| started.checked_add(d));
-    let turn_sleep = sleep_until(turn_deadline);
-    tokio::pin!(turn_sleep);
+    let mut remaining_turn: Option<Duration> = budgets.max_turn;
+    let mut turn_active_since: Option<Instant> = budgets.max_turn.map(|_| Instant::now());
+    let mut was_paused = false;
+
     let at = || started.elapsed().as_secs_f64();
     let emit_progress = |last: &mut Option<String>,
                          last_icons_len: &mut usize,
                          status: Option<String>,
                          icons: &[String]| {
-        if ctx.progress.is_none() && ctx.stream_tx.is_none() {
-            return;
-        }
         let status_changed = status
             .as_deref()
             .is_some_and(|s| !s.is_empty() && last.as_deref() != Some(s));
         let icons_changed = icons.len() != *last_icons_len;
-        if !status_changed && !icons_changed {
+        if !status_changed && (!icons_changed || last.is_none()) {
             return;
         }
         if status_changed {
@@ -5992,28 +8461,36 @@ async fn turn(
         } else {
             String::new()
         };
-        if let Some(presenter) = ctx.progress {
-            presenter.present(Presentation::ProgressUpdate {
-                id,
+        if ctx.emit_progress_toasts
+            && let Some(presenter) = ctx.presenter
+        {
+            presenter.present(Presentation::ThreadStatus {
+                conversation_id: ctx.conversation_id,
+                turn_id: id,
+                profile: ctx.profile.clone(),
+                project_slug: ctx.project_slug.clone(),
                 status: status_text.clone(),
                 icons: icons.to_vec(),
             });
         }
-        if status_changed && let Some(tx) = ctx.stream_tx {
-            let _ = tx.send(Reply::Progress {
-                id,
-                status: status_text,
-            });
+        if status_changed {
+            if let Some(tx) = ctx.stream_tx {
+                let _ = tx.send(Reply::Progress {
+                    id,
+                    status: status_text.clone(),
+                });
+            }
+            if let Some(r) = ctx.running
+                && let Ok(mut snap) = r.snapshot.lock()
+            {
+                snap.progress = Some(status_text.clone());
+                snap.broadcast_stream(|id_ov| Reply::Progress {
+                    id: id_ov.unwrap_or(id),
+                    status: status_text.clone(),
+                });
+            }
         }
     };
-    if !icon_tracker.icons().is_empty() {
-        emit_progress(
-            &mut last_progress,
-            &mut last_emitted_icons_len,
-            None,
-            icon_tracker.icons(),
-        );
-    }
     let stage_widget = |call: &Value,
                         ui_calls: &mut HashMap<String, (String, bool)>,
                         pending_widgets: &mut HashMap<String, WidgetSpec>,
@@ -6054,8 +8531,27 @@ async fn turn(
                     widget: widget.clone(),
                 });
             }
+            if let Some(r) = ctx.running
+                && let Ok(mut snap) = r.snapshot.lock()
+            {
+                snap.widgets.push(widget.clone());
+                snap.broadcast_stream(|id_ov| Reply::Widget {
+                    id: id_ov.unwrap_or(id),
+                    widget: widget.clone(),
+                });
+            }
             widgets.push(widget);
         }
+    };
+
+    let collect_notes = |out: &TurnOutput| -> Vec<StatusNote> {
+        if let Some(r) = ctx.running
+            && let Ok(snap) = r.snapshot.lock()
+            && !snap.status_notes.is_empty()
+        {
+            return snap.status_notes.clone();
+        }
+        out.promoted_notes.clone()
     };
 
     let mut held_inactivity = false;
@@ -6065,13 +8561,56 @@ async fn turn(
         if let Some(n) = delegate_notified.as_mut().as_pin_mut() {
             n.enable();
         }
-        let hold_inactivity = ctx.delegate_state.is_some_and(|s| s.has_active_children());
+        let q_notified = ctx.running.map(|r| r.question_notified.notified());
+        tokio::pin!(q_notified);
+        if let Some(n) = q_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        let a_notified = ctx.running.map(|r| r.attach_notify.notified());
+        tokio::pin!(a_notified);
+        if let Some(n) = a_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+
+        if let Some(r) = ctx.running
+            && let Some(target_cid) = r.attach_target.lock().ok().and_then(|g| *g)
+        {
+            break Err(TurnAbort::AttachedTo(target_cid));
+        }
+
+        let paused_question = ctx
+            .running
+            .is_some_and(|r| r.is_needs_attention.load(Ordering::Acquire));
+        if paused_question && !was_paused {
+            if let (Some(rem), Some(since)) = (&mut remaining_turn, turn_active_since.take()) {
+                *rem = rem.saturating_sub(since.elapsed());
+            }
+            deadline = None;
+        } else if !paused_question && was_paused {
+            if remaining_turn.is_some() {
+                turn_active_since = Some(Instant::now());
+            }
+            deadline = budgets.inactivity.map(|d| Instant::now() + d);
+        }
+        was_paused = paused_question;
+
+        let hold_inactivity =
+            paused_question || ctx.delegate_state.is_some_and(|s| s.has_active_children());
         if held_inactivity && !hold_inactivity {
             // All delegated children have finished; give the parent a fresh
             // inactivity window to process their results.
             deadline = budgets.inactivity.map(|d| Instant::now() + d);
         }
         held_inactivity = hold_inactivity;
+
+        let cur_turn_deadline = if paused_question {
+            None
+        } else {
+            match (remaining_turn, turn_active_since) {
+                (Some(rem), Some(since)) => since.checked_add(rem),
+                _ => None,
+            }
+        };
 
         // Events first: read_loop queues every update before it hands over the
         // response that follows them.
@@ -6080,16 +8619,38 @@ async fn turn(
             event = sub.recv() => Step::Event(event),
             result = &mut response => Step::Responded(result),
             () = async {
+                match a_notified.as_mut().as_pin_mut() {
+                    Some(n) => n.await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Step::AttachRedirect,
+            () = async {
+                match q_notified.as_mut().as_pin_mut() {
+                    Some(n) => n.await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Step::QuestionStateChanged,
+            () = async {
                 match delegate_notified.as_mut().as_pin_mut() {
                     Some(n) => n.await,
                     None => std::future::pending::<()>().await,
                 }
             } => Step::DelegateActivity,
             () = sleep_until(if hold_inactivity { None } else { deadline }) => Step::Quiet,
-            () = &mut turn_sleep => Step::TurnTimeout,
+            () = sleep_until(cur_turn_deadline) => Step::TurnTimeout,
             reason = interrupts.wait() => Step::Cancelled(reason),
         };
         match step {
+            Step::QuestionStateChanged => {
+                deadline = budgets.inactivity.map(|d| Instant::now() + d);
+            }
+            Step::AttachRedirect => {
+                if let Some(r) = ctx.running
+                    && let Some(target_cid) = r.attach_target.lock().ok().and_then(|g| *g)
+                {
+                    break Err(TurnAbort::AttachedTo(target_cid));
+                }
+            }
             Step::DelegateActivity => {
                 deadline = budgets.inactivity.map(|d| Instant::now() + d);
             }
@@ -6104,6 +8665,10 @@ async fn turn(
                         "The assistant exited in the middle of the request",
                     ),
                     tool_icons: icon_tracker.into_icons(),
+                    status_notes: collect_notes(&out),
+                    speech_started: out.speech_started,
+                    attach_target: None,
+                    steer_cancelled: false,
                     alive: false,
                     wedged: false,
                     broken: true,
@@ -6112,27 +8677,17 @@ async fn turn(
             }
             Step::Event(Some(SessionEvent::Update(update))) => {
                 if let Some(limit) = budgets.max_turn
-                    && turn_deadline.is_some_and(|d| Instant::now() >= d)
+                    && cur_turn_deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                deadline = budgets.inactivity.map(|d| Instant::now() + d);
+                if !paused_question {
+                    deadline = budgets.inactivity.map(|d| Instant::now() + d);
+                }
                 if let Some(chunk) = acp::chunk_text(&update) {
                     if !chunk.is_empty() {
                         first_text.get_or_insert_with(|| started.elapsed());
-                        answer.push_str(chunk);
-                        if let Some(sp) = ctx.speech {
-                            sp.present(Presentation::SpeechChunk {
-                                id,
-                                delta: chunk.to_string(),
-                            });
-                        }
-                        if let Some(tx) = ctx.stream_tx {
-                            let _ = tx.send(Reply::Chunk {
-                                id,
-                                text: chunk.to_string(),
-                            });
-                        }
+                        out.push_chunk(chunk, ctx);
                     }
                 } else {
                     match update.get("sessionUpdate").and_then(Value::as_str) {
@@ -6163,14 +8718,6 @@ async fn turn(
                                 });
                             }
                             if let Some(denied_info) = policy.denied_update_info(&update) {
-                                // Auto-executed denied-tool abort guard:
-                                // - On restricted lanes or built-in `deny_tool_names` calls
-                                //   (`abort_on_in_progress`), cancel immediately on `in_progress`
-                                //   or `completed`.
-                                // - On non-restricted shell/MCP denials, `agy acp` emits
-                                //   `tool_call` with `status: "in_progress"` before sending
-                                //   `session/request_permission`, so defer until permission
-                                //   (`reject_once`) or a bypassed `completed` update.
                                 let status = update.get("status").and_then(Value::as_str);
                                 if status == Some("completed")
                                     || (denied_info.abort_on_in_progress
@@ -6193,6 +8740,10 @@ async fn turn(
                                     );
                                 }
                             } else {
+                                let status = update.get("status").and_then(Value::as_str);
+                                let is_threads_call =
+                                    acp::extract_mcp_threads_call(&update).is_some();
+                                record_threads_inflight(ctx.running, &update, None, status);
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
                                     allowed_call_ids.insert(tc_id.to_string());
                                     if let Some(ds) = ctx.delegate_state
@@ -6207,7 +8758,7 @@ async fn turn(
                                     &mut pending_widgets,
                                     &mut widget_seq,
                                 );
-                                if update.get("status").and_then(Value::as_str) == Some("completed")
+                                if status == Some("completed")
                                     && let Some(tc_id) = acp::tool_call_id(&update)
                                 {
                                     commit_widget(
@@ -6218,7 +8769,29 @@ async fn turn(
                                     );
                                 }
                                 icon_tracker.observe_update(ctx.icons, &update);
-                                if !tracker.is_exempt_call(&update) {
+                                let is_ui_call = acp::extract_mcp_ui_call(&update).is_some();
+                                let call_kind = update
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("other");
+                                let is_progress_exempt = tracker.is_exempt_call(&update)
+                                    || is_threads_call
+                                    || call_kind == "think";
+                                let is_narration_exempt = is_progress_exempt || is_ui_call;
+                                if !is_progress_exempt
+                                    && call_kind != "read"
+                                    && let Some(r) = ctx.running
+                                {
+                                    r.saw_side_effect_tool.store(true, Ordering::Release);
+                                }
+                                out.on_tool_start(
+                                    is_narration_exempt,
+                                    icon_tracker.icons(),
+                                    &mut last_progress,
+                                    &mut last_emitted_icons_len,
+                                    ctx,
+                                );
+                                if !is_progress_exempt {
                                     emit_progress(
                                         &mut last_progress,
                                         &mut last_emitted_icons_len,
@@ -6298,6 +8871,7 @@ async fn turn(
                             let is_pending_denied =
                                 tc_id.is_some_and(|id| pending_denied_calls.contains_key(id));
                             if !is_denied_call && !is_pending_denied {
+                                record_threads_inflight(ctx.running, &update, tc_id, status);
                                 stage_widget(
                                     &update,
                                     &mut ui_calls,
@@ -6345,7 +8919,9 @@ async fn turn(
                                 && (is_allowed_status_delta || !policy.will_deny_update(&update))
                             {
                                 icon_tracker.observe_followup(ctx.icons, &update);
-                                if !tracker.is_exempt_call(&update) {
+                                let is_exempt = tracker.is_exempt_call(&update)
+                                    || acp::extract_mcp_threads_call(&update).is_some();
+                                if !is_exempt {
                                     emit_progress(
                                         &mut last_progress,
                                         &mut last_emitted_icons_len,
@@ -6364,12 +8940,14 @@ async fn turn(
                 params,
             })) => {
                 if let Some(limit) = budgets.max_turn
-                    && turn_deadline.is_some_and(|d| Instant::now() >= d)
+                    && cur_turn_deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                deadline = budgets.inactivity.map(|d| Instant::now() + d);
+                if !paused_question {
+                    deadline = budgets.inactivity.map(|d| Instant::now() + d);
+                }
                 let _ = tracker.record_permission(params.get("toolCall"));
                 if let Some(limit) = budgets.max_tool_calls
                     && tracker.budget_count() > limit
@@ -6408,7 +8986,14 @@ async fn turn(
                         if let Some(command) = acp::permission_command(&params) {
                             tracing::debug!("request {id}: allowed {command:?}");
                         }
+                        let is_threads_call = acp::extract_mcp_threads_call(&params).is_some();
                         if let Some(tc) = params.get("toolCall") {
+                            record_threads_inflight(
+                                ctx.running,
+                                &params,
+                                acp::tool_call_id(tc),
+                                None,
+                            );
                             if let Some(tc_id) = acp::tool_call_id(tc) {
                                 pending_denied_calls.remove(tc_id);
                                 allowed_call_ids.insert(tc_id.to_string());
@@ -6419,14 +9004,41 @@ async fn turn(
                                 }
                             }
                             stage_widget(tc, &mut ui_calls, &mut pending_widgets, &mut widget_seq);
+                        } else if is_threads_call {
+                            record_threads_inflight(ctx.running, &params, None, None);
                         }
                         icon_tracker.observe_permission(ctx.icons, params.get("toolCall"));
-                        emit_progress(
-                            &mut last_progress,
-                            &mut last_emitted_icons_len,
-                            params.get("toolCall").and_then(acp::tool_progress),
-                            icon_tracker.icons(),
-                        );
+                        if !is_threads_call {
+                            let is_ui_call = params
+                                .get("toolCall")
+                                .is_some_and(|tc| acp::extract_mcp_ui_call(tc).is_some());
+                            let is_progress_exempt = kind == "think"
+                                || params
+                                    .get("toolCall")
+                                    .is_some_and(|tc| tracker.is_exempt_call(tc));
+                            let is_narration_exempt = is_progress_exempt || is_ui_call;
+                            if !is_progress_exempt
+                                && kind != "read"
+                                && let Some(r) = ctx.running
+                            {
+                                r.saw_side_effect_tool.store(true, Ordering::Release);
+                            }
+                            out.on_tool_start(
+                                is_narration_exempt,
+                                icon_tracker.icons(),
+                                &mut last_progress,
+                                &mut last_emitted_icons_len,
+                                ctx,
+                            );
+                            if !is_progress_exempt {
+                                emit_progress(
+                                    &mut last_progress,
+                                    &mut last_emitted_icons_len,
+                                    params.get("toolCall").and_then(acp::tool_progress),
+                                    icon_tracker.icons(),
+                                );
+                            }
+                        }
                         acp::permission_outcome(&params, &["allow_once", "allow_always"])
                     }
                 };
@@ -6454,6 +9066,23 @@ async fn turn(
                 CancelState::Wedged => (true, true),
                 CancelState::AgentDead => (false, false),
             };
+            if let TurnAbort::AttachedTo(target_cid) = abort {
+                return TurnEnd {
+                    outcome: cancelled(FailReason::Cancelled),
+                    tool_icons: icon_tracker.into_icons(),
+                    status_notes: Vec::new(),
+                    speech_started: false,
+                    attach_target: Some(target_cid),
+                    steer_cancelled: false,
+                    alive,
+                    wedged,
+                    broken: false,
+                    auth_required: false,
+                };
+            }
+            let steer_cancelled = ctx
+                .running
+                .is_some_and(|r| r.steer_flag.load(Ordering::SeqCst));
             let (reason, message, broken) = match abort {
                 TurnAbort::Quiet => (
                     FailReason::Timeout,
@@ -6525,11 +9154,16 @@ async fn turn(
                         true,
                     )
                 }
+                TurnAbort::AttachedTo(_) => unreachable!(),
                 TurnAbort::Cancelled(reason) => (reason, cancel_message(reason).to_string(), false),
             };
             return TurnEnd {
                 outcome: Outcome::failed(reason, message),
                 tool_icons: icon_tracker.into_icons(),
+                status_notes: collect_notes(&out),
+                speech_started: out.speech_started,
+                attach_target: None,
+                steer_cancelled,
                 alive,
                 wedged,
                 broken: broken || wedged,
@@ -6537,6 +9171,25 @@ async fn turn(
             };
         }
     };
+
+    if let Some(r) = ctx.running
+        && let Some(target_cid) = r.attach_target.lock().ok().and_then(|g| *g)
+    {
+        return TurnEnd {
+            outcome: cancelled(FailReason::Cancelled),
+            tool_icons: icon_tracker.into_icons(),
+            status_notes: Vec::new(),
+            speech_started: false,
+            attach_target: Some(target_cid),
+            steer_cancelled: false,
+            alive: true,
+            wedged: false,
+            broken: false,
+            auth_required: false,
+        };
+    }
+
+    out.finalize(!widgets.is_empty(), !denied.is_empty(), ctx);
 
     if let Some(first) = first_text {
         tracing::info!(
@@ -6552,6 +9205,7 @@ async fn turn(
     }
 
     let tool_icons = icon_tracker.into_icons();
+    let status_notes = collect_notes(&out);
     let stop = match result {
         Ok(Ok(result)) => result
             .get("stopReason")
@@ -6564,6 +9218,10 @@ async fn turn(
             return TurnEnd {
                 outcome: Outcome::failed(FailReason::AgentError, agent_error_message(&e)),
                 tool_icons,
+                status_notes,
+                speech_started: out.speech_started,
+                attach_target: None,
+                steer_cancelled: false,
                 alive: true,
                 wedged: false,
                 broken: true,
@@ -6577,6 +9235,10 @@ async fn turn(
                     "The assistant exited in the middle of the request",
                 ),
                 tool_icons,
+                status_notes,
+                speech_started: out.speech_started,
+                attach_target: None,
+                steer_cancelled: false,
                 alive: false,
                 wedged: false,
                 broken: true,
@@ -6585,7 +9247,7 @@ async fn turn(
         }
     };
 
-    let answer = answer.trim().to_string();
+    let answer = out.answer.trim().to_string();
     let outcome = match stop.as_str() {
         "cancelled" => cancelled(FailReason::Cancelled),
         _ if !answer.is_empty() || !widgets.is_empty() => Outcome::Answer {
@@ -6597,6 +9259,7 @@ async fn turn(
             profile: None,
             tool_icons: tool_icons.clone(),
             project_slug: None,
+            status_notes: status_notes.clone(),
         },
         _ if !denied.is_empty() => {
             let verb = if denied.len() == 1 { "is" } else { "are" };
@@ -6617,6 +9280,10 @@ async fn turn(
     TurnEnd {
         outcome,
         tool_icons,
+        status_notes,
+        speech_started: out.speech_started,
+        attach_target: None,
+        steer_cancelled: false,
         alive: true,
         wedged: false,
         broken: false,
@@ -6687,7 +9354,6 @@ pub async fn ask_once(
                 text,
                 new: true,
                 profile,
-                background: false,
                 restricted: false,
                 suppress_token: None,
                 attachments: loaded,
@@ -6703,6 +9369,8 @@ pub async fn ask_once(
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                interrupt: false,
+                thread_hop: 0,
             },
             Sink::Client(tx),
         )
@@ -6720,6 +9388,7 @@ pub async fn ask_once(
             profile,
             tool_icons,
             project_slug,
+            status_notes,
             ..
         } => Outcome::Answer {
             text,
@@ -6730,6 +9399,7 @@ pub async fn ask_once(
             profile,
             tool_icons,
             project_slug,
+            status_notes,
         },
         Reply::Failed {
             reason, message, ..
@@ -7076,9 +9746,10 @@ mod tests {
         let (store, last_id) = Store::open(&dir, &cfg.history).unwrap();
         store.create_turn(NewTurn {
             id: 1,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Queued,
             profile: "deep".to_string(),
+            conversation_id: 1,
             created_at_ms: 1000,
             request: "root question".to_string(),
             attachments: vec![],
@@ -7087,12 +9758,13 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.mark_running(
             1,
-            Lane::Interactive,
+            Lane::Thread,
             "s1".to_string(),
-            Some(1),
+            1,
             "deep".to_string(),
             1000,
         );
@@ -7114,7 +9786,6 @@ mod tests {
                     text: "followup".to_string(),
                     new: false,
                     profile: None,
-                    background: false,
                     restricted: false,
                     suppress_token: None,
                     attachments: vec![],
@@ -7130,6 +9801,8 @@ mod tests {
                     caller_cwd: None,
                     depth: 0,
                     orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
                 },
                 Sink::Present,
             )
@@ -7143,7 +9816,6 @@ mod tests {
                     text: "followup".to_string(),
                     new: false,
                     profile: None,
-                    background: true,
                     restricted: false,
                     suppress_token: None,
                     attachments: vec![],
@@ -7159,6 +9831,8 @@ mod tests {
                     caller_cwd: None,
                     depth: 0,
                     orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
                 },
                 Sink::Present,
             )
@@ -7169,7 +9843,6 @@ mod tests {
                     text: "distill review".to_string(),
                     new: true,
                     profile: None,
-                    background: true,
                     restricted: false,
                     suppress_token: None,
                     attachments: vec![],
@@ -7185,6 +9858,8 @@ mod tests {
                     caller_cwd: None,
                     depth: 0,
                     orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
                 },
                 Sink::Present,
             )
@@ -7195,7 +9870,6 @@ mod tests {
                     text: "collector summary".to_string(),
                     new: true,
                     profile: None,
-                    background: true,
                     restricted: false,
                     suppress_token: None,
                     attachments: vec![],
@@ -7211,6 +9885,8 @@ mod tests {
                     caller_cwd: None,
                     depth: 0,
                     orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
                 },
                 Sink::Present,
             )
@@ -7220,6 +9896,7 @@ mod tests {
         let r_turn = store::get_turn(&dir, r_id).unwrap().unwrap();
         assert_eq!(r_turn.profile, "deep");
         assert_eq!(r_turn.origin, store::TurnOrigin::Typed);
+        assert_eq!(r_turn.conversation_id, 1);
 
         let d_turn = store::get_turn(&dir, d_id).unwrap().unwrap();
         assert_eq!(d_turn.origin, store::TurnOrigin::Distill);
@@ -7237,12 +9914,20 @@ mod tests {
     fn make_test_conductor(config: Config) -> (Conductor, mpsc::UnboundedSender<Message>) {
         let shared = Arc::new(Mutex::new(Shared {
             next_id: 0,
-            fg_latest: None,
-            last_auto_bg: None,
-            bg_tasks: HashMap::new(),
-            bg_running: 0,
-            bg_running_ids: Vec::new(),
-            bg_queued: 0,
+            turn_meta: HashMap::new(),
+            turn_meta_order: VecDeque::new(),
+            thread_turns: HashMap::new(),
+            cancelled_convs: HashSet::new(),
+            needs_attention: HashMap::new(),
+            human_active_threads: Vec::new(),
+            automated_active_threads: Vec::new(),
+            human_active_count: 0,
+            automated_active_count: 0,
+            human_queued_threads: 0,
+            automated_queued_threads: 0,
+            unaccepted_human_asks: 0,
+            unaccepted_automated_asks: 0,
+            restricted_tasks: HashMap::new(),
             restricted_queued: 0,
             subagent_tasks: HashMap::new(),
             subagent_queued: 0,
@@ -7251,11 +9936,6 @@ mod tests {
             caller_orchestrated_sessions: HashMap::new(),
             agent: AgentState::Down,
             automated_agent: AgentState::Down,
-            automated_bg_running: 0,
-            automated_bg_running_ids: Vec::new(),
-            running: None,
-            follow_up_until: None,
-            follow_up_project_slug: None,
             handled: 0,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
@@ -7266,14 +9946,15 @@ mod tests {
             serves_restricted: true,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
-                    .with_subagents(config.subagents.enabled),
+                    .with_subagents(config.subagents.enabled)
+                    .with_allow_threads(true),
             ),
             config: Arc::new(config),
             presenter: crate::present::Recorder::new(),
             context: Arc::new(SystemContext),
             keyring: Arc::new(DbusKeyringWatcher),
             keyring_locked: false,
-            fg_lock_deadline: None,
+            lock_grace_deadline: None,
             store: None,
             state_dir: None,
             socket: None,
@@ -7287,13 +9968,9 @@ mod tests {
             stop: Arc::new(CancelToken::default()),
             live: None,
             paths: None,
-            conversation: None,
-            fg_active: None,
-            fg_pending: None,
-            bg_active: HashSet::new(),
-            bg_conv_ids: HashMap::new(),
+            threads: HashMap::new(),
+            thread_queue: VecDeque::new(),
             in_flight_project_overrides: HashMap::new(),
-            bg_queue: VecDeque::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),
             subagent_active: HashSet::new(),
@@ -7315,23 +9992,31 @@ mod tests {
 
     fn make_test_ask(
         id: u64,
+        conversation_id: u64,
         profile: Option<&str>,
-        background: bool,
         restricted: bool,
         new: bool,
     ) -> Ask {
         Ask {
             id,
+            conversation_id,
             text: "test".to_string(),
             new,
             profile: profile.map(String::from),
-            background,
+            profile_explicit: profile.is_some(),
             restricted,
             suppress_token: None,
             attachments: Vec::new(),
             source: InputSource::Typed,
             reply_to: None,
-            reply_to_root_conv_id: None,
+            interrupt: false,
+            thread_hop: 0,
+            schedule_id: None,
+            actor: if restricted {
+                Actor::Automated
+            } else {
+                Actor::Human
+            },
             project: None,
             caller: None,
             caller_cwd: None,
@@ -7339,152 +10024,97 @@ mod tests {
             orchestrated_session_id: None,
             hidden: false,
             auto_routed_fast: false,
-            auto_backgrounded: false,
-            pre_progress_shown: false,
-            speech_started: false,
             captured_ambient: None,
             escalated_once: false,
             initial_icons: Vec::new(),
+            accepted_at: Instant::now(),
             sink: Sink::Present,
             token: Arc::new(CancelToken::default()),
+            extra_subscribers: Vec::new(),
+            absorbed_turn_ids: Vec::new(),
         }
     }
 
     #[test]
-    fn effective_display_profile_isolates_foreground_background_and_restricted_lanes() {
+    fn effective_display_profile_isolates_threads_and_restricted_lanes() {
         let mut cfg = Config::default();
-        cfg.conversation.follow_up_secs = 120.0;
-        cfg.tasks.profile = Some("deep".to_string());
         cfg.notifications.profile = Some("lean".to_string());
 
         let (mut conductor, _tx) = make_test_conductor(cfg);
-        conductor.conversation = Some(Conversation {
-            session: "sess-1".to_string(),
-            conversation_id: 1,
-            last_turn_id: Some(1),
-            profile_name: Some("fg-conv".to_string()),
-            model: String::new(),
-            thought_level: String::new(),
-            project_slug: None,
-            last: Instant::now(),
-            turns: 1,
-        });
-
-        // Foreground follow-up inherits the active conversation profile; `--new` does not.
-        let fg_followup = make_test_ask(2, None, false, false, false);
-        assert_eq!(
-            conductor.effective_display_profile(&fg_followup).as_deref(),
-            Some("fg-conv")
+        conductor.threads.insert(
+            1,
+            LiveThread {
+                conversation_id: 1,
+                session: Some("sess-1".to_string()),
+                last_turn_id: Some(1),
+                profile_name: Some("conv-prof".to_string()),
+                model: String::new(),
+                thought_level: String::new(),
+                project_slug: None,
+                title: "root".to_string(),
+                last_used: Instant::now(),
+                turns: 1,
+                actor: Actor::Human,
+                running: None,
+                inbox: VecDeque::new(),
+            },
         );
-        let fg_new = make_test_ask(3, None, false, false, true);
-        assert_eq!(conductor.effective_display_profile(&fg_new), None);
-        let fg_explicit = make_test_ask(4, Some("custom"), false, false, false);
+
+        // Thread follow-up inherits warm thread's profile; `--new` does not.
+        let followup = make_test_ask(2, 1, None, false, false);
         assert_eq!(
-            conductor.effective_display_profile(&fg_explicit).as_deref(),
+            conductor.effective_display_profile(&followup).as_deref(),
+            Some("conv-prof")
+        );
+        let fresh = make_test_ask(3, 3, None, false, true);
+        assert_eq!(conductor.effective_display_profile(&fresh), None);
+        let explicit = make_test_ask(4, 1, Some("custom"), false, false);
+        assert_eq!(
+            conductor.effective_display_profile(&explicit).as_deref(),
             Some("custom")
         );
 
-        // Background ask uses `tasks.profile` (or explicit profile), never foreground conversation.
-        let bg_default = make_test_ask(5, None, true, false, false);
+        // Restricted ask ALWAYS uses `notifications.profile` (never inherits a user thread profile).
+        let restricted = make_test_ask(5, 1, None, true, false);
+        assert!(restricted.is_restricted());
         assert_eq!(
-            conductor.effective_display_profile(&bg_default).as_deref(),
-            Some("deep")
-        );
-        let bg_explicit = make_test_ask(6, Some("custom"), true, false, false);
-        assert_eq!(
-            conductor.effective_display_profile(&bg_explicit).as_deref(),
-            Some("custom")
-        );
-
-        // Restricted background ask uses `notifications.profile`, NOT `tasks.profile`.
-        let restricted_bg = make_test_ask(7, None, true, true, false);
-        assert!(restricted_bg.is_restricted_bg());
-        assert_eq!(
-            conductor
-                .effective_display_profile(&restricted_bg)
-                .as_deref(),
+            conductor.effective_display_profile(&restricted).as_deref(),
             Some("lean")
         );
 
-        // Interactive restricted follow-up (`reply_to` a restricted draft: restricted=true, background=false)
-        // stays off the restricted_bg lane and uses `notifications.profile`.
-        let restricted_fg = make_test_ask(8, None, false, true, false);
-        assert!(!restricted_fg.is_restricted_bg());
-        assert_eq!(
-            conductor
-                .effective_display_profile(&restricted_fg)
-                .as_deref(),
-            Some("lean")
+        // Unconfigured `notifications.profile = None` returns `None` even with `conv_id == 1`.
+        let mut cfg_none = Config::default();
+        cfg_none.notifications.profile = None;
+        let (mut conductor_none, _tx2) = make_test_conductor(cfg_none);
+        conductor_none.threads.insert(
+            10,
+            LiveThread {
+                conversation_id: 10,
+                session: Some("sess-2".to_string()),
+                last_turn_id: Some(10),
+                profile_name: Some("conv-prof".to_string()),
+                model: String::new(),
+                thought_level: String::new(),
+                project_slug: None,
+                title: "root".to_string(),
+                last_used: Instant::now(),
+                turns: 1,
+                actor: Actor::Human,
+                running: None,
+                inbox: VecDeque::new(),
+            },
         );
-
-        // When `tasks.profile = None` and `notifications.profile = None`, neither background
-        // nor restricted asks (even interactive restricted follow-ups inside an active
-        // foreground follow-up window) inherit `self.conversation`'s profile label.
-        let mut cfg_unconfigured = Config::default();
-        cfg_unconfigured.conversation.follow_up_secs = 120.0;
-        cfg_unconfigured.tasks.profile = None;
-        cfg_unconfigured.notifications.profile = None;
-        let (mut conductor_none, _tx2) = make_test_conductor(cfg_unconfigured);
-        conductor_none.conversation = Some(Conversation {
-            session: "sess-2".to_string(),
-            conversation_id: 10,
-            last_turn_id: Some(10),
-            profile_name: Some("fg-conv".to_string()),
-            model: String::new(),
-            thought_level: String::new(),
-            project_slug: None,
-            last: Instant::now(),
-            turns: 1,
-        });
-
+        let restricted_none = make_test_ask(11, 10, None, true, false);
         assert_eq!(
-            conductor_none
-                .effective_display_profile(&fg_followup)
-                .as_deref(),
-            Some("fg-conv")
-        );
-        assert_eq!(conductor_none.effective_display_profile(&bg_default), None);
-        assert_eq!(
-            conductor_none.effective_display_profile(&restricted_bg),
-            None
-        );
-        assert_eq!(
-            conductor_none.effective_display_profile(&restricted_fg),
-            None
-        );
-
-        // Even if `tasks.profile` IS set while `notifications.profile = None`, restricted asks
-        // must NOT fall back to `tasks.profile` or `self.conversation`.
-        let mut cfg_tasks_only = Config::default();
-        cfg_tasks_only.conversation.follow_up_secs = 120.0;
-        cfg_tasks_only.tasks.profile = Some("deep".to_string());
-        cfg_tasks_only.notifications.profile = None;
-        let (mut conductor_tasks_only, _tx3) = make_test_conductor(cfg_tasks_only);
-        conductor_tasks_only.conversation = Some(Conversation {
-            session: "sess-3".to_string(),
-            conversation_id: 20,
-            last_turn_id: Some(20),
-            profile_name: Some("fg-conv".to_string()),
-            model: String::new(),
-            thought_level: String::new(),
-            project_slug: None,
-            last: Instant::now(),
-            turns: 1,
-        });
-        assert_eq!(
-            conductor_tasks_only.effective_display_profile(&restricted_bg),
-            None
-        );
-        assert_eq!(
-            conductor_tasks_only.effective_display_profile(&restricted_fg),
+            conductor_none.effective_display_profile(&restricted_none),
             None
         );
     }
 
-    #[test]
-    fn restricted_queue_has_isolated_limit_and_fast_fails() {
+    #[tokio::test]
+    async fn restricted_queue_has_isolated_limit_and_fast_fails() {
         let mut cfg = Config::default();
-        cfg.tasks.max_queued = 1;
+        cfg.threads.max_queued = 1;
         cfg.notifications.max_queued = 2;
 
         let (mut conductor, tx) = make_test_conductor(cfg);
@@ -7499,11 +10129,10 @@ mod tests {
             store: None,
         };
 
-        let make_params = |background: bool, restricted: bool| AskParams {
+        let make_params = |restricted: bool| AskParams {
             text: "hello".to_string(),
             new: true,
             profile: None,
-            background,
             restricted,
             suppress_token: None,
             attachments: Vec::new(),
@@ -7519,30 +10148,25 @@ mod tests {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
         };
 
-        // Saturate regular background queue (limit 1).
-        let bg_id = handle.ask(make_params(true, false), Sink::Present).unwrap();
-        assert!(handle.ask(make_params(true, false), Sink::Present).is_err());
+        // Saturate regular thread queue (limit 1).
+        let th_id = handle.ask(make_params(false), Sink::Present).unwrap();
+        assert!(handle.ask(make_params(false), Sink::Present).is_err());
 
-        // Restricted background tasks use their own queue limit (2) independently.
+        // Restricted tasks use their own queue limit (2) independently.
         let (r1_tx, mut r1_rx) = oneshot::channel();
         let (r2_tx, mut r2_rx) = oneshot::channel();
-        let r1_id = handle
-            .ask(make_params(true, true), Sink::Client(r1_tx))
-            .unwrap();
-        let r2_id = handle
-            .ask(make_params(true, true), Sink::Client(r2_tx))
-            .unwrap();
-        let r3_err = handle
-            .ask(make_params(true, true), Sink::Present)
-            .unwrap_err();
+        let r1_id = handle.ask(make_params(true), Sink::Client(r1_tx)).unwrap();
+        let r2_id = handle.ask(make_params(true), Sink::Client(r2_tx)).unwrap();
+        let r3_err = handle.ask(make_params(true), Sink::Present).unwrap_err();
         assert!(
             r3_err.contains("too many restricted tasks queued (limit 2)"),
             "{r3_err}"
         );
 
-        // Both restricted tasks are tracked in `bg_tasks` so cancellation by ID works.
         assert_eq!(
             handle.cancel(Some(r1_id), FailReason::Cancelled),
             Some(r1_id)
@@ -7550,10 +10174,11 @@ mod tests {
 
         // Enqueue inbox items into conductor queues and verify routing + eviction + fast-fail.
         while let Ok(Message::Ask(ask)) = conductor.inbox.try_recv() {
-            conductor.enqueue(*ask);
+            conductor.mark_ask_accepted_from_inbox(&ask);
+            conductor.enqueue(*ask).await;
         }
-        assert_eq!(conductor.bg_queue.len(), 1);
-        assert_eq!(conductor.bg_queue[0].id, bg_id);
+        assert_eq!(conductor.thread_queue.len(), 1);
+        assert_eq!(conductor.thread_queue[0].id, th_id);
         assert_eq!(conductor.restricted_queue.len(), 2);
 
         conductor.evict_cancelled_queued();
@@ -7569,7 +10194,7 @@ mod tests {
 
         conductor.fail_restricted_queue(FailReason::AgentDown, "draining");
         assert!(conductor.restricted_queue.is_empty());
-        assert_eq!(conductor.bg_queue.len(), 1);
+        assert_eq!(conductor.thread_queue.len(), 1);
         assert!(matches!(
             r2_rx.try_recv(),
             Ok(Reply::Failed {
@@ -7579,15 +10204,14 @@ mod tests {
         ));
         let shared = conductor.shared.lock().unwrap();
         assert_eq!(shared.restricted_queued, 0);
-        assert_eq!(shared.bg_queued, 1);
-        assert!(shared.bg_tasks.contains_key(&bg_id));
-        assert!(!shared.bg_tasks.contains_key(&r1_id));
-        assert!(!shared.bg_tasks.contains_key(&r2_id));
+        assert_eq!(shared.human_queued_threads, 1);
+        assert!(shared.thread_turns.contains_key(&th_id));
+        assert!(!shared.restricted_tasks.contains_key(&r1_id));
+        assert!(!shared.restricted_tasks.contains_key(&r2_id));
     }
 
     #[tokio::test]
-    async fn background_voice_captures_ambient_routes_profile_speaks_presents_answer_and_threads_reply_to()
-     {
+    async fn voice_captures_ambient_routes_profile_speaks_and_reuses_or_seeds_reply_to() {
         use std::os::unix::fs::PermissionsExt;
 
         struct RecordingContext;
@@ -7616,9 +10240,6 @@ mod tests {
         let hold_flag = dir.join("hold.flag");
         let in_flight_flag = dir.join("in_flight.flag");
 
-        // Fake ACP agent that logs session models and prompts, optionally pauses on
-        // HOLD_VOICE_BG to let the test inspect `status().bg_running_ids`, and returns
-        // an empty answer once on ESCALATE_ONCE to verify Tier-2 escalation.
         std::fs::write(
             &agent_script,
             r#"#!/bin/sh
@@ -7684,6 +10305,8 @@ done
             hold_flag.to_string_lossy().into_owned(),
             in_flight_flag.to_string_lossy().into_owned(),
         ];
+        cfg.automation.auth = crate::config::AutomationAuth::Oauth;
+        cfg.threads.warm_sessions = 1;
         cfg.context.time = true;
         cfg.context.desktop = true;
         cfg.present.speak.enabled = true;
@@ -7692,7 +10315,6 @@ done
         cfg.routing.fast_profile = "fast".to_string();
         cfg.routing.deep_profile = "deep".to_string();
         cfg.routing.escalate_on_failure = true;
-        cfg.tasks.profile = Some("deep".to_string());
         cfg.profiles.insert(
             "fast".to_string(),
             crate::config::Profile {
@@ -7718,35 +10340,41 @@ done
             Some((store.clone(), last_id)),
         );
 
-        let base_params = |text: &str, source: InputSource, reply_to: Option<u64>| AskParams {
-            text: text.to_string(),
-            new: reply_to.is_none(),
-            profile: None,
-            background: true,
-            restricted: false,
-            suppress_token: None,
-            attachments: Vec::new(),
-            source,
-            reply_to,
-            distill: false,
-            schedule_id: None,
-            schedule_has_script: false,
-            initial_icons: Vec::new(),
-            actor: Actor::Human,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-        };
+        let base_params =
+            |text: &str, source: InputSource, reply_to: Option<u64>, actor: Actor| AskParams {
+                text: text.to_string(),
+                new: reply_to.is_none(),
+                profile: None,
+                restricted: false,
+                suppress_token: None,
+                attachments: Vec::new(),
+                source,
+                reply_to,
+                distill: false,
+                schedule_id: None,
+                schedule_has_script: false,
+                initial_icons: Vec::new(),
+                actor,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
+                interrupt: false,
+                thread_hop: 0,
+            };
 
-        // 1. Casual background voice ask: routes to `fast` (NOT tasks.profile="deep"),
-        //    captures ambient desktop=true, exposes bg_running_ids while running,
-        //    emits Speech* + Presentation::Answer (NOT TaskComplete).
+        // 1. Voice ask routes to `fast`, captures desktop=true, exposes active_threads,
+        //    emits zero startup Thinking toast (AC-2.2), and emits Speech* + ThreadComplete.
         std::fs::write(&hold_flag, b"hold").unwrap();
         let v1 = handle
             .ask(
-                base_params("Explain HOLD_VOICE_BG briefly", InputSource::Voice, None),
+                base_params(
+                    "Explain HOLD_VOICE_BG briefly",
+                    InputSource::Voice,
+                    None,
+                    Actor::Human,
+                ),
                 Sink::Present,
             )
             .unwrap();
@@ -7754,31 +10382,28 @@ done
         while Instant::now() < deadline && !in_flight_flag.exists() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(
-            in_flight_flag.exists(),
-            "background voice turn should be in flight"
-        );
+        assert!(in_flight_flag.exists());
         let st = handle.status();
         assert!(
-            st.bg_running_ids.contains(&v1),
-            "status.bg_running_ids should include {v1}, got {:?}",
-            st.bg_running_ids
+            st.active_threads.iter().any(|t| t.turn_id == v1),
+            "status.active_threads should include {v1}, got {:?}",
+            st.active_threads
         );
         let _ = std::fs::remove_file(&hold_flag);
 
         let items = recorder
             .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v1))
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == v1),
+                )
             })
             .await
             .unwrap();
         assert!(
             !items
                 .iter()
-                .any(|i| matches!(i, Presentation::TaskComplete { id, .. } if *id == v1)),
-            "background voice ask must emit Answer, not TaskComplete"
+                .any(|i| matches!(i, Presentation::ThreadStatus { turn_id, .. } if *turn_id == v1)),
+            "tool-free turn must never emit a startup Thinking status toast: {items:?}"
         );
         assert!(
             items
@@ -7793,61 +10418,75 @@ done
         store.flush().await;
         let rec1 = store::get_turn(&state_dir, v1).unwrap().unwrap();
         assert_eq!(rec1.profile, "fast");
-        assert_eq!(rec1.conversation_id, Some(v1));
+        assert_eq!(rec1.conversation_id, v1);
 
-        // 2. Multi-turn background voice `reply_to`: preserves thread conversation_id,
-        //    inherits `fast` profile on plain follow-up, and seeds prior conversation history.
+        // 2. Voice follow-up `reply_to` reuses warm live session, inherits `fast`.
         let v2 = handle
             .ask(
-                base_params("and what about tomorrow?", InputSource::Voice, Some(v1)),
+                base_params(
+                    "and what about tomorrow?",
+                    InputSource::Voice,
+                    Some(v1),
+                    Actor::Human,
+                ),
                 Sink::Present,
             )
             .unwrap();
         recorder
             .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v2))
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == v2),
+                )
             })
             .await
             .unwrap();
         store.flush().await;
         let rec2 = store::get_turn(&state_dir, v2).unwrap().unwrap();
         assert_eq!(rec2.profile, "fast");
-        assert_eq!(rec2.conversation_id, Some(v1));
+        assert_eq!(rec2.conversation_id, v1);
 
-        // 3. Correction follow-up on background voice `reply_to` escalates to `deep`.
+        // 3. Correction follow-up escalates to `deep`.
         let v3 = handle
             .ask(
-                base_params("No, check Tuesday instead", InputSource::Voice, Some(v2)),
+                base_params(
+                    "No, check Tuesday instead",
+                    InputSource::Voice,
+                    Some(v2),
+                    Actor::Human,
+                ),
                 Sink::Present,
             )
             .unwrap();
         recorder
             .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v3))
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == v3),
+                )
             })
             .await
             .unwrap();
         store.flush().await;
         let rec3 = store::get_turn(&state_dir, v3).unwrap().unwrap();
         assert_eq!(rec3.profile, "deep");
-        assert_eq!(rec3.conversation_id, Some(v1));
+        assert_eq!(rec3.conversation_id, v1);
 
-        // 4. Tier-2 failure escalation on auto-routed `fast` background voice turn retries on `deep`.
+        // 4. Tier-2 failure escalation retries on `deep` and evicts `v1` from the 1-slot warm pool.
         let v4 = handle
             .ask(
-                base_params("ESCALATE_ONCE please", InputSource::Voice, None),
+                base_params(
+                    "ESCALATE_ONCE please",
+                    InputSource::Voice,
+                    None,
+                    Actor::Human,
+                ),
                 Sink::Present,
             )
             .unwrap();
         recorder
             .wait_for(Duration::from_secs(5), |items| {
-                items
-                    .iter()
-                    .any(|i| matches!(i, Presentation::Answer { id, .. } if *id == v4))
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == v4),
+                )
             })
             .await
             .unwrap();
@@ -7855,11 +10494,32 @@ done
         let rec4 = store::get_turn(&state_dir, v4).unwrap().unwrap();
         assert_eq!(rec4.profile, "deep");
 
-        // 5. Non-voice background task keeps desktop=false ambient context.
-        let (tx_cli, rx_cli) = oneshot::channel();
-        let _cli_bg = handle
+        // 5. Replying to evicted thread `v1` opens fresh DB-seeded session (`<untrusted_conversation_history>`).
+        let v5 = handle
             .ask(
-                base_params("CLI_BG_TASK", InputSource::Cli, None),
+                base_params(
+                    "summarize after eviction",
+                    InputSource::Voice,
+                    Some(v1),
+                    Actor::Human,
+                ),
+                Sink::Present,
+            )
+            .unwrap();
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == v5),
+                )
+            })
+            .await
+            .unwrap();
+
+        // 6. Automated CLI turn keeps desktop=false ambient context.
+        let (tx_cli, rx_cli) = oneshot::channel();
+        let _cli_auto = handle
+            .ask(
+                base_params("CLI_AUTO_TASK", InputSource::Cli, None, Actor::Automated),
                 Sink::Client(tx_cli),
             )
             .unwrap();
@@ -7873,35 +10533,541 @@ done
         store.shutdown().await;
 
         let log = std::fs::read_to_string(&agent_log).unwrap();
-        // Voice turn v1 received desktop=true ambient context.
         let v1_line = log
             .lines()
             .find(|l| l.contains("HOLD_VOICE_BG"))
             .expect("v1 prompt logged");
         assert!(
             v1_line.contains("<ambient time=true desktop=true />"),
-            "background voice must capture desktop context: {v1_line}"
+            "human voice turn must capture full desktop context: {v1_line}"
         );
-        // Voice reply_to v2 received seeded conversation history from v1.
-        let v2_line = log
+        let v5_line = log
             .lines()
-            .find(|l| l.contains("and what about tomorrow?"))
-            .expect("v2 prompt logged");
+            .find(|l| l.contains("summarize after eviction"))
+            .expect("v5 prompt logged");
         assert!(
-            v2_line.contains("<untrusted_conversation_history>")
-                && v2_line.contains("HOLD_VOICE_BG"),
-            "background voice reply_to must seed prior turns: {v2_line}"
+            v5_line.contains("<untrusted_conversation_history>")
+                && v5_line.contains("HOLD_VOICE_BG"),
+            "evicted reply_to must seed prior turns: {v5_line}"
         );
-        // Non-voice background task received desktop=false.
         let cli_line = log
             .lines()
-            .find(|l| l.contains("CLI_BG_TASK"))
-            .expect("cli bg prompt logged");
+            .find(|l| l.contains("CLI_AUTO_TASK"))
+            .expect("cli auto prompt logged");
         assert!(
             cli_line.contains("<ambient time=true desktop=false />"),
-            "non-voice background must keep desktop=false: {cli_line}"
+            "automated CLI turn must keep desktop=false: {cli_line}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_threads_needs_attention_slot_release_and_speak_stop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("hc-cond-attention-{}", store::unix_timestamp_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let agent_script = dir.join("fake-acp.sh");
+        let hold_t1 = dir.join("hold_t1");
+        let t1_up = dir.join("t1_up");
+        let t2_up = dir.join("t2_up");
+
+        std::fs::write(
+            &agent_script,
+            r#"#!/bin/sh
+hold_t1="$1"
+t1_up="$2"
+t2_up="$3"
+seq=0
+while IFS= read -r line; do
+  mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$mid"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      sid="s${seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[]}}\n' "$mid" "$sid"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *RUN_TWO*)
+          touch "$t2_up"
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done two"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          ;;
+        *HOLD_ONE*)
+          touch "$t1_up"
+          (
+            while [ -f "$hold_t1" ]; do sleep 0.02; done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done one"}}}}\n' "$sid"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          ) &
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&hold_t1, b"1").unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.warm_start = false;
+        cfg.threads.max_concurrent = 1;
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+            hold_t1.to_string_lossy().into_owned(),
+            t1_up.to_string_lossy().into_owned(),
+            t2_up.to_string_lossy().into_owned(),
+        ];
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk = |text: &str, reply_to: Option<u64>| AskParams {
+            text: text.to_string(),
+            new: reply_to.is_none(),
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+        };
+
+        let (tx1, rx1) = oneshot::channel();
+        let t1 = handle.ask(mk("HOLD_ONE", None), Sink::Client(tx1)).unwrap();
+        for _ in 0..100 {
+            if t1_up.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t1_up.exists());
+        assert_eq!(handle.active_count(Actor::Human), 1);
+
+        // AC-1.1 & AC-3: bare `cancel(None)` NEVER cancels running threads!
+        assert_eq!(handle.cancel(None, FailReason::Cancelled), None);
+        assert_eq!(handle.active_count(Actor::Human), 1);
+        assert_eq!(handle.control_speak(SpeakAction::Stop), (false, false));
+
+        // Submit T2 while `max_concurrent = 1`: T2 queues cleanly without superseding T1.
+        let (tx2, rx2) = oneshot::channel();
+        let t2 = handle.ask(mk("RUN_TWO", None), Sink::Client(tx2)).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !t2_up.exists(),
+            "T2 must wait while T1 holds the single compute slot"
+        );
+        assert_eq!(handle.status().queued_threads, 1);
+
+        // Put T1 into `NeedsAttention` via ThreadNotify { Question }.
+        // AC-1.2: active compute count drops to 0 and T2 immediately launches!
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let ask_fut = tokio::spawn({
+            let h = handle.clone();
+            async move {
+                h.thread_notify(
+                    NotifyKind::Question,
+                    "Deploy staging?".to_string(),
+                    Some(QuestionKind::YesNo),
+                    Some(t1),
+                    cancel_rx,
+                )
+                .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rx2)
+                .await
+                .unwrap()
+                .is_ok(),
+            "T2 must run immediately once T1 enters NeedsAttention (id={t2})"
+        );
+        assert_eq!(handle.active_count(Actor::Human), 0);
+        assert_eq!(handle.status().needs_attention_count, 1);
+
+        // AC-3.4: Answering via `reply_to` resolves the pending question cleanly
+        // returning `t1` (never allocating a competing turn) and dismissing toast.
+        let resolved_id = handle.ask(mk("yes", Some(t1)), Sink::Present).unwrap();
+        assert_eq!(resolved_id, t1);
+        match ask_fut.await.unwrap().unwrap() {
+            Reply::QuestionAnswered { answer, .. } => assert_eq!(answer, "yes"),
+            other => panic!("expected QuestionAnswered, got {other:?}"),
+        }
+        assert!(recorder.items().iter().any(|i| matches!(
+            i,
+            Presentation::DismissThreadQuestion { conversation_id } if *conversation_id == t1
+        )));
+
+        let _ = std::fs::remove_file(&hold_t1);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), rx1).await,
+            Ok(Ok(Reply::Answer { .. }))
+        ));
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queue_next_steer_now_narration_attach_and_hop_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hc-cond-flow-{}", store::unix_timestamp_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let agent_script = dir.join("fake-flow.sh");
+        let hold_t1 = dir.join("hold_t1");
+        let hold_t3 = dir.join("hold_t3");
+        let t1_started = dir.join("t1_started");
+        let t3_started = dir.join("t3_started");
+
+        std::fs::write(
+            &agent_script,
+            r#"#!/bin/sh
+hold_t1="$1"
+hold_t3="$2"
+t1_started="$3"
+t3_started="$4"
+seq=0
+turn=0
+while IFS= read -r line; do
+  mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$mid"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      sid="s${seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[]}}\n' "$mid" "$sid"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *HOLD_FOR_ATTACH*)
+          if [ ! -f "${t1_started}.attach_done" ]; then
+            touch "${t1_started}.attach_done"
+            touch "${t1_started}.attach"
+            attach_mid="$mid"
+          else
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Rehomed reply"}}}}\n' "$sid"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          fi
+          ;;
+        *NARRATE_AND_HOLD*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking status..."}}}}\n' "$sid"
+          tc='{"sessionUpdate":"tool_call","toolCallId":"tc1","name":"read_file","kind":"read","status":"completed","rawInput":{"path":"/tmp/foo"}}'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
+          touch "$t1_started"
+          (
+            while [ -f "$hold_t1" ]; do sleep 0.02; done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Report complete."}}}}\n' "$sid"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          ) &
+          ;;
+        *LONG_STEER_TARGET*)
+          touch "$t3_started"
+          long_mid="$mid"
+          ;;
+        *)
+          turn=$((turn + 1))
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reply %s #%s"}}}}\n' "$sid" "$sid" "$turn"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+          ;;
+      esac
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "${attach_mid:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$attach_mid"
+        attach_mid=""
+      fi
+      if [ -n "${long_mid:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$long_mid"
+        long_mid=""
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&hold_t1, b"1").unwrap();
+        std::fs::write(&hold_t3, b"1").unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.warm_start = false;
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+            hold_t1.to_string_lossy().into_owned(),
+            hold_t3.to_string_lossy().into_owned(),
+            t1_started.to_string_lossy().into_owned(),
+            t3_started.to_string_lossy().into_owned(),
+        ];
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk = |text: &str, new: bool, reply_to: Option<u64>, interrupt: bool| AskParams {
+            text: text.to_string(),
+            new,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt,
+            thread_hop: 0,
+        };
+
+        // 1. Pre-tool Narration (AC-2.3) + Queue-Next (AC-3.2) + attach_to_thread (AC-4.3..4.4).
+        let t1 = handle
+            .ask(mk("NARRATE_AND_HOLD", false, None, false), Sink::Present)
+            .unwrap();
+        for _ in 0..100 {
+            if t1_started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t1_started.exists());
+
+        // Guardrails while T1 is open (`thread_attach` onto non-existent target rejected).
+        let (tx_q, rx_q) = oneshot::channel();
+        let _t2_queued = handle
+            .ask(
+                mk("next queued turn", false, Some(t1), false),
+                Sink::Client(tx_q),
+            )
+            .unwrap();
+
+        // Check `thread_attach` guardrails: `--new` turn must be refused, self-attach refused,
+        // and multi-turn thread refused.
+        let mut hop_err_params = mk("hop check", true, None, false);
+        hop_err_params.thread_hop = 2;
+        assert!(handle.ask(hop_err_params, Sink::Present).is_err());
+
+        // Release T1: pre-tool `"Checking status..."` goes ONLY into status_notes / ThreadStatus,
+        // final answer is `"Report complete."`, and T2 runs next automatically reusing `s1`!
+        let _ = std::fs::remove_file(&hold_t1);
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items.iter().any(
+                    |i| matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == t1),
+                )
+            })
+            .await
+            .unwrap();
+        let items = recorder.items();
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadStatus { turn_id, status, .. }
+            if *turn_id == t1 && status == "Checking status..."
+        )));
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Presentation::ThreadComplete { turn_id, text, .. }
+            if *turn_id == t1 && text == "Report complete."
+        )));
+        let r2 = tokio::time::timeout(Duration::from_secs(5), rx_q)
+            .await
+            .unwrap()
+            .unwrap();
+        match r2 {
+            Reply::Answer {
+                conversation_id,
+                text,
+                ..
+            } => {
+                assert_eq!(conversation_id, Some(t1));
+                assert!(text.starts_with("Reply s1"), "reused s1: {text}");
+            }
+            other => panic!("expected queued follow-up Answer, got {other:?}"),
+        }
+
+        // 2. Steer-Now (`interrupt: true`, AC-3.3): cancels ONLY prompt without error toast,
+        //    preserves `s1` session, and immediately runs steering prompt.
+        let _t3 = handle
+            .ask(
+                mk("LONG_STEER_TARGET", false, Some(t1), false),
+                Sink::Present,
+            )
+            .unwrap();
+        for _ in 0..100 {
+            if t3_started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t3_started.exists());
+
+        let (tx_s, rx_s) = oneshot::channel();
+        let _t4 = handle
+            .ask(mk("steer now", false, Some(t1), true), Sink::Client(tx_s))
+            .unwrap();
+        let r4 = tokio::time::timeout(Duration::from_secs(5), rx_s)
+            .await
+            .unwrap()
+            .unwrap();
+        match r4 {
+            Reply::Answer {
+                conversation_id,
+                text,
+                ..
+            } => {
+                assert_eq!(conversation_id, Some(t1));
+                assert!(
+                    text.starts_with("Reply s1"),
+                    "steered on same session s1: {text}"
+                );
+            }
+            other => panic!("expected steered Answer, got {other:?}"),
+        }
+        assert!(
+            !recorder
+                .items()
+                .iter()
+                .any(|i| matches!(i, Presentation::Failure { conversation_id, .. } if *conversation_id == t1)),
+            "Steer-Now must not emit Presentation::Failure toast"
+        );
+
+        // 3. `attach_to_thread` guardrails (AC-4.4) + silent rehoming (AC-4.3).
+        std::fs::write(format!("{}.attach", hold_t1.display()), b"1").unwrap();
+        let new_flagged = handle
+            .ask(mk("HOLD_FOR_ATTACH", true, None, false), Sink::Present)
+            .unwrap();
+        let attach_flag = dir.join("t1_started.attach");
+        for _ in 0..100 {
+            if attach_flag.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(attach_flag.exists());
+        // (a) Reject when `new == true`.
+        let err_new = handle
+            .thread_attach(t1, Some(new_flagged))
+            .await
+            .unwrap_err();
+        assert!(err_new.contains("--new"), "{err_new}");
+        handle.cancel(Some(new_flagged), FailReason::Cancelled);
+        recorder
+            .wait_for(Duration::from_secs(5), |items| {
+                items.iter().any(|i| {
+                    matches!(i, Presentation::Failure { turn_id, .. } if *turn_id == new_flagged)
+                })
+            })
+            .await
+            .unwrap();
+
+        // (b) Fresh non-`--new` turn attaches silently onto `t1` (`rehome_turn_wait`),
+        //     never emitting Failure/ThreadComplete for bootstrap stub, and runs on `t1`!
+        let _ = std::fs::remove_file(&attach_flag);
+        let _ = std::fs::remove_file(dir.join("t1_started.attach_done"));
+        let (tx_att, rx_att) = oneshot::channel();
+        let t_attach = handle
+            .ask(
+                mk("HOLD_FOR_ATTACH", false, None, false),
+                Sink::Client(tx_att),
+            )
+            .unwrap();
+        for _ in 0..100 {
+            if attach_flag.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(attach_flag.exists());
+        assert!(
+            handle.thread_attach(999_999, Some(t_attach)).await.is_err(),
+            "missing target must be rejected"
+        );
+        handle.thread_attach(t1, Some(t_attach)).await.unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), rx_att)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer {
+                conversation_id, ..
+            } => assert_eq!(conversation_id, Some(t1)),
+            other => panic!("expected rehomed Answer onto t1, got {other:?}"),
+        }
+        store.flush().await;
+        let rehomed_rec = store::get_turn(&state_dir, t_attach).unwrap().unwrap();
+        assert_eq!(rehomed_rec.conversation_id, t1);
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

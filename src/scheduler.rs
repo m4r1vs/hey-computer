@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use tokio::io::AsyncReadExt;
@@ -1071,13 +1071,13 @@ async fn run_agent_job(
     presenter: &Arc<dyn Presenter>,
 ) -> AgentJobResult {
     let profile = (!job.profile.is_empty()).then(|| job.profile.clone());
+    let started = Instant::now();
     let (tx, rx) = oneshot::channel();
     let id = match conductor.ask(
         AskParams {
             text: prompt,
             new: true,
             profile: profile.clone(),
-            background: true,
             restricted: false,
             suppress_token: job.suppress_token.clone(),
             attachments: Vec::new(),
@@ -1093,6 +1093,8 @@ async fn run_agent_job(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
         },
         Sink::Client(tx),
     ) {
@@ -1108,17 +1110,25 @@ async fn run_agent_job(
             text,
             denied,
             widgets,
+            conversation_id,
+            profile: effective_profile,
             tool_icons,
+            project_slug,
             ..
         }) => {
-            presenter.present(Presentation::TaskComplete {
-                id,
+            presenter.present(Presentation::ThreadComplete {
+                conversation_id: conversation_id.unwrap_or(id),
+                turn_id: id,
                 request: job.name.clone(),
                 text,
                 denied,
-                profile,
+                profile: effective_profile.or(profile),
+                project_slug,
                 widgets,
                 icons: tool_icons,
+                elapsed: started.elapsed(),
+                is_voice: false,
+                fast_return_secs: 0.0,
             });
             AgentJobResult::Ok
         }

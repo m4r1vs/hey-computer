@@ -33,7 +33,7 @@ use crate::bridge::protocol::{
     Platform, PlatformState, encode as encode_bridge,
 };
 use crate::conductor::{AskParams, Handle as ConductorHandle, Sink};
-use crate::config::{Config, SelfChatLane};
+use crate::config::Config;
 use crate::icons::IconResolver;
 use crate::lines::{self, Line};
 use crate::notify_filter::{
@@ -482,9 +482,8 @@ async fn handle_event(
             if prompt.trim().is_empty() {
                 return;
             }
-            let background = config.messenger.self_chat_lane == SelfChatLane::Background;
-            let bg_saturated = background
-                && conductor.background_running(Actor::Automated) >= config.tasks.max_concurrent;
+            let saturated =
+                conductor.active_count(Actor::Automated) >= config.threads.max_concurrent;
             let initial_icons = IconResolver::from_config(config, None)
                 .command_icon(match platform {
                     Platform::Whatsapp => "whatsapp",
@@ -496,7 +495,6 @@ async fn handle_event(
                 text: prompt,
                 new: true,
                 profile: config.messenger.self_chat_profile.clone(),
-                background,
                 restricted: false,
                 suppress_token: None,
                 attachments: Vec::new(),
@@ -514,10 +512,12 @@ async fn handle_event(
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                interrupt: false,
+                thread_hop: 0,
             };
             match conductor.ask(params, Sink::Present) {
                 Ok(id) => {
-                    if bg_saturated {
+                    if saturated {
                         presenter.present(Presentation::Notice {
                             summary: "Working in the background".to_string(),
                             body: preview_text(&body, SELF_CHAT_PREVIEW_CHARS),
@@ -525,9 +525,7 @@ async fn handle_event(
                             replaces_id: None,
                         });
                     }
-                    tracing::info!(
-                        "queued verified {platform} self-chat turn #{id} (background={background})"
-                    );
+                    tracing::info!("queued verified {platform} self-chat turn #{id}");
                 }
                 Err(msg) => {
                     tracing::warn!("rejected {platform} self-chat turn: {msg}");
@@ -646,7 +644,6 @@ async fn handle_event(
                             } else if !matches!(
                                 reason,
                                 FailReason::Cancelled
-                                    | FailReason::Superseded
                                     | FailReason::KeyringLocked
                                     | FailReason::Unconfigured
                             ) {
@@ -679,7 +676,6 @@ async fn handle_event(
                         text: prompt,
                         new: true,
                         profile,
-                        background: true,
                         restricted: true,
                         suppress_token: Some("HEARTBEAT_OK".to_string()),
                         attachments: Vec::new(),
@@ -695,6 +691,8 @@ async fn handle_event(
                         caller_cwd: None,
                         depth: 0,
                         orchestrated_session_id: None,
+                        interrupt: false,
+                        thread_hop: 0,
                     },
                     Sink::Client(tx),
                 ) {
@@ -725,7 +723,6 @@ async fn handle_event(
                         if !matches!(
                             reason,
                             FailReason::Cancelled
-                                | FailReason::Superseded
                                 | FailReason::KeyringLocked
                                 | FailReason::Unconfigured
                         ) {

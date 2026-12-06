@@ -49,7 +49,7 @@ pub struct DistillOptions {
     pub since: String,
     pub limit: usize,
     pub profile: Option<String>,
-    pub background: bool,
+    pub detach: bool,
     pub print: bool,
     pub json: bool,
     pub config_path: Option<PathBuf>,
@@ -61,7 +61,7 @@ impl Default for DistillOptions {
             since: DEFAULT_DISTILL_SINCE.to_string(),
             limit: DEFAULT_DISTILL_LIMIT,
             profile: None,
-            background: false,
+            detach: false,
             print: false,
             json: false,
             config_path: None,
@@ -621,10 +621,7 @@ fn format_turn_entry(turn: &TurnRecord) -> String {
     let ts = store::format_local_timestamp(turn.created_at_ms);
     let req = store::sanitize_recall_text(&truncate_chars(&turn.request, MAX_TURN_REQUEST_CHARS));
     let ans = store::sanitize_recall_text(&truncate_chars(&turn.answer, MAX_TURN_ANSWER_CHARS));
-    let conv = turn
-        .conversation_id
-        .map(|c| format!(" conv={c}"))
-        .unwrap_or_default();
+    let conv = format!(" conv={}", turn.conversation_id);
     format!(
         "[#{} {} origin={} lane={}{}]\nUser: {}\nAssistant: {}\n",
         turn.id,
@@ -1148,7 +1145,7 @@ pub async fn run_for_project(
     let skills = scan_existing_skills(config);
     let user_skills_dir = config.user_skills_dir();
 
-    let schedule_id = if options.background {
+    let schedule_id = if options.detach {
         std::env::var("HEY_COMPUTER_SCHEDULE_ID")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1177,14 +1174,15 @@ pub async fn run_for_project(
         };
         let req = Request::Ask {
             text: prompt,
-            wait: !options.background,
+            wait: !options.detach,
             new: true,
             profile: profile.clone(),
-            background: options.background,
             suppress_token: None,
             attachments: Vec::new(),
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
             stream: false,
             distill: true,
             schedule_id,
@@ -1210,7 +1208,7 @@ pub async fn run_for_project(
     };
 
     let (id, mut client) = ipc::ask_request(socket, &request).await?;
-    if options.background {
+    if options.detach {
         println!("{id}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -1226,6 +1224,7 @@ pub async fn run_for_project(
             profile,
             tool_icons,
             project_slug: _,
+            status_notes: _,
         } => {
             if options.json {
                 println!(
@@ -1303,11 +1302,11 @@ mod tests {
     fn sample_turn(id: u64, req: &str, ans: &str) -> TurnRecord {
         TurnRecord {
             id,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Completed,
             profile: String::new(),
             session_id: None,
-            conversation_id: Some(id),
+            conversation_id: id,
             created_at_ms: 1_760_000_000_000 + (id as i64) * 60_000,
             started_at_ms: None,
             finished_at_ms: None,
@@ -1324,6 +1323,10 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            status_notes: Vec::new(),
+            pending_question: None,
+            tool_icons: Vec::new(),
+            thread_hop: 0,
         }
     }
 
@@ -1550,11 +1553,12 @@ mod tests {
             wait: true,
             new: true,
             profile: Some("deep".to_string()),
-            background: false,
             suppress_token: None,
             attachments: Vec::new(),
             source: InputSource::Cli,
             reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
             stream: false,
             distill: true,
             schedule_id: None,
@@ -1632,9 +1636,10 @@ mod tests {
         let now = unix_timestamp_ms();
         store.create_turn(NewTurn {
             id: 1,
-            lane: Lane::Background,
+            lane: Lane::Automated,
             status: TurnStatus::Running,
             profile: String::new(),
+            conversation_id: 1,
             created_at_ms: now - 1_000,
             request: "morning digest".to_string(),
             attachments: Vec::new(),
@@ -1643,13 +1648,15 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_completed(1, "Good morning".to_string(), Vec::new(), now - 500);
         store.create_turn(NewTurn {
             id: 2,
-            lane: Lane::Background,
+            lane: Lane::Automated,
             status: TurnStatus::Running,
             profile: "deep".to_string(),
+            conversation_id: 2,
             created_at_ms: now - 400,
             request: "prior distill".to_string(),
             attachments: Vec::new(),
@@ -1658,6 +1665,7 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_completed(2, "No changes".to_string(), Vec::new(), now - 200);
         store.shutdown().await;
@@ -1679,7 +1687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_submits_distill_ask_over_ipc_in_background_print_and_viewer_modes() {
+    async fn run_submits_distill_ask_over_ipc_in_detach_print_and_viewer_modes() {
         use crate::config::History;
         use crate::lines::{self, Line};
         use crate::store::{NewTurn, Store, unix_timestamp_ms};
@@ -1707,9 +1715,10 @@ mod tests {
         let now = unix_timestamp_ms();
         store.create_turn(NewTurn {
             id: 1,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Running,
             profile: String::new(),
+            conversation_id: 1,
             created_at_ms: now - 2_000,
             request: "Remember I use Ghostty".to_string(),
             attachments: Vec::new(),
@@ -1718,6 +1727,7 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_completed(1, "Noted.".to_string(), Vec::new(), now - 1_000);
         store.shutdown().await;
@@ -1726,10 +1736,10 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         // Spawn a lightweight mock socket server handling 2 requests:
-        // 1) background = true -> Accepted { id: 77 }
-        // 2) default interactive -> Accepted { id: 88 }, then Answer { id: 88, ... }
+        // 1) detach = true -> Accepted { id: 77 }
+        // 2) waiting -> Accepted { id: 88 }, then Answer { id: 88, ... }
         let server = tokio::spawn(async move {
-            for expected_bg in [true, false] {
+            for expected_detach in [true, false] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut reader = BufReader::new(read);
@@ -1743,27 +1753,27 @@ mod tests {
                         wait,
                         new,
                         profile,
-                        background,
                         distill,
                         text,
+                        automated,
                         ..
                     } => {
                         assert!(new);
                         assert!(distill);
-                        assert_eq!(background, expected_bg);
-                        assert_eq!(wait, !expected_bg);
+                        assert!(automated);
+                        assert_eq!(wait, !expected_detach);
                         assert_eq!(profile.as_deref(), Some("deep"));
                         assert!(text.contains("Remember I use Ghostty"));
                     }
                     other => panic!("unexpected {other:?}"),
                 }
 
-                let turn_id = if expected_bg { 77 } else { 88 };
+                let turn_id = if expected_detach { 77 } else { 88 };
                 let mut accepted = crate::protocol::encode(&Reply::Accepted { id: turn_id });
                 accepted.push('\n');
                 write.write_all(accepted.as_bytes()).await.unwrap();
 
-                if !expected_bg {
+                if !expected_detach {
                     let mut answer = crate::protocol::encode(&Reply::Answer {
                         id: turn_id,
                         text: "Proposed 1 memory addition.".to_string(),
@@ -1779,6 +1789,7 @@ mod tests {
                         profile: Some("deep".to_string()),
                         tool_icons: Vec::new(),
                         project_slug: None,
+                        status_notes: Vec::new(),
                     });
                     answer.push('\n');
                     write.write_all(answer.as_bytes()).await.unwrap();
@@ -1786,22 +1797,22 @@ mod tests {
             }
         });
 
-        let bg_code = run(
+        let detach_code = run(
             &cfg,
             &sock_path,
             &DistillOptions {
-                background: true,
+                detach: true,
                 ..DistillOptions::default()
             },
         )
         .await
         .unwrap();
-        assert_eq!(bg_code, ExitCode::SUCCESS);
+        assert_eq!(detach_code, ExitCode::SUCCESS);
 
-        let interactive_code = run(&cfg, &sock_path, &DistillOptions::default())
+        let waiting_code = run(&cfg, &sock_path, &DistillOptions::default())
             .await
             .unwrap();
-        assert_eq!(interactive_code, ExitCode::SUCCESS);
+        assert_eq!(waiting_code, ExitCode::SUCCESS);
 
         server.await.unwrap();
 

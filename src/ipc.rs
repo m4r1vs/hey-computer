@@ -150,11 +150,12 @@ pub async fn ask(path: &Path, text: &str, wait: bool, new: bool) -> Result<(u64,
             wait,
             new,
             profile: None,
-            background: false,
             suppress_token: None,
             attachments: Vec::new(),
             source: crate::protocol::InputSource::Cli,
             reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
             stream: false,
             distill: false,
             schedule_id: None,
@@ -179,9 +180,22 @@ pub async fn ask_request(path: &Path, request: &Request) -> Result<(u64, Client)
     }
 }
 
+/// Attach a streaming observer to an active or `needs_attention` conversation
+/// and return the initial `Reply::ThreadSnapshot` together with the live client
+/// handle for subsequent stream updates.
+pub async fn attach_request(path: &Path, conversation_id: u64) -> Result<(Reply, Client)> {
+    let mut client = Client::send(path, &Request::Attach { conversation_id }).await?;
+    match client.next(Some(CLIENT_TIMEOUT)).await? {
+        snapshot @ Reply::ThreadSnapshot { .. } => Ok((snapshot, client)),
+        Reply::Error { message } => bail!("{message}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{StatusNote, StatusNoteKind, ThreadRunState};
 
     #[test]
     fn the_fallback_runtime_directory_must_be_private_and_ours() {
@@ -211,5 +225,66 @@ mod tests {
         assert!(private_fallback(&dir, uid).is_err());
         std::fs::remove_file(&dir).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_request_reads_snapshot_and_streams_updates() {
+        let dir = std::env::temp_dir().join(format!("hc-ipc-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("test.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let Line::Text(req_line) = lines::read(&mut reader, 4096).await.unwrap() else {
+                panic!("expected request line");
+            };
+            let req: Request = serde_json::from_str(&req_line).unwrap();
+            assert_eq!(req, Request::Attach { conversation_id: 9 });
+
+            let snap = Reply::ThreadSnapshot {
+                conversation_id: 9,
+                turn_id: 12,
+                status: ThreadRunState::Running,
+                request: "check logs".to_string(),
+                profile: Some("deep".to_string()),
+                project_slug: None,
+                text_so_far: "Looking...".to_string(),
+                progress: None,
+                status_notes: vec![],
+                widgets: vec![],
+                pending_question: None,
+                queued_messages: vec![],
+            };
+            let note = Reply::StatusNote {
+                id: 12,
+                note: StatusNote {
+                    at_ms: 1_700_000_000_000,
+                    kind: StatusNoteKind::Status,
+                    text: "Found 2 warnings".to_string(),
+                    answer: None,
+                },
+            };
+            let payload = format!("{}\n{}\n", protocol::encode(&snap), protocol::encode(&note));
+            write.write_all(payload.as_bytes()).await.unwrap();
+        });
+
+        let (snapshot, mut client) = attach_request(&sock, 9).await.unwrap();
+        assert!(matches!(
+            snapshot,
+            Reply::ThreadSnapshot {
+                conversation_id: 9,
+                turn_id: 12,
+                status: ThreadRunState::Running,
+                ..
+            }
+        ));
+        let next = client.next(Some(CLIENT_TIMEOUT)).await.unwrap();
+        assert!(matches!(next, Reply::StatusNote { id: 12, .. }));
+        server.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -98,19 +98,19 @@ pub async fn present(config: &Config, text: String) -> Result<()> {
     let answers = ipc::runtime_dir()?.join("hey-computer");
     let desktop = Desktop::spawn(&config.present, answers);
     let presenter: Arc<Desktop> = Arc::clone(&desktop);
-    presenter.present(Presentation::Progress {
-        id: 0,
+    presenter.present(Presentation::ThreadComplete {
+        conversation_id: 1,
+        turn_id: 1,
         request: "debug present".to_string(),
-        profile: None,
-        thinking_label: None,
-    });
-    presenter.present(Presentation::Answer {
-        id: 0,
         text,
         denied: Vec::new(),
         profile: None,
+        project_slug: None,
         widgets: Vec::new(),
         icons: Vec::new(),
+        elapsed: std::time::Duration::from_secs(1),
+        is_voice: false,
+        fast_return_secs: config.threads.fast_return_secs,
     });
     desktop.finish().await;
     Ok(())

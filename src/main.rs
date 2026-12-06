@@ -63,14 +63,12 @@ enum Command {
         /// Continue the conversation of an earlier turn ID.
         #[arg(long, value_name = "ID", conflicts_with = "new")]
         reply_to: Option<u64>,
-        /// Run in the background lane (not superseded by newer asks); prints
-        /// the task ID to stdout when not using `--print`.
-        #[arg(short = 'b', long)]
-        background: bool,
-        /// Run a `--voice` ask in the foreground interactive lane instead of
-        /// defaulting to background + new thread.
-        #[arg(long, conflicts_with = "background")]
-        foreground: bool,
+        /// Cancel and redirect an in-flight thread when paired with `--reply-to`.
+        #[arg(short = 'I', long, requires = "reply_to")]
+        interrupt: bool,
+        /// Print the accepted turn ID to stdout when not waiting (`--print` / `--json`).
+        #[arg(long)]
+        print_id: bool,
         /// Suppress notifications and stdout when the answer matches this exact
         /// token (e.g. `HEARTBEAT_OK`), exiting 0 cleanly.
         #[arg(long, value_name = "TOKEN")]
@@ -95,7 +93,7 @@ enum Command {
         /// Working directory context reported by a coding-CLI caller (defaults to current dir).
         #[arg(long, value_name = "PATH")]
         cwd: Option<PathBuf>,
-        /// Wait and print the answer as JSON (`{id, conversation_id, project_slug, text, denied, suppressed, profile}`).
+        /// Wait and print the answer as JSON (`{id, conversation_id, project_slug, text, denied, suppressed, profile, status_notes?}`).
         #[arg(long)]
         json: bool,
         /// Attach a UTF-8 text file as embedded context (repeatable).
@@ -108,11 +106,14 @@ enum Command {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Cancel the running interactive request (or a specific task ID).
+    /// Cancel the active thread / TTS speech, or a specific turn or conversation ID.
     Cancel {
-        /// Specific request or background task ID to cancel.
-        #[arg(long, value_name = "ID")]
-        id: Option<u64>,
+        /// Specific turn or conversation ID to cancel.
+        #[arg(value_name = "ID", conflicts_with = "id_flag")]
+        positional_id: Option<u64>,
+        /// Specific turn or conversation ID to cancel.
+        #[arg(long = "id", value_name = "ID")]
+        id_flag: Option<u64>,
     },
     /// Inspect and manage background tasks and recent turns.
     Tasks {
@@ -156,7 +157,7 @@ enum Command {
         /// `today`, `yesterday`, or `YYYY-MM-DD`).
         #[arg(long, value_name = "SPEC")]
         since: Option<String>,
-        /// Emit structured JSON (`{now_ms, query, active_tasks, items}`).
+        /// Emit structured JSON (`{now_ms, query, active_threads, items}`).
         #[arg(long)]
         json: bool,
         /// Optional full-text search query (uses SQLite FTS5).
@@ -236,9 +237,9 @@ enum Command {
         /// Distill turns scoped to one project into its private `memory.md`.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
-        /// Queue distillation in the background lane and print its task ID.
-        #[arg(short = 'b', long, conflicts_with_all = ["print", "json"])]
-        background: bool,
+        /// Detach after queueing distillation and print its turn ID.
+        #[arg(short = 'd', long, conflicts_with_all = ["print", "json"])]
+        detach: bool,
         /// Wait and print the prose summary and plain-text diff instead of opening the viewer.
         #[arg(long, conflicts_with = "json")]
         print: bool,
@@ -271,7 +272,7 @@ enum Command {
     },
     /// Query or toggle spoken answers (`present.speak`).
     Speak {
-        /// Control action (`on`, `off`, `toggle`, or `status`; defaults to `status`).
+        /// Control action (`on`, `off`, `toggle`, `stop`, or `status`; defaults to `status`).
         #[arg(value_enum)]
         action: Option<SpeakCliAction>,
         /// Emit speak status as JSON (`{"enabled":true,"speaking":false}`).
@@ -336,8 +337,8 @@ enum Command {
         /// Open the last answer in the Markdown viewer instead of printing it.
         #[arg(long, conflicts_with = "copy")]
         open: bool,
-        /// Which lane to read from (`interactive` by default).
-        #[arg(long, value_enum, default_value_t = LaneFilter::Interactive)]
+        /// Which lane to read from (`thread` by default).
+        #[arg(long, value_enum, default_value_t = LaneFilter::Thread)]
         lane: LaneFilter,
         /// Print the record as JSON.
         #[arg(long, conflicts_with_all = ["copy", "open"])]
@@ -349,6 +350,9 @@ enum Command {
     /// Internal stdio MCP server exposing synchronous subagent delegation.
     #[command(hide = true, name = "mcp-subagent")]
     McpSubagent,
+    /// Internal stdio MCP server exposing unified thread tools.
+    #[command(hide = true, name = "mcp-threads")]
+    McpThreads,
     /// Check one part of the program on its own.
     #[command(hide = true)]
     Debug {
@@ -362,6 +366,7 @@ enum SpeakCliAction {
     On,
     Off,
     Toggle,
+    Stop,
     Status,
 }
 
@@ -371,6 +376,7 @@ impl SpeakCliAction {
             Self::On => SpeakAction::On,
             Self::Off => SpeakAction::Off,
             Self::Toggle => SpeakAction::Toggle,
+            Self::Stop => SpeakAction::Stop,
             Self::Status => SpeakAction::Status,
         }
     }
@@ -876,8 +882,9 @@ enum ScheduleCommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum LaneFilter {
-    Interactive,
-    Background,
+    Thread,
+    Automated,
+    Caller,
     Restricted,
     All,
 }
@@ -885,8 +892,9 @@ enum LaneFilter {
 impl LaneFilter {
     fn into_lane(self) -> Option<store::Lane> {
         match self {
-            Self::Interactive => Some(store::Lane::Interactive),
-            Self::Background => Some(store::Lane::Background),
+            Self::Thread => Some(store::Lane::Thread),
+            Self::Automated => Some(store::Lane::Automated),
+            Self::Caller => Some(store::Lane::Caller),
             Self::Restricted => Some(store::Lane::Restricted),
             Self::All => None,
         }
@@ -963,12 +971,12 @@ enum DraftCommand {
 
 #[derive(Debug, Subcommand)]
 enum TasksCommand {
-    /// List recent tasks (background lane by default).
+    /// List recent tasks (all non-hidden turns by default).
     List {
         /// Which lane to list.
-        #[arg(long, value_enum, default_value_t = LaneFilter::Background)]
+        #[arg(long, value_enum, default_value_t = LaneFilter::All)]
         lane: LaneFilter,
-        /// Filter by status (queued, running, completed, suppressed, failed, cancelled).
+        /// Filter by status (queued, running, needs_attention, completed, suppressed, failed, cancelled).
         #[arg(long, value_name = "STATUS")]
         status: Option<String>,
         /// Include suppressed heartbeat turns.
@@ -1085,6 +1093,15 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if matches!(cli.command, Command::McpThreads) {
+        return match mcp::run_stdio_threads_server(cli.socket).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("hey-computer mcp-threads: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if !matches!(
         cli.command,
         Command::Debug {
@@ -1111,6 +1128,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         mcp::run_stdio_subagent_server(cli.socket).await?;
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(cli.command, Command::McpThreads) {
+        mcp::run_stdio_threads_server(cli.socket).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Debug {
         what:
             DebugCommand::MockAgent {
@@ -1131,9 +1152,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     // first so a long-running front end or Waybar watcher survives config
     // additions across rebuilds.
     match &cli.command {
-        Command::Cancel { id } => {
+        Command::Cancel {
+            positional_id,
+            id_flag,
+        } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            return cancel_id(&socket, *id).await;
+            return cancel_id(&socket, positional_id.or(*id_flag)).await;
         }
         Command::Status { json } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -1142,7 +1166,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     if *json {
                         println!("{}", serde_json::to_string(&status)?);
                     } else {
-                        println!("{status}");
+                        print!("{}", format_status_text(&status));
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1233,8 +1257,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             print,
             new,
             reply_to,
-            background,
-            foreground,
+            interrupt,
+            print_id,
             suppress_token,
             profile,
             voice,
@@ -1262,8 +1286,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 print,
                 new,
                 reply_to,
-                background,
-                foreground,
+                interrupt,
+                print_id,
                 suppress_token,
                 profile,
                 input_source,
@@ -1276,9 +1300,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             )
             .await
         }
-        Command::Cancel { id } => {
+        Command::Cancel {
+            positional_id,
+            id_flag,
+        } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            cancel_id(&socket, id).await
+            cancel_id(&socket, positional_id.or(id_flag)).await
         }
         Command::Tasks { action } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -1366,7 +1393,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             limit,
             profile,
             project,
-            background,
+            detach,
             print,
             json,
         } => {
@@ -1378,7 +1405,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     since,
                     limit,
                     profile,
-                    background,
+                    detach,
                     print,
                     json,
                     config_path,
@@ -1399,7 +1426,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             memory_cmd(&config, &socket, action, json).await
         }
-        Command::Speak { .. } | Command::View { .. } | Command::McpUi | Command::McpSubagent => {
+        Command::Speak { .. }
+        | Command::View { .. }
+        | Command::McpUi
+        | Command::McpSubagent
+        | Command::McpThreads => {
             unreachable!("handled above")
         }
         Command::Status { json } => {
@@ -1409,7 +1440,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     if json {
                         println!("{}", serde_json::to_string(&status)?);
                     } else {
-                        println!("{status}");
+                        print!("{}", format_status_text(&status));
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1484,6 +1515,46 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+fn format_status_text(status: &protocol::Status) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("{status}\n");
+    for thread in &status.active_threads {
+        let state = match thread.status {
+            protocol::ThreadRunState::NeedsAttention => "needs reply",
+            protocol::ThreadRunState::Running => "running",
+            protocol::ThreadRunState::Queued => "queued",
+        };
+        let prof = thread
+            .profile
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!(" · {p}"))
+            .unwrap_or_default();
+        let proj = thread
+            .project_slug
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        let queued = if thread.queued_followups > 0 {
+            format!(" (+{} queued)", thread.queued_followups)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  #{}  [{state} {:.0}s{prof}]{proj}{queued}  {}",
+            thread.conversation_id, thread.elapsed_secs, thread.title
+        );
+        if let Some(ref q) = thread.pending_question {
+            let _ = writeln!(out, "      Question ({}): {}", q.kind, q.question);
+        } else if let Some(ref st) = thread.latest_status {
+            let _ = writeln!(out, "      Status: {st}");
+        }
+    }
+    out
+}
+
 fn unexpected(reply: Reply) -> Result<ExitCode> {
     match reply {
         Reply::Error { message } => eprintln!("hey-computer: {message}"),
@@ -1515,7 +1586,7 @@ fn apply_offline_speak_action(
 ) -> Result<bool> {
     let current = store::load_speak_state(state_dir, default_enabled);
     match action {
-        SpeakAction::Status => Ok(current),
+        SpeakAction::Status | SpeakAction::Stop => Ok(current),
         SpeakAction::On => {
             store::save_speak_state(state_dir, true)?;
             Ok(true)
@@ -1904,25 +1975,38 @@ fn history_cmd(
         println!("{}", serde_json::to_string(&feed)?);
         return Ok(ExitCode::SUCCESS);
     }
-    if !feed.active_tasks.is_empty() {
-        println!("Active tasks:");
-        for task in &feed.active_tasks {
-            let prof = if task.profile.is_empty() {
+    if !feed.active_threads.is_empty() {
+        println!("Active threads:");
+        for thread in &feed.active_threads {
+            let status_label = match thread.status {
+                store::TurnStatus::NeedsAttention => "needs reply",
+                store::TurnStatus::Running => "running",
+                store::TurnStatus::Queued => "queued",
+                other => other.as_str(),
+            };
+            let prof = if thread.profile.is_empty() {
                 String::new()
             } else {
-                format!(" · {}", task.profile)
+                format!(" · {}", thread.profile)
             };
+            let proj = thread
+                .project_slug
+                .as_deref()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
             println!(
-                "  #{}  [{} {}s{prof}]  {}",
-                task.id,
-                task.status.as_str(),
-                task.elapsed_secs,
-                task.title
+                "  #{}  [{status_label} {}s{prof}]{proj}  {}",
+                thread.id, thread.elapsed_secs, thread.title
             );
+            if let Some(ref q) = thread.pending_question {
+                println!("      Question ({}): {}", q.kind, q.question);
+            } else if let Some(ref st) = thread.latest_status {
+                println!("      Status: {st}");
+            }
         }
     }
     if feed.items.is_empty() {
-        if feed.active_tasks.is_empty() {
+        if feed.active_threads.is_empty() {
             println!("no history recorded");
         }
         return Ok(ExitCode::SUCCESS);
@@ -2303,7 +2387,7 @@ async fn draft_resume_cli(
 
 async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> Result<ExitCode> {
     let action = action.unwrap_or(TasksCommand::List {
-        lane: LaneFilter::Background,
+        lane: LaneFilter::All,
         status: None,
         all: false,
         include_hidden: false,
@@ -2326,7 +2410,7 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
                 Some(s) => match store::TurnStatus::parse(s) {
                     Some(st) => Some(st),
                     None => anyhow::bail!(
-                        "unknown status `{s}` (expected queued, running, completed, suppressed, failed, or cancelled)"
+                        "unknown status `{s}` (expected queued, running, needs_attention, completed, suppressed, failed, or cancelled)"
                     ),
                 },
                 None => None,
@@ -3147,27 +3231,6 @@ async fn schedule_cmd(
     }
 }
 
-/// Resolve `(background, new)` defaults for `hey-computer ask`.
-///
-/// Non-waiting voice asks (`--voice` / `--source voice` without `--print`,
-/// `--json`, `--caller`, or `--foreground`) default to the background lane and
-/// start a fresh thread unless `--reply-to` is supplied. All non-voice asks
-/// preserve the caller's flags verbatim.
-fn resolve_ask_defaults(
-    source: InputSource,
-    wait: bool,
-    background: bool,
-    foreground: bool,
-    new: bool,
-    reply_to: Option<u64>,
-) -> (bool, bool) {
-    if source == InputSource::Voice && !wait && !foreground {
-        (true, new || reply_to.is_none())
-    } else {
-        (background, new)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     config: &Config,
@@ -3176,8 +3239,8 @@ async fn ask(
     print: bool,
     new: bool,
     reply_to: Option<u64>,
-    background: bool,
-    foreground: bool,
+    interrupt: bool,
+    print_id: bool,
     suppress_token: Option<String>,
     profile: Option<String>,
     source: InputSource,
@@ -3220,8 +3283,6 @@ async fn ask(
         return Ok(ExitCode::from(2));
     }
     let wait = print || json || caller.is_some();
-    let (background, new) =
-        resolve_ask_defaults(source, wait, background, foreground, new, reply_to);
     let caller_cwd = if caller.is_some() {
         cwd.or_else(|| std::env::current_dir().ok())
     } else {
@@ -3255,11 +3316,12 @@ async fn ask(
                 wait,
                 new,
                 profile,
-                background,
                 suppress_token,
                 attachments,
                 source,
                 reply_to,
+                interrupt,
+                thread_hop: 0,
                 stream: false,
                 distill: false,
                 schedule_id: None,
@@ -3307,7 +3369,7 @@ async fn ask(
     };
     tracing::debug!("request {id} accepted");
     if !wait {
-        if background {
+        if print_id {
             println!("{id}");
         }
         return Ok(ExitCode::SUCCESS);
@@ -3322,21 +3384,23 @@ async fn ask(
             denied,
             suppressed,
             profile,
+            status_notes,
             ..
         } => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "id": id,
-                        "conversation_id": conversation_id,
-                        "project_slug": project_slug,
-                        "text": text,
-                        "denied": denied,
-                        "suppressed": suppressed,
-                        "profile": profile,
-                    }))?
-                );
+                let mut payload = json!({
+                    "id": id,
+                    "conversation_id": conversation_id,
+                    "project_slug": project_slug,
+                    "text": text,
+                    "denied": denied,
+                    "suppressed": suppressed,
+                    "profile": profile,
+                });
+                if !status_notes.is_empty() {
+                    payload["status_notes"] = serde_json::to_value(&status_notes)?;
+                }
+                println!("{}", serde_json::to_string(&payload)?);
             } else {
                 if !suppressed {
                     println!("{text}");
@@ -3623,7 +3687,7 @@ async fn projects_cmd(
                         id
                     } else if let Some(last) = store::load_last_for_lane(&state_dir, None)? {
                         store::get_turn(&state_dir, last.id)?
-                            .and_then(|t| t.conversation_id.or(Some(t.id)))
+                            .map(|t| t.conversation_id)
                             .unwrap_or(last.id)
                     } else {
                         anyhow::bail!("no active conversation found; pass --conversation-id <ID>");
@@ -4276,11 +4340,20 @@ mod tests {
             vec![
                 "hey-computer",
                 "ask",
-                "-b",
+                "--print-id",
                 "--suppress-token",
                 "HEARTBEAT_OK",
                 "check",
             ],
+            vec![
+                "hey-computer",
+                "ask",
+                "--reply-to",
+                "42",
+                "--interrupt",
+                "steer",
+            ],
+            vec!["hey-computer", "ask", "--reply-to", "42", "-I", "steer"],
             vec!["hey-computer", "ask", "--profile", "default", "hi"],
             vec!["hey-computer", "ask", "--print"],
             vec![
@@ -4490,6 +4563,7 @@ mod tests {
             ],
             vec!["hey-computer", "coding", "stop", "s1"],
             vec!["hey-computer", "--socket", "/tmp/s", "cancel"],
+            vec!["hey-computer", "cancel", "7"],
             vec!["hey-computer", "cancel", "--id", "7"],
             vec!["hey-computer", "tasks"],
             vec![
@@ -4501,6 +4575,9 @@ mod tests {
                 "--all",
                 "--json",
             ],
+            vec!["hey-computer", "tasks", "list", "--lane", "thread"],
+            vec!["hey-computer", "tasks", "list", "--lane", "automated"],
+            vec!["hey-computer", "tasks", "list", "--lane", "caller"],
             vec!["hey-computer", "tasks", "list", "--lane", "restricted"],
             vec!["hey-computer", "tasks", "show", "3", "--json"],
             vec!["hey-computer", "tasks", "open", "3"],
@@ -4601,13 +4678,14 @@ mod tests {
                 "deep",
                 "--print",
             ],
-            vec!["hey-computer", "distill", "-b"],
+            vec!["hey-computer", "distill", "-d"],
             vec!["hey-computer", "distill", "--json"],
             vec!["hey-computer", "speak"],
             vec!["hey-computer", "speak", "--json"],
             vec!["hey-computer", "speak", "on"],
             vec!["hey-computer", "speak", "off"],
             vec!["hey-computer", "speak", "toggle", "--json"],
+            vec!["hey-computer", "speak", "stop"],
             vec!["hey-computer", "speak", "status", "--json"],
             vec!["hey-computer", "view"],
             vec!["hey-computer", "view", "/tmp/answer.md"],
@@ -4620,6 +4698,8 @@ mod tests {
                 "/tmp/answer.md",
             ],
             vec!["hey-computer", "mcp-ui"],
+            vec!["hey-computer", "mcp-subagent"],
+            vec!["hey-computer", "mcp-threads"],
             vec!["hey-computer", "status", "--json"],
             vec!["hey-computer", "last"],
             vec!["hey-computer", "last", "--lane", "all", "--json"],
@@ -4660,8 +4740,22 @@ mod tests {
         assert!(
             Cli::try_parse_from(["hey-computer", "ask", "--new", "--reply-to", "7", "hi"]).is_err()
         );
-        assert!(Cli::try_parse_from(["hey-computer", "distill", "-b", "--print"]).is_err());
-        assert!(Cli::try_parse_from(["hey-computer", "distill", "-b", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["hey-computer", "ask", "--interrupt", "hi"]).is_err());
+        // Removed legacy flags (`-b` / `--foreground`) are no longer options on `ask`,
+        // so `trailing_var_arg` treats them as literal prompt words.
+        match Cli::try_parse_from(["hey-computer", "ask", "-b", "--print", "hi"])
+            .unwrap()
+            .command
+        {
+            Command::Ask { print, text, .. } => {
+                assert!(!print);
+                assert_eq!(text, ["-b", "--print", "hi"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Cli::try_parse_from(["hey-computer", "cancel", "7", "--id", "8"]).is_err());
+        assert!(Cli::try_parse_from(["hey-computer", "distill", "-d", "--print"]).is_err());
+        assert!(Cli::try_parse_from(["hey-computer", "distill", "-d", "--json"]).is_err());
         assert!(Cli::try_parse_from(["hey-computer", "distill", "--print", "--json"]).is_err());
     }
 
@@ -4671,7 +4765,13 @@ mod tests {
     }
 
     #[test]
-    fn lane_filter_maps_restricted_lane() {
+    fn lane_filter_maps_all_schema_v7_lanes() {
+        assert_eq!(LaneFilter::Thread.into_lane(), Some(store::Lane::Thread));
+        assert_eq!(
+            LaneFilter::Automated.into_lane(),
+            Some(store::Lane::Automated)
+        );
+        assert_eq!(LaneFilter::Caller.into_lane(), Some(store::Lane::Caller));
         assert_eq!(
             LaneFilter::Restricted.into_lane(),
             Some(store::Lane::Restricted)
@@ -4693,7 +4793,7 @@ mod tests {
         std::fs::write(&cfg_path, format!("state_dir = {:?}\n", state_dir)).unwrap();
         let offline_sock = dir.join("offline.sock");
 
-        // Offline toggle: false -> true -> false -> on -> status.
+        // Offline toggle: false -> true -> stop (no-op) -> false -> status.
         assert!(!apply_offline_speak_action(&state_dir, false, SpeakAction::Status).unwrap());
         assert_eq!(
             speak_cmd(Some(&cfg_path), &offline_sock, SpeakAction::Toggle, false)
@@ -4701,6 +4801,8 @@ mod tests {
                 .unwrap(),
             ExitCode::SUCCESS
         );
+        assert!(store::load_speak_state(&state_dir, false));
+        assert!(apply_offline_speak_action(&state_dir, false, SpeakAction::Stop).unwrap());
         assert!(store::load_speak_state(&state_dir, false));
         assert_eq!(
             speak_cmd(Some(&cfg_path), &offline_sock, SpeakAction::Toggle, true)
@@ -4813,70 +4915,72 @@ mod tests {
     }
 
     #[test]
-    fn voice_ask_defaults_to_background_and_new_thread_unless_foreground_or_wait() {
-        // Fresh voice ask without --print/--foreground -> background=true, new=true.
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Voice, false, false, false, false, None),
-            (true, true)
-        );
-        // Voice follow-up with --reply-to -> background=true, new=false.
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Voice, false, false, false, false, Some(42)),
-            (true, false)
-        );
-        // Voice opt-out with --foreground -> background=false, preserves --new.
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Voice, false, false, true, false, None),
-            (false, false)
-        );
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Voice, false, false, true, true, None),
-            (false, true)
-        );
-        // Waiting voice ask (--print / --json) stays foreground.
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Voice, true, false, false, false, None),
-            (false, false)
-        );
-        // Non-voice (Cli / Typed) keeps caller flags 100% unchanged.
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Cli, false, false, false, false, None),
-            (false, false)
-        );
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Typed, false, false, false, false, None),
-            (false, false)
-        );
-        assert_eq!(
-            resolve_ask_defaults(InputSource::Cli, false, true, false, false, None),
-            (true, false)
-        );
-
-        // Clap parsing: --voice --foreground is accepted, --background --foreground is rejected.
-        let cli = Cli::try_parse_from(["hey-computer", "ask", "--voice", "--foreground", "hello"])
-            .expect("voice + foreground must parse");
+    fn voice_ask_preserves_new_and_parses_interrupt_and_print_id() {
+        let cli = Cli::try_parse_from(["hey-computer", "ask", "--voice", "hello"])
+            .expect("voice ask must parse");
         match cli.command {
             Command::Ask {
                 voice,
-                foreground,
-                background,
+                new,
+                interrupt,
+                print_id,
                 ..
             } => {
                 assert!(voice);
-                assert!(foreground);
-                assert!(!background);
+                assert!(!new);
+                assert!(!interrupt);
+                assert!(!print_id);
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        let cli_new = Cli::try_parse_from(["hey-computer", "ask", "--voice", "--new", "hello"])
+            .expect("voice + --new must parse");
+        match cli_new.command {
+            Command::Ask { voice, new, .. } => {
+                assert!(voice);
+                assert!(new);
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        let cli_steer = Cli::try_parse_from([
+            "hey-computer",
+            "ask",
+            "--reply-to",
+            "7",
+            "-I",
+            "--print-id",
+            "redirect",
+        ])
+        .expect("steer ask must parse");
+        match cli_steer.command {
+            Command::Ask {
+                reply_to,
+                interrupt,
+                print_id,
+                ..
+            } => {
+                assert_eq!(reply_to, Some(7));
+                assert!(interrupt);
+                assert!(print_id);
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+
+        match Cli::try_parse_from(["hey-computer", "ask", "--background", "--print", "hello"])
+            .unwrap()
+            .command
+        {
+            Command::Ask { print, text, .. } => {
+                assert!(!print, "--background is no longer an option flag");
+                assert_eq!(text, ["--background", "--print", "hello"]);
             }
             other => panic!("expected Ask, got {other:?}"),
         }
         assert!(
-            Cli::try_parse_from([
-                "hey-computer",
-                "ask",
-                "--background",
-                "--foreground",
-                "hello"
-            ])
-            .is_err()
+            Cli::try_parse_from(["hey-computer", "ask", "--interrupt", "hello"]).is_err(),
+            "--interrupt without --reply-to must be rejected"
         );
     }
 }

@@ -4151,6 +4151,335 @@ math * {
 }
 
 /* ==========================================================================
+   Unified Background Threads: Live Attach, Activity Log, Question Banner & Steer
+   ========================================================================== */
+
+.turn-cancel-btn {
+  appearance: none;
+  border: 1px solid rgba(var(--fx-red-rgb), 0.34);
+  background-color: rgba(var(--fx-red-rgb), 0.08);
+  color: var(--fx-red);
+  padding: 0.2rem 0.56rem;
+  border-radius: 999px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.turn-cancel-btn:hover:not(:disabled) {
+  background-color: rgba(var(--fx-red-rgb), 0.16);
+  border-color: rgba(var(--fx-red-rgb), 0.54);
+}
+
+.turn-cancel-btn:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
+.turn-activity-slot[hidden],
+.turn-question-slot[hidden],
+.turn-queued-slot[hidden] {
+  display: none;
+}
+
+.turn-activity-slot {
+  margin-bottom: 0.85rem;
+}
+
+.turn-activity-log {
+  border: 1px solid var(--hairline-border);
+  border-radius: 8px;
+  background-color: rgba(var(--tertiary-bg-color), 0.42);
+  padding: 0.44rem 0.72rem;
+}
+
+.turn-activity-summary {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgb(var(--secondary-text-color));
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.turn-activity-summary::-webkit-details-marker {
+  display: none;
+}
+
+.turn-activity-summary::before {
+  content: "▸";
+  font-size: 0.72rem;
+  color: rgb(var(--muted-text-color));
+  transition: transform 120ms ease;
+}
+
+.turn-activity-log[open] > .turn-activity-summary::before {
+  transform: rotate(90deg);
+}
+
+.turn-activity-summary:hover {
+  color: rgb(var(--primary-text-color));
+}
+
+.turn-activity-list {
+  margin: 0.55rem 0 0.12rem 0;
+  padding: 0.48rem 0 0 0;
+  border-top: 1px solid var(--hairline-border);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.34rem;
+}
+
+.turn-activity-item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.48rem;
+  font-size: 0.78rem;
+  line-height: 1.42;
+  color: rgb(var(--primary-text-color));
+}
+
+.turn-activity-badge {
+  flex-shrink: 0;
+  padding: 0.08rem 0.38rem;
+  border-radius: 4px;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--bg-color), 0.72);
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: rgb(var(--secondary-text-color));
+}
+
+.turn-activity-badge[data-kind="question"] {
+  border-color: rgba(var(--fx-orange-rgb), 0.36);
+  background-color: rgba(var(--fx-orange-rgb), 0.1);
+  color: var(--fx-orange);
+}
+
+.turn-activity-badge[data-kind="tool"] {
+  border-color: rgba(var(--fx-cyan-rgb), 0.34);
+  background-color: rgba(var(--fx-cyan-rgb), 0.09);
+  color: var(--fx-cyan);
+}
+
+.turn-activity-badge[data-kind="escalation"] {
+  border-color: rgba(var(--fx-purple-rgb), 0.34);
+  background-color: rgba(var(--fx-purple-rgb), 0.1);
+  color: var(--fx-purple);
+}
+
+.turn-activity-badge[data-kind="error"] {
+  border-color: rgba(var(--fx-red-rgb), 0.36);
+  background-color: rgba(var(--fx-red-rgb), 0.1);
+  color: var(--fx-red);
+}
+
+.turn-activity-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.turn-activity-answer {
+  color: var(--fx-green);
+  font-weight: 600;
+}
+
+.turn-question-slot {
+  margin-bottom: 0.95rem;
+}
+
+.turn-question-card {
+  border: 1px solid rgba(var(--fx-orange-rgb), 0.45);
+  border-left: 3px solid var(--fx-orange);
+  border-radius: 9px;
+  background-color: rgba(var(--fx-orange-rgb), 0.07);
+  padding: 0.78rem 0.92rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.turn-question-header {
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.turn-question-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: var(--fx-orange);
+  flex-shrink: 0;
+}
+
+.turn-question-title {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fx-orange);
+}
+
+.turn-question-text {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: rgb(var(--primary-text-color));
+}
+
+.turn-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.turn-question-btn {
+  min-width: 4.5rem;
+}
+
+.turn-question-hint {
+  font-size: 0.76rem;
+  color: rgb(var(--secondary-text-color));
+}
+
+.turn-queued-slot {
+  margin-top: 0.85rem;
+}
+
+.turn-queued-inbox {
+  border: 1px dashed var(--card-border-strong);
+  border-radius: 8px;
+  background-color: rgba(var(--bg-color), 0.56);
+  padding: 0.55rem 0.78rem;
+}
+
+.turn-queued-header {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: rgb(var(--secondary-text-color));
+  margin-bottom: 0.35rem;
+}
+
+.turn-queued-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.turn-queued-item {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: rgb(var(--primary-text-color));
+}
+
+.turn-queued-from {
+  flex-shrink: 0;
+  padding: 0.06rem 0.36rem;
+  border-radius: 4px;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--primary-color), 0.1);
+  color: rgb(var(--primary-color));
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.composer-card.is-awaiting-reply {
+  border-color: var(--fx-orange);
+}
+
+.composer-steer-btn {
+  appearance: none;
+  border: 1px solid rgba(var(--fx-orange-rgb), 0.45);
+  background-color: rgba(var(--fx-orange-rgb), 0.11);
+  color: var(--fx-orange);
+  padding: 0.42rem 0.72rem;
+  border-radius: 8px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.composer-steer-btn[hidden] {
+  display: none;
+}
+
+.composer-steer-btn:hover {
+  background-color: rgba(var(--fx-orange-rgb), 0.2);
+  border-color: var(--fx-orange);
+}
+
+.drawer-section-subtitle {
+  padding: 0.35rem 0.35rem 0.2rem 0.35rem;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: rgb(var(--muted-text-color));
+}
+
+.drawer-active-thread {
+  border-left: 3px solid rgb(var(--primary-color));
+}
+
+.thread-status-badge {
+  padding: 0.12rem 0.42rem;
+  border-radius: 999px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.66rem;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--tertiary-bg-color), 0.8);
+  color: rgb(var(--secondary-text-color));
+}
+
+.thread-status-badge[data-status="needs_attention"] {
+  border-color: rgba(var(--fx-orange-rgb), 0.46);
+  background-color: rgba(var(--fx-orange-rgb), 0.14);
+  color: var(--fx-orange);
+}
+
+.thread-status-badge[data-status="running"] {
+  border-color: rgba(var(--fx-cyan-rgb), 0.4);
+  background-color: rgba(var(--fx-cyan-rgb), 0.12);
+  color: var(--fx-cyan);
+}
+
+.thread-status-badge[data-status="queued"] {
+  border-color: rgba(var(--fx-yellow-rgb), 0.4);
+  background-color: rgba(var(--fx-yellow-rgb), 0.12);
+  color: var(--fx-yellow);
+}
+
+/* ==========================================================================
    Responsive Adjustments (760px .. 1600px, single-row topbar at 1000px)
    ========================================================================== */
 

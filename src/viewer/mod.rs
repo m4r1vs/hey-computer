@@ -31,7 +31,7 @@ use gtk4::prelude::*;
 use hey_computer::config::Config;
 use hey_computer::ipc;
 use hey_computer::projects::{self, ProjectStatus};
-use hey_computer::protocol::{Request, WidgetSpec};
+use hey_computer::protocol::{Request, StatusNote, ThreadRunState, WidgetSpec};
 use hey_computer::store;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,15 +50,17 @@ use self::actions::{
     save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
 };
 use self::loader::{
-    ViewerThread, load_activated_day_plan_dates, load_project_detail, load_project_summaries,
-    load_schedule_detail, load_schedule_summaries, load_thread_for_turn, preview_project_subpage,
-    query_history_entries, resolve_initial_thread,
+    ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
+    load_project_summaries, load_schedule_detail, load_schedule_summaries, load_thread_for_turn,
+    preview_project_subpage, query_history_feed, resolve_initial_thread,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
-    AskStreamParams, StreamUiEvent, TtsUiEvent, coding_action, normalize_ask_profile,
-    query_running_schedule_ids, send_projects_reload_best_effort, send_schedule_reload_best_effort,
-    send_schedule_run, spawn_ask_stream, spawn_tts_stream, tag_conversation_project,
+    AskStreamParams, AttachStreamParams, StreamUiEvent, TtsUiEvent, coding_action,
+    normalize_ask_profile, query_running_schedule_ids, send_answer_question, send_cancel_thread,
+    send_projects_reload_best_effort, send_queue_prompt, send_schedule_reload_best_effort,
+    send_schedule_run, spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
+    tag_conversation_project,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -97,10 +99,20 @@ fn register_stream_handler(handler: impl FnMut(StreamUiEvent) + 'static) -> u64 
     seq
 }
 
+fn unregister_stream_handler(seq: u64) {
+    if seq != 0 {
+        STREAM_HANDLERS.with(|map| {
+            map.borrow_mut().remove(&seq);
+        });
+    }
+}
+
 fn deliver_stream_event(seq: u64, event: StreamUiEvent) {
     let is_terminal = matches!(
         event,
-        StreamUiEvent::Done { .. } | StreamUiEvent::Error { .. }
+        StreamUiEvent::Done { .. }
+            | StreamUiEvent::Error { .. }
+            | StreamUiEvent::AttachUnavailable { .. }
     );
     let mut maybe_cb = STREAM_HANDLERS.with(|map| {
         if is_terminal {
@@ -283,6 +295,10 @@ struct AppState {
     assets_dir: PathBuf,
     active_thread: RefCell<ViewerThread>,
     latest_turn_id: Cell<Option<u64>>,
+    active_conversation_id: Cell<Option<u64>>,
+    active_stream_abort: RefCell<Option<tokio::task::AbortHandle>>,
+    active_stream_seq: Cell<u64>,
+    active_stream_is_attach: Cell<bool>,
     active_schedule_target: RefCell<Option<String>>,
     active_project_slug: RefCell<Option<String>>,
     last_view_state: RefCell<ViewerResumeState>,
@@ -684,6 +700,10 @@ struct IncomingMessage {
     rel_path: Option<String>,
     #[serde(default, alias = "conversation_id")]
     conversation_id: Option<Value>,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    interrupt: bool,
 }
 
 fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
@@ -1113,10 +1133,10 @@ pub fn run() -> Result<()> {
 
     let initial_recall_query = cli.recall.as_deref().unwrap_or("");
     let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
-    let history_entries = if load_history_eager {
-        query_history_entries(state_dir.as_deref(), initial_recall_query, 30)
+    let history_feed = if load_history_eager {
+        query_history_feed(state_dir.as_deref(), initial_recall_query, 30)
     } else {
-        Vec::new()
+        ViewerHistoryFeed::default()
     };
 
     let system_dark = detect_system_dark();
@@ -1157,7 +1177,8 @@ pub fn run() -> Result<()> {
         "headless": cli.snapshot.is_some(),
         "thread": initial_thread,
         "latestTurnId": latest_turn_id,
-        "history": history_entries,
+        "activeThreads": history_feed.active_threads,
+        "history": history_feed.items,
     });
     let boot_json = escape_json_for_inline_script(&serde_json::to_string(&boot_payload)?);
 
@@ -1172,6 +1193,7 @@ pub fn run() -> Result<()> {
     };
     glib::set_prgname(Some(&app_id));
 
+    let initial_active_conv = initial_thread.active_conversation_id;
     let state = Rc::new(AppState {
         cli,
         config,
@@ -1182,6 +1204,10 @@ pub fn run() -> Result<()> {
         assets_dir,
         active_thread: RefCell::new(initial_thread),
         latest_turn_id: Cell::new(latest_turn_id),
+        active_conversation_id: Cell::new(initial_active_conv),
+        active_stream_abort: RefCell::new(None),
+        active_stream_seq: Cell::new(0),
+        active_stream_is_attach: Cell::new(false),
         active_schedule_target: RefCell::new(initial_schedule_target),
         active_project_slug: RefCell::new(initial_project_slug),
         last_view_state: RefCell::new(initial_resume_state),
@@ -1306,12 +1332,14 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .child(&webview)
         .build();
 
-    // Stop any active TTS stream and persist last reading position on window close.
+    // Stop any active TTS stream, detach any attach observer, and persist last
+    // reading position on window close.
     let state_for_close = Rc::clone(state);
     let wv_for_close = webview.clone();
     window.connect_close_request(move |_| {
         persist_view_state(&state_for_close);
         stop_active_tts(&state_for_close, &wv_for_close);
+        detach_active_stream_if_attach(&state_for_close);
         glib::Propagation::Proceed
     });
 
@@ -1463,6 +1491,11 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
                 let wv_warm = wv.clone();
                 glib::idle_add_local_once(move || {
                     dispatch_startup_warmup(&st, &wv_warm);
+                    if st.last_view_state.borrow().view_mode == "thread"
+                        && let Some(conv_id) = st.active_conversation_id.get()
+                    {
+                        start_attach_stream(&st, &wv_warm, conv_id);
+                    }
                 });
             }
         }
@@ -1571,8 +1604,8 @@ fn dispatch_history_refresh(
     let state_clone = Rc::clone(state);
     glib::spawn_future_local(async move {
         let query_for_bg = query.clone();
-        let results = gio::spawn_blocking(move || {
-            query_history_entries(state_dir.as_deref(), &query_for_bg, 30)
+        let feed = gio::spawn_blocking(move || {
+            query_history_feed(state_dir.as_deref(), &query_for_bg, 30)
         })
         .await
         .unwrap_or_default();
@@ -1584,8 +1617,9 @@ fn dispatch_history_refresh(
             &json!({
                 "type": "history_results",
                 "query": query,
-                "results": results,
-                "items": results,
+                "activeThreads": feed.active_threads,
+                "results": feed.items,
+                "items": feed.items,
             }),
         );
     });
@@ -2730,7 +2764,7 @@ fn handle_ipc_message(
             let explicit_reply = if msg.new_conversation {
                 None
             } else {
-                parse_optional_u64(msg.reply_to.as_ref())
+                parse_optional_u64(msg.reply_to.as_ref().or(msg.conversation_id.as_ref()))
             };
             let profile = normalize_ask_profile(msg.profile.as_deref());
             let project = msg
@@ -2760,7 +2794,11 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            if msg.new_conversation {
+            if msg.interrupt {
+                abort_active_stream_reader(state);
+            } else if msg.new_conversation {
+                detach_active_stream_if_attach(state);
+                state.active_conversation_id.set(None);
                 state.latest_turn_id.set(None);
                 let mut fresh = loader::empty_thread(state.cli.drop_cap);
                 fresh.project_slug = project.clone();
@@ -2780,8 +2818,285 @@ fn handle_ipc_message(
                     emit_optimistic_card: false,
                     hide_prompt: msg.hide_prompt,
                     origin_widget_action: None,
+                    interrupt: msg.interrupt,
                 },
             );
+        }
+        "queue_prompt" => {
+            let prompt = msg
+                .prompt
+                .as_deref()
+                .or(msg.text.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return;
+            }
+            let Some(conv_id) = resolve_thread_conversation_id(msg, state) else {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": "No active conversation to queue follow-up into",
+                    }),
+                );
+                return;
+            };
+            let profile = normalize_ask_profile(msg.profile.as_deref());
+            let project = msg
+                .project
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref slug) = project
+                && let Err(err) = projects::validate_slug(slug)
+            {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "queue_prompt_error",
+                        "conversationId": conv_id,
+                        "message": format!("Invalid project slug `{slug}`: {err:#}"),
+                    }),
+                );
+                return;
+            }
+            let Some(socket_path) = state.socket.clone() else {
+                let err_msg = "No daemon socket path configured".to_string();
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "queue_prompt_error",
+                        "conversationId": conv_id,
+                        "message": &err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({ "type": "toast", "kind": "error", "message": err_msg }),
+                );
+                return;
+            };
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            send_queue_prompt(
+                socket_path,
+                prompt,
+                conv_id,
+                profile,
+                project,
+                move |res| match res {
+                    Ok(_accepted_id) => {
+                        if state_clone.active_stream_seq.get() == 0 {
+                            start_attach_stream(&state_clone, &wv, conv_id);
+                        }
+                        dispatch_history_refresh(&state_clone, &wv, String::new(), false);
+                    }
+                    Err(err) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "queue_prompt_error",
+                                "conversationId": conv_id,
+                                "message": &err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Queue follow-up failed: {err_msg}"),
+                            }),
+                        );
+                    }
+                },
+            );
+        }
+        "steer_prompt" => {
+            let prompt = msg
+                .prompt
+                .as_deref()
+                .or(msg.text.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return;
+            }
+            let Some(conv_id) = resolve_thread_conversation_id(msg, state) else {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "stream_error",
+                        "message": "No active conversation to steer",
+                    }),
+                );
+                return;
+            };
+            let profile = normalize_ask_profile(msg.profile.as_deref());
+            let project = msg
+                .project
+                .as_deref()
+                .or(msg.project_slug.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref slug) = project
+                && let Err(err) = projects::validate_slug(slug)
+            {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "stream_error",
+                        "message": format!("Invalid project slug `{slug}`: {err:#}"),
+                    }),
+                );
+                return;
+            }
+            // Abort local Attach (or prior stream reader) without cancelling the
+            // redirected turn; `interrupt: true` steers the conversation in-place.
+            abort_active_stream_reader(state);
+            *state.active_project_slug.borrow_mut() = None;
+            *state.active_schedule_target.borrow_mut() = None;
+            start_live_stream(
+                state,
+                webview,
+                prompt,
+                LiveStreamOptions {
+                    profile,
+                    explicit_reply_to: Some(conv_id),
+                    new_conversation: false,
+                    project,
+                    emit_optimistic_card: false,
+                    hide_prompt: msg.hide_prompt,
+                    origin_widget_action: None,
+                    interrupt: true,
+                },
+            );
+        }
+        "cancel_thread" => {
+            let Some(target_id) = parse_optional_u64(
+                msg.conversation_id
+                    .as_ref()
+                    .or(msg.turn_id.as_ref())
+                    .or(msg.id.as_ref()),
+            )
+            .or_else(|| state.active_conversation_id.get())
+            .or_else(|| state.latest_turn_id.get()) else {
+                return;
+            };
+            let Some(socket_path) = state.socket.clone() else {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": "No daemon socket path configured",
+                    }),
+                );
+                return;
+            };
+            let wv = webview.clone();
+            let win = window.clone();
+            let state_clone = Rc::clone(state);
+            send_cancel_thread(socket_path, target_id, move |res| match res {
+                Ok(Some(_cancelled_id)) => {
+                    if state_clone.active_stream_seq.get() == 0 {
+                        reload_current_thread_best_effort(&state_clone, &wv, &win);
+                    }
+                    dispatch_history_refresh(&state_clone, &wv, String::new(), false);
+                }
+                Ok(None) => {
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "toast",
+                            "kind": "info",
+                            "message": "Thread is no longer running",
+                        }),
+                    );
+                    if state_clone.active_stream_seq.get() == 0 {
+                        reload_current_thread_best_effort(&state_clone, &wv, &win);
+                    }
+                    dispatch_history_refresh(&state_clone, &wv, String::new(), false);
+                }
+                Err(err) => {
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "toast",
+                            "kind": "error",
+                            "message": format!("Cancel failed: {err:#}"),
+                        }),
+                    );
+                }
+            });
+        }
+        "answer_question" => {
+            let Some(conv_id) = resolve_thread_conversation_id(msg, state) else {
+                return;
+            };
+            let answer = msg
+                .answer
+                .as_deref()
+                .or(msg.text.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if answer.is_empty() {
+                return;
+            }
+            let Some(socket_path) = state.socket.clone() else {
+                let err_msg = "No daemon socket path configured".to_string();
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "question_answer_error",
+                        "conversationId": conv_id,
+                        "message": &err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({ "type": "toast", "kind": "error", "message": err_msg }),
+                );
+                return;
+            };
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            send_answer_question(socket_path, conv_id, answer, move |res| match res {
+                Ok(()) => {
+                    if state_clone.active_stream_seq.get() == 0 {
+                        start_attach_stream(&state_clone, &wv, conv_id);
+                    }
+                    dispatch_history_refresh(&state_clone, &wv, String::new(), false);
+                }
+                Err(err) => {
+                    let err_msg = format!("{err:#}");
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "question_answer_error",
+                            "conversationId": conv_id,
+                            "message": &err_msg,
+                        }),
+                    );
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "toast",
+                            "kind": "error",
+                            "message": format!("Failed sending reply: {err_msg}"),
+                        }),
+                    );
+                }
+            });
         }
         "save_vault" => {
             let markdown = msg
@@ -2918,6 +3233,7 @@ fn handle_ipc_message(
         }
         "open_history_turn" => {
             stop_active_tts(state, webview);
+            detach_active_stream_if_attach(state);
             let Some(turn_id) = parse_optional_u64(msg.turn_id.as_ref().or(msg.id.as_ref())) else {
                 return;
             };
@@ -2946,7 +3262,9 @@ fn handle_ipc_message(
                 match outcome {
                     Ok(Ok((Some((thread, latest_id)), activated_day_plan_dates))) => {
                         seed_hidden_cache_from_thread(&state_clone, &thread);
+                        let active_conv_id = thread.active_conversation_id;
                         state_clone.latest_turn_id.set(Some(latest_id));
+                        state_clone.active_conversation_id.set(active_conv_id);
                         *state_clone.active_schedule_target.borrow_mut() = None;
                         *state_clone.active_project_slug.borrow_mut() = None;
                         {
@@ -2971,6 +3289,9 @@ fn handle_ipc_message(
                             }),
                         );
                         *state_clone.active_thread.borrow_mut() = thread;
+                        if let Some(conv_id) = active_conv_id {
+                            start_attach_stream(&state_clone, &wv, conv_id);
+                        }
                     }
                     Ok(Ok((None, _))) => {
                         dispatch_to_js(
@@ -4165,6 +4486,7 @@ struct LiveStreamOptions {
     emit_optimistic_card: bool,
     hide_prompt: bool,
     origin_widget_action: Option<WidgetActionOrigin>,
+    interrupt: bool,
 }
 
 struct LiveCompletedTurnInput<'a> {
@@ -4178,10 +4500,103 @@ struct LiveCompletedTurnInput<'a> {
     denied: &'a [String],
     profile: Option<&'a str>,
     project_slug: Option<&'a str>,
+    status_notes: &'a [StatusNote],
     duration_ms: u64,
     created_at: &'a str,
     drop_cap: bool,
     activated_day_plan_dates: &'a [String],
+}
+
+struct StreamTurnContext {
+    prompt_for_ui: String,
+    hide_prompt: bool,
+    start_profile: Option<String>,
+    requested_project: Option<String>,
+    origin_widget_action: Option<WidgetActionOrigin>,
+    status_notes: Vec<StatusNote>,
+}
+
+fn resolve_thread_conversation_id(msg: &IncomingMessage, state: &AppState) -> Option<u64> {
+    parse_optional_u64(
+        msg.conversation_id
+            .as_ref()
+            .or(msg.reply_to.as_ref())
+            .or(msg.turn_id.as_ref())
+            .or(msg.id.as_ref()),
+    )
+    .or_else(|| state.active_conversation_id.get())
+    .or_else(|| {
+        state
+            .active_thread
+            .borrow()
+            .turns
+            .first()
+            .and_then(|t| t.conversation_id.or(t.turn_id))
+    })
+    .or_else(|| state.latest_turn_id.get())
+}
+
+fn abort_active_stream_reader(state: &AppState) {
+    if let Some(handle) = state.active_stream_abort.borrow_mut().take() {
+        handle.abort();
+    }
+    let old_seq = state.active_stream_seq.replace(0);
+    unregister_stream_handler(old_seq);
+    state.active_stream_is_attach.set(false);
+}
+
+fn detach_active_stream_if_attach(state: &AppState) {
+    if state.active_stream_is_attach.get() {
+        abort_active_stream_reader(state);
+    }
+}
+
+fn reload_current_thread_best_effort(
+    state: &Rc<AppState>,
+    webview: &WebView,
+    window: &gtk4::ApplicationWindow,
+) {
+    let Some(turn_id) = state
+        .latest_turn_id
+        .get()
+        .or_else(|| state.active_conversation_id.get())
+    else {
+        return;
+    };
+    let Some(dir) = state.state_dir.clone() else {
+        return;
+    };
+    let drop_cap = state.cli.drop_cap;
+    let wv = webview.clone();
+    let win = window.clone();
+    let state_clone = Rc::clone(state);
+    glib::spawn_future_local(async move {
+        let outcome = gio::spawn_blocking(move || {
+            let loaded = load_thread_for_turn(&dir, turn_id, drop_cap)?;
+            let dates = load_activated_day_plan_dates(Some(&dir));
+            Ok::<_, anyhow::Error>((loaded, dates))
+        })
+        .await;
+        if let Ok(Ok((Some((thread, latest_id)), activated_day_plan_dates))) = outcome {
+            seed_hidden_cache_from_thread(&state_clone, &thread);
+            state_clone.latest_turn_id.set(Some(latest_id));
+            state_clone
+                .active_conversation_id
+                .set(thread.active_conversation_id);
+            win.set_title(Some(&format_window_title(&thread.title)));
+            dispatch_to_js(
+                &wv,
+                &json!({
+                    "type": "thread_loaded",
+                    "turnId": latest_id,
+                    "latestTurnId": latest_id,
+                    "thread": &thread,
+                    "activatedDayPlanDates": activated_day_plan_dates,
+                }),
+            );
+            *state_clone.active_thread.borrow_mut() = thread;
+        }
+    });
 }
 
 /// Resolve display text and prompt-box visibility for a live-streamed turn.
@@ -4249,7 +4664,7 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         hide_prompt: input.hide_prompt,
         badge: badge.clone(),
         profile: prof_str,
-        lane: "interactive".to_string(),
+        lane: "thread".to_string(),
         origin: "typed".to_string(),
         status: "completed".to_string(),
         error_message: None,
@@ -4264,6 +4679,9 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         word_count,
         denied: input.denied.to_vec(),
         widgets: input.widgets.to_vec(),
+        status_notes: input.status_notes.to_vec(),
+        pending_question: None,
+        tool_icons: Vec::new(),
         markdown: input.markdown.to_string(),
         html: input.html.to_string(),
         is_morning_brief: false,
@@ -4284,6 +4702,7 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
         "denied": input.denied,
         "profile": input.profile,
         "projectSlug": input.project_slug,
+        "statusNotes": input.status_notes,
         "badge": badge,
         "durationMs": input.duration_ms,
         "createdAt": input.created_at,
@@ -4291,6 +4710,474 @@ fn build_live_completed_turn(input: &LiveCompletedTurnInput<'_>) -> (loader::Vie
     });
 
     (viewer_turn, event)
+}
+
+fn clear_stream_slot_if_current(state: &AppState, seq: u64) {
+    if state.active_stream_seq.get() == seq {
+        state.active_stream_abort.borrow_mut().take();
+        state.active_stream_seq.set(0);
+        state.active_stream_is_attach.set(false);
+    }
+}
+
+fn handle_stream_ui_event(
+    seq: u64,
+    ev: StreamUiEvent,
+    state: &Rc<AppState>,
+    webview: &WebView,
+    ctx: &Rc<RefCell<StreamTurnContext>>,
+) {
+    match ev {
+        StreamUiEvent::Snapshot {
+            conversation_id,
+            turn_id,
+            status,
+            request,
+            profile,
+            project_slug,
+            markdown,
+            html,
+            progress,
+            status_notes,
+            widgets,
+            pending_question,
+            queued_messages,
+        } => {
+            let (prompt_for_ui, hide_prompt) = resolve_live_prompt_visibility(&request, false);
+            {
+                let mut c = ctx.borrow_mut();
+                c.prompt_for_ui = prompt_for_ui.clone();
+                c.hide_prompt = hide_prompt;
+                if profile.is_some() {
+                    c.start_profile = profile.clone();
+                }
+                if project_slug.is_some() {
+                    c.requested_project = project_slug.clone();
+                }
+                c.status_notes = status_notes.clone();
+            }
+            state.active_conversation_id.set(Some(conversation_id));
+            state.latest_turn_id.set(Some(turn_id));
+            let status_str = match status {
+                ThreadRunState::NeedsAttention => "needs_attention",
+                ThreadRunState::Running => "running",
+                ThreadRunState::Queued => "queued",
+            };
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_snapshot",
+                    "conversationId": conversation_id,
+                    "turnId": turn_id,
+                    "id": turn_id,
+                    "status": status_str,
+                    "prompt": prompt_for_ui,
+                    "hidePrompt": hide_prompt,
+                    "profile": profile,
+                    "projectSlug": project_slug,
+                    "markdown": markdown,
+                    "html": html,
+                    "progress": progress,
+                    "statusNotes": status_notes,
+                    "widgets": widgets,
+                    "pendingQuestion": pending_question,
+                    "queuedMessages": queued_messages,
+                }),
+            );
+        }
+        StreamUiEvent::Started { id } => {
+            state.latest_turn_id.set(Some(id));
+            let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+            let c = ctx.borrow();
+            let start_ev = build_live_stream_start_payload(
+                Some(id),
+                false,
+                &c.prompt_for_ui,
+                c.hide_prompt,
+                c.start_profile.as_deref(),
+                &created_at,
+            );
+            dispatch_to_js(webview, &start_ev);
+        }
+        StreamUiEvent::Progress { id, status } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_progress",
+                    "id": id,
+                    "turnId": id,
+                    "status": status,
+                }),
+            );
+        }
+        StreamUiEvent::StatusNote { id, note } => {
+            {
+                let mut c = ctx.borrow_mut();
+                let duplicate = c.status_notes.last().is_some_and(|prev| {
+                    prev.at_ms == note.at_ms && prev.kind == note.kind && prev.text == note.text
+                });
+                if !duplicate {
+                    c.status_notes.push(note.clone());
+                }
+            }
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_status_note",
+                    "id": id,
+                    "turnId": id,
+                    "note": note,
+                }),
+            );
+        }
+        StreamUiEvent::Question {
+            id,
+            conversation_id,
+            question,
+        } => {
+            state.active_conversation_id.set(Some(conversation_id));
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_question",
+                    "id": id,
+                    "turnId": id,
+                    "conversationId": conversation_id,
+                    "question": question,
+                }),
+            );
+        }
+        StreamUiEvent::QuestionCleared {
+            id,
+            conversation_id,
+            answer,
+        } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_question_cleared",
+                    "id": id,
+                    "turnId": id,
+                    "conversationId": conversation_id,
+                    "answer": answer,
+                }),
+            );
+        }
+        StreamUiEvent::InboxQueued {
+            conversation_id,
+            message,
+        } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_inbox_queued",
+                    "conversationId": conversation_id,
+                    "message": message,
+                }),
+            );
+        }
+        StreamUiEvent::Chunk { id, delta, html } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_chunk",
+                    "id": id,
+                    "turnId": id,
+                    "chunk": delta,
+                    "delta": delta,
+                    "html": html,
+                }),
+            );
+        }
+        StreamUiEvent::Widget {
+            id,
+            widget,
+            widgets,
+        } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_widget",
+                    "id": id,
+                    "turnId": id,
+                    "widget": widget,
+                    "widgets": widgets,
+                }),
+            );
+        }
+        StreamUiEvent::Reset { id } => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_reset",
+                    "id": id,
+                    "turnId": id,
+                }),
+            );
+        }
+        StreamUiEvent::Done {
+            id,
+            conversation_id,
+            markdown,
+            html,
+            widgets,
+            denied,
+            profile,
+            project_slug,
+            status_notes,
+            duration_ms,
+            activated_day_plan_dates,
+        } => {
+            clear_stream_slot_if_current(state, seq);
+            state.active_conversation_id.set(None);
+            state.latest_turn_id.set(Some(id));
+            state.hidden_turn_cache.borrow_mut().insert(id, false);
+            let c = ctx.borrow();
+            let resolved_project = project_slug.or_else(|| c.requested_project.clone());
+            let final_notes = if status_notes.is_empty() {
+                c.status_notes.clone()
+            } else {
+                status_notes
+            };
+            let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+            let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
+                id,
+                conversation_id,
+                prompt_for_ui: &c.prompt_for_ui,
+                hide_prompt: c.hide_prompt,
+                markdown: &markdown,
+                html: &html,
+                widgets: &widgets,
+                denied: &denied,
+                profile: profile.as_deref(),
+                project_slug: resolved_project.as_deref(),
+                status_notes: &final_notes,
+                duration_ms,
+                created_at: &created_at,
+                drop_cap: state.cli.drop_cap,
+                activated_day_plan_dates: &activated_day_plan_dates,
+            });
+
+            {
+                let mut th = state.active_thread.borrow_mut();
+                th.active_conversation_id = None;
+                if let Some(ref slug) = resolved_project {
+                    th.project_slug = Some(slug.clone());
+                    for existing in &mut th.turns {
+                        existing.project_slug = Some(slug.clone());
+                    }
+                }
+                if let Some(pos) = th.turns.iter().position(|t| t.turn_id == Some(id)) {
+                    th.turns[pos] = viewer_turn;
+                } else {
+                    th.turns.push(viewer_turn);
+                }
+            }
+            {
+                let mut last = state.last_view_state.borrow_mut();
+                last.view_mode = "thread".to_string();
+                last.turn_id = Some(id);
+                last.file = None;
+                last.schedule_target = None;
+                last.project_slug = None;
+            }
+            persist_view_state_async(state);
+
+            dispatch_to_js(webview, &done_ev);
+
+            if let Some(ref origin) = c.origin_widget_action
+                && origin.is_day_plan_confirm()
+            {
+                let clean_ok = is_day_plan_confirm_clean(&markdown, &widgets, &denied);
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "widget_ack",
+                        "ok": clean_ok,
+                        "widgetKind": origin.widget_kind,
+                        "action": origin.action,
+                        "widgetId": origin.widget_id,
+                        "activatedDayPlanDates": activated_day_plan_dates,
+                    }),
+                );
+            }
+
+            dispatch_history_refresh(state, webview, String::new(), false);
+        }
+        StreamUiEvent::Error { id, message } => {
+            clear_stream_slot_if_current(state, seq);
+            state.active_conversation_id.set(None);
+            state.active_thread.borrow_mut().active_conversation_id = None;
+            let c = ctx.borrow();
+            if let Some(ref origin) = c.origin_widget_action
+                && origin.is_day_plan_confirm()
+            {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "widget_ack",
+                        "ok": false,
+                        "widgetKind": origin.widget_kind,
+                        "action": origin.action,
+                        "widgetId": origin.widget_id,
+                        "error": message,
+                    }),
+                );
+            }
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "stream_error",
+                    "id": id,
+                    "message": message,
+                }),
+            );
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "toast",
+                    "kind": "error",
+                    "message": message,
+                }),
+            );
+            dispatch_history_refresh(state, webview, String::new(), false);
+        }
+        StreamUiEvent::AttachUnavailable {
+            conversation_id,
+            message,
+        } => {
+            clear_stream_slot_if_current(state, seq);
+            let target_turn_id = state.latest_turn_id.get().unwrap_or(conversation_id);
+            let Some(dir) = state.state_dir.clone() else {
+                state.active_conversation_id.set(None);
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "stream_attach_ended",
+                        "conversationId": conversation_id,
+                        "message": message,
+                    }),
+                );
+                return;
+            };
+            let drop_cap = state.cli.drop_cap;
+            let wv = webview.clone();
+            let state_clone = Rc::clone(state);
+            glib::spawn_future_local(async move {
+                let outcome = gio::spawn_blocking(move || {
+                    let loaded = load_thread_for_turn(&dir, target_turn_id, drop_cap)?;
+                    let dates = load_activated_day_plan_dates(Some(&dir));
+                    Ok::<_, anyhow::Error>((loaded, dates))
+                })
+                .await;
+                match outcome {
+                    Ok(Ok((Some((thread, latest_id)), activated_day_plan_dates)))
+                        if thread.active_conversation_id.is_none() =>
+                    {
+                        seed_hidden_cache_from_thread(&state_clone, &thread);
+                        state_clone.latest_turn_id.set(Some(latest_id));
+                        state_clone.active_conversation_id.set(None);
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "thread_loaded",
+                                "turnId": latest_id,
+                                "latestTurnId": latest_id,
+                                "thread": &thread,
+                                "activatedDayPlanDates": activated_day_plan_dates,
+                            }),
+                        );
+                        *state_clone.active_thread.borrow_mut() = thread;
+                        dispatch_history_refresh(&state_clone, &wv, String::new(), false);
+                    }
+                    _ => {
+                        state_clone.active_conversation_id.set(None);
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "stream_attach_ended",
+                                "conversationId": conversation_id,
+                                "message": message,
+                            }),
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id: u64) {
+    if state.cli.snapshot.is_some() {
+        return;
+    }
+    let Some(socket_path) = state.socket.clone() else {
+        return;
+    };
+
+    abort_active_stream_reader(state);
+
+    let (prompt_for_ui, hide_prompt, start_profile, requested_project, status_notes) = {
+        let th = state.active_thread.borrow();
+        let active_turn = th
+            .turns
+            .iter()
+            .rev()
+            .find(|t| matches!(t.status.as_str(), "needs_attention" | "running" | "queued"));
+        if let Some(turn) = active_turn {
+            (
+                turn.prompt.clone(),
+                turn.hide_prompt,
+                (!turn.profile.trim().is_empty()).then(|| turn.profile.clone()),
+                turn.project_slug
+                    .clone()
+                    .or_else(|| th.project_slug.clone()),
+                turn.status_notes.clone(),
+            )
+        } else {
+            (
+                String::new(),
+                true,
+                None,
+                th.project_slug.clone(),
+                Vec::new(),
+            )
+        }
+    };
+
+    let ctx = Rc::new(RefCell::new(StreamTurnContext {
+        prompt_for_ui,
+        hide_prompt,
+        start_profile,
+        requested_project,
+        origin_widget_action: None,
+        status_notes,
+    }));
+
+    let wv = webview.clone();
+    let state_clone = Rc::clone(state);
+    let seq_cell = Rc::new(Cell::new(0u64));
+    let seq_for_cb = Rc::clone(&seq_cell);
+    let seq = register_stream_handler(move |ev| {
+        handle_stream_ui_event(seq_for_cb.get(), ev, &state_clone, &wv, &ctx);
+    });
+    seq_cell.set(seq);
+
+    state.active_stream_seq.set(seq);
+    state.active_stream_is_attach.set(true);
+    state.active_conversation_id.set(Some(conversation_id));
+
+    let abort_handle = spawn_attach_stream(
+        AttachStreamParams {
+            socket: socket_path,
+            state_dir: state.state_dir.clone(),
+            conversation_id,
+        },
+        move |ev| {
+            deliver_stream_event(seq, ev);
+        },
+    );
+    *state.active_stream_abort.borrow_mut() = abort_handle;
 }
 
 fn start_live_stream(
@@ -4307,6 +5194,7 @@ fn start_live_stream(
         emit_optimistic_card,
         hide_prompt,
         origin_widget_action,
+        interrupt,
     } = opts;
     let (prompt_for_ui, hide_prompt) = resolve_live_prompt_visibility(&prompt, hide_prompt);
 
@@ -4348,195 +5236,41 @@ fn start_live_stream(
         return;
     };
 
+    detach_active_stream_if_attach(state);
+
     let reply_to = if new_conversation {
         None
     } else {
         explicit_reply_to.or_else(|| state.latest_turn_id.get())
     };
-    let start_profile = profile.clone();
-    let requested_project = project.clone();
+    let ctx = Rc::new(RefCell::new(StreamTurnContext {
+        prompt_for_ui,
+        hide_prompt,
+        start_profile: profile.clone(),
+        requested_project: project.clone(),
+        origin_widget_action,
+        status_notes: Vec::new(),
+    }));
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
-
-    let seq = register_stream_handler(move |ev| match ev {
-        StreamUiEvent::Started { id } => {
-            let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-            let start_ev = build_live_stream_start_payload(
-                Some(id),
-                false,
-                &prompt_for_ui,
-                hide_prompt,
-                start_profile.as_deref(),
-                &created_at,
-            );
-            dispatch_to_js(&wv, &start_ev);
-        }
-        StreamUiEvent::Progress { id, status } => {
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_progress",
-                    "id": id,
-                    "turnId": id,
-                    "status": status,
-                }),
-            );
-        }
-        StreamUiEvent::Chunk { id, delta, html } => {
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_chunk",
-                    "id": id,
-                    "turnId": id,
-                    "chunk": delta,
-                    "delta": delta,
-                    "html": html,
-                }),
-            );
-        }
-        StreamUiEvent::Widget {
-            id,
-            widget,
-            widgets,
-        } => {
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_widget",
-                    "id": id,
-                    "turnId": id,
-                    "widget": widget,
-                    "widgets": widgets,
-                }),
-            );
-        }
-        StreamUiEvent::Reset { id } => {
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_reset",
-                    "id": id,
-                    "turnId": id,
-                }),
-            );
-        }
-        StreamUiEvent::Done {
-            id,
-            conversation_id,
-            markdown,
-            html,
-            widgets,
-            denied,
-            profile,
-            project_slug,
-            duration_ms,
-            activated_day_plan_dates,
-        } => {
-            state_clone.latest_turn_id.set(Some(id));
-            state_clone.hidden_turn_cache.borrow_mut().insert(id, false);
-            let resolved_project = project_slug.or_else(|| requested_project.clone());
-            let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-            let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
-                id,
-                conversation_id,
-                prompt_for_ui: &prompt_for_ui,
-                hide_prompt,
-                markdown: &markdown,
-                html: &html,
-                widgets: &widgets,
-                denied: &denied,
-                profile: profile.as_deref(),
-                project_slug: resolved_project.as_deref(),
-                duration_ms,
-                created_at: &created_at,
-                drop_cap: state_clone.cli.drop_cap,
-                activated_day_plan_dates: &activated_day_plan_dates,
-            });
-
-            {
-                let mut th = state_clone.active_thread.borrow_mut();
-                if let Some(ref slug) = resolved_project {
-                    th.project_slug = Some(slug.clone());
-                    for existing in &mut th.turns {
-                        existing.project_slug = Some(slug.clone());
-                    }
-                }
-                th.turns.push(viewer_turn);
-            }
-            {
-                let mut last = state_clone.last_view_state.borrow_mut();
-                last.view_mode = "thread".to_string();
-                last.turn_id = Some(id);
-                last.file = None;
-                last.schedule_target = None;
-                last.project_slug = None;
-            }
-            persist_view_state_async(&state_clone);
-
-            dispatch_to_js(&wv, &done_ev);
-
-            if let Some(ref origin) = origin_widget_action
-                && origin.is_day_plan_confirm()
-            {
-                let clean_ok = is_day_plan_confirm_clean(&markdown, &widgets, &denied);
-                dispatch_to_js(
-                    &wv,
-                    &json!({
-                        "type": "widget_ack",
-                        "ok": clean_ok,
-                        "widgetKind": origin.widget_kind,
-                        "action": origin.action,
-                        "widgetId": origin.widget_id,
-                        "activatedDayPlanDates": activated_day_plan_dates,
-                    }),
-                );
-            }
-
-            dispatch_history_refresh(&state_clone, &wv, String::new(), false);
-        }
-        StreamUiEvent::Error { id, message } => {
-            if let Some(ref origin) = origin_widget_action
-                && origin.is_day_plan_confirm()
-            {
-                dispatch_to_js(
-                    &wv,
-                    &json!({
-                        "type": "widget_ack",
-                        "ok": false,
-                        "widgetKind": origin.widget_kind,
-                        "action": origin.action,
-                        "widgetId": origin.widget_id,
-                        "error": message,
-                    }),
-                );
-            }
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "stream_error",
-                    "id": id,
-                    "message": message,
-                }),
-            );
-            dispatch_to_js(
-                &wv,
-                &json!({
-                    "type": "toast",
-                    "kind": "error",
-                    "message": message,
-                }),
-            );
-        }
+    let seq_cell = Rc::new(Cell::new(0u64));
+    let seq_for_cb = Rc::clone(&seq_cell);
+    let seq = register_stream_handler(move |ev| {
+        handle_stream_ui_event(seq_for_cb.get(), ev, &state_clone, &wv, &ctx);
     });
+    seq_cell.set(seq);
 
-    spawn_ask_stream(
+    state.active_stream_seq.set(seq);
+    state.active_stream_is_attach.set(false);
+
+    let abort_handle = spawn_ask_stream(
         AskStreamParams {
             socket: socket_path,
             state_dir: state.state_dir.clone(),
             prompt,
             profile,
             reply_to,
+            interrupt,
             new_conversation,
             project,
         },
@@ -4544,6 +5278,7 @@ fn start_live_stream(
             deliver_stream_event(seq, ev);
         },
     );
+    *state.active_stream_abort.borrow_mut() = abort_handle;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5556,9 +6291,10 @@ mod tests {
 
         store.create_turn(NewTurn {
             id: 1,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Queued,
             profile: "deep".to_string(),
+            conversation_id: 1,
             created_at_ms: 1_764_060_000_000,
             request: "Morning brief for Harbor Quay".to_string(),
             attachments: Vec::new(),
@@ -5567,12 +6303,13 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.mark_running(
             1,
-            Lane::Interactive,
+            Lane::Thread,
             "s1".to_string(),
-            Some(1),
+            1,
             "deep".to_string(),
             1_764_060_000_100,
         );
@@ -5591,9 +6328,10 @@ mod tests {
 
         store.create_turn(NewTurn {
             id: 2,
-            lane: Lane::Background,
+            lane: Lane::Automated,
             status: TurnStatus::Queued,
             profile: "fast".to_string(),
+            conversation_id: 2,
             created_at_ms: 1_764_070_000_000,
             request: "Scheduled silent check".to_string(),
             attachments: Vec::new(),
@@ -5602,14 +6340,16 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_suppressed(2, "HEARTBEAT_OK".to_string(), 1_764_070_000_500);
 
         store.create_turn(NewTurn {
             id: 3,
-            lane: Lane::Background,
+            lane: Lane::Automated,
             status: TurnStatus::Queued,
             profile: "deep".to_string(),
+            conversation_id: 3,
             created_at_ms: 1_764_080_000_000,
             request: "Scheduled failing check".to_string(),
             attachments: Vec::new(),
@@ -5618,6 +6358,7 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_failed(
             3,
@@ -5919,9 +6660,10 @@ mod tests {
         let (store, _) = Store::open(&dir, &History::default()).expect("open store");
         store.create_turn(NewTurn {
             id: 10,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Queued,
             profile: "fast".to_string(),
+            conversation_id: 10,
             created_at_ms: 1_764_060_000_000,
             request: "First topic".to_string(),
             attachments: Vec::new(),
@@ -5930,6 +6672,7 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_completed(
             10,
@@ -5939,9 +6682,10 @@ mod tests {
         );
         store.create_turn(NewTurn {
             id: 20,
-            lane: Lane::Interactive,
+            lane: Lane::Thread,
             status: TurnStatus::Queued,
             profile: "fast".to_string(),
+            conversation_id: 20,
             created_at_ms: 1_764_060_100_000,
             request: "Second topic".to_string(),
             attachments: Vec::new(),
@@ -5950,6 +6694,7 @@ mod tests {
             hidden: false,
             caller: None,
             project_slug: None,
+            thread_hop: 0,
         });
         store.finish_completed(
             20,
@@ -6117,6 +6862,7 @@ mod tests {
             denied: &[],
             profile: None,
             project_slug: None,
+            status_notes: &[],
             duration_ms: 1200,
             created_at: "2026-11-26 09:00",
             drop_cap: false,
@@ -6184,6 +6930,7 @@ mod tests {
             denied: &[],
             profile: Some("fast"),
             project_slug: Some("meetovo-mcp"),
+            status_notes: &[],
             duration_ms: 800,
             created_at: "2026-11-26 09:02",
             drop_cap: false,
@@ -6273,9 +7020,10 @@ mod tests {
             let now = unix_timestamp_ms();
             s.create_turn(NewTurn {
                 id: 1,
-                lane: Lane::Interactive,
+                lane: Lane::Thread,
                 status: TurnStatus::Running,
                 profile: "deep".to_string(),
+                conversation_id: 1,
                 created_at_ms: now,
                 request: "brief".to_string(),
                 attachments: vec![],
@@ -6284,6 +7032,7 @@ mod tests {
                 hidden: false,
                 caller: None,
                 project_slug: None,
+                thread_hop: 0,
             });
             let init_widget = WidgetSpec {
                 id: "aotd-1".to_string(),
@@ -6342,6 +7091,7 @@ mod tests {
                 badge: "bg".to_string(),
                 created_at: "2026-12-01".to_string(),
                 project_slug: None,
+                active_conversation_id: None,
                 drop_cap_hint: false,
                 turns: vec![ViewerTurn {
                     id: "1".to_string(),
@@ -6351,7 +7101,7 @@ mod tests {
                     hide_prompt: false,
                     badge: String::new(),
                     profile: "deep".to_string(),
-                    lane: "background".to_string(),
+                    lane: "automated".to_string(),
                     origin: "schedule_script".to_string(),
                     status: "completed".to_string(),
                     error_message: None,
@@ -6370,6 +7120,9 @@ mod tests {
                         title: "Album of the Day".to_string(),
                         data: json!({"artist": "Old Artist", "album": "Old Album"}),
                     }],
+                    status_notes: vec![],
+                    pending_question: None,
+                    tool_icons: vec![],
                     markdown: "Morning".to_string(),
                     html: "<p>Morning</p>".to_string(),
                     is_morning_brief: true,
@@ -6379,6 +7132,10 @@ mod tests {
                 }],
             }),
             latest_turn_id: Cell::new(Some(1)),
+            active_conversation_id: Cell::new(None),
+            active_stream_abort: RefCell::new(None),
+            active_stream_seq: Cell::new(0),
+            active_stream_is_attach: Cell::new(false),
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
@@ -6514,9 +7271,10 @@ mod tests {
             let now = unix_timestamp_ms();
             s.create_turn(NewTurn {
                 id: 1,
-                lane: Lane::Interactive,
+                lane: Lane::Thread,
                 status: TurnStatus::Queued,
                 profile: "fast".to_string(),
+                conversation_id: 1,
                 created_at_ms: now,
                 request: "Check MCP auth".to_string(),
                 attachments: vec![],
@@ -6525,14 +7283,16 @@ mod tests {
                 hidden: false,
                 caller: None,
                 project_slug: Some("meetovo-mcp".to_string()),
+                thread_hop: 0,
             });
             s.finish_completed(1, "Auth looks good.".to_string(), vec![], now + 50);
 
             s.create_turn(NewTurn {
                 id: 2,
-                lane: Lane::Interactive,
+                lane: Lane::Caller,
                 status: TurnStatus::Queued,
                 profile: "fast".to_string(),
+                conversation_id: 2,
                 created_at_ms: now + 100,
                 request: "Hidden caller ask".to_string(),
                 attachments: vec![],
@@ -6541,6 +7301,7 @@ mod tests {
                 hidden: true,
                 caller: Some("claude".to_string()),
                 project_slug: Some("meetovo-mcp".to_string()),
+                thread_hop: 0,
             });
             s.finish_completed(2, "Hidden answer.".to_string(), vec![], now + 150);
             s.flush().await;
@@ -6651,6 +7412,10 @@ mod tests {
             assets_dir: root.clone(),
             active_thread: RefCell::new(super::loader::empty_thread(false)),
             latest_turn_id: Cell::new(Some(2)),
+            active_conversation_id: Cell::new(None),
+            active_stream_abort: RefCell::new(None),
+            active_stream_seq: Cell::new(0),
+            active_stream_is_attach: Cell::new(false),
             active_schedule_target: RefCell::new(None),
             active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState {
@@ -6730,5 +7495,86 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_live_thread_control_ipc_messages_and_serializes_status_notes() {
+        use super::{IncomingMessage, LiveCompletedTurnInput, build_live_completed_turn};
+        use hey_computer::protocol::{StatusNote, StatusNoteKind};
+
+        let cancel_msg: IncomingMessage = serde_json::from_value(json!({
+            "type": "cancel_thread",
+            "conversation_id": 42
+        }))
+        .unwrap();
+        assert_eq!(cancel_msg.msg_type, "cancel_thread");
+        assert_eq!(
+            parse_optional_u64(cancel_msg.conversation_id.as_ref()),
+            Some(42)
+        );
+
+        let answer_msg: IncomingMessage = serde_json::from_value(json!({
+            "type": "answer_question",
+            "conversation_id": 42,
+            "answer": "Yes"
+        }))
+        .unwrap();
+        assert_eq!(answer_msg.msg_type, "answer_question");
+        assert_eq!(answer_msg.answer.as_deref(), Some("Yes"));
+
+        let queue_msg: IncomingMessage = serde_json::from_value(json!({
+            "type": "queue_prompt",
+            "conversation_id": 42,
+            "text": "Also check logs",
+            "profile": "deep"
+        }))
+        .unwrap();
+        assert_eq!(queue_msg.msg_type, "queue_prompt");
+        assert_eq!(queue_msg.text.as_deref(), Some("Also check logs"));
+
+        let steer_msg: IncomingMessage = serde_json::from_value(json!({
+            "type": "steer_prompt",
+            "conversation_id": 42,
+            "text": "Stop that and focus on unit tests",
+            "interrupt": true
+        }))
+        .unwrap();
+        assert_eq!(steer_msg.msg_type, "steer_prompt");
+        assert!(steer_msg.interrupt);
+
+        let notes = vec![
+            StatusNote {
+                at_ms: 1_700_000_000_000,
+                kind: StatusNoteKind::Status,
+                text: "Ran cargo test".to_string(),
+                answer: None,
+            },
+            StatusNote {
+                at_ms: 1_700_000_005_000,
+                kind: StatusNoteKind::Question,
+                text: "Proceed?".to_string(),
+                answer: Some("Yes".to_string()),
+            },
+        ];
+        let (turn, ev) = build_live_completed_turn(&LiveCompletedTurnInput {
+            id: 77,
+            conversation_id: 42,
+            prompt_for_ui: "Check tests",
+            hide_prompt: false,
+            markdown: "All passing.",
+            html: "<p>All passing.</p>",
+            widgets: &[],
+            denied: &[],
+            profile: Some("deep"),
+            project_slug: None,
+            status_notes: &notes,
+            duration_ms: 1500,
+            created_at: "2026-12-06 10:00",
+            drop_cap: false,
+            activated_day_plan_dates: &[],
+        });
+        assert_eq!(turn.lane, "thread");
+        assert_eq!(turn.status_notes.len(), 2);
+        assert_eq!(ev["statusNotes"].as_array().map(Vec::len), Some(2));
     }
 }

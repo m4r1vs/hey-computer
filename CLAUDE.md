@@ -5,11 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A user daemon (Rust, edition 2024, tokio) that keeps one ACP agent process (`agy acp`, the
-Antigravity CLI) warm and answers one-shot requests: `hey-computer ask` hands it a request,
-usually a speech transcript; the agent works on it with tools; the answer is shown as a
-notification (plus optional DE/EN sentence-streamed TTS when asked via `--voice`) when short,
-or in the native GTK4 + WebKitGTK 6.0 viewer (`hey-computer-viewer`) when long, rich, or
-carrying `mcp-ui` widgets. README.md is the user-facing reference: command line, socket
+Antigravity CLI) warm and runs user requests concurrently as non-superseding threads:
+`hey-computer ask` hands it a request, usually a speech transcript; the agent works on it
+with tools; short answers or runtime `ask_user` questions use per-thread notifications (plus
+optional DE/EN sentence-streamed TTS when asked via `--voice`), fast rich/widget answers
+auto-open in the native GTK4 + WebKitGTK 6.0 viewer (`hey-computer-viewer`), and slower rich
+answers show a focus-safe `#<id>` completion notification. README.md is the user-facing reference: command line, socket
 protocol, configuration, Home Manager module, permission model. Keep it, `Config` in
 `src/config.rs`, and the module's options in `nix/home-manager.nix` in sync when adding a key.
 
@@ -39,8 +40,9 @@ files: `git add` new files before building.
 ## Architecture
 
 One workspace, two packages, three binaries: `packages.default` ships `hey-computer` (`daemon`,
-`ask`, `cancel`, `status`, `speak`, `distill`, `memory`, `view`, `last`, `tasks`, `recall`, `schedule`,
-`draft`, internal `mcp-ui`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
+`ask`, `cancel`, `status`, `speak`, `distill`, `memory`, `view`, `history`, `last`, `tasks`,
+`recall`, `schedule`, `draft`, `projects`, `coding`, `browser`, internal `mcp-ui`,
+`mcp-subagent`, `mcp-threads`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
 and `hey-computer-viewer` (native GTK4 + WebKitGTK 6.0 viewer with `application_id =
 "hey_computer.answer"`, `NON_UNIQUE`); `packages.messenger-bridge` ships `hey-computer-bridge`
 wrapped with `hey-computer-baileys-reader` (Node 22 + Baileys v7) and `signal-cli` for strictly
@@ -52,24 +54,33 @@ subcommand is a client.
   both ends.
 - `daemon`: binds `$XDG_RUNTIME_DIR/hey-computer.sock` (0600) **before** preparing the agent
   directory, so a second daemon is refused without touching the first one's files; then
-  serves clients and hands requests to the conductor.
-- `conductor`: coordinates the shared warm `agy acp` process across one
-  interactive lane (1 active request, newer asks supersede, follow-ups reuse
-  the session inside `conversation.follow_up_secs` and inherit the active
-  profile, in-place `session/set_config_option` switching) and a bounded FIFO
-  background lane (`[tasks]`, concurrent sessions on the same `agy` process,
-  never superseded by interactive asks, `--suppress-token` silent checks). A
-  spare session is opened at warm start for the default profile because only
-  the first `session/new` is slow; non-default profiles preserve it.
-  Automated work (`Actor::Automated`: scheduler, notification/messenger
-  enrichment and triage, phone self-chat, distill, their subagents, replies
-  to them) runs in a **second conductor instance** with its own `agy acp`
-  signed in with a Gemini API key (`[automation]`, `Credential::ApiKey`,
-  `config.automated_config()`); `Handle` routes by actor and shares ids,
-  `Shared`, the store and the interactive lane. `auth = "api_key"` without
-  `base_url`/`api_key_file` refuses automated work (`FailReason::Unconfigured`)
-  rather than running it on the OAuth login; the rule is one-way and must stay
-  so (Google's terms forbid OAuth for automated use).
+  serves clients (`Ask`, `Attach`, `AnswerQuestion`, `Cancel`, `Status`, `Speak`, internal
+  `Thread*`, `Delegate`, `Projects*`, `Coding*`, etc.) and hands requests to the conductor.
+- `conductor`: runs a **unified non-superseding concurrent thread pool** on the shared warm
+  `agy acp` process (`[threads]`: `max_concurrent`, `max_queued`), executing multiple user
+  threads concurrently keyed by `conversation_id`. Completed human turns stay warm in an LRU
+  ACP session pool (`threads.warm_sessions`, `threads.warm_ttl_secs`, switching profiles in
+  place via `session/set_config_option`); when evicted or restarted, `--reply-to <id>`
+  transparently seeds a fresh session with sanitized `<untrusted_conversation_history>` from
+  `history.db` (up to 12 turns / 24 KiB). Sending `--reply-to` on an active thread queues
+  into its inbox by default (delivered via `check_inbox` / `notify_user` / `ask_user` replies
+  or on the next queued turn), whereas `interrupt = true` (`-I`/`--interrupt`) steers via
+  `session/cancel` without closing the session. Pre-tool plain text within
+  `threads.narration_max_chars` is promoted to `StatusNoteKind::Narration` + live status
+  instead of leaking into final answers. `ask_user` pauses the turn in `NeedsAttention`,
+  releases the compute slot, suspends `inactivity_timeout_secs`/`max_turn_secs` up to
+  `threads.question_timeout_secs`, and resumes on `AnswerQuestion` or `--reply-to`. Supports
+  silent `attach_to_thread` session merging (rejected on `--new`, `reply_to`, `thread_hop > 0`,
+  or once side-effect tools run) and cross-thread `send_thread_message` (`thread_hop <= 1` on
+  `wake_if_idle`). Automated work (`Actor::Automated`: scheduler, notification/messenger
+  enrichment and triage, phone self-chat, distill, their subagents, replies to them) runs in a
+  **second isolated conductor instance** with its own `agy acp` signed in with a Gemini API key
+  (`[automation]`, `Credential::ApiKey`, `config.automated_config()`: `threads.warm_sessions = 0`,
+  `fast_return_secs = 0.0`, `allow_threads = false`); `Handle` routes by actor and shares IDs,
+  `Shared`, and the store. `auth = "api_key"` without `base_url`/`api_key_file` refuses
+  automated work (`FailReason::Unconfigured`) rather than running it on the OAuth login; the
+  rule is one-way and must stay so (Google's terms forbid OAuth for automated use). `Cancel`
+  with `id: None` stops TTS speech only; `id: Some` cancels the matching thread/turn.
 - `acp`: hand-written ACP client (newline-delimited JSON-RPC, protocol 1) over
   the child's stdio, split into `Connection` (process lifecycle) + cloneable
   `Client` + per-`sessionId` RAII `SessionSubscription` demuxed inside
@@ -86,39 +97,48 @@ subcommand is a client.
   checks and size caps (`8` files, `512 KiB` text, `10 MiB` image, `16 MiB`
   total raw bytes).
 - `mcp`: builds `<agent_dir>/config/mcp_config.json` (mode `0600`) from
-  `[mcp.<name>]` stdio/HTTP/SSE definitions, loading `env_files` / `header_files`
-  at prepare time (trimmed, `16 KiB` cap, skipping servers with missing secret
-  files without logging secret values). Per-profile `mcp_servers` allowlists
-  and restricted-lane MCP blocking are enforced on `call_mcp_tool` / `mcp_*`
-  permission requests in `policy.rs`.
+  `[mcp.<name>]` stdio/HTTP/SSE definitions (reserving `"mcp-ui"`, `"subagents"`, and
+  `"threads"` for internal stdio servers), loading `env_files` / `header_files` at prepare time
+  (trimmed, `16 KiB` cap, skipping servers with missing secret files without logging secret
+  values). Internal `mcp-threads` exposes `notify_user`, blocking `ask_user`,
+  `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`, and
+  `cancel_thread` over concurrent per-call tasks so `ask_user` never blocks `notify_user` or
+  `list_threads`. Per-profile `mcp_servers` allowlists and per-lane MCP/threads boundaries are
+  enforced on `call_mcp_tool` / `mcp_*` permission requests in `policy.rs`.
 - `environment`: the agent's private `--gemini-dir` (settings.json, linked skills;
   the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
-  the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and the
-  workspace with the generated `AGENTS.md` (including `## Turn budgets` and live
-  `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`,
-  automatically refreshed when idle outside follow-up windows if memory files change,
-  or immediately via `Request::MemoryReload`).
-  Rewritten before every agent start.
+  `restricted-workspace/`, `restricted-enrich-workspace/`, `subagent-workspace/`, `projects/`,
+  the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and `workspace/`
+  with the generated `AGENTS.md` (including `THREADS_INSTRUCTIONS` strictly for
+  `Credential::OAuth`, `## Turn budgets`, and live `MEMORY: <used> / <max>` capacity header
+  across `memory_file` + `memory_files`, automatically refreshed when idle if memory files
+  change, or immediately via `Request::MemoryReload`). Rewritten before every agent start.
 - `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
   (`write_mutable_memory`), and deduplicated section-aware bullet appending
   (`append_memory_entry`) shared by `hey-computer memory` and the viewer's
   Memory Editor drawer (`--memory`), reusing `distill`'s path/budget/vault checks
   and never logging memory contents at any tracing level.
 - `context`: opt-in per-turn ambient time (`localtime_r`), Hyprland active
-  window/workspace, focused terminal/editor `/proc` CWD, and live `tmux`
-  session/window/pane metadata (always included when a tmux session exists,
-  preferring the focused terminal client) prepended inside
-  `<untrusted_desktop_context>`, plus authoritative per-turn `<budget>` headers.
+  window/workspace, focused terminal/editor `/proc` CWD, live `tmux`
+  session/window/pane metadata, and privacy-filtered browser context prepended inside
+  `<untrusted_desktop_context>`, alongside `<untrusted_threads_context>` (active + 4 h recent
+  visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
+  source="voice">`, `<caller ...>`, project context/vault excerpts, and `<budget>` headers.
 - `store`: private `0600` SQLite WAL + FTS5 database at
-  `<state_dir>/history.db` (schema v5 with `turns`, `schedules`, and `draft_checkpoints`,
-  `PRAGMA secure_delete = ON`, automatic FTS5/SQLite `maintain_connection`, dedicated `hc-store`
-  actor thread with `wal_checkpoint(TRUNCATE)` on shutdown, crash recovery, monotonic ID seeding
-  from `sqlite_sequence`, legacy `last.json` migration, safe FTS5 query sanitizer + BM25/recency
-  ranking, `<untrusted_recall>` formatter, and atomic `IMMEDIATE`-transaction single-use draft
-  checkpoint claims) backing `last`, `tasks`, `recall`, `schedule`, and `draft`.
+  `<state_dir>/history.db` (schema v7 with `turns`, `schedules`, `draft_checkpoints`, and
+  `coding_sessions`; `turns` stores `lane IN ('thread', 'automated', 'caller', 'restricted')`,
+  `needs_attention` status, `status_notes_json`, `pending_question_json`, `tool_icons_json`,
+  `thread_hop`, `hidden`, `caller`, and `project_slug`; `PRAGMA secure_delete = ON`, automatic
+  FTS5/SQLite `maintain_connection`, dedicated `hc-store` actor thread with
+  `wal_checkpoint(TRUNCATE)` on shutdown, crash recovery, startup
+  `reconcile_orphaned_coding_sessions_conn`, monotonic ID seeding from `sqlite_sequence`,
+  legacy `last.json` migration, safe FTS5 query sanitizer + BM25/recency ranking,
+  `<untrusted_recall>` formatter, and atomic `IMMEDIATE`-transaction single-use draft
+  checkpoint claims) backing `history`, `last`, `tasks`, `recall`, `schedule`, `draft`, and
+  `coding`.
 - `keyring`: zero-dep pure-Rust Freedesktop Secret Service (`org.freedesktop.secrets`) watcher over
   `tokio::net::UnixStream` (`DbusKeyringWatcher` + `MockKeyringWatcher`), driving `AgentState::Locked`,
-  1.5 s interactive unlock grace (`FailReason::KeyringLocked`), and queued background drain on unlock.
+  1.5 s unlock grace (`FailReason::KeyringLocked`), and queued thread drain on unlock.
 - `icons`: sequential Nerd Font v3 tool and MCP server icon resolver (`IconResolver` + `IconTracker`),
   holding argument-less `agy` stubs in `Pending` until arguments arrive, suppressing internal MCP/skill
   reads and denied calls, and wiping cleanly on Tier 2 smart-routing escalation.
@@ -133,36 +153,48 @@ subcommand is a client.
   with local-time human/cron specs, `--script` pre-collectors (0 tokens on empty stdout),
   `--no-agent` timed notifications, `Policy::denied_word` validation, and split
   `--failure-deliver` routing (`notify` with exponential backoff, `log`, `silent`).
-- `routing`: opt-in 3-tier automatic profile and lane routing (`[routing]`,
-  `InputSource` `--voice`/`--source`): zero-latency heuristics (including follow-up
-  correction escalation and auto-backgrounding), Tier 2 retry-on-failure escalation,
-  and Tier 3 restricted LLM triage strictly for non-voice unsure new turns.
-- `policy`: `LanePolicy` (`standard` and Phase 6-ready `restricted`) + deny
-  list matched as command words through wrappers, `sh -c`, pipes and `$(…)`,
-  and behind `systemd-run`. A courtesy, not a boundary.
-- `present`: `Presenter` trait; `Desktop` runs the notifier (an argument vector,
-  notify-send by default, so tests and hand runs can swap in a recording script)
-  and the viewer, including profile-tagged progress/answer headers and bounded
-  non-blocking `notify-send --action=open=Open` waiters for background task
-  completions; `Recorder` for tests. `is_short`/`is_rich` decide notification
-  versus viewer. `to_markup` cuts code spans out before pairing `**`, so the
-  Pango markup always nests. `disarm_html` rewrites every `<` outside code
-  (`&lt;` in text, `\lt` in math) and turns remote images into links (Marker
-  fetched them at once) before the answer file is written: Marker renders in a
-  web view. "Answer opened" is sent once the viewer spawns; a viewer that fails
-  within 1.5 s replaces it with an error notification.
+- `routing`: opt-in 3-tier automatic **profile-only** routing (`[routing]`,
+  `TierChoice::{Fast, Deep}`, `InputSource` `--voice`/`--source`): zero-latency heuristics
+  (including follow-up correction escalation), Tier 2 retry-on-failure escalation to
+  `deep_profile`, and Tier 3 restricted LLM triage strictly for non-voice unsure new turns.
+- `policy`: `LanePolicy` (`standard`, `restricted`, `subagent`, `caller` — with `allow_threads`
+  enabled only on visible human `standard` turns) + deny list matched as command words through
+  wrappers, `sh -c`, pipes and `$(…)`, and behind `systemd-run`. A courtesy, not a boundary.
+- `present`: `Presenter` trait; `Desktop` manages per-thread `replaces_id` notification slots
+  (`MAX_THREAD_SLOTS = 64` keyed by `conversation_id`, zero startup `"Thinking…"` popups),
+  throttled (`400 ms`) tool progress / `ThreadStatus` narration toasts, persistent
+  `ThreadQuestion` prompts (`yes_no` → `Yes`/`No`/`Details`, `open` → `Reply`/`Open`,
+  dismissed cleanly via `DismissThreadQuestion`), and `ThreadComplete` routing: short plain
+  answers update the slot (`Reply`/`Copy`/`Open`), rich/long/widget turns within
+  `threads.fast_return_secs` (or voice+widgets) auto-open `hey-computer-viewer` (`"Answer
+  opened"` toast), and delayed rich completions show a focus-safe `#<id> · <headline>` notice
+  (`THREAD_HEADLINE_MAX_CHARS = 90`, `Open`/`Reply`/`Copy`), while `Cancelled` quietly dismisses
+  the slot. `Recorder` captures presentations in tests. `to_markup` cuts code spans out before
+  pairing `**`, and `disarm_html` sanitizes HTML/images before rendering.
+- `viewer`: native GTK4 + WebKitGTK 6.0 `hey-computer-viewer` (`src/viewer/`), using
+  `spawn_attach_stream` (`Request::Attach`) on active/`needs_attention` threads to stream
+  `ThreadSnapshot`, chunks, status notes, and `ask_user` prompts without cancelling on close;
+  bottom composer supports `queue_prompt` (`Enter`), `steer_prompt` (`Ctrl+Shift+Enter` /
+  **Steer now** with `interrupt: true`), inline `answer_question`, thread cancel, and slide-over
+  History/Schedules/Projects/Memory drawers.
+- `coding`: `src/coding/` (`[coding]`, `hey-computer coding`) discovers Claude Code and Antigravity
+  sessions and orchestrates managed sessions (`ClaudeDriver` + `AgyAcpDriver` over `agy acp
+  --process-per-session`), pairing an idle watchdog (`10 s` `AGY_WATCHDOG_INTERVAL`, 2
+  consecutive `is_agy_conversation_idle` confirmations past `30 s` `AGY_IDLE_SILENCE_THRESHOLD`
+  to synthesize completion when `agy` drops its RPC reply) with tmux `takeover`/`handback` and
+  startup orphan reconciliation in `store`.
 - `mock`: a scripted ACP agent, run as the hidden `debug mock-agent SCRIPT`, so the package
   installs one binary. Script format and log lines are documented at the top of `mock.rs`.
 - `debug`: hidden commands that check one part at a time (`config`, `instructions`, `context`,
   `prepare`, `classify`, `present`, `prompt`, `mock-agent`).
 - `nix/home-manager.nix`: the module (agent PATH including `cfg.package`,
-  obsidian shim, `recall.enable`, `mcp.servers` lowering `{ file = ...; }` to
-  `env_files`/`header_files`, skills, viewer launched via
-  `systemd-run --user --scope`, service with `NoNewPrivileges`). `nix/module-check.nix`
-  evaluates it in a minimal Home Manager configuration (`checks.module`).
-- `skills/{hyprland-desktop,openhue,recall,tmux,schedule,day-plan,defuddle,yt-dlp,gh,desktop-context}`: bundled skills installed to
-  `$out/share/hey-computer/skills`. Write only what has been checked against a
-  real system; say so where something comes from `--help` alone.
+  obsidian shim, `recall.enable`, `threads.*`, `projects.*`, `caller.*`, `coding.*`,
+  `mcp.servers` lowering `{ file = ...; }` to `env_files`/`header_files`, skills, viewer
+  launched via `systemd-run --user --scope`, service with `NoNewPrivileges`).
+  `nix/module-check.nix` evaluates it in a minimal Home Manager configuration (`checks.module`).
+- `skills/{browser,coding,day-plan,defuddle,desktop-context,gh,hyprland-desktop,messenger,openhue,projects,recall,schedule,tmux,yt-dlp}`:
+  bundled skills installed to `$out/share/hey-computer/skills`. Write only what has been checked
+  against a real system; say so where something comes from `--help` alone.
 
 ## Facts the code depends on (agy 1.5.13, measured)
 
@@ -212,7 +244,7 @@ subcommand is a client.
   `session/new` calls; after a 5 s keyring timeout it also writes
   `antigravity-cli/cache/antigravity-keyring-unavailable` and skips the keyring for 1 h. The
   daemon therefore clears that marker in `environment::prepare`, stops the agent on
-  `auth_required` without scheduling a background restart (so the next request spawns a fresh
+  `auth_required` without scheduling an automatic restart (so the next request spawns a fresh
   agent), and turns the error into a message naming `agy acp --login`.
 - agy's conversations, transcripts and logs (`agy/antigravity-cli/{conversations,brain,log}`)
   are pruned to `agent.history_days` before each agent start, never while agy runs.
