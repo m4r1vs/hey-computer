@@ -810,6 +810,13 @@ impl Default for ToolIcons {
     }
 }
 
+/// Default remote destination folder passed to `remarkable-ctl send-url --dir`.
+pub const DEFAULT_REMARKABLE_DIR: &str = "/Reading/Morning Brief";
+
+fn default_remarkable_dir() -> String {
+    DEFAULT_REMARKABLE_DIR.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Present {
@@ -843,6 +850,19 @@ pub struct Present {
     /// with the follow-up composer focused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reply_command: Vec<String>,
+    /// Optional command vector used by `hey-computer-viewer` to send external
+    /// article URLs to a reMarkable tablet (`{url}`, `{dir}`, and `{title}`
+    /// placeholders are substituted; when `{url}` is omitted, the validated
+    /// `http(s)://` URL is appended as the final argument). When empty, the
+    /// viewer auto-detects `remarkable-ctl` on `PATH` and invokes
+    /// `["remarkable-ctl", "send-url", "--dir", <remarkable_dir>, "--json", "--", <url>]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remarkable_command: Vec<String>,
+    /// Default remote reMarkable directory passed to auto-detected
+    /// `remarkable-ctl send-url --dir` and substituted for `{dir}` in custom
+    /// `present.remarkable_command`.
+    #[serde(default = "default_remarkable_dir")]
+    pub remarkable_dir: String,
     /// Copies an answer to the clipboard (`hey-computer last --copy`): program
     /// and arguments, fed the raw answer on stdin.
     pub clipboard: Vec<String>,
@@ -902,6 +922,8 @@ impl Default for Present {
             notifier: vec!["notify-send".to_string()],
             viewer: Vec::new(),
             reply_command: Vec::new(),
+            remarkable_command: Vec::new(),
+            remarkable_dir: default_remarkable_dir(),
             clipboard: vec!["wl-copy".to_string()],
             keep_answers: 20,
             speak: Speak::default(),
@@ -1029,6 +1051,14 @@ impl Config {
         }
         if !self.present.reply_command.is_empty() && self.present.reply_command[0].is_empty() {
             bail!("present.reply_command must name a program");
+        }
+        if !self.present.remarkable_command.is_empty()
+            && self.present.remarkable_command[0].trim().is_empty()
+        {
+            bail!("present.remarkable_command must name a program");
+        }
+        if self.present.remarkable_dir.chars().any(char::is_control) {
+            bail!("present.remarkable_dir must not contain control characters");
         }
         for (key, cmd) in [
             ("present.speak.command", &self.present.speak.command),
@@ -2777,5 +2807,45 @@ mod tests {
         .unwrap();
         parsed.validate().unwrap();
         assert!(!parsed.present.allow_silent_completion);
+    }
+
+    #[test]
+    fn present_remarkable_defaults_roundtrip_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.present.remarkable_command.is_empty());
+        assert_eq!(cfg.present.remarkable_dir, DEFAULT_REMARKABLE_DIR);
+        cfg.validate().unwrap();
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [present]
+            remarkable_command = ["remarkable-ctl", "send-url", "--dir", "{dir}", "{url}"]
+            remarkable_dir = "/Reading/Weekend"
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.present.remarkable_command,
+            vec!["remarkable-ctl", "send-url", "--dir", "{dir}", "{url}"]
+        );
+        assert_eq!(parsed.present.remarkable_dir, "/Reading/Weekend");
+
+        let serialized = toml::to_string(&parsed).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(
+            reparsed.present.remarkable_command,
+            parsed.present.remarkable_command
+        );
+        assert_eq!(reparsed.present.remarkable_dir, "/Reading/Weekend");
+
+        for bad in [
+            "[present]\nremarkable_command = [\"\"]\n",
+            "[present]\nremarkable_command = [\"   \"]\n",
+            "[present]\nremarkable_dir = \"/Reading/Bad\\nDir\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
     }
 }

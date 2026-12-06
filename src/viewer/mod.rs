@@ -45,11 +45,13 @@ use webkit6::{
 };
 
 use self::actions::{
-    SnippetOutcome, ViewerResumeState, allocate_unique_export_path, approve_distill_changes,
-    copy_to_clipboard_persistent, execute_snippet_with_timeout, export_text_document_to_dir,
-    load_viewer_resume_state, normalize_lexical, open_obsidian_note, open_path_with_xdg,
-    plan_openhue_commands, resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan,
-    save_skill_files, save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
+    REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, allocate_unique_export_path,
+    approve_distill_changes, copy_to_clipboard_persistent, execute_snippet_with_timeout,
+    export_text_document_to_dir, is_remarkable_available, load_viewer_resume_state,
+    normalize_lexical, open_obsidian_note, open_path_with_xdg, plan_openhue_commands,
+    resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
+    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
+    validate_remarkable_url,
 };
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
@@ -574,6 +576,11 @@ const START_BRIDGE_JS: &str = r#"
     copyExportedContent(path) {
       post({ type: "copy_exported_content", path: String(path ?? "") });
     },
+    sendToRemarkable(opts) {
+      if (opts && typeof opts === "object") {
+        post({ type: "send_to_remarkable", ...opts });
+      }
+    },
     closeWindow() {
       post({ type: "close" });
     },
@@ -730,6 +737,10 @@ struct IncomingMessage {
     widget_html_by_turn: Option<Vec<Option<String>>>,
     #[serde(default)]
     turns: Option<Value>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, alias = "request_id")]
+    request_id: Option<String>,
 }
 
 fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
@@ -1173,6 +1184,7 @@ pub fn run() -> Result<()> {
     let activated_day_plan_dates = load_activated_day_plan_dates(state_dir.as_deref());
     let available_profiles = build_available_profiles(&config);
     let profile_thinking_labels = build_profile_thinking_labels(&config);
+    let remarkable_available = is_remarkable_available(&config.present);
 
     let boot_payload = json!({
         "theme": theme_mode_str,
@@ -1198,6 +1210,8 @@ pub fn run() -> Result<()> {
         "vaultConfigured": vault.is_some(),
         "skillsDirConfigured": skills_dir.is_some(),
         "stateDirConfigured": state_dir.is_some(),
+        "remarkableAvailable": remarkable_available,
+        "remarkableDir": config.present.remarkable_dir,
         "todayJournalPath": today_journal,
         "activatedDayPlanDates": activated_day_plan_dates,
         "headless": cli.snapshot.is_some(),
@@ -3366,6 +3380,9 @@ fn handle_ipc_message(
         "export_answer" => {
             handle_export_answer(msg, state, webview);
         }
+        "send_to_remarkable" => {
+            handle_send_to_remarkable(msg, state, webview);
+        }
         "open_exported_path" => {
             let raw_path = msg.path.as_deref().unwrap_or("").trim();
             if raw_path.is_empty() {
@@ -3667,6 +3684,135 @@ fn handle_export_answer(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                         "type": "export_failed",
                         "format": format.extension(),
                         "message": "Export worker exited unexpectedly",
+                    }),
+                );
+            }
+        }
+    });
+}
+
+fn handle_send_to_remarkable(msg: &IncomingMessage, state: &Rc<AppState>, webview: &WebView) {
+    let request_id = msg
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let raw_url = msg.url.as_deref().unwrap_or("");
+    let title = msg
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let clean_url = match validate_remarkable_url(raw_url) {
+        Ok(u) => u,
+        Err(err) => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "remarkable_result",
+                    "requestId": request_id,
+                    "request_id": request_id,
+                    "ok": false,
+                    "url": raw_url.trim(),
+                    "message": format!("{err:#}"),
+                }),
+            );
+            return;
+        }
+    };
+
+    if !is_remarkable_available(&state.config.present) {
+        dispatch_to_js(
+            webview,
+            &json!({
+                "type": "remarkable_result",
+                "requestId": request_id,
+                "request_id": request_id,
+                "ok": false,
+                "url": clean_url,
+                "message": "reMarkable sender command is not available",
+            }),
+        );
+        return;
+    }
+
+    let present = state.config.present.clone();
+    let wv = webview.clone();
+    let started = std::time::Instant::now();
+    tracing::debug!(request_id = %request_id, url = %clean_url, "sending article to reMarkable");
+
+    glib::spawn_future_local(async move {
+        let url_for_bg = clean_url.clone();
+        let title_for_bg = title.clone();
+        let result = gio::spawn_blocking(move || {
+            send_url_to_remarkable(
+                &present,
+                &url_for_bg,
+                title_for_bg.as_deref(),
+                REMARKABLE_SEND_TIMEOUT,
+            )
+        })
+        .await;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(Ok(outcome)) => {
+                tracing::info!(
+                    request_id = %request_id,
+                    duration_ms = elapsed_ms,
+                    "sent article to reMarkable"
+                );
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "remarkable_result",
+                        "requestId": request_id,
+                        "request_id": request_id,
+                        "ok": true,
+                        "url": clean_url,
+                        "title": outcome.title,
+                        "remotePath": outcome.remote_path,
+                        "remoteDir": outcome.remote_dir,
+                        "message": outcome.message,
+                    }),
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    duration_ms = elapsed_ms,
+                    "reMarkable send failed: {err:#}"
+                );
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "remarkable_result",
+                        "requestId": request_id,
+                        "request_id": request_id,
+                        "ok": false,
+                        "url": clean_url,
+                        "message": format!("{err:#}"),
+                    }),
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    duration_ms = elapsed_ms,
+                    "reMarkable worker exited unexpectedly"
+                );
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "remarkable_result",
+                        "requestId": request_id,
+                        "request_id": request_id,
+                        "ok": false,
+                        "url": clean_url,
+                        "message": "reMarkable worker exited unexpectedly",
                     }),
                 );
             }
@@ -8278,5 +8424,39 @@ mod tests {
             !escape_body.contains("hostCancelThread") && !escape_body.contains("cancel_thread"),
             "Escape handler must NEVER send cancel_thread"
         );
+    }
+
+    #[test]
+    fn incoming_send_to_remarkable_parses_snake_and_camel_request_ids() {
+        let snake = json!({
+            "type": "send_to_remarkable",
+            "url": "https://example.org/weekend-essay",
+            "title": "Weekend Essay",
+            "request_id": "rm-1"
+        });
+        let msg_snake: super::IncomingMessage =
+            serde_json::from_value(snake).expect("parse snake_case send_to_remarkable");
+        assert_eq!(msg_snake.msg_type, "send_to_remarkable");
+        assert_eq!(
+            msg_snake.url.as_deref(),
+            Some("https://example.org/weekend-essay")
+        );
+        assert_eq!(msg_snake.title.as_deref(), Some("Weekend Essay"));
+        assert_eq!(msg_snake.request_id.as_deref(), Some("rm-1"));
+
+        let camel = json!({
+            "type": "send_to_remarkable",
+            "url": "https://example.org/news-item",
+            "requestId": "rm-2"
+        });
+        let msg_camel: super::IncomingMessage =
+            serde_json::from_value(camel).expect("parse camelCase send_to_remarkable");
+        assert_eq!(msg_camel.msg_type, "send_to_remarkable");
+        assert_eq!(
+            msg_camel.url.as_deref(),
+            Some("https://example.org/news-item")
+        );
+        assert_eq!(msg_camel.title, None);
+        assert_eq!(msg_camel.request_id.as_deref(), Some("rm-2"));
     }
 }

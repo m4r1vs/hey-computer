@@ -518,6 +518,8 @@ max_lines = 4                       # so do answers with more lines
 notifier = ["notify-send"]          # called with notify-send's options
 viewer = []                         # e.g. ["hey-computer-viewer", "--turn-id", "{id}", "{file}"]
 # reply_command = ["rofi-ask", "--reply-to", "{id}"]
+# remarkable_command = ["remarkable-ctl", "send-url", "--dir", "/Reading/Morning Brief"]
+remarkable_dir = "/Reading/Morning Brief" # destination folder for auto-detected `remarkable-ctl send-url`
 clipboard = ["wl-copy"]             # fed the raw answer on stdin by `hey-computer last --copy`
 keep_answers = 20                   # answer files kept in $XDG_RUNTIME_DIR/hey-computer
 
@@ -732,6 +734,8 @@ told about Obsidian.
 | `viewer.package` | `null` | optional external viewer package; `null` uses the built-in `hey-computer-viewer` |
 | `viewer.command` | `["${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]` | started in its own `systemd-run --user --scope` |
 | `present.allowSilentCompletion` | `true` | allows interactive turns to complete silently (no notification or TTS) when the model returns `SILENT_OK` for an immediately apparent action (`present.allow_silent_completion`) |
+| `present.remarkableCommand` | `[]` | optional command vector invoked by `hey-computer-viewer` to send external article links to a reMarkable tablet (`present.remarkable_command`; auto-detects `remarkable-ctl` on `PATH` when empty) |
+| `present.remarkableDir` | `"/Reading/Morning Brief"` | default remote folder passed to auto-detected `remarkable-ctl send-url --dir` and substituted for `{dir}` in custom `present.remarkableCommand` (`present.remarkable_dir`) |
 | `speak.enable` | `false` | enables `[present.speak]` spoken answers & earcons (`voiceOnly = true` by default; pairs with `pkgs.piper-tts` -> `pw-play` when `voiceEn`/`voiceDe` are set) |
 | `toolIcons.enable` | `false` | appends sequential Nerd Font tool and MCP server icons to live progress and completion notification titles (`present.tool_icons.enabled`) |
 | `notifications.enable` | `false` | enables Hold-and-Enrich incoming desktop notification drafting (`[notifications]`, restricted lane + `draft_checkpoints` in `history.db`) |
@@ -838,6 +842,14 @@ for dark/light portal updates):
     the viewer is in dark mode).
   Completion shows an actionable handoff toast with **Copy Path**, **Open
   File**, **Open Folder**, and (for text formats) **Copy Content**.
+- **Read on reMarkable:** When `present.remarkable_command` is configured or
+  `remarkable-ctl` is detected on `PATH`, external `http(s)://` article links in
+  news and reading sections display a subtle **reMarkable** action chip. Clicking
+  it runs the command asynchronously off the GTK4 main thread (by default
+  `remarkable-ctl send-url --dir "/Reading/Morning Brief" --json -- <url>`,
+  overridable via `present.remarkable_dir` / `present.remarkable_command`),
+  transitioning the chip through `Sending…` to `Sent ✓` (or `Failed` for retry)
+  with toast confirmation.
 
 **Raw HTML and remote images are disarmed.** All viewer assets load from an
 in-memory `hc://` URI scheme with external navigation blocked (`https://`,

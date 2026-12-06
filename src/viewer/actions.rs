@@ -2,6 +2,7 @@
 //! Vault Journal appends/task-toggles, `0700`/`0600` skill template writing,
 //! human-gated `distill_diff` application, and `openhue` room/scene control.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use hey_computer::config::Config;
+use hey_computer::config::{Config, DEFAULT_REMARKABLE_DIR, Present};
 use hey_computer::render::{
     ExportDocument, ExportFormat, render_export_html, render_export_markdown,
     render_export_plain_text,
@@ -2099,6 +2100,422 @@ pub fn open_path_with_xdg(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/* --------------------------------------------------------------------------
+Read on reMarkable (`remarkable-ctl send-url` / `present.remarkable_command`)
+-------------------------------------------------------------------------- */
+
+pub const DEFAULT_REMARKABLE_PROGRAM: &str = "remarkable-ctl";
+pub const REMARKABLE_SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_REMARKABLE_URL_BYTES: usize = 4096;
+const MAX_REMARKABLE_TITLE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemarkableSendOutcome {
+    pub title: Option<String>,
+    pub remote_path: Option<String>,
+    pub remote_dir: Option<String>,
+    pub message: String,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+/// Resolve `program` either as an explicit path (containing `/`) or against
+/// `path_env` (Unix `PATH`), returning the first executable regular file (following symlinks).
+pub fn find_executable_in_path(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if trimmed.contains('/') {
+        let candidate = PathBuf::from(trimmed);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Return whether a reMarkable article-sending command is configured and
+/// executable, or `remarkable-ctl` is executable on `path_env`.
+pub fn is_remarkable_available_with_path(present: &Present, path_env: Option<&OsStr>) -> bool {
+    let program = present
+        .remarkable_command
+        .first()
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_REMARKABLE_PROGRAM);
+    find_executable_in_path(program, path_env).is_some()
+}
+
+/// Startup availability check using the process's current `PATH`.
+pub fn is_remarkable_available(present: &Present) -> bool {
+    is_remarkable_available_with_path(present, std::env::var_os("PATH").as_deref())
+}
+
+/// Validate that `raw` is a clean `http://` or `https://` URL with a non-empty
+/// host/authority and no whitespace, control characters, or flag-injection prefix.
+pub fn validate_remarkable_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Article URL is empty");
+    }
+    if trimmed.len() > MAX_REMARKABLE_URL_BYTES {
+        bail!("Article URL exceeds maximum supported length");
+    }
+    if trimmed.starts_with('-') {
+        bail!("Article URL must not start with `-`");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Article URL contains invalid whitespace or control characters");
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        bail!("Article URL must start with http:// or https://");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        bail!("Only http:// and https:// URLs can be sent to reMarkable");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.starts_with('-')
+        || !authority.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        bail!("Article URL is missing a valid host");
+    }
+    Ok(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
+
+fn sanitize_optional_title(title: Option<&str>) -> Option<String> {
+    let raw = title?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_REMARKABLE_TITLE_CHARS));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+        if cleaned.chars().count() >= MAX_REMARKABLE_TITLE_CHARS {
+            break;
+        }
+    }
+    let final_title = cleaned.trim();
+    (!final_title.is_empty()).then(|| final_title.to_string())
+}
+
+fn resolved_remarkable_dir(present: &Present) -> Result<String> {
+    let dir = present.remarkable_dir.trim();
+    let effective = if dir.is_empty() {
+        DEFAULT_REMARKABLE_DIR
+    } else {
+        dir
+    };
+    if effective.chars().any(char::is_control) {
+        bail!("present.remarkable_dir contains control characters");
+    }
+    Ok(effective.to_string())
+}
+
+/// Build direct argv `(program, args)` for sending an article URL to reMarkable.
+/// Never invokes a shell; rejects non-HTTP(S) URLs and control characters.
+pub fn build_remarkable_argv(
+    present: &Present,
+    url: &str,
+    title: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    let clean_url = validate_remarkable_url(url)?;
+    let remote_dir = resolved_remarkable_dir(present)?;
+    let clean_title = sanitize_optional_title(title);
+
+    if present.remarkable_command.is_empty() {
+        return Ok((
+            DEFAULT_REMARKABLE_PROGRAM.to_string(),
+            vec![
+                "send-url".to_string(),
+                "--dir".to_string(),
+                remote_dir,
+                "--json".to_string(),
+                "--".to_string(),
+                clean_url,
+            ],
+        ));
+    }
+
+    let program = present.remarkable_command[0].trim();
+    if program.is_empty() || program.chars().any(char::is_control) {
+        bail!("present.remarkable_command must name a valid program");
+    }
+
+    let title_str = clean_title.as_deref().unwrap_or("");
+    let mut url_substituted = false;
+    let mut args = Vec::with_capacity(present.remarkable_command.len());
+    for raw_arg in &present.remarkable_command[1..] {
+        if raw_arg.contains("{url}") {
+            url_substituted = true;
+        }
+        let expanded = raw_arg
+            .replace("{url}", &clean_url)
+            .replace("{dir}", &remote_dir)
+            .replace("{title}", title_str);
+        args.push(expanded);
+    }
+    if !url_substituted {
+        args.push(clean_url);
+    }
+    Ok((program.to_string(), args))
+}
+
+fn compact_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in input.trim().chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                if count + 1 >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+        } else {
+            if count + 1 >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            line.strip_prefix("remarkable-ctl:")
+                .map(str::trim)
+                .unwrap_or(line)
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse stdout/stderr and exit code from `remarkable-ctl send-url` (JSON or plain text)
+/// or a custom `present.remarkable_command`.
+pub fn parse_remarkable_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    fallback_title: Option<&str>,
+    fallback_dir: &str,
+) -> Result<RemarkableSendOutcome> {
+    let parsed_json = serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    let clean_fallback_title = sanitize_optional_title(fallback_title);
+    let clean_fallback_dir = fallback_dir.trim();
+
+    if exit_code == Some(0) {
+        if let Some(obj) = parsed_json {
+            if obj.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = obj
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("reMarkable upload failed");
+                let hint = obj
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let combined = match hint {
+                    Some(h) if !err.contains(h) => format!("{err} ({h})"),
+                    _ => err.to_string(),
+                };
+                bail!("{}", compact_text(&combined, 240));
+            }
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or(clean_fallback_title);
+            let remote_path = obj
+                .get("remote_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let remote_dir = obj
+                .get("remote_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    (!clean_fallback_dir.is_empty()).then(|| clean_fallback_dir.to_string())
+                });
+
+            let message = match (&title, &remote_dir, &remote_path) {
+                (Some(t), Some(d), _) => {
+                    format!("Sent \"{}\" to {d}", compact_text(t, 80))
+                }
+                (Some(t), None, Some(p)) => {
+                    format!("Sent \"{}\" -> {p}", compact_text(t, 80))
+                }
+                (None, _, Some(p)) => format!("Sent to {p}"),
+                (Some(t), None, None) => format!("Sent \"{}\" to reMarkable", compact_text(t, 80)),
+                (None, Some(d), None) => format!("Sent to {d}"),
+                (None, None, None) => "Sent to reMarkable".to_string(),
+            };
+            return Ok(RemarkableSendOutcome {
+                title,
+                remote_path,
+                remote_dir,
+                message,
+            });
+        }
+
+        let message = if let Some(first_line) = first_meaningful_line(stdout) {
+            compact_text(&first_line, 200)
+        } else if let Some(t) = clean_fallback_title.as_deref() {
+            if !clean_fallback_dir.is_empty() {
+                format!("Sent \"{}\" to {clean_fallback_dir}", compact_text(t, 80))
+            } else {
+                format!("Sent \"{}\" to reMarkable", compact_text(t, 80))
+            }
+        } else {
+            "Sent to reMarkable".to_string()
+        };
+        return Ok(RemarkableSendOutcome {
+            title: clean_fallback_title,
+            remote_path: None,
+            remote_dir: (!clean_fallback_dir.is_empty()).then(|| clean_fallback_dir.to_string()),
+            message,
+        });
+    }
+
+    if let Some(obj) = parsed_json
+        && let Some(err) = obj
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let hint = obj
+            .get("hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let combined = match hint {
+            Some(h) if !err.contains(h) => format!("{err} — {h}"),
+            _ => err.to_string(),
+        };
+        bail!("{}", compact_text(&combined, 240));
+    }
+
+    if let Some(line) = first_meaningful_line(stderr) {
+        bail!("{}", compact_text(&line, 240));
+    }
+    if let Some(line) = first_meaningful_line(stdout) {
+        bail!("{}", compact_text(&line, 240));
+    }
+    match exit_code {
+        Some(code) => bail!("reMarkable command exited with status {code}"),
+        None => bail!("reMarkable command was terminated by signal"),
+    }
+}
+
+/// Run the configured (or auto-detected `remarkable-ctl`) command directly via
+/// argv execution with a wall-clock timeout and bounded output pipes.
+pub fn send_url_to_remarkable(
+    present: &Present,
+    url: &str,
+    title: Option<&str>,
+    timeout: Duration,
+) -> Result<RemarkableSendOutcome> {
+    let fallback_dir = resolved_remarkable_dir(present)?;
+    let (program, args) = build_remarkable_argv(present, url, title)?;
+
+    let mut child = Command::new(&program)
+        .args(&args)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning `{program}`"))?;
+
+    let pid = child.id() as i32;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || read_bounded_pipe(out_pipe, 64 * 1024));
+    let err_handle = std::thread::spawn(move || read_bounded_pipe(err_pipe, 16 * 1024));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    if pid > 0 {
+                        // SAFETY: child was spawned in its own process group (`process_group(0)`),
+                        // so `-pid` targets only the reMarkable command and its descendants.
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    bail!("`{program}` timed out after {}s", timeout.as_secs().max(1));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(err).with_context(|| format!("waiting for `{program}`"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    parse_remarkable_output(status.code(), &stdout, &stderr, title, &fallback_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2233,6 +2650,295 @@ mod tests {
             export_text_document_to_dir(&dir, "2026-12-06", &empty, ExportFormat::Markdown, None)
                 .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_remarkable_urls_strictly() {
+        assert_eq!(
+            validate_remarkable_url("  https://example.org/news/story?a=1&b=2#top  ").unwrap(),
+            "https://example.org/news/story?a=1&b=2#top"
+        );
+        assert_eq!(
+            validate_remarkable_url("HTTP://Example.Com/Article").unwrap(),
+            "http://Example.Com/Article"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "hc://app/index.html",
+            "data:text/html,<h1>x</h1>",
+            "mailto:reader@example.org",
+            "--dir=/tmp",
+            "-v",
+            "https://",
+            "https:///etc/passwd",
+            "https://--flag/article",
+            "https://example.org/has space",
+            "https://example.org/has\nnewline",
+            "https://example.org/has\0nul",
+        ] {
+            assert!(
+                validate_remarkable_url(bad).is_err(),
+                "expected URL `{bad:?}` to be rejected"
+            );
+        }
+
+        let too_long = format!(
+            "https://example.org/{}",
+            "a".repeat(MAX_REMARKABLE_URL_BYTES)
+        );
+        assert!(validate_remarkable_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn builds_remarkable_argv_for_default_and_custom_commands() {
+        let mut present = Present::default();
+        let (prog, args) =
+            build_remarkable_argv(&present, "https://example.org/essay", Some("Essay")).unwrap();
+        assert_eq!(prog, "remarkable-ctl");
+        assert_eq!(
+            args,
+            vec![
+                "send-url",
+                "--dir",
+                "/Reading/Morning Brief",
+                "--json",
+                "--",
+                "https://example.org/essay",
+            ]
+        );
+
+        present.remarkable_dir = "/Reading/Weekend".to_string();
+        let (prog, args) =
+            build_remarkable_argv(&present, "https://example.org/essay", None).unwrap();
+        assert_eq!(prog, "remarkable-ctl");
+        assert_eq!(args[2], "/Reading/Weekend");
+
+        // Custom command without `{url}` appends validated URL at the end.
+        present.remarkable_command = vec![
+            "/usr/local/bin/custom-rm".to_string(),
+            "send".to_string(),
+            "--dir".to_string(),
+            "{dir}".to_string(),
+        ];
+        let (prog, args) =
+            build_remarkable_argv(&present, "https://example.org/piece", Some("My Piece")).unwrap();
+        assert_eq!(prog, "/usr/local/bin/custom-rm");
+        assert_eq!(
+            args,
+            vec![
+                "send",
+                "--dir",
+                "/Reading/Weekend",
+                "https://example.org/piece",
+            ]
+        );
+
+        // Custom command with explicit `{url}` and `{title}` placeholders.
+        present.remarkable_command = vec![
+            "my-rm".to_string(),
+            "--title".to_string(),
+            "{title}".to_string(),
+            "--target".to_string(),
+            "{dir}".to_string(),
+            "{url}".to_string(),
+        ];
+        let (prog, args) = build_remarkable_argv(
+            &present,
+            "https://example.org/piece",
+            Some("Line 1\nLine 2"),
+        )
+        .unwrap();
+        assert_eq!(prog, "my-rm");
+        assert_eq!(
+            args,
+            vec![
+                "--title",
+                "Line 1 Line 2",
+                "--target",
+                "/Reading/Weekend",
+                "https://example.org/piece",
+            ]
+        );
+
+        // Invalid URL is always rejected.
+        assert!(build_remarkable_argv(&present, "javascript:alert(1)", None).is_err());
+    }
+
+    #[test]
+    fn detects_remarkable_command_availability_from_path_and_explicit_paths() {
+        let dir = make_temp_dir("remarkable-avail");
+        let empty_path = std::ffi::OsString::new();
+        let present = Present::default();
+        assert!(!is_remarkable_available_with_path(&present, None));
+        assert!(!is_remarkable_available_with_path(
+            &present,
+            Some(empty_path.as_os_str())
+        ));
+        assert!(!is_remarkable_available_with_path(
+            &present,
+            Some(dir.as_os_str())
+        ));
+
+        // Non-executable file with matching name must not count as available.
+        let bin_path = dir.join("remarkable-ctl");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_remarkable_available_with_path(
+            &present,
+            Some(dir.as_os_str())
+        ));
+
+        // Executable file on PATH counts as available.
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_remarkable_available_with_path(
+            &present,
+            Some(dir.as_os_str())
+        ));
+
+        // Explicit configured path works even without PATH.
+        let mut explicit = Present {
+            remarkable_command: vec![bin_path.display().to_string(), "send-url".to_string()],
+            ..Default::default()
+        };
+        assert!(is_remarkable_available_with_path(&explicit, None));
+
+        // Explicit missing path reports unavailable.
+        explicit.remarkable_command = vec![dir.join("does-not-exist").display().to_string()];
+        assert!(!is_remarkable_available_with_path(
+            &explicit,
+            Some(dir.as_os_str())
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_remarkable_ctl_json_and_plain_outputs() {
+        let json_ok = r#"{
+            "ok": true,
+            "title": "Systems Essay",
+            "remote_dir": "/Reading/Morning Brief",
+            "remote_path": "/Reading/Morning Brief/Systems Essay"
+        }"#;
+        let out =
+            parse_remarkable_output(Some(0), json_ok, "", None, "/Reading/Morning Brief").unwrap();
+        assert_eq!(out.title.as_deref(), Some("Systems Essay"));
+        assert_eq!(out.remote_dir.as_deref(), Some("/Reading/Morning Brief"));
+        assert_eq!(
+            out.remote_path.as_deref(),
+            Some("/Reading/Morning Brief/Systems Essay")
+        );
+        assert_eq!(
+            out.message,
+            "Sent \"Systems Essay\" to /Reading/Morning Brief"
+        );
+
+        let json_auth_err = r#"{
+            "ok": false,
+            "error": "reMarkable Cloud is not authenticated yet.",
+            "hint": "Run 'remarkable-ctl auth' to pair."
+        }"#;
+        let err =
+            parse_remarkable_output(Some(2), json_auth_err, "", None, "/Reading/Morning Brief")
+                .unwrap_err();
+        assert!(err.to_string().contains("not authenticated"));
+        assert!(err.to_string().contains("remarkable-ctl auth"));
+
+        let plain_ok = parse_remarkable_output(
+            Some(0),
+            "Sent 'Local News' -> /Reading/Morning Brief/Local News\nSource: https://example.org\n",
+            "",
+            None,
+            "/Reading/Morning Brief",
+        )
+        .unwrap();
+        assert_eq!(
+            plain_ok.message,
+            "Sent 'Local News' -> /Reading/Morning Brief/Local News"
+        );
+
+        let stderr_err = parse_remarkable_output(
+            Some(1),
+            "",
+            "remarkable-ctl: defuddle failed to parse https://example.org\nHint: try again\n",
+            None,
+            "/Reading/Morning Brief",
+        )
+        .unwrap_err();
+        assert_eq!(
+            stderr_err.to_string(),
+            "defuddle failed to parse https://example.org"
+        );
+    }
+
+    #[test]
+    fn executes_remarkable_command_directly_without_shell_interpolation() {
+        let dir = make_temp_dir("remarkable-exec");
+        let args_log = dir.join("args.txt");
+        let script = dir.join("mock-remarkable-ctl");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '{{\"ok\":true,\"title\":\"Mock Article\",\"remote_dir\":\"/Reading/Morning Brief\",\"remote_path\":\"/Reading/Morning Brief/Mock Article\"}}\\n'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut present = Present {
+            remarkable_command: vec![
+                script.display().to_string(),
+                "send-url".to_string(),
+                "--dir".to_string(),
+                "{dir}".to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+            ],
+            ..Default::default()
+        };
+
+        // URL with shell metacharacters (& and $) must be passed verbatim via argv.
+        let url = "https://example.org/news?a=1&b=$HOME";
+        let outcome =
+            send_url_to_remarkable(&present, url, Some("Headline"), Duration::from_secs(10))
+                .unwrap();
+        assert_eq!(outcome.title.as_deref(), Some("Mock Article"));
+        assert_eq!(
+            outcome.message,
+            "Sent \"Mock Article\" to /Reading/Morning Brief"
+        );
+        let recorded = std::fs::read_to_string(&args_log).unwrap();
+        let recorded_lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            recorded_lines,
+            vec![
+                "send-url",
+                "--dir",
+                "/Reading/Morning Brief",
+                "--json",
+                "--",
+                url,
+            ]
+        );
+
+        // Failing script surfaces structured error cleanly.
+        let fail_script = dir.join("mock-remarkable-fail");
+        std::fs::write(
+            &fail_script,
+            "#!/bin/sh\nprintf '{\"ok\":false,\"error\":\"upload rejected\",\"hint\":\"check auth\"}\\n'\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        present.remarkable_command = vec![fail_script.display().to_string()];
+        let err = send_url_to_remarkable(&present, url, None, Duration::from_secs(10)).unwrap_err();
+        assert!(err.to_string().contains("upload rejected"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

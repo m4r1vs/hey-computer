@@ -179,7 +179,11 @@
   # merge alongside programs.hey-computer.mcp.servers.
   custom = evaluate {
     viewer.package = null;
-    present.allowSilentCompletion = false;
+    present = {
+      allowSilentCompletion = false;
+      remarkableCommand = ["my-remarkable" "send-url" "--dir" "{dir}" "{url}"];
+      remarkableDir = "/Reading/Custom";
+    };
     mcp.servers.nixos.command = "/bin/true";
     settings = {
       mcp.extra_srv = {
@@ -423,6 +427,17 @@
   "present.allowSilentCompletion defaults to true";
   assert lib.assertMsg ((settingsOf custom).present.allow_silent_completion == false)
   "present.allowSilentCompletion = false forwards to present.allow_silent_completion";
+  assert lib.assertMsg ((settingsOf full).present.remarkable_dir == "/Reading/Morning Brief")
+  "present.remarkableDir defaults to /Reading/Morning Brief";
+  assert lib.assertMsg (!((settingsOf full).present ? remarkable_command))
+  "present.remarkableCommand is omitted when empty so the viewer auto-detects remarkable-ctl";
+  assert lib.assertMsg ((settingsOf custom).present.remarkable_dir == "/Reading/Custom")
+  "present.remarkableDir forwards to present.remarkable_dir";
+  assert lib.assertMsg (
+    (settingsOf custom).present.remarkable_command
+    == ["my-remarkable" "send-url" "--dir" "{dir}" "{url}"]
+  )
+  "present.remarkableCommand forwards to present.remarkable_command";
   assert lib.assertMsg ((settingsOf full).present.tool_icons.enabled == true)
   "toolIcons.enable forwards to present.tool_icons.enabled";
   assert lib.assertMsg ((settingsOf full).mcp.demo.icon == "" && (settingsOf full).mcp.demo.tool_icons."*gmail*" == "")

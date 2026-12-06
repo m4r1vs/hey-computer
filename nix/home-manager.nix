@@ -1650,6 +1650,30 @@ in {
           for an immediately apparent action (`settings.present.allow_silent_completion`).
         '';
       };
+
+      remarkableCommand = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        example = literalExpression ''["remarkable-ctl" "send-url" "--dir" "/Reading/Morning Brief"]'';
+        description = ''
+          Optional command vector used by `hey-computer-viewer` to send
+          external article links to a reMarkable tablet (`settings.present.remarkable_command`).
+          Supports `{url}`, `{dir}`, and `{title}` placeholders (appends the
+          validated `http(s)://` URL when `{url}` is omitted). When empty, the
+          viewer auto-detects `remarkable-ctl` on `PATH` and invokes
+          `remarkable-ctl send-url --dir <remarkableDir> --json -- <url>`.
+        '';
+      };
+
+      remarkableDir = mkOption {
+        type = types.str;
+        default = "/Reading/Morning Brief";
+        description = ''
+          Default remote reMarkable directory passed to auto-detected
+          `remarkable-ctl send-url --dir` and substituted for `{dir}` in custom
+          `present.remarkableCommand` (`settings.present.remarkable_dir`).
+        '';
+      };
     };
 
     speak = {
@@ -2165,6 +2189,8 @@ in {
       };
       present = {
         allow_silent_completion = mkDefault cfg.present.allowSilentCompletion;
+        remarkable_command = mkIf (cfg.present.remarkableCommand != []) (mkDefault cfg.present.remarkableCommand);
+        remarkable_dir = mkDefault cfg.present.remarkableDir;
         viewer = mkIf (cfg.viewer.command != []) (mkDefault (viewerLauncher ++ cfg.viewer.command));
         clipboard = mkDefault [(lib.getExe' pkgs.wl-clipboard "wl-copy")];
         tool_icons = mkIf (cfg.toolIcons.enable || cfg.toolIcons.kinds != {} || cfg.toolIcons.commands != {}) {

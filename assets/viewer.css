@@ -828,6 +828,95 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
   text-align: left;
 }
 
+/* Subtle Editorial "Read on reMarkable" Action Chip */
+.remarkable-send-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  margin-left: 0.42rem;
+  padding: 0.08rem 0.44rem;
+  border-radius: 999px;
+  border: 1px solid var(--card-border);
+  background-color: rgba(var(--tertiary-bg-color), 0.42);
+  color: rgb(var(--muted-text-color));
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.68rem;
+  font-weight: 500;
+  font-style: normal;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  vertical-align: 0.06em;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.82;
+  transition:
+    opacity 120ms ease,
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.remarkable-send-btn:hover:not(:disabled),
+.remarkable-send-btn:focus-visible:not(:disabled) {
+  opacity: 1;
+  color: rgb(var(--primary-text-color));
+  background-color: rgba(var(--primary-color), 0.13);
+  border-color: var(--card-border-strong);
+  outline: none;
+}
+
+.remarkable-send-btn:focus-visible {
+  box-shadow: 0 0 0 2px rgba(var(--primary-color), 0.28);
+}
+
+.remarkable-send-icon {
+  flex: 0 0 auto;
+  opacity: 0.86;
+}
+
+.remarkable-send-btn[data-state="sending"] {
+  opacity: 0.96;
+  cursor: progress;
+  color: rgb(var(--primary-color));
+  border-color: rgba(var(--primary-color), 0.36);
+  background-color: rgba(var(--primary-color), 0.1);
+  animation: remarkablePulse 1.4s ease-in-out infinite;
+}
+
+.remarkable-send-btn[data-state="sent"] {
+  opacity: 0.92;
+  cursor: default;
+  color: var(--fx-green);
+  border-color: rgba(var(--fx-green-rgb), 0.34);
+  background-color: rgba(var(--fx-green-rgb), 0.1);
+}
+
+.remarkable-send-btn[data-state="error"] {
+  opacity: 0.96;
+  cursor: pointer;
+  color: var(--fx-red);
+  border-color: rgba(var(--fx-red-rgb), 0.38);
+  background-color: rgba(var(--fx-red-rgb), 0.1);
+}
+
+.remarkable-send-btn[data-state="error"]:hover,
+.remarkable-send-btn[data-state="error"]:focus-visible {
+  opacity: 1;
+  color: var(--fx-red);
+  border-color: rgba(var(--fx-red-rgb), 0.62);
+  background-color: rgba(var(--fx-red-rgb), 0.16);
+}
+
+@keyframes remarkablePulse {
+  0%, 100% {
+    opacity: 0.96;
+  }
+  50% {
+    opacity: 0.62;
+  }
+}
+
 .markdown-content li:has(> input[type="checkbox"]),
 .markdown-content li:has(> p > input[type="checkbox"]) {
   list-style: none;
@@ -4832,6 +4921,7 @@ math * {
   .thread-project-banner,
   .schedule-chip,
   .project-badge-chip,
+  .remarkable-send-btn,
   .w-btn {
     display: none !important;
   }

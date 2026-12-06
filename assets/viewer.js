@@ -290,6 +290,15 @@
     return hostPost({ type: "copy_exported_content", path: String(path) });
   }
 
+  function hostSendToRemarkable(payload) {
+    if (!payload || !payload.url) return false;
+    if (rawHost && typeof rawHost.sendToRemarkable === "function") {
+      rawHost.sendToRemarkable(payload);
+      return true;
+    }
+    return hostPost({ type: "send_to_remarkable", ...payload });
+  }
+
   function hostSearchHistory(query) {
     if (rawHost && typeof rawHost.searchHistory === "function") {
       rawHost.searchHistory({ query: query });
@@ -1020,6 +1029,14 @@
         : [],
       availableProfiles: availableProfiles,
       profileThinkingLabels: profileThinkingLabels,
+      remarkableAvailable: Boolean(
+        boot.remarkableAvailable || boot.remarkable_available
+      ),
+      remarkableDir:
+        typeof (boot.remarkableDir || boot.remarkable_dir) === "string" &&
+        String(boot.remarkableDir || boot.remarkable_dir).trim()
+          ? String(boot.remarkableDir || boot.remarkable_dir).trim()
+          : "/Reading/Morning Brief",
       selectedProfile: "auto",
       thread: thread,
       latestTurnId: latestTurnId,
@@ -1922,6 +1939,264 @@
   }
 
   /* ------------------------------------------------------------------------
+     Read on reMarkable — Subtle Editorial Chips for News & Reading Links
+     ------------------------------------------------------------------------ */
+  let remarkableRequestSeq = 0;
+  const remarkableRequestsById = new Map();
+  const remarkableStateByUrl = new Map();
+
+  const READING_SECTION_HEADING_RE =
+    /\b(news|headlines|reading|reads|articles|essays|digest|nachrichten|lekt[uü]re|leseliste|artikel)\b/i;
+
+  function isReadingSectionHeading(text) {
+    const clean = String(text || "").trim();
+    if (!clean) return false;
+    return READING_SECTION_HEADING_RE.test(clean);
+  }
+
+  function buildRemarkableTabletIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "11");
+    svg.setAttribute("height", "11");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.45");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("remarkable-send-icon");
+
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "2.5");
+    rect.setAttribute("y", "1.75");
+    rect.setAttribute("width", "11");
+    rect.setAttribute("height", "12.5");
+    rect.setAttribute("rx", "1.6");
+    svg.appendChild(rect);
+
+    const line1 = document.createElementNS(ns, "line");
+    line1.setAttribute("x1", "5.25");
+    line1.setAttribute("y1", "5");
+    line1.setAttribute("x2", "10.75");
+    line1.setAttribute("y2", "5");
+    svg.appendChild(line1);
+
+    const line2 = document.createElementNS(ns, "line");
+    line2.setAttribute("x1", "5.25");
+    line2.setAttribute("y1", "7.8");
+    line2.setAttribute("x2", "10.75");
+    line2.setAttribute("y2", "7.8");
+    svg.appendChild(line2);
+
+    const line3 = document.createElementNS(ns, "line");
+    line3.setAttribute("x1", "5.25");
+    line3.setAttribute("y1", "10.6");
+    line3.setAttribute("x2", "8.6");
+    line3.setAttribute("y2", "10.6");
+    svg.appendChild(line3);
+
+    return svg;
+  }
+
+  function applyRemarkableButtonState(btn, status, detailMessage) {
+    if (!btn) return;
+    const norm = status || "idle";
+    btn.dataset.state = norm;
+    const labelEl = btn.querySelector(".remarkable-send-label");
+    const targetDir = state.remarkableDir || "/Reading/Morning Brief";
+
+    if (norm === "sending") {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      if (labelEl) labelEl.textContent = "Sending…";
+      btn.title = "Sending article to reMarkable (" + targetDir + ")…";
+    } else if (norm === "sent") {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "false");
+      if (labelEl) labelEl.textContent = "Sent ✓";
+      btn.title = detailMessage || ("Sent to reMarkable (" + targetDir + ")");
+    } else if (norm === "error") {
+      btn.disabled = false;
+      btn.setAttribute("aria-busy", "false");
+      if (labelEl) labelEl.textContent = "Failed";
+      btn.title =
+        (detailMessage ? detailMessage + " — " : "") + "Click to retry sending to reMarkable";
+    } else {
+      btn.disabled = false;
+      btn.setAttribute("aria-busy", "false");
+      if (labelEl) labelEl.textContent = "reMarkable";
+      btn.title = "Read on reMarkable (" + targetDir + ")";
+    }
+  }
+
+  function syncRemarkableButtonsForUrl(url, status, detailMessage) {
+    if (!url) return;
+    const all = Array.prototype.slice.call(
+      document.querySelectorAll(".remarkable-send-btn")
+    );
+    all.forEach(function (btn) {
+      if (btn.dataset.url === url) {
+        applyRemarkableButtonState(btn, status, detailMessage);
+      }
+    });
+  }
+
+  function createRemarkableSendButton(url, title) {
+    const btn = el("button", "remarkable-send-btn");
+    btn.type = "button";
+    btn.dataset.url = url;
+    if (title) btn.dataset.title = title;
+    btn.setAttribute(
+      "aria-label",
+      "Read on reMarkable" + (title ? ": " + title : "")
+    );
+    btn.appendChild(buildRemarkableTabletIcon());
+    btn.appendChild(el("span", "remarkable-send-label", "reMarkable"));
+
+    const existing = remarkableStateByUrl.get(url);
+    applyRemarkableButtonState(
+      btn,
+      existing ? existing.status : "idle",
+      existing ? existing.message : ""
+    );
+
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (
+        btn.disabled ||
+        btn.dataset.state === "sending" ||
+        btn.dataset.state === "sent"
+      ) {
+        return;
+      }
+
+      remarkableRequestSeq += 1;
+      const requestId = "rm-" + remarkableRequestSeq;
+      remarkableStateByUrl.set(url, { status: "sending", message: "" });
+      remarkableRequestsById.set(requestId, { btn: btn, url: url, title: title || "" });
+      syncRemarkableButtonsForUrl(url, "sending", "");
+
+      const sent = hostSendToRemarkable({
+        url: url,
+        title: title || undefined,
+        request_id: requestId,
+        requestId: requestId
+      });
+      if (!sent) {
+        remarkableRequestsById.delete(requestId);
+        const errMsg = "Viewer host bridge is not available";
+        remarkableStateByUrl.set(url, { status: "error", message: errMsg });
+        syncRemarkableButtonsForUrl(url, "error", errMsg);
+        showToast(errMsg, "error");
+      }
+    });
+
+    return btn;
+  }
+
+  function handleRemarkableResult(ev) {
+    const reqId = String(ev.requestId || ev.request_id || "");
+    const entry = reqId ? remarkableRequestsById.get(reqId) : null;
+    if (reqId) remarkableRequestsById.delete(reqId);
+
+    const url = String(ev.url || (entry && entry.url) || "");
+    const ok = Boolean(ev.ok);
+    const msg = String(
+      ev.message || (ok ? "Sent to reMarkable" : "Failed to send to reMarkable")
+    );
+    const nextStatus = ok ? "sent" : "error";
+
+    if (url) {
+      remarkableStateByUrl.set(url, { status: nextStatus, message: msg });
+      syncRemarkableButtonsForUrl(url, nextStatus, msg);
+    } else if (entry && entry.btn) {
+      applyRemarkableButtonState(entry.btn, nextStatus, msg);
+    }
+
+    showToast(msg, ok ? "ok" : "error");
+  }
+
+  function enhanceRemarkableReadingLinks(container) {
+    if (!state.remarkableAvailable || !container) return;
+    let roots = Array.prototype.slice.call(
+      container.querySelectorAll(".markdown-content")
+    );
+    if (roots.length === 0) {
+      roots = [container];
+    }
+
+    roots.forEach(function (root) {
+      const headingStack = [];
+      const nodes = Array.prototype.slice.call(
+        root.querySelectorAll("h1, h2, h3, h4, h5, h6, ul, ol")
+      );
+
+      nodes.forEach(function (node) {
+        const tag = node.tagName;
+        if (/^H[1-6]$/.test(tag)) {
+          const level = Number(tag.charAt(1));
+          while (
+            headingStack.length > 0 &&
+            headingStack[headingStack.length - 1].level >= level
+          ) {
+            headingStack.pop();
+          }
+          headingStack.push({
+            level: level,
+            isReading: isReadingSectionHeading(node.textContent || "")
+          });
+          return;
+        }
+
+        const inReadingSection = headingStack.some(function (h) {
+          return h.isReading;
+        });
+        if (!inReadingSection) return;
+
+        const items = Array.prototype.slice.call(node.children).filter(function (child) {
+          return child.tagName === "LI";
+        });
+
+        items.forEach(function (li) {
+          const seenHrefs = new Set();
+          const links = Array.prototype.slice.call(li.querySelectorAll("a[href]"));
+          links.forEach(function (a) {
+            if (a.closest("li") !== li) return;
+            if (a.closest("pre, code")) return;
+            if (a.dataset.remarkableBound === "1") return;
+            if (a.classList.contains("disarmed-image")) return;
+
+            const href = (a.getAttribute("href") || "").trim();
+            if (!/^https?:\/\//i.test(href)) return;
+            if (seenHrefs.has(href)) return;
+            seenHrefs.add(href);
+
+            let anchor = a;
+            const parent = a.parentNode;
+            if (
+              parent &&
+              /^(STRONG|B|EM|I)$/.test(parent.tagName) &&
+              parent.children.length === 1 &&
+              (parent.textContent || "").trim() === (a.textContent || "").trim()
+            ) {
+              anchor = parent;
+            }
+            if (!anchor.parentNode) return;
+
+            const linkTitle = (a.textContent || "").trim();
+            const btn = createRemarkableSendButton(href, linkTitle);
+            anchor.parentNode.insertBefore(btn, anchor.nextSibling);
+            a.dataset.remarkableBound = "1";
+          });
+        });
+      });
+    });
+  }
+
+  /* ------------------------------------------------------------------------
      Markdown Content Hydration (Code Copy/Run + Disarmed Images + Anchors)
      ------------------------------------------------------------------------ */
   function hydrateTurnContent(container, turnIdPrefix) {
@@ -1950,6 +2225,8 @@
         });
       }
     });
+
+    enhanceRemarkableReadingLinks(container);
 
     const blocks = Array.prototype.slice.call(container.querySelectorAll(".code-block"));
     blocks.forEach(function (block, idx) {
@@ -6507,6 +6784,10 @@
       case "export_failed":
         clearPdfPrintClasses();
         showToast(ev.message || "Export failed", "error");
+        break;
+
+      case "remarkable_result":
+        handleRemarkableResult(ev);
         break;
 
       case "skill_template_saved":
