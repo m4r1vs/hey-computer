@@ -813,6 +813,23 @@ for dark/light portal updates):
   HTML/SVG surfaces (`window.sendPrompt`, `hc:widget-error` boundary, and
   `Save as Template…` writing reusable `SKILL.md` + `template.html` skills
   under `~/.config/hey-computer/skills/widget-<slug>/`).
+- **Multi-format Export (`Ctrl+E`):** Click **Export** in the top bar or press
+  `Ctrl+E` to export the focused turn (default) or the full multi-turn thread
+  directly into `~/Downloads` with collision-safe `YYYY-MM-DD-<slug>.<ext>`
+  filenames (`-2`, `-3`, … if a file already exists):
+  - **Markdown (`.md`):** Clean header/metadata plus raw answer Markdown (or
+    separated prompts and answers across turns).
+  - **Standalone HTML (`.html`):** Self-contained single-file HTML5 document
+    with inlined Flexoki editorial CSS, syntax-highlighted code blocks, native
+    MathML, sanitized answer and static widget HTML, light-mode `@media print`
+    rules, and zero internal `hc://` URI references.
+  - **Plain Text (`.txt`):** Clean prose converted via `pulldown-cmark` with no
+    raw Markdown clutter, aligned tables, clean links, and verbatim code blocks.
+  - **PDF (`.pdf`):** Headless native print-to-PDF via WebKitGTK 6 with no
+    dialog popup and a crisp light-mode editorial print stylesheet (even when
+    the viewer is in dark mode).
+  Completion shows an actionable handoff toast with **Copy Path**, **Open
+  File**, **Open Folder**, and (for text formats) **Copy Content**.
 
 **Raw HTML and remote images are disarmed.** All viewer assets load from an
 in-memory `hc://` URI scheme with external navigation blocked (`https://`,

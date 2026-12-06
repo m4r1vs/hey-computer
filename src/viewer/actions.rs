@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hey_computer::config::Config;
+use hey_computer::render::{
+    ExportDocument, ExportFormat, render_export_html, render_export_markdown,
+    render_export_plain_text,
+};
 use hey_computer::store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1885,9 +1889,229 @@ fn atomic_write_preserving_mode(
     Ok(())
 }
 
+/* --------------------------------------------------------------------------
+Answer Export to ~/Downloads (Collision-Safe Filenames & xdg-open Handoff)
+-------------------------------------------------------------------------- */
+
+const EXPORT_SLUG_MAX_LEN: usize = 60;
+const EXPORT_COLLISION_LIMIT: usize = 9999;
+
+#[derive(Debug, Clone)]
+pub struct ExportFileOutcome {
+    pub path: PathBuf,
+    pub dir: PathBuf,
+    pub filename: String,
+    pub format: ExportFormat,
+    pub content: Option<String>,
+}
+
+/// Resolve the user's Downloads directory (`dirs::download_dir()`, falling back
+/// to `dirs::home_dir()/Downloads`), creating it if it does not yet exist.
+pub fn resolve_downloads_dir() -> Result<PathBuf> {
+    let dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .ok_or_else(|| anyhow::anyhow!("cannot determine Downloads or home directory"))?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating downloads directory {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Turn an arbitrary answer title into a readable, filesystem-safe lowercase
+/// ASCII slug (`a-z`, `0-9`, `-`) bounded to [`EXPORT_SLUG_MAX_LEN`] chars.
+pub fn sanitize_export_slug(title: &str) -> String {
+    let mut slug = String::with_capacity(title.len().min(EXPORT_SLUG_MAX_LEN + 8));
+    for ch in title.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        return "answer".to_string();
+    }
+    if trimmed.len() <= EXPORT_SLUG_MAX_LEN {
+        return trimmed.to_string();
+    }
+    let clipped = &trimmed[..EXPORT_SLUG_MAX_LEN];
+    // Prefer breaking cleanly on a hyphen boundary when it keeps a meaningful prefix.
+    if let Some(last_dash) = clipped.rfind('-')
+        && last_dash >= 20
+    {
+        return clipped[..last_dash].trim_matches('-').to_string();
+    }
+    clipped.trim_matches('-').to_string()
+}
+
+fn normalize_export_date(date_ymd: &str) -> String {
+    let trimmed = date_ymd.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return trimmed.to_string();
+    }
+    store::local_today_ymd()
+}
+
+fn build_export_stem(date_ymd: &str, title: &str) -> String {
+    let date = normalize_export_date(date_ymd);
+    let slug = sanitize_export_slug(title);
+    format!("{date}-{slug}")
+}
+
+/// Pick a collision-safe target path inside `dir` (`YYYY-MM-DD-<slug>.<ext>`,
+/// appending `-2`, `-3`, … if earlier files already exist).
+pub fn allocate_unique_export_path(
+    dir: &Path,
+    date_ymd: &str,
+    title: &str,
+    ext: &str,
+) -> Result<PathBuf> {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean_ext.is_empty() || !clean_ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("invalid export extension `{ext}`");
+    }
+    let stem = build_export_stem(date_ymd, title);
+    for idx in 1..=EXPORT_COLLISION_LIMIT {
+        let candidate_name = if idx == 1 {
+            format!("{stem}.{clean_ext}")
+        } else {
+            format!("{stem}-{idx}.{clean_ext}")
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "exhausted collision-safe filenames for `{stem}.{clean_ext}` in {}",
+        dir.display()
+    )
+}
+
+/// Atomically create and write a collision-safe file inside `dir` (`create_new`
+/// retries `-2`, `-3`, … on `AlreadyExists` so existing files are never overwritten).
+pub fn write_export_file_unique(
+    dir: &Path,
+    date_ymd: &str,
+    title: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean_ext.is_empty() || !clean_ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("invalid export extension `{ext}`");
+    }
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating export directory {}", dir.display()))?;
+    let stem = build_export_stem(date_ymd, title);
+
+    for idx in 1..=EXPORT_COLLISION_LIMIT {
+        let candidate_name = if idx == 1 {
+            format!("{stem}.{clean_ext}")
+        } else {
+            format!("{stem}-{idx}.{clean_ext}")
+        };
+        let candidate = dir.join(candidate_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err).with_context(|| format!("writing {}", candidate.display()));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating {}", candidate.display()));
+            }
+        }
+    }
+    bail!(
+        "exhausted collision-safe filenames for `{stem}.{clean_ext}` in {}",
+        dir.display()
+    )
+}
+
+/// Export an [`ExportDocument`] in `.md`, `.txt`, or `.html` format to `dir`
+/// with collision-safe naming (`YYYY-MM-DD-<slug>.<ext>`).
+pub fn export_text_document_to_dir(
+    dir: &Path,
+    date_ymd: &str,
+    doc: &ExportDocument,
+    format: ExportFormat,
+    extra_css: Option<&str>,
+) -> Result<ExportFileOutcome> {
+    if doc.is_empty() {
+        bail!("Nothing to export yet");
+    }
+    let rendered = match format {
+        ExportFormat::Markdown => render_export_markdown(doc),
+        ExportFormat::Text => render_export_plain_text(doc),
+        ExportFormat::Html => render_export_html(doc, extra_css),
+        ExportFormat::Pdf => bail!("PDF export must be rendered via WebKitGTK PrintOperation"),
+    };
+    let path = write_export_file_unique(
+        dir,
+        date_ymd,
+        &doc.title,
+        format.extension(),
+        rendered.as_bytes(),
+    )?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export")
+        .to_string();
+    Ok(ExportFileOutcome {
+        path,
+        dir: dir.to_path_buf(),
+        filename,
+        format,
+        content: Some(rendered),
+    })
+}
+
+/// Launch a file or folder in the user's desktop environment via detached `xdg-open`.
+pub fn open_path_with_xdg(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!("path no longer exists: {}", path.display());
+    }
+    Command::new("xdg-open")
+        .arg(path)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawning xdg-open for {}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hey_computer::render::ExportTurn;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hc-export-test-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn validates_spotify_id_and_spin_json_payload() {
@@ -1906,5 +2130,110 @@ mod tests {
         assert!(parse_album_spin_json("not json").is_err());
         assert!(parse_album_spin_json(r#"{"artist":"Only Artist"}"#).is_err());
         assert!(parse_album_spin_json(r#"{"artist":" ","album":"Album"}"#).is_err());
+    }
+
+    #[test]
+    fn export_slug_sanitizes_and_bounds_length() {
+        assert_eq!(
+            sanitize_export_slug("NixOS Flake: Cache & Rebuild (2026)!"),
+            "nixos-flake-cache-rebuild-2026"
+        );
+        assert_eq!(sanitize_export_slug("   ---   "), "answer");
+        assert_eq!(sanitize_export_slug("日本語のみ"), "answer");
+
+        let long_title = "this is a very long answer title that exceeds sixty characters and should truncate cleanly on a word boundary";
+        let slug = sanitize_export_slug(long_title);
+        assert!(slug.len() <= EXPORT_SLUG_MAX_LEN, "slug too long: {slug}");
+        assert!(!slug.ends_with('-'));
+        assert!(slug.starts_with("this-is-a-very-long-answer-title"));
+    }
+
+    #[test]
+    fn collision_safe_export_paths_increment_suffixes() {
+        let dir = make_temp_dir("collisions");
+        let p1 = write_export_file_unique(&dir, "2026-12-06", "Weekly Plan", "md", b"one").unwrap();
+        let p2 = write_export_file_unique(&dir, "2026-12-06", "Weekly Plan", "md", b"two").unwrap();
+        let p3 =
+            write_export_file_unique(&dir, "2026-12-06", "Weekly Plan", "md", b"three").unwrap();
+
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("2026-12-06-weekly-plan.md")
+        );
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("2026-12-06-weekly-plan-2.md")
+        );
+        assert_eq!(
+            p3.file_name().and_then(|n| n.to_str()),
+            Some("2026-12-06-weekly-plan-3.md")
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&p3).unwrap(), "three");
+
+        // allocate_unique_export_path respects existing files for PDF too.
+        let p4 = allocate_unique_export_path(&dir, "2026-12-06", "Weekly Plan", "md").unwrap();
+        assert_eq!(
+            p4.file_name().and_then(|n| n.to_str()),
+            Some("2026-12-06-weekly-plan-4.md")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_valid_md_txt_and_html_files_to_temp_dir() {
+        let dir = make_temp_dir("formats");
+        let doc = ExportDocument {
+            title: "Architecture Notes".to_string(),
+            created_at: "2026-12-06 18:30".to_string(),
+            project_slug: Some("demo".to_string()),
+            turns: vec![ExportTurn {
+                prompt: "Summarize the module split".to_string(),
+                hide_prompt: false,
+                created_at: "2026-12-06 18:30".to_string(),
+                profile: "deep".to_string(),
+                lane: "thread".to_string(),
+                markdown: "## Overview\n\nUse **pure Rust** for `render.rs` and [docs](https://example.org).\n\n```rust\npub fn ok() -> bool { true }\n```\n".to_string(),
+                widget_html: None,
+            }],
+        };
+
+        let md_out =
+            export_text_document_to_dir(&dir, "2026-12-06", &doc, ExportFormat::Markdown, None)
+                .unwrap();
+        assert_eq!(md_out.filename, "2026-12-06-architecture-notes.md");
+        let md_disk = std::fs::read_to_string(&md_out.path).unwrap();
+        assert!(md_disk.contains("# Architecture Notes"));
+        assert!(md_disk.contains("Use **pure Rust**"));
+
+        let txt_out =
+            export_text_document_to_dir(&dir, "2026-12-06", &doc, ExportFormat::Text, None)
+                .unwrap();
+        assert_eq!(txt_out.filename, "2026-12-06-architecture-notes.txt");
+        let txt_disk = std::fs::read_to_string(&txt_out.path).unwrap();
+        assert!(txt_disk.contains("Use pure Rust for render.rs and docs (https://example.org)."));
+        assert!(!txt_disk.contains("**"));
+        assert!(!txt_disk.contains("## "));
+
+        let html_out =
+            export_text_document_to_dir(&dir, "2026-12-06", &doc, ExportFormat::Html, None)
+                .unwrap();
+        assert_eq!(html_out.filename, "2026-12-06-architecture-notes.html");
+        let html_disk = std::fs::read_to_string(&html_out.path).unwrap();
+        assert!(html_disk.starts_with("<!doctype html>"));
+        assert!(html_disk.contains("<style>"));
+        assert!(html_disk.contains("tk-kw"));
+        assert!(!html_disk.contains("hc://"));
+
+        // Empty document must fail cleanly rather than writing an empty file.
+        let empty = ExportDocument::default();
+        assert!(
+            export_text_document_to_dir(&dir, "2026-12-06", &empty, ExportFormat::Markdown, None)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

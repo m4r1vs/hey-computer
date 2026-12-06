@@ -4520,3 +4520,404 @@ math * {
     grid-row: span 2;
   }
 }
+
+/* ==========================================================================
+   Export Popover Menu (`Ctrl+E`) & Actionable Export Handoff Toast
+   ========================================================================== */
+
+.export-popover {
+  position: fixed;
+  top: 52px;
+  right: 1.25rem;
+  z-index: 65;
+  width: 268px;
+  padding: 0.65rem;
+  border-radius: 10px;
+  background-color: rgb(var(--secondary-bg-color));
+  border: 1px solid var(--card-border-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  animation: toastSlideIn 120ms ease-out;
+}
+
+.export-popover[hidden] {
+  display: none;
+}
+
+.export-popover-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.1rem 0.25rem 0.35rem 0.25rem;
+  border-bottom: 1px solid var(--hairline-border);
+}
+
+.export-popover-title {
+  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: rgb(var(--primary-text-color));
+}
+
+.export-popover-dest {
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.7rem;
+  color: rgb(var(--muted-text-color));
+}
+
+.export-scope-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.28rem;
+  padding: 0.2rem;
+  border-radius: 7px;
+  background-color: rgba(var(--tertiary-bg-color), 0.72);
+  border: 1px solid var(--hairline-border);
+}
+
+.export-scope-row[hidden] {
+  display: none;
+}
+
+.export-scope-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgb(var(--secondary-text-color));
+  padding: 0.3rem 0.42rem;
+  border-radius: 5px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.export-scope-btn:hover {
+  color: rgb(var(--primary-text-color));
+}
+
+.export-scope-btn.is-active {
+  background-color: rgb(var(--secondary-bg-color));
+  color: rgb(var(--primary-text-color));
+  border-color: var(--card-border-strong);
+  box-shadow: 0 1px 2px rgba(16, 15, 15, 0.06);
+}
+
+.export-format-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.24rem;
+}
+
+.export-format-btn {
+  appearance: none;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgb(var(--primary-text-color));
+  padding: 0.44rem 0.56rem;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.export-format-btn:hover,
+.export-format-btn:focus-visible {
+  background-color: rgba(var(--tertiary-bg-color), 0.78);
+  border-color: var(--card-border);
+  outline: none;
+}
+
+.export-format-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+  min-width: 0;
+}
+
+.export-format-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: rgb(var(--primary-text-color));
+}
+
+.export-format-desc {
+  font-size: 0.7rem;
+  color: rgb(var(--muted-text-color));
+}
+
+.export-format-ext {
+  flex-shrink: 0;
+  padding: 0.14rem 0.4rem;
+  border-radius: 5px;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--bg-color), 0.75);
+  color: rgb(var(--primary-color));
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.toast-item-export {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.45rem;
+  max-width: 420px;
+  padding: 0.62rem 0.82rem;
+}
+
+.toast-export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.toast-export-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  min-width: 0;
+}
+
+.toast-export-filename {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toast-close-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: rgb(var(--muted-text-color));
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0.1rem 0.25rem;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.toast-close-btn:hover {
+  color: rgb(var(--primary-text-color));
+  background-color: rgba(var(--tertiary-bg-color), 0.7);
+}
+
+.toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.34rem;
+}
+
+.toast-action-btn {
+  appearance: none;
+  border: 1px solid var(--card-border-strong);
+  background-color: rgba(var(--tertiary-bg-color), 0.56);
+  color: rgb(var(--primary-text-color));
+  padding: 0.24rem 0.52rem;
+  border-radius: 6px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.toast-action-btn:hover {
+  background-color: rgba(var(--primary-color), 0.16);
+  border-color: rgb(var(--primary-color));
+}
+
+/* ==========================================================================
+   Light-Mode Editorial Print Stylesheet (Native WebKitGTK PDF Export)
+   ========================================================================== */
+
+@page {
+  margin: 16mm 14mm;
+}
+
+@media print {
+  :root,
+  html,
+  body,
+  [data-theme="dark"],
+  [data-theme="auto"],
+  [data-theme="auto"][data-system-dark="true"] {
+    color-scheme: light !important;
+    --bg-color: 255, 255, 255 !important;
+    --secondary-bg-color: 255, 255, 255 !important;
+    --tertiary-bg-color: 244, 243, 238 !important;
+    --hover-bg-color: 235, 233, 226 !important;
+    --primary-text-color: 16, 15, 15 !important;
+    --secondary-text-color: 75, 80, 88 !important;
+    --muted-text-color: 102, 100, 95 !important;
+    --primary-color: 102, 128, 11 !important;
+    --secondary-color: 32, 94, 166 !important;
+    --on-primary-color: #FFFFFF !important;
+    --fx-red: #AF3029 !important;
+    --fx-orange: #BC5215 !important;
+    --fx-yellow: #AD8301 !important;
+    --fx-green: #66800B !important;
+    --fx-cyan: #24837B !important;
+    --fx-blue: #205EA6 !important;
+    --fx-purple: #5E409D !important;
+    --fx-magenta: #A02F6F !important;
+    --tk-fg: #100F0F !important;
+    --tk-comment: #6F6E69 !important;
+    --tk-doc: #878580 !important;
+    --tk-kw: #66800B !important;
+    --tk-op: #AF3029 !important;
+    --tk-str: #24837B !important;
+    --tk-fn: #BC5215 !important;
+    --tk-entity: #BC5215 !important;
+    --tk-type: #AD8301 !important;
+    --tk-prop: #205EA6 !important;
+    --tk-num: #5E409D !important;
+    --tk-meta: #A02F6F !important;
+    --card-border: rgba(16, 15, 15, 0.14) !important;
+    --card-border-strong: rgba(16, 15, 15, 0.24) !important;
+    --hairline-border: rgba(16, 15, 15, 0.12) !important;
+    --shadow-soft: none !important;
+    --shadow-float: none !important;
+    --shadow-modal: none !important;
+    background: #FFFFFF !important;
+    background-color: #FFFFFF !important;
+    color: #100F0F !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  html,
+  body {
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    font-size: 10.5pt !important;
+  }
+
+  ::-webkit-scrollbar {
+    display: none !important;
+  }
+
+  .topbar,
+  .find-bar,
+  .composer-dock,
+  .history-drawer,
+  .drawer-backdrop,
+  .modal-backdrop,
+  .modal-sheet,
+  .toast-stack,
+  .export-popover,
+  .code-btn,
+  .code-output,
+  .turn-cancel-btn,
+  .turn-activity-slot,
+  .turn-question-slot,
+  .turn-queued-slot,
+  .turn-info-strip,
+  .streaming-indicator,
+  .thread-project-banner,
+  .schedule-chip,
+  .project-badge-chip,
+  .w-btn {
+    display: none !important;
+  }
+
+  /* Single-turn PDF export scope */
+  body.hc-print-single-turn .turn-card:not(.hc-print-target) {
+    display: none !important;
+  }
+
+  .reading-shell {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .reading-column {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .turn-card {
+    background: #FFFFFF !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 0 14pt 0 !important;
+  }
+
+  .turn-card + .turn-card {
+    border-top: 1px solid #D4D2C8 !important;
+    padding-top: 14pt !important;
+    margin-top: 14pt !important;
+  }
+
+  .turn-prompt-box {
+    background: #F6F5F0 !important;
+    border-left: 3px solid #66800B !important;
+  }
+
+  .markdown-content .code-block {
+    background: #F8F7F2 !important;
+    border: 1px solid #DAD8CE !important;
+  }
+
+  .markdown-content .code-toolbar {
+    background: #EFECE2 !important;
+    border-bottom: 1px solid #DAD8CE !important;
+  }
+
+  .markdown-content pre.shiki-flexoki {
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+    overflow: visible !important;
+  }
+
+  .markdown-content a {
+    color: #205EA6 !important;
+    text-decoration: underline !important;
+  }
+
+  h1, h2, h3, h4, h5, h6, .turn-header {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  pre,
+  .code-block,
+  blockquote,
+  .callout,
+  table,
+  tr,
+  .math-display,
+  .turn-prompt-box {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  p,
+  li {
+    orphans: 3;
+    widows: 3;
+  }
+}

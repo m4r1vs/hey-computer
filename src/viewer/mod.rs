@@ -16,7 +16,7 @@ pub mod palette;
 pub mod stream;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,22 +32,24 @@ use hey_computer::config::Config;
 use hey_computer::ipc;
 use hey_computer::projects::{self, ProjectStatus};
 use hey_computer::protocol::{Request, StatusNote, ThreadRunState, WidgetSpec};
+use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webkit6::prelude::*;
 use webkit6::{
     FindOptions, HardwareAccelerationPolicy, LoadEvent, NavigationPolicyDecision, NavigationType,
-    PolicyDecisionType, Settings as WebSettings, SnapshotOptions, SnapshotRegion, URISchemeRequest,
-    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
-    WebView,
+    PolicyDecisionType, PrintOperation, Settings as WebSettings, SnapshotOptions, SnapshotRegion,
+    URISchemeRequest, UserContentInjectedFrames, UserContentManager, UserScript,
+    UserScriptInjectionTime, WebContext, WebView,
 };
 
 use self::actions::{
-    SnippetOutcome, ViewerResumeState, approve_distill_changes, copy_to_clipboard_persistent,
-    execute_snippet_with_timeout, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
-    plan_openhue_commands, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
-    save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
+    SnippetOutcome, ViewerResumeState, allocate_unique_export_path, approve_distill_changes,
+    copy_to_clipboard_persistent, execute_snippet_with_timeout, export_text_document_to_dir,
+    load_viewer_resume_state, normalize_lexical, open_obsidian_note, open_path_with_xdg,
+    plan_openhue_commands, resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan,
+    save_skill_files, save_to_vault, save_viewer_resume_state, toggle_vault_journal_task,
 };
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
@@ -318,6 +320,10 @@ struct AppState {
     tts_cancel: RefCell<Option<tokio::sync::watch::Sender<bool>>>,
     tts_gen: Cell<u64>,
     clipboard_workers: RefCell<Vec<std::thread::JoinHandle<()>>>,
+    active_print_op: RefCell<Option<PrintOperation>>,
+    exported_paths: RefCell<HashSet<PathBuf>>,
+    exported_dirs: RefCell<HashSet<PathBuf>>,
+    exported_text_cache: RefCell<HashMap<PathBuf, String>>,
 }
 
 const START_BRIDGE_JS: &str = r#"
@@ -558,6 +564,17 @@ const START_BRIDGE_JS: &str = r#"
         });
       }
     },
+    exportAnswer(opts) {
+      if (opts && typeof opts === "object") {
+        post({ type: "export_answer", ...opts });
+      }
+    },
+    openExportedPath(path) {
+      post({ type: "open_exported_path", path: String(path ?? "") });
+    },
+    copyExportedContent(path) {
+      post({ type: "copy_exported_content", path: String(path ?? "") });
+    },
     closeWindow() {
       post({ type: "close" });
     },
@@ -704,6 +721,16 @@ struct IncomingMessage {
     answer: Option<String>,
     #[serde(default)]
     interrupt: bool,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default, alias = "turn_index")]
+    turn_index: Option<usize>,
+    #[serde(default, alias = "widget_html_by_turn")]
+    widget_html_by_turn: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    turns: Option<Value>,
 }
 
 fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
@@ -1227,6 +1254,10 @@ pub fn run() -> Result<()> {
         tts_cancel: RefCell::new(None),
         tts_gen: Cell::new(0),
         clipboard_workers: RefCell::new(Vec::new()),
+        active_print_op: RefCell::new(None),
+        exported_paths: RefCell::new(HashSet::new()),
+        exported_dirs: RefCell::new(HashSet::new()),
+        exported_text_cache: RefCell::new(HashMap::new()),
     });
     seed_hidden_cache_from_thread(&state, &state.active_thread.borrow());
     persist_view_state(&state);
@@ -1818,6 +1849,70 @@ fn dispatch_open_project(
     });
 }
 
+fn copy_text_to_clipboard(
+    state: &AppState,
+    webview: &WebView,
+    text: &str,
+    label: Option<&str>,
+    silent: bool,
+) {
+    let clipboard_cmd = state.config.present.clipboard.clone();
+    if !clipboard_cmd.is_empty() {
+        // Reap completed clipboard threads so the handle list stays tiny.
+        let mut workers = state.clipboard_workers.borrow_mut();
+        let mut i = 0;
+        while i < workers.len() {
+            if workers[i].is_finished() {
+                let _ = workers.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+        let text_owned = text.to_string();
+        match std::thread::Builder::new()
+            .name("hc-viewer-clipboard".to_string())
+            .spawn(move || {
+                if let Err(err) = copy_to_clipboard_persistent(
+                    &clipboard_cmd,
+                    &text_owned,
+                    Duration::from_secs(2),
+                ) {
+                    tracing::debug!(
+                        "persistent clipboard command failed, falling back to GTK clipboard: {err:#}"
+                    );
+                    glib::idle_add_once(move || {
+                        if let Some(display) = gdk::Display::default() {
+                            display.clipboard().set_text(&text_owned);
+                        }
+                    });
+                }
+            }) {
+            Ok(handle) => workers.push(handle),
+            Err(err) => {
+                tracing::debug!("failed to spawn clipboard worker: {err}");
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(text);
+                }
+            }
+        }
+    } else if let Some(display) = gdk::Display::default() {
+        display.clipboard().set_text(text);
+    }
+    if !silent {
+        let toast_label = label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Copied to clipboard");
+        dispatch_to_js(
+            webview,
+            &json!({
+                "type": "toast",
+                "message": toast_label,
+                "kind": "ok"
+            }),
+        );
+    }
+}
+
 fn handle_ipc_message(
     msg: &IncomingMessage,
     state: &Rc<AppState>,
@@ -1827,63 +1922,7 @@ fn handle_ipc_message(
     match msg.msg_type.as_str() {
         "copy" => {
             let text = msg.text.as_deref().unwrap_or("");
-            let clipboard_cmd = state.config.present.clipboard.clone();
-            if !clipboard_cmd.is_empty() {
-                // Reap completed clipboard threads so the handle list stays tiny.
-                let mut workers = state.clipboard_workers.borrow_mut();
-                let mut i = 0;
-                while i < workers.len() {
-                    if workers[i].is_finished() {
-                        let _ = workers.swap_remove(i).join();
-                    } else {
-                        i += 1;
-                    }
-                }
-                let text_owned = text.to_string();
-                match std::thread::Builder::new()
-                    .name("hc-viewer-clipboard".to_string())
-                    .spawn(move || {
-                        if let Err(err) = copy_to_clipboard_persistent(
-                            &clipboard_cmd,
-                            &text_owned,
-                            Duration::from_secs(2),
-                        ) {
-                            tracing::debug!(
-                                "persistent clipboard command failed, falling back to GTK clipboard: {err:#}"
-                            );
-                            glib::idle_add_once(move || {
-                                if let Some(display) = gdk::Display::default() {
-                                    display.clipboard().set_text(&text_owned);
-                                }
-                            });
-                        }
-                    }) {
-                    Ok(handle) => workers.push(handle),
-                    Err(err) => {
-                        tracing::debug!("failed to spawn clipboard worker: {err}");
-                        if let Some(display) = gdk::Display::default() {
-                            display.clipboard().set_text(text);
-                        }
-                    }
-                }
-            } else if let Some(display) = gdk::Display::default() {
-                display.clipboard().set_text(text);
-            }
-            if !msg.silent {
-                let label = msg
-                    .label
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Copied to clipboard");
-                dispatch_to_js(
-                    webview,
-                    &json!({
-                        "type": "toast",
-                        "message": label,
-                        "kind": "ok"
-                    }),
-                );
-            }
+            copy_text_to_clipboard(state, webview, text, msg.label.as_deref(), msg.silent);
         }
         "find_search" => {
             if let Some(fc) = webview.find_controller() {
@@ -3317,6 +3356,73 @@ fn handle_ipc_message(
                 }
             });
         }
+        "export_answer" => {
+            handle_export_answer(msg, state, webview);
+        }
+        "open_exported_path" => {
+            let raw_path = msg.path.as_deref().unwrap_or("").trim();
+            if raw_path.is_empty() {
+                return;
+            }
+            let target = PathBuf::from(raw_path);
+            let allowed = state.exported_paths.borrow().contains(&target)
+                || state.exported_dirs.borrow().contains(&target);
+            if !allowed {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": "Refused to open path outside this session's exports"
+                    }),
+                );
+                return;
+            }
+            let wv = webview.clone();
+            glib::spawn_future_local(async move {
+                let res = gio::spawn_blocking(move || open_path_with_xdg(&target)).await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Could not open exported item: {err:#}")
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
+        "copy_exported_content" => {
+            let raw_path = msg.path.as_deref().unwrap_or("").trim();
+            if raw_path.is_empty() {
+                return;
+            }
+            let target = PathBuf::from(raw_path);
+            let cached = state.exported_text_cache.borrow().get(&target).cloned();
+            if let Some(content) = cached {
+                copy_text_to_clipboard(
+                    state,
+                    webview,
+                    &content,
+                    Some("Copied exported content"),
+                    false,
+                );
+            } else {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "warn",
+                        "message": "Exported text content is no longer cached"
+                    }),
+                );
+            }
+        }
         "widget_action" => {
             handle_widget_action(msg, state, webview);
         }
@@ -3333,6 +3439,409 @@ fn handle_ipc_message(
         }
         _ => {}
     }
+}
+
+fn build_export_document_from_msg(
+    msg: &IncomingMessage,
+    state: &AppState,
+    scope: ExportScope,
+) -> ExportDocument {
+    let thread = state.active_thread.borrow();
+    let title = msg
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&thread.title);
+
+    let mut all_turns: Vec<ExportTurn> =
+        if let Some(arr) = msg.turns.as_ref().and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let markdown = obj
+                        .get("markdown")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let widget_html = obj
+                        .get("widgetHtml")
+                        .or_else(|| obj.get("widget_html"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    Some(ExportTurn {
+                        prompt: obj
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        hide_prompt: obj
+                            .get("hidePrompt")
+                            .or_else(|| obj.get("hide_prompt"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        created_at: obj
+                            .get("createdAt")
+                            .or_else(|| obj.get("created_at"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        profile: obj
+                            .get("profile")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        lane: obj
+                            .get("lane")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        markdown,
+                        widget_html,
+                    })
+                })
+                .collect()
+        } else {
+            let widget_by_turn = msg.widget_html_by_turn.as_deref().unwrap_or(&[]);
+            thread
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(idx, turn)| {
+                    let widget_html = widget_by_turn
+                        .get(idx)
+                        .and_then(|opt| opt.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    ExportTurn {
+                        prompt: turn.prompt.clone(),
+                        hide_prompt: turn.hide_prompt,
+                        created_at: turn.created_at.clone(),
+                        profile: turn.profile.clone(),
+                        lane: turn.lane.clone(),
+                        markdown: turn.markdown.clone(),
+                        widget_html,
+                    }
+                })
+                .collect()
+        };
+
+    if all_turns.is_empty()
+        && let Some(raw_md) = msg.markdown.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        all_turns.push(ExportTurn {
+            prompt: String::new(),
+            hide_prompt: true,
+            created_at: thread.created_at.clone(),
+            profile: String::new(),
+            lane: "thread".to_string(),
+            markdown: raw_md.to_string(),
+            widget_html: None,
+        });
+    }
+
+    ExportDocument::from_turns(
+        title,
+        &thread.created_at,
+        thread.project_slug.clone(),
+        &all_turns,
+        scope,
+        msg.turn_index,
+    )
+}
+
+fn handle_export_answer(msg: &IncomingMessage, state: &Rc<AppState>, webview: &WebView) {
+    let raw_fmt = msg.format.as_deref().unwrap_or("");
+    let Some(format) = ExportFormat::parse(raw_fmt) else {
+        dispatch_to_js(
+            webview,
+            &json!({
+                "type": "export_failed",
+                "format": raw_fmt,
+                "message": format!("Unsupported export format `{raw_fmt}`"),
+            }),
+        );
+        return;
+    };
+
+    let scope = ExportScope::parse(msg.scope.as_deref().unwrap_or("current"));
+    let doc = build_export_document_from_msg(msg, state, scope);
+    if doc.is_empty() {
+        dispatch_to_js(
+            webview,
+            &json!({
+                "type": "export_failed",
+                "format": format.extension(),
+                "message": "Nothing to export yet",
+            }),
+        );
+        return;
+    }
+
+    let today = store::local_today_ymd();
+
+    if format == ExportFormat::Pdf {
+        start_pdf_export(state, webview, &today, &doc.title);
+        return;
+    }
+
+    let extra_css =
+        if format == ExportFormat::Html && doc.turns.iter().any(|t| t.widget_html.is_some()) {
+            safe_join_asset(&state.assets_dir, "viewer.css")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+        } else {
+            None
+        };
+
+    let wv = webview.clone();
+    let state_clone = Rc::clone(state);
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || {
+            let dir = resolve_downloads_dir()?;
+            export_text_document_to_dir(&dir, &today, &doc, format, extra_css.as_deref())
+        })
+        .await;
+
+        match result {
+            Ok(Ok(outcome)) => {
+                let bytes_len = outcome.content.as_deref().map_or(0, str::len);
+                tracing::info!(
+                    format = outcome.format.extension(),
+                    filename = %outcome.filename,
+                    bytes = bytes_len,
+                    "exported answer"
+                );
+                state_clone
+                    .exported_paths
+                    .borrow_mut()
+                    .insert(outcome.path.clone());
+                state_clone
+                    .exported_dirs
+                    .borrow_mut()
+                    .insert(outcome.dir.clone());
+                if let Some(content) = outcome.content {
+                    let mut cache = state_clone.exported_text_cache.borrow_mut();
+                    if cache.len() >= 8 {
+                        cache.clear();
+                    }
+                    cache.insert(outcome.path.clone(), content);
+                }
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "export_done",
+                        "format": outcome.format.extension(),
+                        "formatLabel": outcome.format.label(),
+                        "isText": outcome.format.is_text(),
+                        "path": outcome.path.display().to_string(),
+                        "dir": outcome.dir.display().to_string(),
+                        "filename": outcome.filename,
+                    }),
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(format = format.extension(), "answer export failed: {err:#}");
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "export_failed",
+                        "format": format.extension(),
+                        "message": format!("Export failed: {err:#}"),
+                    }),
+                );
+            }
+            Err(_) => {
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "export_failed",
+                        "format": format.extension(),
+                        "message": "Export worker exited unexpectedly",
+                    }),
+                );
+            }
+        }
+    });
+}
+
+fn start_pdf_export(state: &Rc<AppState>, webview: &WebView, date_ymd: &str, title: &str) {
+    if state.active_print_op.borrow().is_some() {
+        dispatch_to_js(
+            webview,
+            &json!({
+                "type": "export_failed",
+                "format": "pdf",
+                "message": "A PDF export is already in progress",
+            }),
+        );
+        return;
+    }
+
+    let dir = match resolve_downloads_dir() {
+        Ok(d) => d,
+        Err(err) => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "export_failed",
+                    "format": "pdf",
+                    "message": format!("PDF export failed: {err:#}"),
+                }),
+            );
+            return;
+        }
+    };
+
+    let dest_path = match allocate_unique_export_path(&dir, date_ymd, title, "pdf") {
+        Ok(p) => p,
+        Err(err) => {
+            dispatch_to_js(
+                webview,
+                &json!({
+                    "type": "export_failed",
+                    "format": "pdf",
+                    "message": format!("PDF export failed: {err:#}"),
+                }),
+            );
+            return;
+        }
+    };
+
+    let filename = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.pdf")
+        .to_string();
+    let file_uri = gio::File::for_path(&dest_path).uri();
+
+    let print_settings = gtk4::PrintSettings::new();
+    print_settings.set_printer("Print to File");
+    print_settings.set(
+        gtk4::PRINT_SETTINGS_OUTPUT_FILE_FORMAT.as_str(),
+        Some("pdf"),
+    );
+    print_settings.set(
+        gtk4::PRINT_SETTINGS_OUTPUT_URI.as_str(),
+        Some(file_uri.as_str()),
+    );
+
+    let page_setup = gtk4::PageSetup::new();
+    let print_op = PrintOperation::new(webview);
+    print_op.set_print_settings(&print_settings);
+    print_op.set_page_setup(&page_setup);
+
+    let settled = Rc::new(Cell::new(false));
+    let failed = Rc::new(Cell::new(false));
+
+    {
+        let settled_fail = Rc::clone(&settled);
+        let failed_flag = Rc::clone(&failed);
+        let state_fail = Rc::clone(state);
+        let wv_fail = webview.clone();
+        let path_fail = dest_path.clone();
+        print_op.connect_failed(move |_op, err| {
+            failed_flag.set(true);
+            if settled_fail.replace(true) {
+                return;
+            }
+            state_fail.active_print_op.borrow_mut().take();
+            if std::fs::metadata(&path_fail).is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(&path_fail);
+            }
+            tracing::warn!("PDF export failed: {err}");
+            dispatch_to_js(
+                &wv_fail,
+                &json!({
+                    "type": "export_failed",
+                    "format": "pdf",
+                    "message": format!("PDF export failed: {err}"),
+                }),
+            );
+        });
+    }
+
+    {
+        let settled_done = Rc::clone(&settled);
+        let failed_flag = Rc::clone(&failed);
+        let state_done = Rc::clone(state);
+        let wv_done = webview.clone();
+        let path_done = dest_path.clone();
+        let dir_done = dir.clone();
+        let filename_done = filename.clone();
+        print_op.connect_finished(move |_op| {
+            state_done.active_print_op.borrow_mut().take();
+            if failed_flag.get() || settled_done.replace(true) {
+                return;
+            }
+            match std::fs::metadata(&path_done) {
+                Ok(meta) if meta.len() > 0 => {
+                    tracing::info!(
+                        format = "pdf",
+                        filename = %filename_done,
+                        bytes = meta.len(),
+                        "exported answer"
+                    );
+                    state_done
+                        .exported_paths
+                        .borrow_mut()
+                        .insert(path_done.clone());
+                    state_done
+                        .exported_dirs
+                        .borrow_mut()
+                        .insert(dir_done.clone());
+                    dispatch_to_js(
+                        &wv_done,
+                        &json!({
+                            "type": "export_done",
+                            "format": "pdf",
+                            "formatLabel": "PDF",
+                            "isText": false,
+                            "path": path_done.display().to_string(),
+                            "dir": dir_done.display().to_string(),
+                            "filename": filename_done,
+                        }),
+                    );
+                }
+                _ => {
+                    dispatch_to_js(
+                        &wv_done,
+                        &json!({
+                            "type": "export_failed",
+                            "format": "pdf",
+                            "message": "PDF export completed without producing a file",
+                        }),
+                    );
+                }
+            }
+        });
+    }
+
+    {
+        let settled_timeout = Rc::clone(&settled);
+        let state_timeout = Rc::clone(state);
+        let wv_timeout = webview.clone();
+        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+            if settled_timeout.replace(true) {
+                return;
+            }
+            state_timeout.active_print_op.borrow_mut().take();
+            dispatch_to_js(
+                &wv_timeout,
+                &json!({
+                    "type": "export_failed",
+                    "format": "pdf",
+                    "message": "PDF export timed out",
+                }),
+            );
+        });
+    }
+
+    *state.active_print_op.borrow_mut() = Some(print_op.clone());
+    // Headless print directly to PDF file URI with no print dialog popup.
+    print_op.print();
 }
 
 fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &WebView) {
@@ -7155,6 +7664,10 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
+            active_print_op: RefCell::new(None),
+            exported_paths: RefCell::new(HashSet::new()),
+            exported_dirs: RefCell::new(HashSet::new()),
+            exported_text_cache: RefCell::new(HashMap::new()),
         };
 
         let next_data = json!({"artist": "New Artist", "album": "New Album"});
@@ -7442,6 +7955,10 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
+            active_print_op: RefCell::new(None),
+            exported_paths: RefCell::new(HashSet::new()),
+            exported_dirs: RefCell::new(HashSet::new()),
+            exported_text_cache: RefCell::new(HashMap::new()),
         };
         super::persist_view_state(&app_state);
         let after_hidden = super::actions::load_viewer_resume_state(Some(&state_dir)).unwrap();
@@ -7576,5 +8093,105 @@ mod tests {
         assert_eq!(turn.lane, "thread");
         assert_eq!(turn.status_notes.len(), 2);
         assert_eq!(ev["statusNotes"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn incoming_export_answer_parses_and_builds_scoped_document() {
+        let raw = json!({
+            "type": "export_answer",
+            "format": "html",
+            "scope": "current",
+            "turnIndex": 1,
+            "title": "Export Verification",
+            "turns": [
+                {
+                    "prompt": "First prompt",
+                    "hidePrompt": false,
+                    "createdAt": "10:00",
+                    "profile": "fast",
+                    "lane": "thread",
+                    "markdown": "First answer.",
+                    "widgetHtml": null
+                },
+                {
+                    "prompt": "Second prompt",
+                    "hidePrompt": false,
+                    "createdAt": "10:05",
+                    "profile": "deep",
+                    "lane": "thread",
+                    "markdown": "## Focused Turn\n\nSecond answer.",
+                    "widgetHtml": "<div class=\"w-card\">Summary</div>"
+                }
+            ]
+        });
+        let msg: super::IncomingMessage = serde_json::from_value(raw).expect("parse export_answer");
+        assert_eq!(msg.msg_type, "export_answer");
+        assert_eq!(msg.format.as_deref(), Some("html"));
+        assert_eq!(msg.scope.as_deref(), Some("current"));
+        assert_eq!(msg.turn_index, Some(1));
+
+        let app_state = AppState {
+            cli: Cli::try_parse_from(["hey-computer-viewer"]).unwrap(),
+            config: Config::default(),
+            state_dir: None,
+            socket: None,
+            vault: None,
+            skills_dir: None,
+            assets_dir: PathBuf::new(),
+            active_thread: RefCell::new(ViewerThread {
+                id: "t1".to_string(),
+                title: "Fallback Thread".to_string(),
+                badge: "deep".to_string(),
+                created_at: "2026-12-06".to_string(),
+                project_slug: Some("demo".to_string()),
+                active_conversation_id: None,
+                drop_cap_hint: false,
+                turns: vec![],
+            }),
+            latest_turn_id: Cell::new(None),
+            active_conversation_id: Cell::new(None),
+            active_stream_abort: RefCell::new(None),
+            active_stream_seq: Cell::new(0),
+            active_stream_is_attach: Cell::new(false),
+            active_schedule_target: RefCell::new(None),
+            active_project_slug: RefCell::new(None),
+            last_view_state: RefCell::new(ViewerResumeState::default()),
+            hidden_turn_cache: RefCell::new(HashMap::new()),
+            last_persisted_state: RefCell::new(None),
+            pending_persist: RefCell::new(None),
+            persist_in_flight: Cell::new(false),
+            history_search_gen: Cell::new(0),
+            thread_load_gen: Cell::new(0),
+            startup_deferred_schedules: false,
+            startup_deferred_projects: false,
+            startup_deferred_history: false,
+            initial_system_dark: false,
+            boot_json: "{}".to_string(),
+            initial_palette: None,
+            theme_monitors: RefCell::new(vec![]),
+            tts_cancel: RefCell::new(None),
+            tts_gen: Cell::new(0),
+            clipboard_workers: RefCell::new(vec![]),
+            active_print_op: RefCell::new(None),
+            exported_paths: RefCell::new(super::HashSet::new()),
+            exported_dirs: RefCell::new(super::HashSet::new()),
+            exported_text_cache: RefCell::new(HashMap::new()),
+        };
+
+        let cur_doc =
+            super::build_export_document_from_msg(&msg, &app_state, super::ExportScope::Current);
+        assert_eq!(cur_doc.turns.len(), 1);
+        assert_eq!(cur_doc.title, "Focused Turn");
+        assert!(cur_doc.turns[0].markdown.contains("Second answer."));
+        assert_eq!(
+            cur_doc.turns[0].widget_html.as_deref(),
+            Some("<div class=\"w-card\">Summary</div>")
+        );
+
+        let full_doc =
+            super::build_export_document_from_msg(&msg, &app_state, super::ExportScope::Thread);
+        assert_eq!(full_doc.turns.len(), 2);
+        assert_eq!(full_doc.title, "Export Verification");
+        assert_eq!(full_doc.project_slug.as_deref(), Some("demo"));
     }
 }

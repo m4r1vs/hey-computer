@@ -264,6 +264,32 @@
     });
   }
 
+  function hostExportAnswer(payload) {
+    if (rawHost && typeof rawHost.exportAnswer === "function") {
+      rawHost.exportAnswer(payload);
+      return true;
+    }
+    return hostPost({ type: "export_answer", ...payload });
+  }
+
+  function hostOpenExportedPath(path) {
+    if (!path) return false;
+    if (rawHost && typeof rawHost.openExportedPath === "function") {
+      rawHost.openExportedPath(path);
+      return true;
+    }
+    return hostPost({ type: "open_exported_path", path: String(path) });
+  }
+
+  function hostCopyExportedContent(path) {
+    if (!path) return false;
+    if (rawHost && typeof rawHost.copyExportedContent === "function") {
+      rawHost.copyExportedContent(path);
+      return true;
+    }
+    return hostPost({ type: "copy_exported_content", path: String(path) });
+  }
+
   function hostSearchHistory(query) {
     if (rawHost && typeof rawHost.searchHistory === "function") {
       rawHost.searchHistory({ query: query });
@@ -1814,6 +1840,85 @@
     setTimeout(function () {
       if (item.parentNode) item.parentNode.removeChild(item);
     }, 3200);
+  }
+
+  function showExportToast(ev) {
+    if (!dom.toastStack) return;
+    const filename = String(ev.filename || "export");
+    const fullPath = String(ev.path || "");
+    const dirPath = String(ev.dir || "");
+    const isText = Boolean(ev.isText);
+
+    const item = el("div", "toast-item toast-item-export");
+    item.dataset.kind = "ok";
+
+    const header = el("div", "toast-export-head");
+    const msgWrap = el("div", "toast-export-msg");
+    msgWrap.appendChild(el("strong", "", "✓"));
+    const titleSpan = el("span", "toast-export-filename", "Saved " + filename);
+    if (fullPath) titleSpan.title = fullPath;
+    msgWrap.appendChild(titleSpan);
+    header.appendChild(msgWrap);
+
+    const dismissBtn = el("button", "toast-close-btn", "×");
+    dismissBtn.type = "button";
+    dismissBtn.title = "Dismiss";
+    dismissBtn.setAttribute("aria-label", "Dismiss notification");
+    dismissBtn.addEventListener("click", function () {
+      if (item.parentNode) item.parentNode.removeChild(item);
+    });
+    header.appendChild(dismissBtn);
+    item.appendChild(header);
+
+    const actions = el("div", "toast-actions");
+    function addToastAction(label, onClick) {
+      const btn = el("button", "toast-action-btn", label);
+      btn.type = "button";
+      btn.addEventListener("click", function (clickEv) {
+        clickEv.stopPropagation();
+        onClick();
+      });
+      actions.appendChild(btn);
+    }
+
+    if (fullPath) {
+      addToastAction("Copy Path", function () {
+        hostCopy(fullPath, "Copied export path");
+      });
+      addToastAction("Open File", function () {
+        hostOpenExportedPath(fullPath);
+      });
+    }
+    if (dirPath) {
+      addToastAction("Open Folder", function () {
+        hostOpenExportedPath(dirPath);
+      });
+    }
+    if (isText && fullPath) {
+      addToastAction("Copy Content", function () {
+        hostCopyExportedContent(fullPath);
+      });
+    }
+    item.appendChild(actions);
+    dom.toastStack.appendChild(item);
+
+    let timer = null;
+    function scheduleRemove(ms) {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(function () {
+        if (item.parentNode) item.parentNode.removeChild(item);
+      }, ms);
+    }
+    item.addEventListener("mouseenter", function () {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+    item.addEventListener("mouseleave", function () {
+      scheduleRemove(4000);
+    });
+    scheduleRemove(8500);
   }
 
   /* ------------------------------------------------------------------------
@@ -5643,9 +5748,324 @@
   }
 
   /* ------------------------------------------------------------------------
+     Export Popover (.md, .html, .txt, .pdf) & Print Scoping
+     ------------------------------------------------------------------------ */
+  let exportScope = "current";
+
+  function isExportPopoverOpen() {
+    return Boolean(dom.exportPopover && !dom.exportPopover.hidden);
+  }
+
+  function closeExportPopover() {
+    if (!dom.exportPopover) return;
+    blurActiveInsideOverlay(dom.exportPopover);
+    dom.exportPopover.hidden = true;
+    if (dom.exportBtn) {
+      dom.exportBtn.classList.remove("is-active");
+      dom.exportBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  function clearPdfPrintClasses() {
+    document.body.classList.remove("hc-print-single-turn");
+    const marked = document.querySelectorAll(".turn-card.hc-print-target");
+    Array.prototype.forEach.call(marked, function (node) {
+      node.classList.remove("hc-print-target");
+    });
+  }
+
+  function applyPdfPrintClasses(scope, focusedCard) {
+    clearPdfPrintClasses();
+    if (scope === "current" && focusedCard) {
+      document.body.classList.add("hc-print-single-turn");
+      focusedCard.classList.add("hc-print-target");
+    }
+  }
+
+  function detectFocusedTurn() {
+    const turns =
+      state.viewMode === "schedule_inspector" &&
+      state.scheduleDetail &&
+      state.scheduleDetail.latestTurn
+        ? [state.scheduleDetail.latestTurn]
+        : state.thread && Array.isArray(state.thread.turns)
+        ? state.thread.turns
+        : [];
+    if (turns.length === 0) {
+      return { index: 0, card: null, count: 0 };
+    }
+    let chosenIdx = turns.length - 1;
+    let chosenCard = null;
+    if (dom.readingColumn) {
+      const cards = Array.prototype.slice.call(
+        dom.readingColumn.querySelectorAll(".turn-card")
+      );
+      if (cards.length > 0) {
+        chosenCard = cards[Math.min(chosenIdx, cards.length - 1)] || null;
+        let bestOverlap = -1;
+        const viewTop = 56;
+        const viewBottom = window.innerHeight - 80;
+        cards.forEach(function (card, idx) {
+          const rect = card.getBoundingClientRect();
+          const overlap = Math.max(
+            0,
+            Math.min(rect.bottom, viewBottom) - Math.max(rect.top, viewTop)
+          );
+          if (overlap > bestOverlap && idx < turns.length) {
+            bestOverlap = overlap;
+            chosenIdx = idx;
+            chosenCard = card;
+          }
+        });
+      }
+    }
+    return { index: chosenIdx, card: chosenCard, count: turns.length };
+  }
+
+  function captureStaticWidgetHtml(cardEl) {
+    if (!cardEl) return null;
+    const wrap = cardEl.querySelector(".turn-widgets");
+    if (!wrap || !wrap.innerHTML || !wrap.innerHTML.trim()) return null;
+    const clone = wrap.cloneNode(true);
+    const forbidden = clone.querySelectorAll("script, iframe, object, embed");
+    Array.prototype.forEach.call(forbidden, function (n) {
+      if (n.parentNode) n.parentNode.removeChild(n);
+    });
+    const allEls = clone.querySelectorAll("*");
+    Array.prototype.forEach.call(allEls, function (node) {
+      ["src", "href", "action", "formaction"].forEach(function (attr) {
+        const val = node.getAttribute(attr);
+        if (val && /^hc:\/\//i.test(val.trim())) {
+          node.removeAttribute(attr);
+        }
+      });
+    });
+    const html = clone.innerHTML.trim();
+    return html ? html : null;
+  }
+
+  function syncExportScopeUi() {
+    const isThreadView = state.viewMode === "thread";
+    const turns =
+      isThreadView && state.thread && Array.isArray(state.thread.turns)
+        ? state.thread.turns
+        : [];
+    const hasMulti = turns.length > 1;
+    if (!hasMulti) {
+      exportScope = "current";
+    }
+    if (dom.exportScopeRow) {
+      dom.exportScopeRow.hidden = !hasMulti;
+    }
+    if (dom.exportScopeCurrentBtn) {
+      dom.exportScopeCurrentBtn.classList.toggle("is-active", exportScope === "current");
+      dom.exportScopeCurrentBtn.setAttribute(
+        "aria-pressed",
+        exportScope === "current" ? "true" : "false"
+      );
+    }
+    if (dom.exportScopeThreadBtn) {
+      dom.exportScopeThreadBtn.textContent = "Full thread (" + turns.length + ")";
+      dom.exportScopeThreadBtn.classList.toggle("is-active", exportScope === "thread");
+      dom.exportScopeThreadBtn.setAttribute(
+        "aria-pressed",
+        exportScope === "thread" ? "true" : "false"
+      );
+    }
+  }
+
+  function positionExportPopover() {
+    if (!dom.exportPopover || !dom.exportBtn) return;
+    const rect = dom.exportBtn.getBoundingClientRect();
+    const rightOffset = Math.max(12, window.innerWidth - rect.right);
+    dom.exportPopover.style.top = Math.round(rect.bottom + 8) + "px";
+    dom.exportPopover.style.right = Math.round(rightOffset) + "px";
+  }
+
+  function toggleExportPopover(forceOpen) {
+    if (!dom.exportPopover) return;
+    const shouldOpen =
+      typeof forceOpen === "boolean" ? forceOpen : dom.exportPopover.hidden;
+    if (!shouldOpen) {
+      closeExportPopover();
+      return;
+    }
+    closeModals();
+    syncExportScopeUi();
+    positionExportPopover();
+    dom.exportPopover.hidden = false;
+    if (dom.exportBtn) {
+      dom.exportBtn.classList.add("is-active");
+      dom.exportBtn.setAttribute("aria-expanded", "true");
+    }
+  }
+
+  function buildExportPayload(format, scope) {
+    if (
+      state.viewMode === "schedules_overview" ||
+      state.viewMode === "projects_overview"
+    ) {
+      return { error: "Open an answer or thread to export" };
+    }
+
+    const cards = dom.readingColumn
+      ? Array.prototype.slice.call(dom.readingColumn.querySelectorAll(".turn-card"))
+      : [];
+
+    if (state.viewMode === "schedule_inspector") {
+      const lt = state.scheduleDetail && state.scheduleDetail.latestTurn;
+      if (!lt) {
+        return { error: "No schedule answer available to export" };
+      }
+      const title =
+        (state.scheduleDetail.summary &&
+          (state.scheduleDetail.summary.title || state.scheduleDetail.summary.name)) ||
+        "Schedule Output";
+      const widgetHtml = captureStaticWidgetHtml(cards[0] || null);
+      const md = String(lt.markdown || "");
+      if (!md.trim() && !widgetHtml) {
+        return { error: "Nothing to export yet" };
+      }
+      return {
+        focusedCard: cards[0] || null,
+        payload: {
+          format: format,
+          scope: "current",
+          turnIndex: 0,
+          title: title,
+          turns: [
+            {
+              prompt: lt.prompt || "",
+              hidePrompt: Boolean(lt.hidePrompt),
+              createdAt: lt.createdAt || "",
+              profile: lt.profile || lt.badge || "",
+              lane: lt.lane || "automated",
+              markdown: md,
+              widgetHtml: widgetHtml
+            }
+          ]
+        }
+      };
+    }
+
+    if (state.viewMode === "project_detail" && state.projectDetail) {
+      const hubBody =
+        dom.readingColumn && dom.readingColumn.querySelector(".project-hub-body");
+      const summary = state.projectDetail.summary || {};
+      const hubText = hubBody && hubBody.innerText ? hubBody.innerText.trim() : "";
+      if (!hubText) {
+        return { error: "Open an answer or thread to export" };
+      }
+      return {
+        focusedCard: null,
+        payload: {
+          format: format,
+          scope: "current",
+          turnIndex: 0,
+          title: summary.title || summary.slug || "Project",
+          turns: [
+            {
+              prompt: "",
+              hidePrompt: true,
+              createdAt: "",
+              profile: "",
+              lane: "project",
+              markdown: hubText,
+              widgetHtml: null
+            }
+          ]
+        }
+      };
+    }
+
+    const turns =
+      state.thread && Array.isArray(state.thread.turns) ? state.thread.turns : [];
+    if (turns.length === 0) {
+      return { error: "Nothing to export yet" };
+    }
+
+    const focused = detectFocusedTurn();
+    const serializedTurns = turns.map(function (t, idx) {
+      let md = String(t.markdown || "");
+      if (
+        activeStreamRef &&
+        activeStreamRef.turnObj === t &&
+        activeStreamRef.rawBuffer &&
+        activeStreamRef.rawBuffer.trim()
+      ) {
+        md = activeStreamRef.rawBuffer;
+      }
+      const widgetHtml = captureStaticWidgetHtml(cards[idx] || null);
+      return {
+        prompt: t.prompt || "",
+        hidePrompt: Boolean(t.hidePrompt || shouldHideTurnPrompt(t)),
+        createdAt: t.createdAt || "",
+        profile: t.profile || t.badge || "",
+        lane: t.lane || "thread",
+        markdown: md,
+        widgetHtml: widgetHtml
+      };
+    });
+
+    const effectiveScope = turns.length > 1 ? scope : "current";
+    const hasAnyContent =
+      effectiveScope === "thread"
+        ? serializedTurns.some(function (t) {
+            return Boolean((t.markdown && t.markdown.trim()) || t.widgetHtml);
+          })
+        : Boolean(
+            serializedTurns[focused.index] &&
+              ((serializedTurns[focused.index].markdown &&
+                serializedTurns[focused.index].markdown.trim()) ||
+                serializedTurns[focused.index].widgetHtml)
+          );
+
+    if (!hasAnyContent) {
+      return { error: "Nothing to export yet" };
+    }
+
+    return {
+      focusedCard: focused.card,
+      payload: {
+        format: format,
+        scope: effectiveScope,
+        turnIndex: focused.index,
+        title: (state.thread && state.thread.title) || "Answer",
+        turns: serializedTurns
+      }
+    };
+  }
+
+  function triggerExport(format) {
+    const scope = exportScope === "thread" ? "thread" : "current";
+    const built = buildExportPayload(format, scope);
+    closeExportPopover();
+    if (!built || built.error) {
+      showToast((built && built.error) || "Nothing to export yet", "warn");
+      return;
+    }
+
+    if (format === "pdf") {
+      applyPdfPrintClasses(built.payload.scope, built.focusedCard);
+      requestAnimationFrame(function () {
+        if (!hostExportAnswer(built.payload)) {
+          clearPdfPrintClasses();
+          showToast("Viewer host bridge is not available", "error");
+        }
+      });
+      return;
+    }
+
+    if (!hostExportAnswer(built.payload)) {
+      showToast("Viewer host bridge is not available", "error");
+    }
+  }
+
+  /* ------------------------------------------------------------------------
      Modals: Vault / Skill Preview Sheet & Keyboard Shortcuts Cheatsheet
      ------------------------------------------------------------------------ */
   function closeModals() {
+    closeExportPopover();
     blurActiveInsideOverlay(dom.vaultModal);
     blurActiveInsideOverlay(dom.keysModal);
     if (dom.vaultModal) dom.vaultModal.hidden = true;
@@ -5654,6 +6074,7 @@
   }
 
   function closeAllOverlays() {
+    closeExportPopover();
     closeModals();
     toggleHistoryDrawer(false);
   }
@@ -6070,6 +6491,16 @@
         openVaultSheet(ev);
         break;
 
+      case "export_done":
+        clearPdfPrintClasses();
+        showExportToast(ev);
+        break;
+
+      case "export_failed":
+        clearPdfPrintClasses();
+        showToast(ev.message || "Export failed", "error");
+        break;
+
       case "skill_template_saved":
         handleSkillTemplateSaved(ev);
         break;
@@ -6185,6 +6616,19 @@
       }
     );
 
+    const exportBtn = makeActionBtn(
+      "Export",
+      "^E",
+      "Export answer as .md, .html, .txt, or .pdf (Ctrl+E)",
+      function (ev) {
+        ev.stopPropagation();
+        toggleExportPopover();
+      }
+    );
+    exportBtn.setAttribute("aria-haspopup", "menu");
+    exportBtn.setAttribute("aria-expanded", "false");
+    dom.exportBtn = exportBtn;
+
     const infoBtn = makeActionBtn(
       "Info",
       "I",
@@ -6202,6 +6646,7 @@
     topbarRight.appendChild(speakBtn);
     topbarRight.appendChild(copyBtn);
     topbarRight.appendChild(vaultBtn);
+    topbarRight.appendChild(exportBtn);
     topbarRight.appendChild(infoBtn);
     topbarRight.appendChild(keysBtn);
 
@@ -6209,6 +6654,85 @@
     topbarInner.appendChild(topbarRight);
     topbar.appendChild(topbarInner);
     document.body.appendChild(topbar);
+
+    /* 1a. Compact Export Popover Menu (`Ctrl+E`) */
+    const exportPopover = el("div", "export-popover");
+    exportPopover.hidden = true;
+    exportPopover.setAttribute("role", "menu");
+    exportPopover.setAttribute("aria-label", "Export answer");
+
+    const expHead = el("div", "export-popover-head");
+    expHead.appendChild(el("span", "export-popover-title", "Export"));
+    expHead.appendChild(el("span", "export-popover-dest", "~/Downloads"));
+    exportPopover.appendChild(expHead);
+
+    const expScopeRow = el("div", "export-scope-row");
+    expScopeRow.hidden = true;
+    const expScopeCurrentBtn = el("button", "export-scope-btn is-active", "Current turn");
+    expScopeCurrentBtn.type = "button";
+    expScopeCurrentBtn.setAttribute("aria-pressed", "true");
+    expScopeCurrentBtn.addEventListener("click", function () {
+      exportScope = "current";
+      syncExportScopeUi();
+    });
+    const expScopeThreadBtn = el("button", "export-scope-btn", "Full thread");
+    expScopeThreadBtn.type = "button";
+    expScopeThreadBtn.setAttribute("aria-pressed", "false");
+    expScopeThreadBtn.addEventListener("click", function () {
+      exportScope = "thread";
+      syncExportScopeUi();
+    });
+    expScopeRow.appendChild(expScopeCurrentBtn);
+    expScopeRow.appendChild(expScopeThreadBtn);
+    exportPopover.appendChild(expScopeRow);
+
+    const expList = el("div", "export-format-list");
+    const exportFormats = [
+      { id: "md", label: "Markdown", ext: ".md", desc: "Raw Markdown with header" },
+      { id: "html", label: "Standalone HTML", ext: ".html", desc: "Self-contained styled page" },
+      { id: "txt", label: "Plain Text", ext: ".txt", desc: "Clean text, no markup" },
+      { id: "pdf", label: "PDF", ext: ".pdf", desc: "Light-mode print document" }
+    ];
+    exportFormats.forEach(function (fmt) {
+      const btn = el("button", "export-format-btn");
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      btn.dataset.exportFormat = fmt.id;
+
+      const leftCol = el("span", "export-format-main");
+      leftCol.appendChild(el("span", "export-format-label", fmt.label));
+      leftCol.appendChild(el("span", "export-format-desc", fmt.desc));
+      btn.appendChild(leftCol);
+      btn.appendChild(el("span", "export-format-ext", fmt.ext));
+
+      btn.addEventListener("click", function () {
+        triggerExport(fmt.id);
+      });
+      expList.appendChild(btn);
+    });
+    exportPopover.appendChild(expList);
+    document.body.appendChild(exportPopover);
+
+    dom.exportPopover = exportPopover;
+    dom.exportScopeRow = expScopeRow;
+    dom.exportScopeCurrentBtn = expScopeCurrentBtn;
+    dom.exportScopeThreadBtn = expScopeThreadBtn;
+
+    document.addEventListener("mousedown", function (ev) {
+      if (!isExportPopoverOpen()) return;
+      if (
+        exportPopover.contains(ev.target) ||
+        (dom.exportBtn && dom.exportBtn.contains(ev.target))
+      ) {
+        return;
+      }
+      closeExportPopover();
+    });
+    window.addEventListener("resize", function () {
+      if (isExportPopoverOpen()) {
+        positionExportPopover();
+      }
+    });
 
     /* 1b. Floating Flexoki In-Page Search Pill (`/` or `Ctrl-f`) */
     const findBar = el("div", "find-bar");
@@ -6723,7 +7247,7 @@
     const kGrid = el("div", "keys-grid");
     const shortcuts = [
       ["j / k", "Scroll down / up"],
-      ["Ctrl+e / Ctrl+y", "1-line viewport nudge"],
+      ["Ctrl+y", "1-line viewport nudge up"],
       ["Ctrl+d / Ctrl+u", "Half-page down / up"],
       ["g g / G", "Jump to top / bottom"],
       ["Ctrl+o / Ctrl+i", "Jump list back / forward"],
@@ -6740,6 +7264,7 @@
       ["M", "Memory Editor drawer"],
       ["y / Y", "Copy selection / full MD"],
       ["v", "Save to Vault daily note"],
+      ["Ctrl+E", "Export answer (.md / .html / .txt / .pdf)"],
       ["I", "Toggle Turn Info & palette"],
       ["D", "Toggle editorial Drop Cap"],
       ["?", "Toggle shortcuts help"],
@@ -6913,7 +7438,14 @@
         return;
       }
 
-      // Step 2: Open modal (`vaultModal` / `keysModal`)
+      // Step 2: Open popover (`exportPopover`) or modal (`vaultModal` / `keysModal`)
+      if (isExportPopoverOpen()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeExportPopover();
+        return;
+      }
+
       if (isModalOpen()) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -6990,8 +7522,7 @@
       if (!isTextEditable(ev) && !isModalOpen() && !isHistoryDrawerOpen()) {
         if (lowerKey === "e") {
           ev.preventDefault();
-          cancelScrollAnim();
-          window.scrollBy({ top: 36, behavior: "instant" });
+          toggleExportPopover();
           return;
         }
         if (lowerKey === "y") {
@@ -7024,6 +7555,15 @@
     }
 
     if (isTextEditable(ev) || ev.metaKey || ev.ctrlKey || ev.altKey) {
+      return;
+    }
+
+    /* Export popover open guard */
+    if (isExportPopoverOpen()) {
+      if (ev.key === "q") {
+        ev.preventDefault();
+        closeExportPopover();
+      }
       return;
     }
 
