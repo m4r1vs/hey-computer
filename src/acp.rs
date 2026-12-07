@@ -298,7 +298,10 @@ impl Connection {
         let program = argv.first().context("the agent command is empty")?;
         let mut cmd = build_command(argv, cwd, state_dir, env)?;
         let mut child = cmd.spawn().with_context(|| format!("starting {program}"))?;
-        let pgid = child.id().and_then(|id| i32::try_from(id).ok());
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1);
 
         let stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
@@ -408,6 +411,7 @@ impl Connection {
         // in the agent's process group (while any member lives, the kernel holds
         // the PGID so it cannot be reused).
         self.kill_group(libc::SIGKILL);
+        self.pgid = None;
         // The stderr reader may still be draining the last lines.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let tail = last_lines(&self.stderr_tail(), 3);
@@ -425,12 +429,55 @@ impl Connection {
             self.kill_group(libc::SIGKILL);
             let _ = self.child.wait().await;
         }
+        // Even when the agent exits cleanly on SIGTERM, stdio MCP children or
+        // backgrounded subprocesses in `-pgid` may ignore SIGTERM and survive
+        // as orphans (while any member lives, the kernel holds the PGID so it
+        // cannot be reused). Give cooperative children a brief grace window to
+        // finish exiting, then SIGKILL any remaining survivors to match `reap()`.
+        if self.group_has_survivors() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while self.group_has_survivors() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if self.group_has_survivors() {
+                self.kill_group(libc::SIGKILL);
+            }
+        }
+        self.pgid = None;
+    }
+
+    fn valid_pgid(&self) -> Option<i32> {
+        let pgid = self.pgid?;
+        // Never signal 0 (our own group), -1 (all processes), or PID 1, and
+        // never signal our own process group.
+        if pgid <= 1 {
+            return None;
+        }
+        // SAFETY: getpgrp(2) has no preconditions and touches no memory.
+        if pgid == unsafe { libc::getpgrp() } {
+            return None;
+        }
+        Some(pgid)
+    }
+
+    fn group_has_survivors(&self) -> bool {
+        let Some(pgid) = self.valid_pgid() else {
+            return false;
+        };
+        // SAFETY: kill(2) with signal 0 checks whether any process remains in
+        // the dedicated child process group without delivering a signal.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     fn kill_group(&self, signal: i32) {
-        if let Some(pgid) = self.pgid {
-            // SAFETY: kill(2) with a negative pid signals a process group; it
-            // touches no memory of ours.
+        if let Some(pgid) = self.valid_pgid() {
+            // SAFETY: kill(2) with a negative pid signals the dedicated child
+            // process group created via `process_group(0)`; it touches no
+            // memory of ours.
             unsafe {
                 libc::kill(-pgid, signal);
             }
@@ -1994,6 +2041,100 @@ mod tests {
                 "rawInput": {"ServerName": "threads"}
             })),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_stubborn_sigterm_ignoring_children_in_process_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-acp-shutdown-stubborn-child-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let child_pid_file = dir.join("stubborn.pid");
+        let parent_script = dir.join("mock_parent.sh");
+        std::fs::write(
+            &parent_script,
+            r#"#!/bin/sh
+set -u
+pid_file="$1"
+# Spawn a stubborn child in the same process group that ignores SIGTERM.
+/bin/sh -c 'trap "" TERM; printf "%s\n" "$$" > "$1"; exec sleep 60' _ "$pid_file" </dev/null >/dev/null 2>&1 &
+# Parent exits cleanly on SIGTERM (simulating `agy` exiting while a stdio MCP child stays alive).
+trap 'exit 0' TERM
+while true; do
+  sleep 0.05
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&parent_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&parent_script, perms).unwrap();
+        }
+
+        let argv = vec![
+            "/bin/sh".to_string(),
+            parent_script.to_string_lossy().into_owned(),
+            child_pid_file.to_string_lossy().into_owned(),
+        ];
+        let (conn, _exited_rx) = Connection::spawn(&argv, &dir, &dir).unwrap();
+        let parent_pgid = conn.valid_pgid().expect("connection must have valid pgid");
+
+        // Wait until the stubborn child has recorded its PID.
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&child_pid_file)
+                && !text.trim().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stubborn_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(stubborn_pid > 1);
+        assert_eq!(
+            unsafe { libc::getpgid(stubborn_pid) },
+            parent_pgid,
+            "stubborn child must share the agent's process group"
+        );
+        assert_eq!(
+            unsafe { libc::kill(stubborn_pid, 0) },
+            0,
+            "stubborn child should be alive before shutdown"
+        );
+
+        // Shut down the connection: parent exits on SIGTERM, stubborn child ignores SIGTERM
+        // and must be terminated with SIGKILL before shutdown returns.
+        conn.shutdown().await;
+
+        let mut reaped = false;
+        for _ in 0..50 {
+            let rc = unsafe { libc::kill(stubborn_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !reaped {
+            // Safety cleanup so a failing test never leaves a stray `sleep 60`.
+            unsafe {
+                libc::kill(stubborn_pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            reaped,
+            "stubborn SIGTERM-ignoring child pid {stubborn_pid} survived Connection::shutdown()"
         );
     }
 }
