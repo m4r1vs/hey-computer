@@ -2401,9 +2401,17 @@ struct TrackedCall {
 }
 
 impl ToolTracker {
-    fn new(agent_dir: Option<PathBuf>) -> Self {
+    fn new(agent_dir: Option<PathBuf>, max_tool_calls: Option<usize>) -> Self {
+        // When `max_tool_calls == Some(0)`, literally zero tool calls are
+        // permitted — disable the internal MCP-schema read exemption so even
+        // schema reads trip the zero-call cap immediately.
+        let effective_agent_dir = if max_tool_calls == Some(0) {
+            None
+        } else {
+            agent_dir
+        };
         Self {
-            agent_dir,
+            agent_dir: effective_agent_dir,
             ..Self::default()
         }
     }
@@ -4607,10 +4615,23 @@ impl Conductor {
         let policy = if ask.is_caller() {
             Arc::new(LanePolicy::caller(&self.config))
         } else if ask.restricted {
+            let mut allowed_read_paths = Vec::new();
+            if budgets.max_tool_calls != Some(0)
+                && !self.config.instructions.vault.as_os_str().is_empty()
+            {
+                allowed_read_paths.push(self.config.instructions.vault.clone());
+            }
+            let allow_mcp_schemas = budgets.max_tool_calls != Some(0)
+                && !self.config.notifications.allowed_mcp_tools.is_empty();
+            let mcp_schema_agent_dir = allow_mcp_schemas
+                .then_some(real_agent_dir.clone())
+                .flatten();
             Arc::new(
                 LanePolicy::restricted()
                     .with_known_mcp_servers(self.policy.known_mcp_servers.clone())
-                    .with_allowed_mcp_tools(self.config.notifications.allowed_mcp_tools.clone()),
+                    .with_allowed_mcp_tools(self.config.notifications.allowed_mcp_tools.clone())
+                    .with_allowed_read_paths(allowed_read_paths)
+                    .with_allowed_mcp_schema_agent_dir(mcp_schema_agent_dir),
             )
         } else {
             Arc::new(
@@ -4652,9 +4673,10 @@ impl Conductor {
             allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN);
 
         // Exempt internal MCP schema reads in `Lane::Restricted` only when an
-        // explicit read-only `allowed_mcp_tools` subset is configured.
-        let agent_dir = (!ask.restricted
-            || !self.config.notifications.allowed_mcp_tools.is_empty())
+        // explicit read-only `allowed_mcp_tools` subset is configured and
+        // `max_tool_calls` is non-zero.
+        let agent_dir = (budgets.max_tool_calls != Some(0)
+            && (!ask.restricted || !self.config.notifications.allowed_mcp_tools.is_empty()))
         .then_some(real_agent_dir)
         .flatten();
         let done_tx = self.done_tx.clone();
@@ -9174,14 +9196,15 @@ async fn turn(
     let mut committed_widgets: HashSet<String> = HashSet::new();
     let mut widgets: Vec<WidgetSpec> = Vec::new();
     let mut widget_seq: usize = 0;
-    let mut tracker = ToolTracker::new(ctx.agent_dir.map(Path::to_path_buf));
+    let mut tracker =
+        ToolTracker::new(ctx.agent_dir.map(Path::to_path_buf), budgets.max_tool_calls);
     let mut icon_tracker = if ctx.icons.is_enabled() {
         IconTracker::with_initial(ctx.initial_icons)
     } else {
         IconTracker::new()
     };
     let mut denied_call_ids: HashSet<String> = HashSet::new();
-    let mut pending_denied_calls: HashMap<String, (String, String)> = HashMap::new();
+    let mut pending_denied_calls: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut allowed_call_ids: HashSet<String> = HashSet::new();
     let mut last_progress: Option<String> = None;
     let mut last_emitted_icons_len: usize = icon_tracker.icons().len();
@@ -9495,7 +9518,11 @@ async fn turn(
                                     ui_calls.remove(tc_id);
                                     pending_denied_calls.insert(
                                         tc_id.to_string(),
-                                        (denied_info.tag, denied_info.detail),
+                                        (
+                                            denied_info.tag,
+                                            denied_info.detail,
+                                            denied_info.missing_read_path,
+                                        ),
                                     );
                                 }
                             } else {
@@ -9583,11 +9610,26 @@ async fn turn(
                                 .is_some_and(|id| allowed_call_ids.contains(id))
                                 && update.get("name").is_none()
                                 && update.get("kind").is_none()
-                                && acp::tool_command(&update).is_none();
+                                && acp::tool_command(&update).is_none()
+                                && crate::policy::extract_read_paths(&update).is_empty();
                             if !is_denied_call {
+                                // If an argument-less `pending` read stub was provisionally held
+                                // only because its file path had not arrived yet, clear the
+                                // provisional denial once a follow-up supplies an allowed path.
+                                if let Some(id_str) = tc_id
+                                    && pending_denied_calls
+                                        .get(id_str)
+                                        .is_some_and(|(_, _, missing_path)| *missing_path)
+                                    && !crate::policy::extract_read_paths(&update).is_empty()
+                                    && policy.denied_update_info(&update).is_none()
+                                {
+                                    pending_denied_calls.remove(id_str);
+                                    allowed_call_ids.insert(id_str.to_string());
+                                }
                                 if status == Some("completed")
                                     && let Some(id_str) = tc_id
-                                    && let Some((tag, detail)) = pending_denied_calls.remove(id_str)
+                                    && let Some((tag, detail, _)) =
+                                        pending_denied_calls.remove(id_str)
                                 {
                                     tracing::warn!(
                                         "request {id}: +{:.2} s aborted auto-executed denied {tag} call",
@@ -9621,7 +9663,11 @@ async fn turn(
                                         if !matches!(status, Some("failed" | "cancelled")) {
                                             pending_denied_calls.insert(
                                                 id_str.to_string(),
-                                                (denied_info.tag, denied_info.detail),
+                                                (
+                                                    denied_info.tag,
+                                                    denied_info.detail,
+                                                    denied_info.missing_read_path,
+                                                ),
                                             );
                                         }
                                     }
@@ -10571,7 +10617,7 @@ mod tests {
     #[test]
     fn tool_tracker_exempts_internal_mcp_schema_reads_from_budget() {
         let agent_dir = PathBuf::from("/tmp/hc-state/agent");
-        let mut tracker = ToolTracker::new(Some(agent_dir));
+        let mut tracker = ToolTracker::new(Some(agent_dir), Some(4));
 
         // 1. Direct MCP schema read_file under <agent_dir>/.gemini/antigravity-cli/mcp/
         tracker.record_update(&json!({
@@ -10635,6 +10681,35 @@ mod tests {
             "rawInput": {"Path": "/tmp/hc-state/agent/subagents/delegate.json"}
         }));
         assert_eq!(tracker.budget_count(), 3);
+    }
+
+    #[test]
+    fn tool_tracker_zero_budget_disables_mcp_schema_exemption() {
+        let agent_dir = PathBuf::from("/tmp/hc-state/agent");
+        let mut tracker = ToolTracker::new(Some(agent_dir), Some(0));
+
+        // Direct MCP schema read_file must NOT be exempted when max_tool_calls == Some(0).
+        tracker.record_update(&json!({
+            "toolCallId": "s1",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": "/tmp/hc-state/agent/.gemini/antigravity-cli/mcp/google-workspace/get_events.json"}
+        }));
+        assert_eq!(tracker.count(), 1);
+        assert_eq!(tracker.budget_count(), 1);
+        assert!(!tracker.is_exempt_call(&json!({"toolCallId": "s1"})));
+
+        // Argument-less read_file stub must also count immediately (no pending deferral).
+        tracker.record_update(&json!({"toolCallId": "s2", "name": "read_file", "kind": "read"}));
+        assert_eq!(tracker.budget_count(), 2);
+        tracker.record_followup_update(&json!({
+            "toolCallId": "s2",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": "/tmp/hc-state/agent/mcp/google-workspace/get_events.json"},
+            "status": "completed"
+        }));
+        assert_eq!(tracker.budget_count(), 2);
     }
 
     struct MockSpeechPresenter {

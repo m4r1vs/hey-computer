@@ -9,7 +9,7 @@
 //! explain, instead of a password prompt that hangs or a confusing failure.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Programs that only run another command, so the word after them (past their
 /// options) is the command that matters. `systemd-run` is one: through the
@@ -144,6 +144,7 @@ enum DenySource {
     ToolKind,
     ToolName,
     ShellCommand,
+    ReadPath { missing: bool },
 }
 
 /// Internal classification result shared by permission and update checks.
@@ -175,6 +176,10 @@ pub struct DeniedUpdate {
     /// `session/request_permission` receives `reject_once` and the assistant
     /// can recover; a bypassed `status == "completed"` still aborts immediately.
     pub abort_on_in_progress: bool,
+    /// True when the denial was solely because a read tool call lacked any
+    /// file path (e.g., an argument-less `pending` stub whose path arrives in a
+    /// subsequent `tool_call_update`).
+    pub missing_read_path: bool,
 }
 
 /// Tool kinds unconditionally denied in [`LanePolicy::restricted`].
@@ -268,6 +273,19 @@ pub struct LanePolicy {
     /// Configured MCP server names, used to disambiguate `mcp_<server>_<tool>`
     /// prefixes when server names themselves contain underscores.
     pub known_mcp_servers: Vec<String>,
+    /// Optional read-path allowlist enforced on `kind == "read"` / `read_file`
+    /// (and any tool call carrying a file path) when `Some`.
+    ///
+    /// `None` disables path filtering (non-restricted lanes). `Some(paths)`
+    /// fails closed: every extracted file path must canonicalize (resolving
+    /// symlinks) inside one of `paths` or inside
+    /// `allowed_mcp_schema_agent_dir`'s `.../mcp/` schema tree; missing,
+    /// relative, or unresolvable paths are denied.
+    pub allowed_read_paths: Option<Vec<PathBuf>>,
+    /// Optional `<agent_dir>` root whose `<agent_dir>/.../mcp/` lazy schema
+    /// files may be read on a restricted lane when `max_tool_calls != Some(0)`
+    /// and `allowed_mcp_tools` is non-empty.
+    pub allowed_mcp_schema_agent_dir: Option<PathBuf>,
 }
 
 impl LanePolicy {
@@ -287,15 +305,19 @@ impl LanePolicy {
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
+            allowed_read_paths: None,
+            allowed_mcp_schema_agent_dir: None,
         }
     }
 
     /// Restricted read-only lane: refuses mutating, network, search, and
     /// unknown tool kinds (`RESTRICTED_DENY_KINDS`), blocks risky tool names
-    /// (`RESTRICTED_DENY_NAMES`) even if reported as `"read"`, and disables all
+    /// (`RESTRICTED_DENY_NAMES`) even if reported as `"read"`, disables all
     /// MCP servers (including internal `mcp-ui`, `subagents`, and `threads`) unless
     /// specific read-only `"server/tool"` entries are added via
-    /// [`Self::with_allowed_mcp_tools`].
+    /// [`Self::with_allowed_mcp_tools`], and fails closed on filesystem reads
+    /// (`allowed_read_paths = Some(vec![])`) unless explicit roots are granted
+    /// via [`Self::with_allowed_read_paths`] / [`Self::with_allowed_mcp_schema_agent_dir`].
     pub fn restricted() -> Self {
         Self {
             lane: PolicyLane::Restricted,
@@ -315,6 +337,8 @@ impl LanePolicy {
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
+            allowed_read_paths: Some(Vec::new()),
+            allowed_mcp_schema_agent_dir: None,
         }
     }
 
@@ -356,6 +380,8 @@ impl LanePolicy {
             allowed_mcp_servers: Some(effective_mcp),
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
+            allowed_read_paths: None,
+            allowed_mcp_schema_agent_dir: None,
         }
     }
 
@@ -399,6 +425,8 @@ impl LanePolicy {
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
+            allowed_read_paths: None,
+            allowed_mcp_schema_agent_dir: None,
         }
     }
 
@@ -453,6 +481,22 @@ impl LanePolicy {
         self
     }
 
+    /// Restrict filesystem read tools (`kind == "read"` / `read_file`) to paths
+    /// whose canonicalized target (resolving symlinks) falls inside one of
+    /// `paths`. An empty list denies all filesystem reads.
+    pub fn with_allowed_read_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.allowed_read_paths = Some(paths);
+        self
+    }
+
+    /// Permit reading lazy MCP tool schema files under `<agent_dir>/.../mcp/`
+    /// in a restricted lane (only set when `max_tool_calls != Some(0)` and
+    /// `allowed_mcp_tools` is non-empty).
+    pub fn with_allowed_mcp_schema_agent_dir(mut self, agent_dir: Option<PathBuf>) -> Self {
+        self.allowed_mcp_schema_agent_dir = agent_dir;
+        self
+    }
+
     pub fn evaluate_permission(&self, params: &serde_json::Value) -> PermissionDecision {
         let Some(tool_call) = params.get("toolCall") else {
             return PermissionDecision::Allow;
@@ -481,6 +525,7 @@ impl LanePolicy {
                 detail,
                 abort_on_in_progress: self.is_restricted()
                     || matches!(source, DenySource::ToolName),
+                missing_read_path: matches!(source, DenySource::ReadPath { missing: true }),
             }),
             ToolDecision::Allow => None,
         }
@@ -709,8 +754,146 @@ impl LanePolicy {
                 source: DenySource::ShellCommand,
             };
         }
+        if self.allowed_read_paths.is_some() {
+            let is_read = is_read_tool_call(tool_call);
+            let paths = extract_read_paths(tool_call);
+            if is_read || !paths.is_empty() {
+                if paths.is_empty() {
+                    let tool_label = name.unwrap_or(kind);
+                    return ToolDecision::Deny {
+                        tag: "read".to_string(),
+                        detail: format!("{tool_label} (missing path)"),
+                        source: DenySource::ReadPath { missing: true },
+                    };
+                }
+                for raw_path in &paths {
+                    if !self.is_allowed_read_path(raw_path) {
+                        let tool_label = name.unwrap_or("read");
+                        return ToolDecision::Deny {
+                            tag: "read".to_string(),
+                            detail: format!("{tool_label}: {raw_path}"),
+                            source: DenySource::ReadPath { missing: false },
+                        };
+                    }
+                }
+            }
+        }
         ToolDecision::Allow
     }
+
+    fn is_allowed_read_path(&self, raw_path: &str) -> bool {
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            return false;
+        }
+        let candidate = Path::new(raw_path);
+        if !candidate.is_absolute() {
+            return false;
+        }
+        let Ok(canon_target) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        if let Some(roots) = &self.allowed_read_paths {
+            for root in roots {
+                if root.as_os_str().is_empty() {
+                    continue;
+                }
+                if let Ok(canon_root) = std::fs::canonicalize(root)
+                    && canon_target.starts_with(&canon_root)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(agent_dir) = &self.allowed_mcp_schema_agent_dir
+            && !agent_dir.as_os_str().is_empty()
+            && let Ok(canon_agent_dir) = std::fs::canonicalize(agent_dir)
+            && is_canonical_mcp_schema_path(&canon_target, &canon_agent_dir)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn is_read_tool_call(tool_call: &serde_json::Value) -> bool {
+    let kind = tool_call.get("kind").and_then(serde_json::Value::as_str);
+    let name = tool_call.get("name").and_then(serde_json::Value::as_str);
+    kind == Some("read") || name.is_some_and(|n| n.eq_ignore_ascii_case("read_file"))
+}
+
+/// Extract all non-empty file path strings referenced by a tool call across
+/// `rawInput`, `args`, and `locations`.
+pub fn extract_read_paths(tool_call: &serde_json::Value) -> Vec<String> {
+    const PATH_KEYS: &[&str] = &[
+        "Path",
+        "path",
+        "file_path",
+        "FilePath",
+        "filePath",
+        "AbsolutePath",
+        "absolutePath",
+        "TargetFile",
+        "targetFile",
+        "target_file",
+        "DirectoryPath",
+        "directoryPath",
+        "SearchPath",
+        "searchPath",
+        "SourcePath",
+        "sourcePath",
+        "file",
+    ];
+    let mut paths = Vec::new();
+    for container in ["rawInput", "args"] {
+        if let Some(input) = tool_call.get(container) {
+            for field in PATH_KEYS {
+                if let Some(p) = input
+                    .get(*field)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !paths.iter().any(|existing| existing == p)
+                {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+    }
+    if let Some(locs) = tool_call
+        .get("locations")
+        .and_then(serde_json::Value::as_array)
+    {
+        for loc in locs {
+            if let Some(p) = loc
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !paths.iter().any(|existing| existing == p)
+            {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// Returns true iff `canon_target` lies inside `<canon_agent_dir>/.../mcp/...`
+/// (excluding `workspace/`), ensuring secrets like `config/mcp_config.json` and
+/// `antigravity-cli/mcp_oauth_tokens.json` are never matched.
+fn is_canonical_mcp_schema_path(canon_target: &Path, canon_agent_dir: &Path) -> bool {
+    let Ok(rel) = canon_target.strip_prefix(canon_agent_dir) else {
+        return false;
+    };
+    if rel.starts_with("workspace") {
+        return false;
+    }
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    parent
+        .components()
+        .any(|c| matches!(c, Component::Normal(s) if s == "mcp"))
 }
 
 /// The words in command position in a shell line: the first word of every
@@ -1880,16 +2063,21 @@ mod tests {
             PermissionDecision::Deny { ref tag, ref detail }
                 if tag == "mcp" && detail == "mcp:slack/conversations_history"
         ));
-        for allowed in [
-            json!({"toolCall": {"kind": "read", "name": "read_file", "title": "notes.md"}}),
-            json!({"toolCall": {"kind": "think", "title": "reasoning"}}),
-        ] {
-            assert_eq!(
-                restricted.evaluate_permission(&allowed),
-                PermissionDecision::Allow
-            );
-            assert!(!restricted.will_deny_update(&allowed["toolCall"]));
-        }
+        // Default restricted lane allows `think` but fails closed on `read_file`
+        // without an explicit allowed path.
+        let think_call = json!({"toolCall": {"kind": "think", "title": "reasoning"}});
+        assert_eq!(
+            restricted.evaluate_permission(&think_call),
+            PermissionDecision::Allow
+        );
+        assert!(!restricted.will_deny_update(&think_call["toolCall"]));
+        let pathless_read =
+            json!({"toolCall": {"kind": "read", "name": "read_file", "title": "notes.md"}});
+        assert!(matches!(
+            restricted.evaluate_permission(&pathless_read),
+            PermissionDecision::Deny { ref tag, .. } if tag == "read"
+        ));
+        assert!(restricted.will_deny_update(&pathless_read["toolCall"]));
 
         // Lazy MCP resource reads (`list_resources`, `read_resource`) are gated
         // both in restricted lanes and by per-profile `mcp_servers`.
@@ -2635,5 +2823,164 @@ EOF
                 "standard lane must allow {std_only}"
             );
         }
+    }
+
+    #[test]
+    fn restricted_lane_enforces_canonical_read_path_allowlist_and_mcp_schemas() {
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root_path = std::env::temp_dir().join(format!(
+            "hey-computer-policy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let tmp = TempDir(root_path);
+        let root = tmp.0.as_path();
+
+        let vault = root.join("vault");
+        std::fs::create_dir_all(vault.join("Journal")).unwrap();
+        let vault_note = vault.join("Journal/2026-12-07.md");
+        std::fs::write(&vault_note, "# Notes\n").unwrap();
+
+        let ssh_dir = root.join("fake-home/.ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_key = ssh_dir.join("id_rsa");
+        std::fs::write(&ssh_key, "PRIVATE KEY").unwrap();
+
+        let google_creds = root.join("fake-home/.config/google/oauth.json");
+        std::fs::create_dir_all(google_creds.parent().unwrap()).unwrap();
+        std::fs::write(&google_creds, "{}").unwrap();
+
+        let agent_dir = root.join("state/agy");
+        let mcp_config = agent_dir.join("config/mcp_config.json");
+        std::fs::create_dir_all(mcp_config.parent().unwrap()).unwrap();
+        std::fs::write(&mcp_config, "{\"mcpServers\":{}}").unwrap();
+
+        let mcp_oauth = agent_dir.join("antigravity-cli/mcp_oauth_tokens.json");
+        std::fs::create_dir_all(mcp_oauth.parent().unwrap()).unwrap();
+        std::fs::write(&mcp_oauth, "{\"token\":\"secret\"}").unwrap();
+
+        let mcp_schema = agent_dir.join("antigravity-cli/mcp/google-workspace/get_events.json");
+        std::fs::create_dir_all(mcp_schema.parent().unwrap()).unwrap();
+        std::fs::write(&mcp_schema, "{\"name\":\"get_events\"}").unwrap();
+
+        // Symlink inside vault pointing outside vault -> MUST be denied.
+        let evil_vault_link = vault.join("escape.md");
+        symlink(&ssh_key, &evil_vault_link).unwrap();
+
+        // Symlinks inside mcp/ pointing to ssh key and to mcp_config.json -> MUST be denied.
+        let evil_mcp_link = agent_dir.join("antigravity-cli/mcp/google-workspace/escape.json");
+        symlink(&ssh_key, &evil_mcp_link).unwrap();
+        let evil_mcp_config_link = agent_dir.join("antigravity-cli/mcp/google-workspace/cfg.json");
+        symlink(&mcp_config, &evil_mcp_config_link).unwrap();
+
+        // Stage 2 notify-enrich policy: vault + MCP schemas (since max_tool_calls > 0 & allowed_mcp_tools non-empty).
+        let enrich_policy = LanePolicy::restricted()
+            .with_allowed_mcp_tools(vec!["google-workspace/get_events".to_string()])
+            .with_allowed_read_paths(vec![vault.clone()])
+            .with_allowed_mcp_schema_agent_dir(Some(agent_dir.clone()));
+
+        // Allowed: canonical file inside vault.
+        let allow_vault = json!({"toolCall": {
+            "kind": "read",
+            "name": "read_file",
+            "rawInput": {"Path": vault_note.to_str().unwrap()}
+        }});
+        assert_eq!(
+            enrich_policy.evaluate_permission(&allow_vault),
+            PermissionDecision::Allow
+        );
+        assert!(!enrich_policy.will_deny_update(&allow_vault["toolCall"]));
+
+        // Allowed: MCP schema JSON under <agent_dir>/.../mcp/ when allowed_mcp_tools is non-empty.
+        let allow_schema = json!({"toolCall": {
+            "kind": "read",
+            "name": "read_file",
+            "rawInput": {"Path": mcp_schema.to_str().unwrap()}
+        }});
+        assert_eq!(
+            enrich_policy.evaluate_permission(&allow_schema),
+            PermissionDecision::Allow
+        );
+        assert!(!enrich_policy.will_deny_update(&allow_schema["toolCall"]));
+
+        // Denied: secrets, symlink escapes, traversal, missing path, relative path, smuggled locations.
+        let traversal = format!("{}/../fake-home/.ssh/id_rsa", vault.display());
+        for denied_call in [
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": ssh_key.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": google_creds.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": mcp_config.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": mcp_oauth.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": evil_vault_link.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": evil_mcp_link.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": evil_mcp_config_link.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": traversal}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": "relative/note.md"}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "rawInput": {}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file"}}),
+            json!({"toolCall": {
+                "kind": "read",
+                "name": "read_file",
+                "rawInput": {"Path": vault_note.to_str().unwrap()},
+                "locations": [{"path": ssh_key.to_str().unwrap()}]
+            }}),
+        ] {
+            assert!(
+                matches!(
+                    enrich_policy.evaluate_permission(&denied_call),
+                    PermissionDecision::Deny { ref tag, .. } if tag == "read"
+                ),
+                "expected {denied_call} to be denied in restricted enrich policy"
+            );
+            let info = enrich_policy
+                .denied_update_info(&denied_call["toolCall"])
+                .expect("expected denied_update_info");
+            assert_eq!(info.tag, "read");
+            assert!(info.abort_on_in_progress);
+        }
+
+        // Missing-path stub sets `missing_read_path = true`, concrete denied path sets `false`.
+        let missing_info = enrich_policy
+            .denied_update_info(&json!({"kind": "read", "name": "read_file"}))
+            .unwrap();
+        assert!(missing_info.missing_read_path);
+        let concrete_info = enrich_policy
+            .denied_update_info(&json!({
+                "kind": "read",
+                "name": "read_file",
+                "rawInput": {"Path": ssh_key.to_str().unwrap()}
+            }))
+            .unwrap();
+        assert!(!concrete_info.missing_read_path);
+
+        // When no MCP schema dir is configured (e.g. allowed_mcp_tools empty or max_tool_calls == 0),
+        // even legitimate MCP schema files are denied.
+        let no_mcp_policy = LanePolicy::restricted().with_allowed_read_paths(vec![vault.clone()]);
+        assert!(matches!(
+            no_mcp_policy.evaluate_permission(&allow_schema),
+            PermissionDecision::Deny { ref tag, .. } if tag == "read"
+        ));
+        assert_eq!(
+            no_mcp_policy.evaluate_permission(&allow_vault),
+            PermissionDecision::Allow
+        );
+
+        // Bare `LanePolicy::restricted()` (Stage 1 triage / Tier 3 routing) denies even vault reads.
+        let bare = LanePolicy::restricted();
+        assert!(matches!(
+            bare.evaluate_permission(&allow_vault),
+            PermissionDecision::Deny { ref tag, .. } if tag == "read"
+        ));
     }
 }
