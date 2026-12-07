@@ -769,6 +769,8 @@ struct Shared {
     /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
     /// agent's, which keyring handling and the status bar read.
     automated_agent: AgentState,
+    agents_md_bytes: Option<usize>,
+    automated_agents_md_bytes: Option<usize>,
     handled: u64,
 }
 
@@ -1824,6 +1826,8 @@ impl Handle {
             speaking,
             speaking_turn_id,
             running_schedules: Vec::new(),
+            agents_md_bytes: shared.agents_md_bytes,
+            automated_agents_md_bytes: shared.automated_agents_md_bytes,
         }
     }
 
@@ -1964,6 +1968,8 @@ pub fn spawn_with_deps_and_socket(
         caller_orchestrated_sessions: HashMap::new(),
         agent: AgentState::Down,
         automated_agent: AgentState::Down,
+        agents_md_bytes: None,
+        automated_agents_md_bytes: None,
         handled: 0,
     }));
     let stop = Arc::new(CancelToken::default());
@@ -5574,7 +5580,10 @@ impl Conductor {
         else {
             return Ok(fallback);
         };
-        let session = match self.new_session(&fast_resolved, false).await {
+        let Some(triage_cwd) = self.paths.as_ref().map(|p| p.triage_workspace.clone()) else {
+            return Ok(fallback);
+        };
+        let session = match self.new_session_in_dir(&fast_resolved, &triage_cwd).await {
             Ok(s) => s,
             Err(_) => return Ok(fallback),
         };
@@ -5868,6 +5877,7 @@ impl Conductor {
             && let Ok(paths) =
                 environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
         {
+            self.record_agents_md_bytes(paths.agents_md_bytes);
             self.paths = Some(paths);
         }
     }
@@ -7462,10 +7472,20 @@ impl Conductor {
         result
     }
 
+    fn record_agents_md_bytes(&self, bytes: usize) {
+        if let Ok(mut shared) = self.shared.lock() {
+            match self.credential {
+                Credential::OAuth => shared.agents_md_bytes = Some(bytes),
+                Credential::ApiKey => shared.automated_agents_md_bytes = Some(bytes),
+            }
+        }
+    }
+
     async fn spawn_agent(&mut self) -> Result<()> {
         let started = Instant::now();
         let paths = environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
             .context("preparing the agent's directory")?;
+        self.record_agents_md_bytes(paths.agents_md_bytes);
         // The agent is not running, so nothing it has open is deleted.
         environment::prune_history(&paths.agent_dir, self.config.agent.history_days);
         environment::prune_artifacts(&paths.artifacts, self.config.agent.history_days);
@@ -10517,6 +10537,8 @@ mod tests {
             caller_orchestrated_sessions: HashMap::new(),
             agent: AgentState::Down,
             automated_agent: AgentState::Down,
+            agents_md_bytes: None,
+            automated_agents_md_bytes: None,
             handled: 0,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();

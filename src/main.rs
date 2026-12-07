@@ -26,7 +26,9 @@ use hey_computer::protocol::{
     self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_REQUEST_LINE,
     NotifyReleaseAction, Reply, Request, SpeakAction,
 };
-use hey_computer::{coding, daemon, debug, mcp, memory, mock, projects, scheduler, store};
+use hey_computer::{
+    coding, daemon, debug, environment, mcp, memory, mock, projects, scheduler, store,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "hey-computer", version, about, long_about = None)]
@@ -1518,6 +1520,20 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
 fn format_status_text(status: &protocol::Status) -> String {
     use std::fmt::Write as _;
     let mut out = format!("{status}\n");
+    if let Some(bytes) = status.agents_md_bytes {
+        let _ = writeln!(
+            out,
+            "AGENTS.md: {}",
+            environment::format_agents_md_size_summary(bytes)
+        );
+    }
+    if let Some(bytes) = status.automated_agents_md_bytes {
+        let _ = writeln!(
+            out,
+            "automated AGENTS.md: {}",
+            environment::format_agents_md_size_summary(bytes)
+        );
+    }
     for thread in &status.active_threads {
         let state = match thread.status {
             protocol::ThreadRunState::NeedsAttention => "needs reply",
@@ -2671,12 +2687,35 @@ async fn memory_cmd(
         MemoryCommand::Show { json } => {
             let as_json = json || top_json;
             let snapshot = memory::inspect_memory(config)?;
+            let agents_md_bytes = environment::instructions(config).len();
+            let agents_md_warning = environment::agents_md_size_warning(agents_md_bytes);
             if as_json {
-                println!("{}", serde_json::to_string(&snapshot)?);
+                #[derive(serde::Serialize)]
+                struct MemoryShowJson<'a> {
+                    #[serde(flatten)]
+                    snapshot: &'a memory::MemorySnapshot,
+                    agents_md_bytes: usize,
+                    agents_md_limit_bytes: usize,
+                    agents_md_warn_bytes: usize,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    agents_md_warning: Option<String>,
+                }
+                let payload = MemoryShowJson {
+                    snapshot: &snapshot,
+                    agents_md_bytes,
+                    agents_md_limit_bytes: environment::AGENTS_MD_LIMIT_BYTES,
+                    agents_md_warn_bytes: environment::AGENTS_MD_WARN_BYTES,
+                    agents_md_warning,
+                };
+                println!("{}", serde_json::to_string(&payload)?);
             } else {
                 println!(
                     "Memory: {}/{} chars",
                     snapshot.combined_used_chars, snapshot.max_chars
+                );
+                println!(
+                    "AGENTS.md: {}",
+                    environment::format_agents_md_size_summary(agents_md_bytes)
                 );
                 for src in &snapshot.read_only {
                     println!("\n[read-only] {} ({} chars)", src.path.display(), src.chars);
@@ -4981,6 +5020,35 @@ mod tests {
         assert!(
             Cli::try_parse_from(["hey-computer", "ask", "--interrupt", "hello"]).is_err(),
             "--interrupt without --reply-to must be rejected"
+        );
+    }
+
+    #[test]
+    fn status_text_surfaces_agents_md_size_and_truncation_warnings() {
+        let ok_status = protocol::Status {
+            agent: protocol::AgentState::Ready,
+            automated_agent: Some(protocol::AgentState::Ready),
+            active_threads: vec![],
+            queued_threads: 0,
+            needs_attention_count: 0,
+            handled: 2,
+            speak: false,
+            speaking: false,
+            speaking_turn_id: None,
+            running_schedules: vec![],
+            agents_md_bytes: Some(18_500),
+            automated_agents_md_bytes: Some(25_100),
+        };
+        let rendered = format_status_text(&ok_status);
+        assert!(
+            rendered.contains("AGENTS.md: 18,500 / 24,000 bytes (77%)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "automated AGENTS.md: 25,100 / 24,000 bytes (105%) [WARNING: exceeds agy's 24,000-byte limit by 1,100 bytes"
+            ),
+            "{rendered}"
         );
     }
 }

@@ -884,6 +884,12 @@ pub struct Status {
     /// IDs of scheduled jobs currently executing (collector script or agent turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_schedules: Vec<u64>,
+    /// Byte size of the rendered interactive `workspace/AGENTS.md`, once prepared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_md_bytes: Option<usize>,
+    /// Byte size of the rendered `automated/workspace/AGENTS.md`, once prepared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automated_agents_md_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1341,6 +1347,8 @@ mod tests {
                 speaking: false,
                 speaking_turn_id: Some(7),
                 running_schedules: vec![3, 9],
+                agents_md_bytes: Some(12_345),
+                automated_agents_md_bytes: Some(9_876),
             }),
             Reply::SpeakStatus {
                 enabled: true,
@@ -1509,6 +1517,8 @@ mod tests {
             speaking: false,
             speaking_turn_id: None,
             running_schedules: vec![],
+            agents_md_bytes: None,
+            automated_agents_md_bytes: None,
         };
         assert_eq!(idle_status.to_string(), "agent ready, idle, 3 handled");
 
@@ -1548,6 +1558,8 @@ mod tests {
             speaking: false,
             speaking_turn_id: None,
             running_schedules: vec![],
+            agents_md_bytes: Some(18_000),
+            automated_agents_md_bytes: None,
         };
         assert_eq!(
             busy_status.to_string(),

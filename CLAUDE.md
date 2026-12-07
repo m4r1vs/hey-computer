@@ -120,14 +120,17 @@ subcommand is a client.
   enforced on `call_mcp_tool` / `mcp_*` permission requests in `policy.rs`.
 - `environment`: the agent's private `--gemini-dir` (settings.json, linked skills;
   the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
-  `restricted-workspace/`, `restricted-enrich-workspace/`, `subagent-workspace/`, `projects/`,
+  `triage-workspace/` (minimal JSON-only Tier 3 routing classifier), `restricted-workspace/`,
+  `restricted-enrich-workspace/`, `subagent-workspace/`, `projects/`,
   the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and `workspace/`
   with the generated `AGENTS.md` (including `SILENT_COMPLETION_INSTRUCTIONS` when
   `present.allow_silent_completion` is enabled and `THREADS_INSTRUCTIONS` strictly for
   `Credential::OAuth`—never on `Credential::ApiKey`—plus ambient desktop/browser context
-  guidance, `## Turn budgets`, and live `MEMORY: <used> / <max>` capacity header across
-  `memory_file` + `memory_files`, automatically refreshed when idle if memory files change,
-  or immediately via `Request::MemoryReload`). Rewritten before every agent start.
+  guidance, `## Turn budgets` excluding restricted-only notification profiles, live
+  `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`, and a
+  22,000/24,000-byte truncation guardrail surfaced in logs, `status`, and `memory show`,
+  automatically refreshed when idle if memory files change, or immediately via
+  `Request::MemoryReload`). Rewritten before every agent start.
 - `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
   (`write_mutable_memory`), and deduplicated section-aware bullet appending
   (`append_memory_entry`) shared by `hey-computer memory` and the viewer's

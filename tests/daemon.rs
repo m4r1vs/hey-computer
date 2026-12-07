@@ -1251,7 +1251,7 @@ async fn ambient_time_context_is_prepended_without_altering_progress_text() {
             assert_eq!(*conversation_id, id);
             assert_eq!(*turn_id, id);
             assert!(text.contains("<budget>"), "{text}");
-            assert!(text.contains("max_tool_calls: 20"), "{text}");
+            assert!(text.contains("max_tool_calls: 30"), "{text}");
             assert!(text.contains("<untrusted_desktop_context>"), "{text}");
             assert!(text.contains("local_time:"), "{text}");
             assert!(text.ends_with("what day is it"), "{text}");
@@ -2810,6 +2810,11 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
     assert_eq!(
         h.log_count("Classify the user request below"),
         before_triage + 1
+    );
+    assert_eq!(
+        h.log_count("cwd=triage-workspace"),
+        1,
+        "Tier 3 routing triage must run in dedicated minimal triage-workspace"
     );
 
     // 5. Non-waiting multi-step report prompt routes to `deep`, starts silently, and presents ThreadComplete.

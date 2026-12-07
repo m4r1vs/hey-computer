@@ -997,7 +997,7 @@ in {
           agent = {
             inactivity_timeout_secs = 60;
             max_turn_secs = 300;
-            max_tool_calls = 20;
+            max_tool_calls = 30;
           };
           threads = {
             max_concurrent = 4;

@@ -236,7 +236,9 @@ pub struct Profile {
     /// Overrides `agent.max_turn_secs` when set (0 disables the cap).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turn_secs: Option<f64>,
-    /// Overrides `agent.max_tool_calls` when set (0 disables the cap).
+    /// Overrides `agent.max_tool_calls` when set (`0` disables the cap, i.e. unlimited;
+    /// Stage 1 `notifications.triage_profile` and `[notifications]` enforce their own
+    /// restricted tool-call budgets separately).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls: Option<usize>,
     /// Overrides `agent.max_repeat_tool_calls` when set (0 disables the guard).
@@ -889,7 +891,7 @@ impl Default for Agent {
             idle_stop_secs: 0.0,
             inactivity_timeout_secs: 45.0,
             max_turn_secs: 300.0,
-            max_tool_calls: 20,
+            max_tool_calls: 30,
             max_repeat_tool_calls: 3,
             restart_delay_secs: 1.0,
             history_days: 7.0,
@@ -1900,7 +1902,7 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.agent.model, "gemini-4-hydrogen");
         assert_eq!(parsed.agent.max_turn_secs, 300.0);
-        assert_eq!(parsed.agent.max_tool_calls, 20);
+        assert_eq!(parsed.agent.max_tool_calls, 30);
         assert_eq!(parsed.present.max_chars, 230);
         assert!(parsed.instructions.memory_file.as_os_str().is_empty());
         assert_eq!(
