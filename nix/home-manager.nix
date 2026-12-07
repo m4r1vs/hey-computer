@@ -384,24 +384,30 @@
   ];
 
   agentPath = lib.concatStringsSep ":" (
-    [
-      (lib.makeBinPath (
-        lib.optional cfg.obsidian.enable obsidianShim
-        ++ lib.optional cfg.openhue.enable cfg.openhue.package
-        ++ lib.optional cfg.tmux.enable cfg.tmux.package
-        ++ lib.optional cfg.defuddle.enable cfg.defuddle.package
-        ++ lib.optional cfg.ytDlp.enable cfg.ytDlp.package
-        ++ lib.optional cfg.gh.enable cfg.gh.package
-        ++ lib.optional cfg.desktopContext.enable desktopContextPkg
-        ++ lib.optional cfg.browser.enable pkgs.poppler-utils
-        ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
-        ++ lib.optional (cfg.agent.package != null) cfg.agent.package
-        ++ [cfg.package]
-        ++ cfg.extraPackages
-        ++ basics
-      ))
-    ]
-    ++ cfg.systemPath
+    lib.unique (
+      lib.filter (p: p != "") (
+        lib.concatMap (lib.splitString ":") (
+          [
+            (lib.makeBinPath (
+              lib.optional cfg.obsidian.enable obsidianShim
+              ++ lib.optional cfg.openhue.enable cfg.openhue.package
+              ++ lib.optional cfg.tmux.enable cfg.tmux.package
+              ++ lib.optional cfg.defuddle.enable cfg.defuddle.package
+              ++ lib.optional cfg.ytDlp.enable cfg.ytDlp.package
+              ++ lib.optional cfg.gh.enable cfg.gh.package
+              ++ lib.optional cfg.desktopContext.enable desktopContextPkg
+              ++ lib.optional cfg.browser.enable pkgs.poppler-utils
+              ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
+              ++ lib.optional (cfg.agent.package != null) cfg.agent.package
+              ++ [cfg.package]
+              ++ cfg.extraPackages
+              ++ basics
+            ))
+          ]
+          ++ cfg.systemPath
+        )
+      )
+    )
   );
 
   sessionTmuxTmpDir = config.home.sessionVariables.TMUX_TMPDIR or null;

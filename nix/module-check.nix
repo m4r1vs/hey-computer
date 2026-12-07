@@ -385,6 +385,23 @@
     home.sessionVariables.TMUX_TMPDIR = "/var/tmp";
   } {};
 
+  withDuplicatePath = evaluate {
+    tmux.enable = true;
+    extraPackages = [pkgs.tmux pkgs.jq pkgs.hello pkgs.hello];
+    systemPath = [
+      "/etc/profiles/per-user/alice/bin"
+      "/run/current-system/sw/bin"
+      "/etc/profiles/per-user/alice/bin"
+    ];
+  };
+
+  pathEntriesOf = evalCfg: let
+    env = evalCfg.systemd.user.services.hey-computer.Service.Environment;
+    pathEntry = lib.findFirst (lib.hasPrefix "PATH=") "" env;
+    raw = lib.removePrefix "PATH=" (builtins.unsafeDiscardStringContext pathEntry);
+  in
+    lib.filter (p: p != "") (lib.splitString ":" raw);
+
   withNullTmuxTmpDirOverride =
     evaluateWith {
       programs.tmux.enable = true;
@@ -558,6 +575,17 @@
     && !((settingsOf withNoDefaultVoices).present.speak ? command_de)
   )
   "speak.defaultVoices = false omits EN/DE Piper commands when voiceEn/voiceDe are null";
+  assert lib.assertMsg (
+    let
+      fullEntries = pathEntriesOf full;
+      dupEntries = pathEntriesOf withDuplicatePath;
+    in
+      fullEntries
+      == lib.unique fullEntries
+      && dupEntries == lib.unique dupEntries
+      && lib.elem "/etc/profiles/per-user/alice/bin" dupEntries
+  )
+  "Environment=PATH has no duplicate entries even when packages or systemPath repeat";
   assert lib.assertMsg (
     (settingsOf withGoogleWorkspace).mcp ? google-workspace
     && (settingsOf withGoogleWorkspace).mcp.google-workspace.command == "${stubGoogleWorkspace}/bin/workspace-mcp"
