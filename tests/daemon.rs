@@ -10414,3 +10414,116 @@ done
     drop(p2);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session_workspace() {
+    let script = serde_json::json!({
+        "advertise_system_prompt_append": true,
+        "turns": [
+            {
+                "match": "Classify the user request below for routing",
+                "steps": [{"chunk": "{\"profile\":\"deep\"}"}]
+            },
+            {
+                "match": "outline of the quarterly roadmap",
+                "steps": [{"chunk": "main turn ok"}]
+            },
+            {
+                "match": "subagent_probe",
+                "steps": [{"chunk": "subagent ok"}]
+            }
+        ],
+        "default": [{"chunk": "fallback"}]
+    });
+    let h = Harness::start(&script.to_string(), |c| {
+        c.agent.warm_start = true;
+        c.routing.enabled = true;
+        c.routing.triage_non_voice = true;
+        c.routing.fast_profile = "fast".to_string();
+        c.routing.deep_profile = "deep".to_string();
+        c.profiles.insert(
+            "fast".to_string(),
+            hey_computer::config::Profile {
+                model: Some("mock-fast".to_string()),
+                thought_level: Some("low".to_string()),
+                ..Default::default()
+            },
+        );
+        c.profiles.insert(
+            "deep".to_string(),
+            hey_computer::config::Profile {
+                model: Some("mock-deep".to_string()),
+                thought_level: Some("high".to_string()),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+
+    // 1. Ambiguous non-voice ask triggers Tier 3 routing triage followed by a deep main turn.
+    let reply = h
+        .ask(
+            "Could you put together a short outline of the quarterly roadmap items we discussed?",
+            false,
+        )
+        .await;
+    assert_eq!(answer(&reply), "main turn ok");
+
+    // 2. Delegated subagent turn runs in the Subagent lane on the same ACP process.
+    let mut sub_client = Client::send(
+        &h.socket,
+        &Request::Delegate {
+            role: "Researcher".to_string(),
+            prompt: "subagent_probe".to_string(),
+            profile: Some("fast".to_string()),
+            allowed_mcp_servers: None,
+            parent_session: None,
+            automated: false,
+        },
+    )
+    .await
+    .unwrap();
+    let sub_reply = sub_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(answer(&sub_reply), "subagent ok");
+
+    let new_lines: Vec<String> = h
+        .log_lines()
+        .into_iter()
+        .filter(|line| line.starts_with("new "))
+        .collect();
+    assert!(
+        new_lines.len() >= 3,
+        "expected main, triage, and subagent sessions in mock log: {new_lines:?}"
+    );
+    // Every session must stay on the single empty `session` directory (never switching
+    // `cwd` to `workspace`, `triage-workspace`, or `subagent-workspace`).
+    for line in &new_lines {
+        assert!(
+            line.contains(" cwd=session "),
+            "expected cwd=session in `{line}`; all new lines: {new_lines:?}"
+        );
+    }
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains("append=# Personal desktop assistant")),
+        "missing main lane systemPrompt.append in {new_lines:?}"
+    );
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains("append=# Routing Triage Classifier")),
+        "missing triage lane systemPrompt.append in {new_lines:?}"
+    );
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains("append=# Subagent Worker")),
+        "missing subagent lane systemPrompt.append in {new_lines:?}"
+    );
+
+    h.stop().await;
+}

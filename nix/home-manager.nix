@@ -1450,17 +1450,18 @@ in {
 
       oauthTokensFile = mkOption {
         type = types.nullOr types.str;
-        default = null;
-        example = literalExpression ''"''${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"'';
+        default = "${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json";
+        defaultText = literalExpression ''"''${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"'';
         description = ''
-          Optional path to an existing `mcp_oauth_tokens.json` (for example from
-          an interactive `agy` installation) symlinked into the interactive
-          OAuth agent's private directory before startup (never symlinked into
-          `automated/agy`). Leave `null` to give `hey-computer` its own private
-          `mcp_oauth_tokens.json` and avoid single-use rotating refresh-token
-          contention with interactive `agy` (for example Dex/Grafana). Sets
+          Optional path to an existing `mcp_oauth_tokens.json` (by default the
+          interactive `agy` CLI token store) symlinked into both the
+          interactive OAuth agent's and automated API-key agent's private
+          directories before startup, so authorizing an MCP server in terminal
+          `agy` immediately works in `hey-computer`. Set to `null` to keep each
+          agent's token store isolated. Sets
           `settings.agent.mcp_oauth_tokens_file`; a missing file is skipped
-          quietly, and unsetting it removes any previously created symlink.
+          quietly, and setting it to `null` removes any previously created
+          symlink.
         '';
       };
     };

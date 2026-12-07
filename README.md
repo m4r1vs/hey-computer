@@ -459,7 +459,7 @@ state_dir = ""
 
 [agent]
 # The ACP agent: program and arguments, no shell. {agent_dir} is replaced.
-command = ["agy", "acp", "--gemini-dir", "{agent_dir}"]
+command = ["agy", "acp", "--gemini-dir", "{agent_dir}", "--agent", "hey-computer"]
 model = "gemini-4-hydrogen"         # set on every new session; "" leaves agy's choice
 thought_level = "low"               # likewise
 warm_start = true                   # start with the daemon, and restart after a crash
@@ -740,7 +740,7 @@ told about Obsidian.
 | `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,agyBin,claudePermissionMode,claudeBgWaitCeilingMs,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
 | `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
 | `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui`, `subagents`, and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
-| `mcp.oauthTokensFile` | null | optional path to an existing `mcp_oauth_tokens.json` symlinked into the interactive OAuth agent's private directory only (never `automated/agy`); leave `null` for an isolated daemon token store to avoid rotating-refresh-token contention |
+| `mcp.oauthTokensFile` | `"${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"` | optional path to an existing `mcp_oauth_tokens.json` symlinked into both the interactive OAuth and automated API-key agents' private directories so authorizing an MCP server in terminal `agy` immediately works in `hey-computer`; set `null` for isolated daemon token stores (missing files are skipped quietly) |
 | `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, `projects`, `defuddle` (on by default), `yt-dlp`, `gh`, `desktop-context`, `browser`, `coding`, Obsidian, `openhue`, and `messenger` skills when enabled |
 | `skills.extra` | `[]` | more skill directories |
 | `browser.enable` | `false` | links the bundled `browser` skill (`hey-computer browser`) and puts `poppler-utils` (`pdftotext`) on the agent's PATH for extracting embedded PDFs |

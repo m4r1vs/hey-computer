@@ -783,6 +783,19 @@ fn redact_outbound_for_trace(line: &str) -> String {
                 }
             }
         }
+        if let Some(append) = params
+            .get_mut("_meta")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("antigravity"))
+            .and_then(Value::as_object_mut)
+            .and_then(|a| a.get_mut("systemPrompt"))
+            .and_then(Value::as_object_mut)
+            .and_then(|sp| sp.get_mut("append"))
+            && let Some(text) = append.as_str()
+        {
+            let len = text.len();
+            *append = json!(format!("<redacted {len} bytes>"));
+        }
         if let Some(servers) = params.get_mut("mcpServers").and_then(Value::as_array_mut) {
             for server in servers {
                 if let Some(obj) = server.as_object_mut() {
@@ -1488,14 +1501,23 @@ mod tests {
                 "mcpServers": [
                     {"name": "s", "command": "mcp", "env": [{"name": "TOKEN", "value": "top-secret"}]},
                     {"type": "http", "name": "h", "url": "https://example.test", "headers": [{"name": "Authorization", "value": "Bearer xyz"}]}
-                ]
+                ],
+                "_meta": {
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": "# Personal desktop assistant\nsecret user memory"
+                        }
+                    }
+                }
             }
         })
         .to_string();
         let redacted = redact_outbound_for_trace(&session);
         assert!(!redacted.contains("top-secret"), "{redacted}");
         assert!(!redacted.contains("Bearer xyz"), "{redacted}");
+        assert!(!redacted.contains("secret user memory"), "{redacted}");
         assert!(redacted.contains("<redacted>"), "{redacted}");
+        assert!(redacted.contains("<redacted 47 bytes>"), "{redacted}");
     }
 
     #[test]

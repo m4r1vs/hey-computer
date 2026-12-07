@@ -202,6 +202,10 @@
     memory.file = null;
   };
 
+  noOauthTokens = evaluate {
+    mcp.oauthTokensFile = null;
+  };
+
   noDayPlan = evaluate {
     dayPlan.enable = false;
   };
@@ -713,6 +717,10 @@
   "a user's clipboard command replaces the default";
   assert lib.assertMsg (lib.length (settingsOf custom).instructions.skills == 8)
   "without a vault or openhue only the bundled hyprland-desktop, recall, tmux, schedule, day-plan, defuddle, projects, and coding skills";
+  assert lib.assertMsg ((settingsOf bare).agent.mcp_oauth_tokens_file == "/home/alice/.gemini/antigravity-cli/mcp_oauth_tokens.json")
+  "mcp.oauthTokensFile defaults to interactive agy's mcp_oauth_tokens.json";
+  assert lib.assertMsg (!((settingsOf noOauthTokens).agent or {} ? mcp_oauth_tokens_file))
+  "mcp.oauthTokensFile = null omits agent.mcp_oauth_tokens_file";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? skills))
   "skills.enable = false links no skills";
   assert lib.assertMsg (!((settingsOf bare).instructions or {} ? memory_file))
@@ -782,6 +790,10 @@ in
         test -e "$skills/$skill/SKILL.md" || { echo "missing skill $skill" >&2; exit 1; }
       done
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }
+      test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md" || { echo "missing managed agent definition" >&2; exit 1; }
+      grep -q "name: hey-computer" "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md"
+      test -d "$XDG_STATE_HOME/hey-computer/session" || { echo "missing empty session workspace" >&2; exit 1; }
+      ! test -e "$XDG_STATE_HOME/hey-computer/session/AGENTS.md" || { echo "session workspace must not contain AGENTS.md" >&2; exit 1; }
       test -f "$XDG_STATE_HOME/hey-computer/subagent-workspace/AGENTS.md" || { echo "missing subagent-workspace AGENTS.md" >&2; exit 1; }
       grep -q '"subagents"' "$XDG_STATE_HOME/hey-computer/agy/config/mcp_config.json"
       test -f "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md" || { echo "missing triage-workspace AGENTS.md" >&2; exit 1; }

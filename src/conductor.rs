@@ -2369,6 +2369,16 @@ struct SpareSession {
     thought_level: String,
 }
 
+/// Which instruction lane a new ACP session is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLane {
+    Main,
+    RoutingTriage,
+    RestrictedTriage,
+    RestrictedEnrich,
+    Subagent,
+}
+
 /// A running agent process shared by concurrent lanes.
 struct Live {
     conn: Connection,
@@ -2380,6 +2390,11 @@ struct Live {
     spare_restricted: Option<SpareSession>,
     /// Initial `(model, thought_level)` reported by the agent's first `session/new`.
     agent_defaults: (String, String),
+    /// Whether `initialize` advertised `_meta.antigravity.systemPrompt.append`.
+    /// When true, every `session/new` uses the single empty `session_workspace`
+    /// and passes lane-specific instructions via `_meta.antigravity.systemPrompt.append`
+    /// instead of switching `cwd` across multiple `AGENTS.md` directories.
+    supports_system_prompt_append: bool,
     /// Set when one session wedged on cancel while sibling lanes are still active;
     /// stop and restart the agent once active turns drain.
     draining: bool,
@@ -3944,16 +3959,8 @@ impl Conductor {
                     return;
                 }
             }
-            let Some(cwd) = self.paths.as_ref().map(|p| p.subagent_workspace.clone()) else {
-                self.finish_subagent_early(
-                    task,
-                    Outcome::failed(FailReason::AgentDown, "the assistant is not running"),
-                    false,
-                );
-                return;
-            };
             let session_result = tokio::select! {
-                res = self.new_session_in_dir(&resolved, &cwd) => res,
+                res = self.new_session_for_lane(&resolved, SessionLane::Subagent) => res,
                 reason = interrupts.wait() => {
                     self.finish_subagent_early(task, cancelled(reason), false);
                     return;
@@ -5837,10 +5844,10 @@ impl Conductor {
         else {
             return Ok(fallback);
         };
-        let Some(triage_cwd) = self.paths.as_ref().map(|p| p.triage_workspace.clone()) else {
-            return Ok(fallback);
-        };
-        let session = match self.new_session_in_dir(&fast_resolved, &triage_cwd).await {
+        let session = match self
+            .new_session_for_lane(&fast_resolved, SessionLane::RoutingTriage)
+            .await
+        {
             Ok(s) => s,
             Err(_) => return Ok(fallback),
         };
@@ -7546,10 +7553,9 @@ impl Conductor {
         let Ok(resolved) = self.config.resolve_profile(Some(&triage_prof)) else {
             return;
         };
-        let Some(cwd) = self.paths.as_ref().map(|p| p.restricted_workspace.clone()) else {
-            return;
-        };
-        if let Ok(session) = self.new_session_in_dir(&resolved, &cwd).await
+        if let Ok(session) = self
+            .new_session_for_lane(&resolved, SessionLane::RestrictedTriage)
+            .await
             && let Some(live) = &mut self.live
         {
             live.spare_restricted = Some(SpareSession {
@@ -7617,14 +7623,10 @@ impl Conductor {
                 .expect("checked above")
                 .session
         } else {
-            let Some(cwd) = self.paths.as_ref().map(|p| p.restricted_workspace.clone()) else {
-                let _ = reply.send(Err((
-                    FailReason::AgentDown,
-                    "The assistant is not running.".to_string(),
-                )));
-                return;
-            };
-            match self.new_session_in_dir(&resolved, &cwd).await {
+            match self
+                .new_session_for_lane(&resolved, SessionLane::RestrictedTriage)
+                .await
+            {
                 Ok(s) => s,
                 Err(Outcome::Failed { reason, message }) => {
                     let _ = reply.send(Err((reason, message)));
@@ -7800,7 +7802,7 @@ impl Conductor {
         }
         let spawn_wall = std::time::SystemTime::now();
         let (conn, mut exited) =
-            Connection::spawn_with_env(&argv, &paths.workspace, &paths.state_dir, &env)?;
+            Connection::spawn_with_env(&argv, &paths.session_workspace, &paths.state_dir, &env)?;
         let init = conn
             .call(
                 "initialize",
@@ -7828,6 +7830,10 @@ impl Conductor {
         if version != Some(1) {
             tracing::warn!("the agent speaks protocol version {version:?}, expected 1");
         }
+        let supports_system_prompt_append = result
+            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let agent = result
             .pointer("/agentInfo/name")
             .and_then(Value::as_str)
@@ -7855,8 +7861,8 @@ impl Conductor {
                 ));
             }
             if !readiness.pending.is_empty() {
-                tracing::debug!(
-                    "proceeding after {:.2} s startup MCP wait; remote servers still pending: {}",
+                tracing::warn!(
+                    "proceeding after {:.2} s startup MCP wait; remote servers still pending (check OAuth tokens / connectivity): {}",
                     readiness.waited.as_secs_f64(),
                     readiness.pending.join(", ")
                 );
@@ -7868,8 +7874,13 @@ impl Conductor {
             }
         }
         tracing::info!(
-            "{agent} {agent_version} started in {:.2} s",
-            started.elapsed().as_secs_f64()
+            "{agent} {agent_version} started in {:.2} s{}",
+            started.elapsed().as_secs_f64(),
+            if supports_system_prompt_append {
+                " (per-session systemPrompt.append)"
+            } else {
+                ""
+            }
         );
         self.last_death_detail = None;
         self.paths = Some(paths);
@@ -7880,6 +7891,7 @@ impl Conductor {
             spare: None,
             spare_restricted: None,
             agent_defaults: (String::new(), String::new()),
+            supports_system_prompt_append,
             draining: false,
             auth_failed: false,
         });
@@ -7988,20 +8000,12 @@ impl Conductor {
             .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
         let use_enrich_workspace = self.config.notifications.max_tool_calls > 0
             || !self.config.notifications.allowed_mcp_tools.is_empty();
-        let cwd = self
-            .paths
-            .as_ref()
-            .map(|p| {
-                if use_enrich_workspace {
-                    p.restricted_enrich_workspace.clone()
-                } else {
-                    p.restricted_workspace.clone()
-                }
-            })
-            .ok_or_else(|| {
-                Outcome::failed(FailReason::AgentDown, "the assistant is not running")
-            })?;
-        let session = self.new_session_in_dir(&resolved, &cwd).await?;
+        let lane = if use_enrich_workspace {
+            SessionLane::RestrictedEnrich
+        } else {
+            SessionLane::RestrictedTriage
+        };
+        let session = self.new_session_for_lane(&resolved, lane).await?;
         Ok((session, resolved))
     }
 
@@ -8254,35 +8258,64 @@ impl Conductor {
         resolved: &ResolvedProfile,
         _allow_mcp: bool,
     ) -> Result<String, Outcome> {
-        let Some(cwd) = self.paths.as_ref().map(|p| p.workspace.clone()) else {
-            return Err(Outcome::failed(
-                FailReason::AgentDown,
-                "the assistant is not running",
-            ));
-        };
-        self.new_session_in_dir(resolved, &cwd).await
+        self.new_session_for_lane(resolved, SessionLane::Main).await
     }
 
     #[allow(clippy::result_large_err)]
-    async fn new_session_in_dir(
+    async fn new_session_for_lane(
         &mut self,
         resolved: &ResolvedProfile,
-        cwd: &Path,
+        lane: SessionLane,
     ) -> Result<String, Outcome> {
         let started = Instant::now();
-        let Some(live) = &self.live else {
+        let (Some(live), Some(paths)) = (&self.live, &self.paths) else {
             return Err(Outcome::failed(
                 FailReason::AgentDown,
                 "the assistant is not running",
             ));
         };
         // MCP servers are written to `<agent_dir>/config/mcp_config.json` in
-        // `environment::prepare()` so `agy acp` 1.5.13 enables lazy
-        // `call_mcp_tool` loading instead of eagerly declaring and truncating
-        // large tool schemas. Per-profile `mcp_servers` allowlists and
-        // restricted-lane blocking are enforced by `LanePolicy` on every
-        // `call_mcp_tool` / `mcp_*` permission request.
-        let params = json!({"cwd": cwd, "mcpServers": []});
+        // `environment::prepare()` so `agy acp` enables lazy `call_mcp_tool`
+        // loading instead of eagerly declaring and truncating large tool
+        // schemas. Per-profile `mcp_servers` allowlists and restricted-lane
+        // blocking are enforced by `LanePolicy` on every `call_mcp_tool` /
+        // `mcp_*` permission request.
+        //
+        // When `initialize` advertised `_meta.antigravity.systemPrompt.append`,
+        // keep every session on the single empty `session_workspace` and pass
+        // lane-specific instructions per session via `systemPrompt.append`.
+        // Single-process `agy acp` accumulates every `session/new` `cwd`
+        // globally across sessions, so switching `cwd` across multiple
+        // `AGENTS.md` directories leaks triage/subagent rules into main turns.
+        let params = if live.supports_system_prompt_append {
+            let append = match lane {
+                SessionLane::Main => &paths.lane_instructions.main,
+                SessionLane::RoutingTriage => &paths.lane_instructions.triage,
+                SessionLane::RestrictedTriage => &paths.lane_instructions.restricted,
+                SessionLane::RestrictedEnrich => &paths.lane_instructions.restricted_enrich,
+                SessionLane::Subagent => &paths.lane_instructions.subagent,
+            };
+            json!({
+                "cwd": paths.session_workspace,
+                "mcpServers": [],
+                "_meta": {
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": append,
+                        }
+                    }
+                }
+            })
+        } else {
+            let legacy_cwd = match lane {
+                SessionLane::Main => &paths.workspace,
+                SessionLane::RoutingTriage => &paths.triage_workspace,
+                SessionLane::RestrictedTriage => &paths.restricted_workspace,
+                SessionLane::RestrictedEnrich => &paths.restricted_enrich_workspace,
+                SessionLane::Subagent => &paths.subagent_workspace,
+            };
+            json!({"cwd": legacy_cwd, "mcpServers": []})
+        };
         let result = live.conn.call("session/new", params, START_TIMEOUT).await;
         let result = match result {
             Ok(result) => result,

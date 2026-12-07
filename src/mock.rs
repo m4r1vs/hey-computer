@@ -62,6 +62,9 @@ pub struct Script {
     /// active `model` and `session/set_config_option("model", ...)` fails with
     /// `"Unknown model ID"`.
     pub empty_initial_models: bool,
+    /// Advertise `agentCapabilities._meta.antigravity.systemPrompt.append = true`
+    /// on `initialize` (matching `agy 1.5.21+`).
+    pub advertise_system_prompt_append: bool,
     pub turns: Vec<TurnScript>,
     pub default: Vec<Step>,
 }
@@ -373,11 +376,20 @@ impl Mock {
                 let id = id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
+                    let capabilities = if self.script.advertise_system_prompt_append {
+                        json!({
+                            "loadSession": false,
+                            "sessionCapabilities": {"close": {}},
+                            "_meta": {"antigravity": {"tier": true, "systemPrompt": {"append": true}}},
+                        })
+                    } else {
+                        json!({"loadSession": false, "sessionCapabilities": {"close": {}}})
+                    };
                     self.respond(
                         &id,
                         json!({
                             "protocolVersion": 1,
-                            "agentCapabilities": {"loadSession": false, "sessionCapabilities": {"close": {}}},
+                            "agentCapabilities": capabilities,
                             "agentInfo": {"name": "mock-agent", "version": "0.0.0"},
                             "authMethods": [],
                         }),
@@ -436,8 +448,15 @@ impl Mock {
                     .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
                     .map(|name| format!(" cwd={name}"))
                     .unwrap_or_default();
-                self.log
-                    .line(&format!("new {session}{extra}{mcp_tag}{cwd_tag}"));
+                let append_tag = params
+                    .pointer("/_meta/antigravity/systemPrompt/append")
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.lines().find(|l| !l.trim().is_empty()))
+                    .map(|first| format!(" append={}", first.trim()))
+                    .unwrap_or_default();
+                self.log.line(&format!(
+                    "new {session}{extra}{mcp_tag}{cwd_tag}{append_tag}"
+                ));
                 self.respond(
                     id,
                     json!({

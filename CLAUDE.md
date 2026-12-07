@@ -128,19 +128,26 @@ subcommand is a client.
   sessions and steer/attach redirects are never stopped). Per-profile `mcp_servers` allowlists
   and per-lane MCP/threads boundaries are enforced on `call_mcp_tool` / `mcp_*` permission
   requests in `policy.rs`.
-- `environment`: the agent's private `--gemini-dir` (settings.json, linked skills;
+- `environment`: the agent's private `--gemini-dir` (settings.json, managed custom agent
+  `config/agents/hey-computer.md` restricting built-in tools to `read_file`/`write_file`/
+  `edit_file`/`run_command`/`search_web` + auto `manage_task`/lazy MCP while dropping
+  unused built-in tools, skills, `<slash_commands>`, and `<subagents>`, linked skills, and
+  optional `mcp_oauth_tokens.json` symlink shared across both OAuth and ApiKey agents;
   the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
-  `triage-workspace/` (minimal JSON-only Tier 3 routing classifier), `restricted-workspace/`,
-  `restricted-enrich-workspace/`, `subagent-workspace/`, `projects/`,
-  the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`), and `workspace/`
-  with the generated `AGENTS.md` (including `SILENT_COMPLETION_INSTRUCTIONS` when
+  the empty `session/` working directory (used as `cwd` for `agy acp` and every
+  `session/new` when `_meta.antigravity.systemPrompt.append` is advertised, preventing
+  single-process `agy acp` cross-workspace `AGENTS.md` leakage), plus legacy fallback
+  `triage-workspace/`, `restricted-workspace/`, `restricted-enrich-workspace/`,
+  `subagent-workspace/`, `workspace/` (with generated `AGENTS.md`), `projects/`, and
+  the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`). Per-lane
+  instructions (including `SILENT_COMPLETION_INSTRUCTIONS` when
   `present.allow_silent_completion` is enabled and `THREADS_INSTRUCTIONS` strictly for
   `Credential::OAuth`—never on `Credential::ApiKey`—plus ambient desktop/browser context
   guidance, `## Turn budgets` excluding restricted-only notification profiles, live
   `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`, and a
-  22,000/24,000-byte truncation guardrail surfaced in logs, `status`, and `memory show`,
+  22,000/24,000-byte size guardrail surfaced in logs, `status`, and `memory show`) are
   automatically refreshed when idle if memory files change, or immediately via
-  `Request::MemoryReload`). Rewritten before every agent start.
+  `Request::MemoryReload`, and rewritten before every agent start.
 - `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
   (`write_mutable_memory`), and deduplicated section-aware bullet appending
   (`append_memory_entry`) shared by `hey-computer memory` and the viewer's
@@ -350,13 +357,30 @@ subcommand is a client.
   for stdio) and sending `mcpServers: []` on `session/new` enables `call_mcp_tool` lazy
   loading with all tools intact and schemas kept on disk. OAuth-authenticated remote HTTP
   MCP servers read tokens from `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json` (without
-  it, `session/new` succeeds silently with 0 tools for that server);
-  `agent.mcp_oauth_tokens_file` symlinks an existing token store into the private agent dir.
+  it, `session/new` succeeds silently with 0 tools for that server; `hey-computer status`
+  surfaces `MissingToken` warnings when expected OAuth tokens are absent);
+  `agent.mcp_oauth_tokens_file` symlinks an existing token store into both the OAuth and
+  automated private agent dirs.
   Lazy `call_mcp_tool` permission requests arrive with `name: "call_mcp_tool"`,
   `kind: "execute"`, and `rawInput: {ServerName, ToolName, Arguments}` (so `acp::tool_command`
   explicitly excludes `call_mcp_tool`, and `LanePolicy` gates `ServerName`). Stdio MCP
   children persist across `session/close` until `agy` exits (cleaned up by `Connection`'s
   process-group kill).
+- Workspace isolation & custom `--agent` (measured on agy 1.5.21): single-process `agy acp`
+  accumulates every `session/new` `cwd` (plus its startup `cwd`) permanently into its global
+  `Active Workspaces` list even after `session/close`, injecting `AGENTS.md` from all visited
+  workspaces into `<user_rules>` of subsequent sessions. `agy 1.5.21` advertises
+  `agentCapabilities._meta.antigravity.systemPrompt.append: true`; passing per-lane prompts
+  in `session/new` `_meta.antigravity.systemPrompt.append` while keeping every session's
+  `cwd` on the empty `session/` directory isolates all 5 lanes cleanly without
+  `--process-per-session` latency and without `AGENTS.md`'s 24 KB truncation cap (verified
+  with 26.7 KB). Launching with `--agent hey-computer` (`<agent_dir>/config/agents/hey-computer.md`
+  listing `tools: [read_file, write_file, edit_file, run_command, search_web]`) strips the 9
+  unused/clashing built-in tools (`invoke_subagent`, `define_subagent`, `manage_subagents`,
+  `run_workflow`, `swarm`, `send_message`, `schedule`, `ask_question`, `update_steps`), all
+  6 built-in `agy` skills, `<slash_commands>`, and `<subagents>`, while automatically keeping
+  `manage_task` and lazy MCP tools (`call_mcp_tool`, `list_resources`, `read_resource`) with
+  full `session/request_permission` enforcement on `run_command` and `call_mcp_tool`.
 
 ## Testing
 

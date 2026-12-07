@@ -2103,8 +2103,10 @@ fn inspect_mcp_oauth_warnings_at(
     now_epoch_secs: i64,
 ) -> Vec<McpOAuthWarning> {
     let url_to_server = build_mcp_url_lookup(config);
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<McpOAuthWarning> = Vec::new();
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+    let mut had_unreadable = false;
 
     let mut candidates = vec![agent_dir.join("antigravity-cli/mcp_oauth_tokens.json")];
     if !config.agent.mcp_oauth_tokens_file.as_os_str().is_empty() {
@@ -2118,7 +2120,41 @@ fn inspect_mcp_oauth_warnings_at(
         if !seen_files.insert(canonical) {
             continue;
         }
-        scan_oauth_token_file(&path, &url_to_server, now_epoch_secs, &mut warnings);
+        let before_unreadable = warnings
+            .iter()
+            .filter(|w| w.kind == McpOAuthWarningKind::UnreadableTokenFile)
+            .count();
+        scan_oauth_token_file(
+            &path,
+            &url_to_server,
+            now_epoch_secs,
+            &mut seen_urls,
+            &mut warnings,
+        );
+        if warnings
+            .iter()
+            .filter(|w| w.kind == McpOAuthWarningKind::UnreadableTokenFile)
+            .count()
+            > before_unreadable
+        {
+            had_unreadable = true;
+        }
+    }
+
+    if !had_unreadable {
+        for (name, server) in &config.mcp {
+            if !server_expects_oauth_token(server) {
+                continue;
+            }
+            let normalized = server.url.trim().trim_end_matches('/');
+            if !seen_urls.contains(normalized) {
+                warnings.push(McpOAuthWarning {
+                    server: name.clone(),
+                    kind: McpOAuthWarningKind::MissingToken,
+                    detail: "no OAuth token found; authenticate this server in agy (/mcp) or configure agent.mcp_oauth_tokens_file".to_string(),
+                });
+            }
+        }
     }
 
     scan_latest_acp_log_for_oauth_errors(agent_dir, &mut warnings);
@@ -2126,6 +2162,37 @@ fn inspect_mcp_oauth_warnings_at(
     warnings.sort();
     warnings.dedup_by(|a, b| a.server == b.server && a.kind == b.kind);
     warnings
+}
+
+/// Heuristic for remote MCP servers that authenticate via `agy`'s OAuth token
+/// store (`mcp_oauth_tokens.json`): either explicit static `[mcp.<name>.oauth]`
+/// config, or a non-loopback remote HTTP/SSE endpoint with no static auth header.
+fn server_expects_oauth_token(server: &McpServer) -> bool {
+    if !server.enabled || server.url.trim().is_empty() {
+        return false;
+    }
+    if server.oauth.is_some() {
+        return true;
+    }
+    let lower = server.url.trim().to_ascii_lowercase();
+    if lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+    {
+        return false;
+    }
+    let has_static_auth = server
+        .headers
+        .keys()
+        .chain(server.header_files.keys())
+        .any(|k| {
+            let k = k.trim();
+            k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("x-api-key")
+                || k.eq_ignore_ascii_case("api-key")
+                || k.eq_ignore_ascii_case("private-token")
+        });
+    !has_static_auth
 }
 
 fn build_mcp_url_lookup(config: &Config) -> HashMap<String, String> {
@@ -2163,6 +2230,7 @@ fn scan_oauth_token_file(
     path: &Path,
     url_to_server: &HashMap<String, String>,
     now_epoch_secs: i64,
+    seen_urls: &mut BTreeSet<String>,
     warnings: &mut Vec<McpOAuthWarning>,
 ) {
     let mut file = match OpenOptions::new()
@@ -2207,6 +2275,7 @@ fn scan_oauth_token_file(
         let Some(entry_obj) = entry.as_object() else {
             continue;
         };
+        seen_urls.insert(url.trim().trim_end_matches('/').to_string());
         let token_obj = entry_obj
             .get("token")
             .and_then(Value::as_object)
@@ -3880,6 +3949,104 @@ mod tests {
         );
         let bad_serialized = serde_json::to_string(&bad_warnings).unwrap();
         assert!(!bad_serialized.contains(token_secret));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inspect_mcp_oauth_warnings_detects_missing_tokens_without_false_positives() {
+        let dir =
+            std::env::temp_dir().join(format!("hc-mcp-oauth-missing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agent_dir = dir.join("agy");
+        let settings_dir = agent_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+
+        let mut config = Config::default();
+        // Remote OAuth server (dynamic OAuth, no static auth header) -> expects token.
+        config.mcp.insert(
+            "tracker".to_string(),
+            McpServer {
+                url: "https://tracker.example.test/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+        // Remote OAuth server with static OAuth client -> expects token.
+        config.mcp.insert(
+            "metrics".to_string(),
+            McpServer {
+                url: "https://metrics.example.test/mcp".to_string(),
+                oauth: Some(crate::config::McpOAuth {
+                    client_id: "mcp-cli".to_string(),
+                    ..Default::default()
+                }),
+                ..McpServer::default()
+            },
+        );
+        // Header-authenticated remote server -> must NOT emit MissingToken.
+        let mut auth_headers = BTreeMap::new();
+        auth_headers.insert("Authorization".to_string(), "Bearer static".to_string());
+        config.mcp.insert(
+            "static_hdr".to_string(),
+            McpServer {
+                url: "https://static.example.test/mcp".to_string(),
+                headers: auth_headers,
+                ..McpServer::default()
+            },
+        );
+        // Loopback remote server -> must NOT emit MissingToken.
+        config.mcp.insert(
+            "local_http".to_string(),
+            McpServer {
+                url: "http://127.0.0.1:9123/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+        // Disabled remote server -> must NOT emit MissingToken.
+        config.mcp.insert(
+            "disabled_remote".to_string(),
+            McpServer {
+                enabled: false,
+                url: "https://disabled.example.test/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+
+        let (now_secs, _) = parse_rfc3339_epoch_secs("2026-12-07T00:00:00Z").unwrap();
+
+        // Missing token file entirely surfaces MissingToken for tracker and metrics only.
+        let missing_all = inspect_mcp_oauth_warnings_at(&config, &agent_dir, now_secs);
+        assert_eq!(missing_all.len(), 2, "{missing_all:?}");
+        assert!(
+            missing_all
+                .iter()
+                .any(|w| w.server == "tracker" && w.kind == McpOAuthWarningKind::MissingToken)
+        );
+        assert!(
+            missing_all
+                .iter()
+                .any(|w| w.server == "metrics" && w.kind == McpOAuthWarningKind::MissingToken)
+        );
+
+        // Adding a healthy token for tracker leaves only metrics missing.
+        let partial = json!({
+            "https://tracker.example.test/mcp/": {
+                "token": {
+                    "access_token": "tok",
+                    "refresh_token": "ref",
+                    "expiry": "2026-12-20T10:00:00Z"
+                }
+            }
+        });
+        std::fs::write(
+            settings_dir.join("mcp_oauth_tokens.json"),
+            serde_json::to_string(&partial).unwrap(),
+        )
+        .unwrap();
+        let missing_one = inspect_mcp_oauth_warnings_at(&config, &agent_dir, now_secs);
+        assert_eq!(missing_one.len(), 1, "{missing_one:?}");
+        assert_eq!(missing_one[0].server, "metrics");
+        assert_eq!(missing_one[0].kind, McpOAuthWarningKind::MissingToken);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

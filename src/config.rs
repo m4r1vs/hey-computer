@@ -473,11 +473,9 @@ pub struct Agent {
     /// this many days are deleted. Zero keeps them all.
     pub history_days: f64,
     /// Optional path to an existing `mcp_oauth_tokens.json` (for example from
-    /// an interactive `agy` install) symlinked into the interactive OAuth
-    /// agent's `<agent_dir>/antigravity-cli/` before start (never symlinked
-    /// into `automated/agy`). Leave unset to give `hey-computer` its own
-    /// private token store and avoid rotating-refresh-token contention with
-    /// interactive `agy`.
+    /// an interactive `agy` install) symlinked into both the interactive OAuth
+    /// and automated API-key agents' `<agent_dir>/antigravity-cli/` before
+    /// start. Leave unset to give each agent its own private token store.
     pub mcp_oauth_tokens_file: PathBuf,
     /// Optional default MCP server allowlist for `[agent]` (`default` profile).
     /// `None` allows all enabled `[mcp.*]` servers; `Some([])` allows none.
@@ -892,9 +890,16 @@ pub struct Present {
 impl Default for Agent {
     fn default() -> Self {
         Self {
-            command: ["agy", "acp", "--gemini-dir", "{agent_dir}"]
-                .map(String::from)
-                .to_vec(),
+            command: [
+                "agy",
+                "acp",
+                "--gemini-dir",
+                "{agent_dir}",
+                "--agent",
+                crate::environment::MANAGED_AGENT_NAME,
+            ]
+            .map(String::from)
+            .to_vec(),
             model: "gemini-4-hydrogen".to_string(),
             thought_level: "low".to_string(),
             warm_start: true,
