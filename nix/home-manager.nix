@@ -1448,11 +1448,13 @@ in {
         example = literalExpression ''"''${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"'';
         description = ''
           Optional path to an existing `mcp_oauth_tokens.json` (for example from
-          an interactive `agy` installation) symlinked into the agent's private
-          directory before startup so OAuth-authenticated remote MCP servers
-          (such as Linear) share tokens without a second sign-in. Sets
+          an interactive `agy` installation) symlinked into the interactive
+          OAuth agent's private directory before startup (never symlinked into
+          `automated/agy`). Leave `null` to give `hey-computer` its own private
+          `mcp_oauth_tokens.json` and avoid single-use rotating refresh-token
+          contention with interactive `agy` (for example Dex/Grafana). Sets
           `settings.agent.mcp_oauth_tokens_file`; a missing file is skipped
-          quietly.
+          quietly, and unsetting it removes any previously created symlink.
         '';
       };
     };

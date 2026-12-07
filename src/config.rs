@@ -473,8 +473,11 @@ pub struct Agent {
     /// this many days are deleted. Zero keeps them all.
     pub history_days: f64,
     /// Optional path to an existing `mcp_oauth_tokens.json` (for example from
-    /// an interactive `agy` install) symlinked into `<agent_dir>/antigravity-cli/`
-    /// before agent start so OAuth-authenticated remote MCP servers share tokens.
+    /// an interactive `agy` install) symlinked into the interactive OAuth
+    /// agent's `<agent_dir>/antigravity-cli/` before start (never symlinked
+    /// into `automated/agy`). Leave unset to give `hey-computer` its own
+    /// private token store and avoid rotating-refresh-token contention with
+    /// interactive `agy`.
     pub mcp_oauth_tokens_file: PathBuf,
     /// Optional default MCP server allowlist for `[agent]` (`default` profile).
     /// `None` allows all enabled `[mcp.*]` servers; `Some([])` allows none.

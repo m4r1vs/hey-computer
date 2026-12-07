@@ -911,6 +911,28 @@ pub struct Status {
     /// Byte size of the rendered `automated/workspace/AGENTS.md`, once prepared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automated_agents_md_bytes: Option<usize>,
+    /// Warnings about MCP OAuth token health (expired access token, missing
+    /// refresh token, or recent refresh failure in the ACP server log).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_oauth_warnings: Vec<McpOAuthWarning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOAuthWarningKind {
+    TokenExpired,
+    MissingRefreshToken,
+    RefreshFailed,
+    UnreadableTokenFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct McpOAuthWarning {
+    /// Configured MCP server name (or sanitized host when unmatched).
+    pub server: String,
+    pub kind: McpOAuthWarningKind,
+    /// Human-readable, secret-free diagnostic summary.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1409,6 +1431,12 @@ mod tests {
                 running_schedules: vec![3, 9],
                 agents_md_bytes: Some(12_345),
                 automated_agents_md_bytes: Some(9_876),
+                mcp_oauth_warnings: vec![McpOAuthWarning {
+                    server: "grafana".to_string(),
+                    kind: McpOAuthWarningKind::RefreshFailed,
+                    detail: "OAuth token refresh failed (invalid_request); re-authenticate"
+                        .to_string(),
+                }],
             }),
             Reply::SpeakStatus {
                 enabled: true,
@@ -1579,6 +1607,7 @@ mod tests {
             running_schedules: vec![],
             agents_md_bytes: None,
             automated_agents_md_bytes: None,
+            mcp_oauth_warnings: vec![],
         };
         assert_eq!(idle_status.to_string(), "agent ready, idle, 3 handled");
 
@@ -1620,6 +1649,7 @@ mod tests {
             running_schedules: vec![],
             agents_md_bytes: Some(18_000),
             automated_agents_md_bytes: None,
+            mcp_oauth_warnings: vec![],
         };
         assert_eq!(
             busy_status.to_string(),

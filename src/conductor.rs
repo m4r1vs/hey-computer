@@ -158,6 +158,142 @@ pub struct DelegateParams {
     pub actor: Actor,
 }
 
+/// Bounded settle wait right after `initialize` so remote HTTP/SSE MCP servers
+/// finish writing their lazy schema directories before the first `session/new`
+/// snapshots `<mcp_servers>`.
+const MCP_READINESS_MAX_WAIT: Duration = Duration::from_millis(1800);
+const MCP_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(75);
+/// Tolerance for Linux `CLOCK_REALTIME_COARSE` inode mtime lag behind `SystemTime::now()`.
+const MCP_MTIME_SLACK: Duration = Duration::from_millis(50);
+
+fn is_mock_agent_name(agent: &str) -> bool {
+    matches!(agent, "mock-agent" | "sh-mock")
+}
+
+fn expected_remote_mcp_servers(config: &Config, credential: Credential) -> Vec<String> {
+    config
+        .mcp
+        .iter()
+        .filter(|(_, s)| {
+            s.enabled
+                && s.command.is_empty()
+                && !s.url.is_empty()
+                && !(credential == Credential::ApiKey && s.oauth.is_some())
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn mcp_server_schema_ready(
+    mcp_dir: &Path,
+    server: &str,
+    since_floor: std::time::SystemTime,
+) -> bool {
+    let dir = mcp_dir.join(server);
+    let Ok(dir_meta) = std::fs::metadata(&dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() {
+        return false;
+    }
+    let dir_fresh = dir_meta.modified().is_ok_and(|mtime| mtime >= since_floor);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut any_file_fresh = dir_fresh;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if !any_file_fresh
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|mtime| mtime >= since_floor)
+        {
+            any_file_fresh = true;
+        }
+        if any_file_fresh {
+            return true;
+        }
+    }
+    false
+}
+
+struct McpReadinessOutcome {
+    pending: Vec<String>,
+    waited: Duration,
+    agent_exited: bool,
+}
+
+async fn wait_for_mcp_readiness(
+    mcp_dir: &Path,
+    expected_servers: &[String],
+    spawn_wall: std::time::SystemTime,
+    max_wait: Duration,
+    poll_interval: Duration,
+    mut exited: Option<&mut oneshot::Receiver<()>>,
+) -> McpReadinessOutcome {
+    if expected_servers.is_empty() {
+        return McpReadinessOutcome {
+            pending: Vec::new(),
+            waited: Duration::ZERO,
+            agent_exited: false,
+        };
+    }
+    let since_floor = spawn_wall
+        .checked_sub(MCP_MTIME_SLACK)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let started = Instant::now();
+    let deadline = started + max_wait;
+
+    loop {
+        let pending: Vec<String> = expected_servers
+            .iter()
+            .filter(|name| !mcp_server_schema_ready(mcp_dir, name, since_floor))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return McpReadinessOutcome {
+                pending,
+                waited: started.elapsed(),
+                agent_exited: false,
+            };
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return McpReadinessOutcome {
+                pending,
+                waited: started.elapsed(),
+                agent_exited: false,
+            };
+        };
+        if remaining.is_zero() {
+            return McpReadinessOutcome {
+                pending,
+                waited: started.elapsed(),
+                agent_exited: false,
+            };
+        }
+        let step = poll_interval.min(remaining);
+        if let Some(rx) = exited.as_deref_mut() {
+            tokio::select! {
+                _ = rx => {
+                    return McpReadinessOutcome {
+                        pending,
+                        waited: started.elapsed(),
+                        agent_exited: true,
+                    };
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
+        } else {
+            tokio::time::sleep(step).await;
+        }
+    }
+}
+
 /// Why automated work is refused when `[automation]` names no API key.
 pub const UNCONFIGURED_MESSAGE: &str = "Automated work needs its own API-key agent and is not run \
     with your Google login: set `[automation] base_url` (a key-holding proxy) or \
@@ -1919,6 +2055,7 @@ impl Handle {
             running_schedules: Vec::new(),
             agents_md_bytes: shared.agents_md_bytes,
             automated_agents_md_bytes: shared.automated_agents_md_bytes,
+            mcp_oauth_warnings: Vec::new(),
         }
     }
 
@@ -7661,7 +7798,8 @@ impl Conductor {
                 CLOUD_CODE_GUARD.to_string(),
             ]);
         }
-        let (conn, exited) =
+        let spawn_wall = std::time::SystemTime::now();
+        let (conn, mut exited) =
             Connection::spawn_with_env(&argv, &paths.workspace, &paths.state_dir, &env)?;
         let init = conn
             .call(
@@ -7698,6 +7836,37 @@ impl Conductor {
             .pointer("/agentInfo/version")
             .and_then(Value::as_str)
             .unwrap_or("?");
+        let expected_remote_mcp = expected_remote_mcp_servers(&self.config, self.credential);
+        if !expected_remote_mcp.is_empty() && !is_mock_agent_name(agent) {
+            let mcp_dir = paths.agent_dir.join("antigravity-cli/mcp");
+            let readiness = wait_for_mcp_readiness(
+                &mcp_dir,
+                &expected_remote_mcp,
+                spawn_wall,
+                MCP_READINESS_MAX_WAIT,
+                MCP_READINESS_POLL_INTERVAL,
+                Some(&mut exited),
+            )
+            .await;
+            if readiness.agent_exited {
+                let ended = conn.reap().await;
+                return Err(anyhow!(
+                    "the agent exited during startup MCP readiness wait ({ended})"
+                ));
+            }
+            if !readiness.pending.is_empty() {
+                tracing::debug!(
+                    "proceeding after {:.2} s startup MCP wait; remote servers still pending: {}",
+                    readiness.waited.as_secs_f64(),
+                    readiness.pending.join(", ")
+                );
+            } else if !readiness.waited.is_zero() {
+                tracing::debug!(
+                    "remote MCP schemas settled in {:.2} s",
+                    readiness.waited.as_secs_f64()
+                );
+            }
+        }
         tracing::info!(
             "{agent} {agent_version} started in {:.2} s",
             started.elapsed().as_secs_f64()
@@ -13266,6 +13435,102 @@ done
         handle.shutdown();
         let _ = task.await;
         store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_mcp_readiness_handles_empty_fresh_delayed_and_timed_out_servers() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-mcp-readiness-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mcp_dir = dir.join("mcp");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+
+        // 1. Empty expected list returns immediately with zero delay.
+        let now = std::time::SystemTime::now();
+        let empty = wait_for_mcp_readiness(
+            &mcp_dir,
+            &[],
+            now,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            None,
+        )
+        .await;
+        assert!(empty.pending.is_empty());
+        assert_eq!(empty.waited, Duration::ZERO);
+
+        // 2. Already-fresh schemas return immediately without waiting.
+        let fast_dir = mcp_dir.join("linear");
+        std::fs::create_dir_all(&fast_dir).unwrap();
+        std::fs::write(fast_dir.join("list_issues.json"), "{}").unwrap();
+        let fresh = wait_for_mcp_readiness(
+            &mcp_dir,
+            &["linear".to_string()],
+            now,
+            Duration::from_secs(2),
+            Duration::from_millis(25),
+            None,
+        )
+        .await;
+        assert!(fresh.pending.is_empty());
+        assert!(fresh.waited < Duration::from_millis(100));
+
+        // 3. Delayed server schema appearing mid-wait settles early without hitting max_wait.
+        let delayed_dir = mcp_dir.join("grafana");
+        let spawn_dir = delayed_dir.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            std::fs::create_dir_all(&spawn_dir).unwrap();
+            std::fs::write(spawn_dir.join("list_datasources.json"), "{}").unwrap();
+        });
+        let settled = wait_for_mcp_readiness(
+            &mcp_dir,
+            &["linear".to_string(), "grafana".to_string()],
+            now,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            None,
+        )
+        .await;
+        writer.await.unwrap();
+        assert!(settled.pending.is_empty());
+        assert!(settled.waited < Duration::from_millis(500));
+
+        // 4. Missing server caps cleanly at max_wait and reports the pending server.
+        let capped = wait_for_mcp_readiness(
+            &mcp_dir,
+            &["linear".to_string(), "never-ready".to_string()],
+            now,
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            None,
+        )
+        .await;
+        assert_eq!(capped.pending, vec!["never-ready".to_string()]);
+        assert!(capped.waited >= Duration::from_millis(100));
+        assert!(capped.waited < Duration::from_millis(500));
+
+        // 5. Agent exit aborts wait immediately.
+        let (exit_tx, mut exit_rx) = oneshot::channel();
+        let _ = exit_tx.send(());
+        let exited = wait_for_mcp_readiness(
+            &mcp_dir,
+            &["never-ready".to_string()],
+            now,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            Some(&mut exit_rx),
+        )
+        .await;
+        assert!(exited.agent_exited);
+        assert!(exited.waited < Duration::from_millis(100));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

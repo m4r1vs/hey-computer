@@ -346,6 +346,8 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         Request::Status => {
             let mut status = handle.status();
             status.running_schedules = scheduler.running_ids();
+            status.mcp_oauth_warnings =
+                crate::mcp::inspect_mcp_oauth_warnings(&svc.config, &svc.state_dir);
             send(&mut write, &Reply::Status(status)).await
         }
         Request::Speak { action } => {

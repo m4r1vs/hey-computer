@@ -1542,6 +1542,13 @@ fn format_status_text(status: &protocol::Status) -> String {
             environment::format_agents_md_size_summary(bytes)
         );
     }
+    for warning in &status.mcp_oauth_warnings {
+        let _ = writeln!(
+            out,
+            "MCP OAuth warning ({}): {}",
+            warning.server, warning.detail
+        );
+    }
     for thread in &status.active_threads {
         let state = match thread.status {
             protocol::ThreadRunState::NeedsAttention => "needs reply",
@@ -5075,6 +5082,13 @@ mod tests {
             running_schedules: vec![],
             agents_md_bytes: Some(18_500),
             automated_agents_md_bytes: Some(25_100),
+            mcp_oauth_warnings: vec![protocol::McpOAuthWarning {
+                server: "metrics".to_string(),
+                kind: protocol::McpOAuthWarningKind::RefreshFailed,
+                detail:
+                    "OAuth token refresh failed (invalid_request: refresh token rejected); re-authenticate"
+                        .to_string(),
+            }],
         };
         let rendered = format_status_text(&ok_status);
         assert!(
@@ -5085,6 +5099,10 @@ mod tests {
             rendered.contains(
                 "automated AGENTS.md: 25,100 / 24,000 bytes (105%) [WARNING: exceeds agy's 24,000-byte limit by 1,100 bytes"
             ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("MCP OAuth warning (metrics): OAuth token refresh failed"),
             "{rendered}"
         );
     }

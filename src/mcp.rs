@@ -11,12 +11,13 @@
 //! `mcp_config.json`, so credentials never appear in `config.toml` or
 //! `/nix/store`. Resolved values are never logged.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -27,7 +28,8 @@ pub use crate::config::INTERNAL_THREADS_MCP_SERVER;
 use crate::config::{Config, McpServer};
 use crate::ipc;
 use crate::protocol::{
-    ACTOR_ENV, Actor, NotifyKind, QuestionKind, Reply, Request, WidgetSpec, actor_env_value,
+    ACTOR_ENV, Actor, McpOAuthWarning, McpOAuthWarningKind, NotifyKind, QuestionKind, Reply,
+    Request, WidgetSpec, actor_env_value,
 };
 
 /// Name of the internal stdio MCP server exposing `show_widget` and
@@ -1939,6 +1941,12 @@ pub fn build_mcp_config(
         if !server.enabled {
             continue;
         }
+        if actor == Actor::Automated && server.oauth.is_some() {
+            tracing::debug!(
+                "omitting OAuth MCP server `{name}` from automated agent mcp_config.json"
+            );
+            continue;
+        }
         match build_server_entry(name, server, browser_env) {
             Ok(val) => {
                 servers.insert(name.clone(), val);
@@ -2067,6 +2075,325 @@ pub(crate) fn read_secret_file(path: &Path) -> Result<String> {
     let text = String::from_utf8(bytes)
         .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
     Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Maximum size read from `mcp_oauth_tokens.json` when checking token health.
+const MAX_OAUTH_TOKEN_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum tail bytes read from the latest `acp-server-*.log` when checking for
+/// OAuth token refresh failures.
+const MAX_ACP_LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+/// Inspect MCP OAuth token health for `hey-computer status`.
+///
+/// Checks both `<state_dir>/agy/antigravity-cli/mcp_oauth_tokens.json` (and any
+/// separate configured `agent.mcp_oauth_tokens_file`) as well as the latest ACP
+/// server log under `<state_dir>/agy/antigravity-cli/log/` for token refresh
+/// errors. Never exposes token secrets or raw log payloads in returned details.
+pub fn inspect_mcp_oauth_warnings(config: &Config, state_dir: &Path) -> Vec<McpOAuthWarning> {
+    let now_epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    inspect_mcp_oauth_warnings_at(config, &state_dir.join("agy"), now_epoch_secs)
+}
+
+fn inspect_mcp_oauth_warnings_at(
+    config: &Config,
+    agent_dir: &Path,
+    now_epoch_secs: i64,
+) -> Vec<McpOAuthWarning> {
+    let url_to_server = build_mcp_url_lookup(config);
+    let mut warnings = Vec::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let mut candidates = vec![agent_dir.join("antigravity-cli/mcp_oauth_tokens.json")];
+    if !config.agent.mcp_oauth_tokens_file.as_os_str().is_empty() {
+        candidates.push(config.agent.mcp_oauth_tokens_file.clone());
+    }
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_files.insert(canonical) {
+            continue;
+        }
+        scan_oauth_token_file(&path, &url_to_server, now_epoch_secs, &mut warnings);
+    }
+
+    scan_latest_acp_log_for_oauth_errors(agent_dir, &mut warnings);
+
+    warnings.sort();
+    warnings.dedup_by(|a, b| a.server == b.server && a.kind == b.kind);
+    warnings
+}
+
+fn build_mcp_url_lookup(config: &Config) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (name, server) in &config.mcp {
+        if !server.enabled || server.url.is_empty() {
+            continue;
+        }
+        let trimmed = server.url.trim().trim_end_matches('/').to_string();
+        map.insert(trimmed, name.clone());
+    }
+    map
+}
+
+fn resolve_server_label(url: &str, url_to_server: &HashMap<String, String>) -> String {
+    let normalized = url.trim().trim_end_matches('/');
+    if let Some(name) = url_to_server.get(normalized) {
+        return name.clone();
+    }
+    // Fall back to scheme-stripped host/path without query strings or fragments.
+    let without_query = normalized.split(['?', '#']).next().unwrap_or(normalized);
+    let without_scheme = without_query
+        .strip_prefix("https://")
+        .or_else(|| without_query.strip_prefix("http://"))
+        .unwrap_or(without_query);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .filter(|h| !h.is_empty())
+        .unwrap_or("mcp");
+    host.to_string()
+}
+
+fn scan_oauth_token_file(
+    path: &Path,
+    url_to_server: &HashMap<String, String>,
+    now_epoch_secs: i64,
+    warnings: &mut Vec<McpOAuthWarning>,
+) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => {
+            warnings.push(McpOAuthWarning {
+                server: "mcp_oauth_tokens.json".to_string(),
+                kind: McpOAuthWarningKind::UnreadableTokenFile,
+                detail: "OAuth token file is unreadable".to_string(),
+            });
+            return;
+        }
+    };
+    let mut bytes = Vec::new();
+    if Read::by_ref(&mut file)
+        .take(MAX_OAUTH_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_OAUTH_TOKEN_FILE_BYTES
+    {
+        warnings.push(McpOAuthWarning {
+            server: "mcp_oauth_tokens.json".to_string(),
+            kind: McpOAuthWarningKind::UnreadableTokenFile,
+            detail: "OAuth token file could not be read".to_string(),
+        });
+        return;
+    }
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) else {
+        warnings.push(McpOAuthWarning {
+            server: "mcp_oauth_tokens.json".to_string(),
+            kind: McpOAuthWarningKind::UnreadableTokenFile,
+            detail: "OAuth token file contains invalid JSON".to_string(),
+        });
+        return;
+    };
+
+    for (url, entry) in root {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        let token_obj = entry_obj
+            .get("token")
+            .and_then(Value::as_object)
+            .unwrap_or(entry_obj);
+        let server = resolve_server_label(&url, url_to_server);
+
+        let refresh_token = token_obj
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if refresh_token.is_empty() {
+            warnings.push(McpOAuthWarning {
+                server: server.clone(),
+                kind: McpOAuthWarningKind::MissingRefreshToken,
+                detail: "OAuth token has no refresh_token; re-authenticate to avoid expiry"
+                    .to_string(),
+            });
+        }
+
+        if let Some(expiry_raw) = token_obj.get("expiry").and_then(Value::as_str)
+            && let Some((expiry_epoch, display_expiry)) = parse_rfc3339_epoch_secs(expiry_raw)
+            && expiry_epoch <= now_epoch_secs
+        {
+            warnings.push(McpOAuthWarning {
+                server,
+                kind: McpOAuthWarningKind::TokenExpired,
+                detail: format!("OAuth access token expired at {display_expiry}; re-authenticate"),
+            });
+        }
+    }
+}
+
+fn scan_latest_acp_log_for_oauth_errors(agent_dir: &Path, warnings: &mut Vec<McpOAuthWarning>) {
+    let mut latest: Option<(SystemTime, PathBuf)> = None;
+    for subdir in ["antigravity-cli/log", "antigravity-cli/logs"] {
+        let dir = agent_dir.join(subdir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("acp-server-") || !name.ends_with(".log") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            if latest.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                latest = Some((mtime, path));
+            }
+        }
+    }
+    let Some((_, log_path)) = latest else {
+        return;
+    };
+
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&log_path)
+    else {
+        return;
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > MAX_ACP_LOG_TAIL_BYTES {
+        let _ = file.seek(SeekFrom::Start(len - MAX_ACP_LOG_TAIL_BYTES));
+    }
+    let mut buf = Vec::new();
+    if Read::by_ref(&mut file)
+        .take(MAX_ACP_LOG_TAIL_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines() {
+        let Some((_, after)) = line.split_once("Failed to refresh token for ") else {
+            continue;
+        };
+        let server_raw = after.split([':', ' ', '\t']).next().unwrap_or("").trim();
+        let server: String = server_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        if server.is_empty() {
+            continue;
+        }
+        let lower = after.to_ascii_lowercase();
+        let reason = if lower.contains("already been claimed") || lower.contains("invalid_request")
+        {
+            "OAuth token refresh failed (invalid_request: refresh token rejected); re-authenticate"
+        } else if lower.contains("invalid_grant") {
+            "OAuth token refresh failed (invalid_grant); re-authenticate"
+        } else {
+            "OAuth token refresh failed in latest ACP server log; re-authenticate"
+        };
+        warnings.push(McpOAuthWarning {
+            server,
+            kind: McpOAuthWarningKind::RefreshFailed,
+            detail: reason.to_string(),
+        });
+    }
+}
+
+/// Parse an RFC 3339 timestamp (such as `2026-12-10T11:10:03.17572176+01:00` or
+/// `2026-12-10T10:10:03Z`) into `(utc_epoch_secs, trimmed_display)`.
+///
+/// Returns `None` for Go's zero `time.Time` (`0001-01-01T00:00:00Z`) or
+/// malformed strings.
+fn parse_rfc3339_epoch_secs(raw: &str) -> Option<(i64, String)> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let min: u32 = s[14..16].parse().ok()?;
+    let sec: u32 = s[17..19].parse().ok()?;
+    // Go's zero time.Time means "no expiry".
+    if year <= 1 {
+        return None;
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+    let (offset_secs, tz_display) = if rest.eq_ignore_ascii_case("Z") {
+        (0i64, "Z")
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.as_bytes()[0] == b'-' { -1 } else { 1 };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (sign * (oh * 3600 + om * 60), rest)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec);
+    let utc_secs = local_secs - offset_secs;
+    let display = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{tz_display}");
+    Some((utc_secs, display))
+}
+
+/// Howard Hinnant's civil-date-to-days-since-Unix-epoch algorithm.
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
@@ -2244,6 +2571,13 @@ mod tests {
             public_oauth_doc["mcpServers"]["remote-oauth"]["oauth"],
             json!({"clientId": "mcp-cli"})
         );
+
+        // Automated agents omit static OAuth MCP servers while keeping stdio
+        // and header-authenticated HTTP servers.
+        let auto_doc = build_mcp_config(&config, Some(browser), None, Actor::Automated).unwrap();
+        assert!(auto_doc["mcpServers"].get("remote-oauth").is_none());
+        assert!(auto_doc["mcpServers"].get("remote").is_some());
+        assert!(auto_doc["mcpServers"].get("nixos").is_some());
 
         // Explicit user BROWSER wins over the default wrapper; paths with spaces
         // or colons are skipped rather than broken by $BROWSER splitting.
@@ -3394,6 +3728,159 @@ mod tests {
         assert!(out_lines.next_line().await.unwrap().is_none());
         mcp_task.await.unwrap().unwrap();
         server_task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_rfc3339_handles_offsets_fractions_and_go_zero_time() {
+        let (utc_z, disp_z) = parse_rfc3339_epoch_secs("2026-12-10T10:10:03Z").unwrap();
+        let (utc_plus, disp_plus) =
+            parse_rfc3339_epoch_secs("2026-12-10T11:10:03.17572176+01:00").unwrap();
+        assert_eq!(utc_z, utc_plus);
+        assert_eq!(disp_z, "2026-12-10T10:10:03Z");
+        assert_eq!(disp_plus, "2026-12-10T11:10:03+01:00");
+        assert!(parse_rfc3339_epoch_secs("0001-01-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339_epoch_secs("not-a-timestamp").is_none());
+    }
+
+    #[test]
+    fn inspect_mcp_oauth_warnings_detects_expiry_missing_refresh_and_log_failures_without_leaking_secrets()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-mcp-oauth-health-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let agent_dir = dir.join("agy");
+        let settings_dir = agent_dir.join("antigravity-cli");
+        let log_dir = settings_dir.join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let mut config = Config::default();
+        config.mcp.insert(
+            "metrics".to_string(),
+            McpServer {
+                enabled: true,
+                url: "https://metrics.example.test/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+        config.mcp.insert(
+            "tracker".to_string(),
+            McpServer {
+                enabled: true,
+                url: "https://tracker.example.test/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+        config.mcp.insert(
+            "healthy".to_string(),
+            McpServer {
+                enabled: true,
+                url: "https://healthy.example.test/mcp".to_string(),
+                ..McpServer::default()
+            },
+        );
+
+        let token_secret = "SUPER_SECRET_ACCESS_TOKEN_12345";
+        let refresh_secret = "SUPER_SECRET_REFRESH_TOKEN_67890";
+        let tokens_json = json!({
+            "https://metrics.example.test/mcp": {
+                "client_id": "mcp-cli",
+                "token": {
+                    "access_token": token_secret,
+                    "refresh_token": refresh_secret,
+                    "expiry": "2026-12-01T10:00:00Z"
+                }
+            },
+            "https://tracker.example.test/mcp": {
+                "client_id": "mcp-cli",
+                "token": {
+                    "access_token": token_secret,
+                    "refresh_token": "",
+                    "expiry": "2026-12-20T10:00:00Z"
+                }
+            },
+            "https://healthy.example.test/mcp": {
+                "client_id": "mcp-cli",
+                "token": {
+                    "access_token": token_secret,
+                    "refresh_token": refresh_secret,
+                    "expiry": "2026-12-20T10:00:00Z"
+                }
+            }
+        });
+        std::fs::write(
+            settings_dir.join("mcp_oauth_tokens.json"),
+            serde_json::to_string_pretty(&tokens_json).unwrap(),
+        )
+        .unwrap();
+
+        // Older log error should be ignored in favor of the latest log.
+        let older_log = log_dir.join("acp-server-20261206_010000-100.log");
+        std::fs::write(
+            &older_log,
+            "E1206 01:00:00.000 1 connector.go:267] Failed to refresh token for stale-srv: oauth2: \"invalid_grant\"\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let latest_log = log_dir.join("acp-server-20261207_020000-200.log");
+        std::fs::write(
+            &latest_log,
+            "E1207 02:00:00.000 1 connector.go:267] Failed to refresh token for metrics: oauth2: \"invalid_request\" \"Refresh token is invalid or has already been claimed by another client.\"\n",
+        )
+        .unwrap();
+
+        let (now_secs, _) = parse_rfc3339_epoch_secs("2026-12-07T00:00:00Z").unwrap();
+        let warnings = inspect_mcp_oauth_warnings_at(&config, &agent_dir, now_secs);
+
+        assert!(
+            warnings
+                .iter()
+                .any(|w| { w.server == "metrics" && w.kind == McpOAuthWarningKind::TokenExpired }),
+            "expected expired warning for metrics, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| { w.server == "metrics" && w.kind == McpOAuthWarningKind::RefreshFailed }),
+            "expected refresh failure warning for metrics, got {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.server == "tracker" && w.kind == McpOAuthWarningKind::MissingRefreshToken
+            }),
+            "expected missing refresh_token warning for tracker, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.server != "healthy" && w.server != "stale-srv"),
+            "unexpected warning for healthy or older-log server: {warnings:?}"
+        );
+
+        let serialized = serde_json::to_string(&warnings).unwrap();
+        assert!(!serialized.contains(token_secret));
+        assert!(!serialized.contains(refresh_secret));
+
+        // Corrupt JSON surfaces UnreadableTokenFile without echoing contents.
+        std::fs::write(
+            settings_dir.join("mcp_oauth_tokens.json"),
+            format!("{{ broken {token_secret}"),
+        )
+        .unwrap();
+        let bad_warnings = inspect_mcp_oauth_warnings_at(&config, &agent_dir, now_secs);
+        assert!(
+            bad_warnings
+                .iter()
+                .any(|w| w.kind == McpOAuthWarningKind::UnreadableTokenFile)
+        );
+        let bad_serialized = serde_json::to_string(&bad_warnings).unwrap();
+        assert!(!bad_serialized.contains(token_secret));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
