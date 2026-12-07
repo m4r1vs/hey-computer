@@ -8598,74 +8598,164 @@ pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
     stripped_any
 }
 
-fn update_fence_state(trimmed_line: &str, in_fence: &mut Option<char>) -> bool {
-    let fence_char = if trimmed_line.starts_with("```") {
-        Some('`')
-    } else if trimmed_line.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeFence {
+    ch: char,
+    len: usize,
+}
+
+fn update_fence_state(trimmed_line: &str, in_fence: &mut Option<CodeFence>) -> bool {
+    let first = match trimmed_line.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return false,
     };
-    if let Some(ch) = fence_char {
-        match *in_fence {
-            None => {
-                *in_fence = Some(ch);
-                return true;
+    let run_len = trimmed_line.chars().take_while(|&c| c == first).count();
+    if run_len < 3 {
+        return false;
+    }
+    let rest = &trimmed_line[run_len..];
+    match *in_fence {
+        None => {
+            // CommonMark: backtick fence info strings cannot contain backticks
+            // (so single-line inline code like ```` ```foo``` ```` does not open a fence).
+            if first == '`' && rest.contains('`') {
+                return false;
             }
-            Some(open) if open == ch => {
+            *in_fence = Some(CodeFence {
+                ch: first,
+                len: run_len,
+            });
+            true
+        }
+        Some(open) => {
+            // CommonMark: a closing fence uses the same delimiter char, at least as
+            // many delimiters as the opener, and no info string.
+            if open.ch == first && run_len >= open.len && rest.is_empty() {
                 *in_fence = None;
-                return true;
+                true
+            } else {
+                false
             }
-            Some(_) => {}
         }
     }
-    false
+}
+
+/// Incremental per-line scanner for fabricated `<SYSTEM_MESSAGE>` and
+/// `<task_notification>` protocol blocks outside Markdown fenced code blocks.
+///
+/// Tracking fence state per complete line avoids losing the opening fence when
+/// long code blocks (>4 KiB) stream past a sliding window.
+#[derive(Default, Clone, Debug)]
+struct ProtocolTagScanner {
+    pending_line: String,
+    line_truncated: bool,
+    in_fence: Option<CodeFence>,
+    saw_system_message: bool,
+    saw_task_notification: bool,
+    saw_bg_finished: bool,
+}
+
+impl ProtocolTagScanner {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reset_envelope_flags(&mut self) {
+        self.saw_system_message = false;
+        self.saw_task_notification = false;
+        self.saw_bg_finished = false;
+    }
+
+    fn check_line_match(&self, trimmed: &str, truncated: bool) -> Option<&'static str> {
+        if self.in_fence.is_some() || trimmed.is_empty() {
+            return None;
+        }
+        if self.saw_system_message
+            && (trimmed.starts_with("[Message] ") || (!truncated && trimmed == "</SYSTEM_MESSAGE>"))
+        {
+            return Some("<SYSTEM_MESSAGE>");
+        }
+        if self.saw_task_notification
+            && (trimmed.starts_with("<task_id>")
+                || trimmed.starts_with("<status>")
+                || (!truncated && trimmed == "</task_notification>"))
+        {
+            return Some("<task_notification>");
+        }
+        if self.saw_bg_finished && !truncated && trimmed == "<task_notification>" {
+            return Some("<task_notification>");
+        }
+        None
+    }
+
+    fn process_complete_line(&mut self, raw_line: &str, truncated: bool) -> Option<&'static str> {
+        let trimmed = raw_line.trim();
+        if !truncated && update_fence_state(trimmed, &mut self.in_fence) {
+            self.reset_envelope_flags();
+            return None;
+        }
+        if self.in_fence.is_some() || trimmed.is_empty() {
+            return None;
+        }
+        if let Some(tag) = self.check_line_match(trimmed, truncated) {
+            return Some(tag);
+        }
+        if truncated {
+            self.reset_envelope_flags();
+        } else {
+            self.saw_system_message = trimmed == "<SYSTEM_MESSAGE>";
+            self.saw_task_notification = trimmed == "<task_notification>";
+            self.saw_bg_finished =
+                trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]");
+        }
+        None
+    }
+
+    fn push_to_pending(&mut self, piece: &str) {
+        if self.line_truncated || piece.is_empty() {
+            return;
+        }
+        let room = MAX_PROTOCOL_SCAN_BYTES.saturating_sub(self.pending_line.len());
+        if piece.len() <= room {
+            self.pending_line.push_str(piece);
+        } else {
+            let mut take = room;
+            while take > 0 && !piece.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.pending_line.push_str(&piece[..take]);
+            self.line_truncated = true;
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> Option<&'static str> {
+        let mut rest = delta;
+        while let Some(nl) = rest.find('\n') {
+            self.push_to_pending(&rest[..nl]);
+            let line = std::mem::take(&mut self.pending_line);
+            let truncated = std::mem::take(&mut self.line_truncated);
+            if let Some(tag) = self.process_complete_line(&line, truncated) {
+                return Some(tag);
+            }
+            rest = &rest[nl + 1..];
+        }
+        self.push_to_pending(rest);
+        if !self.pending_line.is_empty() {
+            let trimmed = self.pending_line.trim();
+            if let Some(tag) = self.check_line_match(trimmed, self.line_truncated) {
+                return Some(tag);
+            }
+        }
+        None
+    }
 }
 
 /// Detect fabricated `<SYSTEM_MESSAGE>` or `<task_notification>` protocol blocks
 /// emitted outside Markdown code fences.
+#[cfg(test)]
 pub(crate) fn detect_fabricated_protocol_tag(text: &str) -> Option<&'static str> {
-    let mut in_fence: Option<char> = None;
-    let mut saw_system_message = false;
-    let mut saw_task_notification = false;
-    let mut saw_bg_finished = false;
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if update_fence_state(trimmed, &mut in_fence) {
-            continue;
-        }
-        if in_fence.is_some() || trimmed.is_empty() {
-            continue;
-        }
-        if saw_system_message
-            && (trimmed.starts_with("[Message] ") || trimmed == "</SYSTEM_MESSAGE>")
-        {
-            return Some("<SYSTEM_MESSAGE>");
-        }
-        if saw_task_notification
-            && (trimmed.starts_with("<task_id>")
-                || trimmed.starts_with("<status>")
-                || trimmed == "</task_notification>")
-        {
-            return Some("<task_notification>");
-        }
-        if saw_bg_finished && trimmed == "<task_notification>" {
-            return Some("<task_notification>");
-        }
-
-        if trimmed == "<SYSTEM_MESSAGE>" {
-            saw_system_message = true;
-            saw_bg_finished = false;
-        } else if trimmed == "<task_notification>" {
-            saw_task_notification = true;
-            saw_bg_finished = false;
-        } else {
-            saw_bg_finished =
-                trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]");
-        }
-    }
-    None
+    let mut scanner = ProtocolTagScanner::default();
+    scanner.push(text)
 }
 
 /// Returns `true` when `text` (while short) looks like the opening prefix of a
@@ -8675,13 +8765,14 @@ pub(crate) fn could_be_fabricated_tag_prefix(text: &str) -> bool {
     if text.chars().count() > MAX_PROTOCOL_HOLD_CHARS {
         return false;
     }
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<CodeFence> = None;
     let mut last_non_empty: Option<&str> = None;
     let mut saw_open_envelope = false;
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
         if update_fence_state(trimmed, &mut in_fence) {
+            saw_open_envelope = false;
             continue;
         }
         if in_fence.is_some() || trimmed.is_empty() {
@@ -8692,6 +8783,18 @@ pub(crate) fn could_be_fabricated_tag_prefix(text: &str) -> bool {
             || (trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]"))
         {
             saw_open_envelope = true;
+        } else if saw_open_envelope {
+            // Only keep holding if the following line could still complete a confirming tag.
+            let could_confirm = "[Message] ".starts_with(trimmed)
+                || trimmed.starts_with("[Message] ")
+                || "</SYSTEM_MESSAGE>".starts_with(trimmed)
+                || "<task_id>".starts_with(trimmed)
+                || "<status>".starts_with(trimmed)
+                || "</task_notification>".starts_with(trimmed)
+                || "<task_notification>".starts_with(trimmed);
+            if !could_confirm {
+                saw_open_envelope = false;
+            }
         }
         last_non_empty = Some(trimmed);
     }
@@ -8716,7 +8819,7 @@ pub(crate) fn could_be_fabricated_tag_prefix(text: &str) -> bool {
 struct TurnOutput {
     answer: String,
     current_segment: String,
-    protocol_scan_buf: String,
+    protocol_scanner: ProtocolTagScanner,
     segment_flushed: bool,
     saw_exempt_tool_since_chunk: bool,
     speech_started: bool,
@@ -8728,7 +8831,7 @@ impl TurnOutput {
         Self {
             answer: String::new(),
             current_segment: String::new(),
-            protocol_scan_buf: String::new(),
+            protocol_scanner: ProtocolTagScanner::default(),
             segment_flushed: false,
             saw_exempt_tool_since_chunk: false,
             speech_started: false,
@@ -8740,32 +8843,11 @@ impl TurnOutput {
         if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
             self.current_segment.clear();
         }
-        self.protocol_scan_buf.clear();
+        self.protocol_scanner.reset();
     }
 
     fn append_protocol_scan(&mut self, delta: &str) -> Option<&'static str> {
-        self.protocol_scan_buf.push_str(delta);
-        if let Some(tag) = detect_fabricated_protocol_tag(&self.protocol_scan_buf) {
-            return Some(tag);
-        }
-        if self.protocol_scan_buf.len() > MAX_PROTOCOL_SCAN_BYTES {
-            let cut_from = self
-                .protocol_scan_buf
-                .len()
-                .saturating_sub(MAX_PROTOCOL_SCAN_BYTES / 2);
-            let mut idx = cut_from;
-            while idx < self.protocol_scan_buf.len()
-                && !self.protocol_scan_buf.is_char_boundary(idx)
-            {
-                idx += 1;
-            }
-            if let Some(nl) = self.protocol_scan_buf[idx..].find('\n') {
-                self.protocol_scan_buf.drain(..idx + nl + 1);
-            } else {
-                self.protocol_scan_buf.drain(..idx);
-            }
-        }
-        None
+        self.protocol_scanner.push(delta)
     }
 
     fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
@@ -8887,7 +8969,7 @@ impl TurnOutput {
         last_icons_len: &mut usize,
         ctx: &TurnContext<'_>,
     ) {
-        self.protocol_scan_buf.clear();
+        self.protocol_scanner.reset();
         if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
             self.current_segment.clear();
         }
@@ -12109,6 +12191,192 @@ done
                 "fabricated {expected_tag} must not flush before abort"
             );
         }
+    }
+
+    #[test]
+    fn protocol_scanner_handles_long_fences_nested_fences_tildes_and_unrelated_lines() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let budgets = Budgets {
+            inactivity: None,
+            max_turn: None,
+            max_tool_calls: None,
+            max_repeat_tool_calls: None,
+        };
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let ctx = TurnContext {
+            policy: &policy,
+            icons: &icons,
+            initial_icons: &[],
+            budgets,
+            presenter: Some(&presenter),
+            emit_progress_toasts: false,
+            detach_to_present: false,
+            emit_speech: false,
+            force_speech: false,
+            stream_tx: None,
+            delegate_state: None,
+            agent_dir: None,
+            store: None,
+            id: 78,
+            conversation_id: 78,
+            profile: None,
+            project_slug: None,
+            narration_max_chars: Some(240),
+            silent_token: None,
+            running: None,
+        };
+
+        // 1. >8 KiB fenced code block streamed in tiny chunks containing both
+        //    `<SYSTEM_MESSAGE>` and `<task_notification>` must never false-positive.
+        let mut long_fenced = String::from("Here is an excerpt from the scanner:\n\n```rust\n");
+        for i in 0..160 {
+            long_fenced.push_str(&format!(
+                "// line {i:03}: padding to exceed 8192 bytes before quoted protocol tags\n"
+            ));
+        }
+        assert!(long_fenced.len() > 8192);
+        long_fenced.push_str(
+            "<SYSTEM_MESSAGE>\n\
+             [Message] timestamp=2026-12-07T00:40:00Z sender=task-99\n\
+             </SYSTEM_MESSAGE>\n\
+             [Background task `sess/task-99` finished]\n\
+             <task_notification>\n\
+             <task_id>sess/task-99</task_id>\n\
+             <status>completed</status>\n\
+             </task_notification>\n\
+             ```\n\
+             Done explaining.\n",
+        );
+        assert_eq!(detect_fabricated_protocol_tag(&long_fenced), None);
+        {
+            let mut out = TurnOutput::new();
+            for chunk in long_fenced.as_bytes().chunks(64) {
+                let s = std::str::from_utf8(chunk).unwrap();
+                assert_eq!(
+                    out.push_chunk(s, &ctx),
+                    None,
+                    "long fenced code block must not trigger FabricatedProtocolTag"
+                );
+            }
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, long_fenced);
+        }
+
+        // 2. Tilde `~~~` fences ignore inner backtick fences and require `~~~` (>=3) to close.
+        let mut tilde_doc = String::from("~~~markdown\n");
+        for _ in 0..100 {
+            tilde_doc.push_str("padding line inside tilde fence exceeding 4096 bytes\n");
+        }
+        tilde_doc.push_str(
+            "```\n\
+             <SYSTEM_MESSAGE>\n\
+             [Message] timestamp=2026-12-07T00:40:00Z sender=tilde-1\n\
+             </SYSTEM_MESSAGE>\n\
+             ```\n\
+             ~~~~\n",
+        );
+        assert!(tilde_doc.len() > 4096);
+        assert_eq!(detect_fabricated_protocol_tag(&tilde_doc), None);
+
+        // 3. Nested/longer fences (4 backticks wrapping 3-backtick fences) stay inside
+        //    the outer 4-backtick fence until a `>= 4` backtick closing line arrives.
+        let nested_4 = "\
+````markdown
+Outer fence explaining code blocks:
+```xml
+<SYSTEM_MESSAGE>
+[Message] timestamp=2026-12-07T00:40:00Z sender=nested-1
+</SYSTEM_MESSAGE>
+```
+Still inside the 4-backtick fence!
+[Background task `sess/task-2` finished]
+<task_notification>
+<task_id>sess/task-2</task_id>
+</task_notification>
+````
+All safe after closing 4-backtick fence.
+";
+        assert_eq!(detect_fabricated_protocol_tag(nested_4), None);
+
+        // 4. Closing a long fence followed by a REAL fabricated tag outside the fence IS caught.
+        let mut closed_then_real = long_fenced.clone();
+        closed_then_real.push_str(
+            "\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:41:00Z sender=hallucinated\n",
+        );
+        assert_eq!(
+            detect_fabricated_protocol_tag(&closed_then_real),
+            Some("<SYSTEM_MESSAGE>")
+        );
+        {
+            let mut out = TurnOutput::new();
+            let mut detected = None;
+            for chunk in closed_then_real.as_bytes().chunks(73) {
+                let s = std::str::from_utf8(chunk).unwrap();
+                if let Some(tag) = out.push_chunk(s, &ctx) {
+                    detected = Some(tag);
+                    break;
+                }
+            }
+            assert_eq!(detected, Some("<SYSTEM_MESSAGE>"));
+        }
+
+        // 5. Closing a 4-backtick fence followed by a real fabricated `<task_notification>` IS caught.
+        let nested_then_real = format!(
+            "{nested_4}\n<task_notification>\n<task_id>fake-99</task_id>\n</task_notification>\n"
+        );
+        assert_eq!(
+            detect_fabricated_protocol_tag(&nested_then_real),
+            Some("<task_notification>")
+        );
+
+        // 6. Unrelated lines after `<SYSTEM_MESSAGE>`, `<task_notification>`, or
+        //    `[Background task ... finished]` reset the envelope state so later lines
+        //    do not false-positive.
+        let unrelated_after_sys = "\
+<SYSTEM_MESSAGE>
+This is normal prose explaining the tag, not a fabricated block.
+Another unrelated paragraph.
+[Message] prefix in a completely separate section later.
+</SYSTEM_MESSAGE>
+";
+        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_sys), None);
+
+        let unrelated_after_task = "\
+<task_notification>
+Here we discuss how notifications work in plain text.
+<status>unrelated</status>
+</task_notification>
+";
+        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_task), None);
+
+        let unrelated_after_bg = "\
+[Background task `demo` finished]
+Now we write a normal summary sentence.
+<task_notification>
+";
+        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_bg), None);
+
+        // 7. Single-line inline backticks (` ```foo``` `) do NOT open a code fence and
+        //    blind the scanner to a real fabricated block right after.
+        let inline_code_then_real = "\
+Use ```<SYSTEM_MESSAGE>``` in docs only.
+<SYSTEM_MESSAGE>
+[Message] timestamp=2026-12-07T00:42:00Z sender=sneaky
+";
+        assert_eq!(
+            detect_fabricated_protocol_tag(inline_code_then_real),
+            Some("<SYSTEM_MESSAGE>")
+        );
+
+        // 8. A >4 KiB single-line `[Message] ...` payload immediately following
+        //    `<SYSTEM_MESSAGE>` is still caught without unbounded buffering.
+        let huge_msg = format!("<SYSTEM_MESSAGE>\n[Message] {}", "x".repeat(6000));
+        assert_eq!(
+            detect_fabricated_protocol_tag(&huge_msg),
+            Some("<SYSTEM_MESSAGE>")
+        );
     }
 
     #[tokio::test]
