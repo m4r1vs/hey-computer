@@ -1090,7 +1090,23 @@
   /* ------------------------------------------------------------------------
      Application State & DOM References
      ------------------------------------------------------------------------ */
-  const state = normalizeBootPayload(window.__HC_BOOT__);
+  function readBootPayload() {
+    if (window.__HC_BOOT__ && typeof window.__HC_BOOT__ === "object") {
+      return window.__HC_BOOT__;
+    }
+    const node = document.getElementById("hc-boot-data");
+    if (node && node.textContent) {
+      try {
+        window.__HC_BOOT__ = JSON.parse(node.textContent);
+        return window.__HC_BOOT__;
+      } catch (err) {
+        console.error("[hc-viewer] failed to parse hc-boot-data", err);
+      }
+    }
+    return {};
+  }
+
+  const state = normalizeBootPayload(readBootPayload());
   window.__HC_ACTIVATED_DAY_PLAN_DATES__ = state.activatedDayPlanDates.slice();
   let dropCapEnabled = state.dropCap;
   let showTurnInfo = false;
@@ -2318,13 +2334,16 @@
     const stdout = ev.stdout !== undefined ? String(ev.stdout) : (ev.output || "");
     const stderr = ev.stderr !== undefined ? String(ev.stderr) : (ev.error || "");
 
+    const cancelled = Boolean(ev.cancelled);
     const head = el("div", "code-output-header");
     const status = el("div", "code-output-status");
     status.appendChild(
       el(
         "span",
         "exit-badge " + (exitCode === 0 ? "is-ok" : "is-err"),
-        exitCode === 0 ? "✓ exit 0" : ("✗ exit " + exitCode)
+        cancelled
+          ? "⊘ cancelled"
+          : (exitCode === 0 ? "✓ exit 0" : ("✗ exit " + exitCode))
       )
     );
     if (durationMs !== null) {

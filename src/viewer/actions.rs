@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use hey_computer::config::{Config, DEFAULT_REMARKABLE_DIR, Present};
+use hey_computer::policy::Policy;
 use hey_computer::render::{
     ExportDocument, ExportFormat, render_export_html, render_export_markdown,
     render_export_plain_text,
@@ -32,8 +33,87 @@ pub struct SnippetOutcome {
     pub timed_out: bool,
 }
 
+/// Check whether a runnable code snippet uses any command blocked by
+/// `permissions.deny` (checking both the selected interpreter and the snippet body).
+pub fn check_snippet_denied(deny: &[String], code: &str, lang: &str) -> Option<String> {
+    let policy = Policy::new(deny);
+    let norm_lang = lang.trim().to_ascii_lowercase();
+    let runner = match norm_lang.as_str() {
+        "bash" => "bash",
+        "zsh" => "zsh",
+        "python" | "py" => "python3",
+        _ => "sh",
+    };
+    if let Some(word) = policy.denied_word(runner) {
+        return Some(word);
+    }
+    policy.denied_word(code)
+}
+
+/// Format the native GTK confirmation dialog title and bounded preview text for
+/// a `run_code` request so the user sees the language and exact snippet before
+/// execution.
+pub fn format_snippet_confirm_preview(code: &str, lang: &str) -> (String, String) {
+    const MAX_PREVIEW_LINES: usize = 20;
+    const MAX_PREVIEW_CHARS: usize = 1500;
+
+    let display_lang = match lang.trim() {
+        "" => "sh",
+        other => other,
+    };
+    let heading = format!("Run {display_lang} snippet?");
+
+    let normalized = code.replace("\r\n", "\n");
+    let total_lines = normalized.lines().count();
+    let total_chars = normalized.chars().count();
+
+    let mut preview = String::new();
+    let mut shown_chars = 0usize;
+    let mut truncated = false;
+
+    for (shown_lines, line) in normalized.lines().enumerate() {
+        if shown_lines >= MAX_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+        let sep_len = usize::from(shown_lines > 0);
+        let line_chars = line.chars().count();
+        if shown_chars + sep_len + line_chars > MAX_PREVIEW_CHARS {
+            let remaining = MAX_PREVIEW_CHARS.saturating_sub(shown_chars + sep_len);
+            if sep_len > 0 && remaining > 0 {
+                preview.push('\n');
+            }
+            if remaining > 0 {
+                let slice: String = line.chars().take(remaining).collect();
+                preview.push_str(&slice);
+            }
+            truncated = true;
+            break;
+        }
+        if sep_len > 0 {
+            preview.push('\n');
+            shown_chars += 1;
+        }
+        preview.push_str(line);
+        shown_chars += line_chars;
+    }
+
+    let mut detail = if preview.is_empty() {
+        "(empty snippet)".to_string()
+    } else {
+        preview
+    };
+    if truncated {
+        detail.push_str(&format!(
+            "\n\n… (truncated; {total_lines} lines, {total_chars} chars total)"
+        ));
+    }
+    (heading, detail)
+}
+
 /// Execute a runnable snippet (`bash`, `zsh`, `python`/`py`, or `sh`/`shell`)
-/// in its own process group with a wall-clock timeout and 64 KiB output caps.
+/// in its own process group with `PR_SET_NO_NEW_PRIVS`, a wall-clock timeout,
+/// and 64 KiB output caps.
 pub fn execute_snippet_with_timeout(code: &str, lang: &str, timeout: Duration) -> SnippetOutcome {
     let started = Instant::now();
     let norm_lang = lang.trim().to_ascii_lowercase();
@@ -64,6 +144,19 @@ pub fn execute_snippet_with_timeout(code: &str, lang: &str, timeout: Duration) -
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // Prevent setuid privilege escalation even when the viewer was launched
+    // from the compositor/launcher instead of `hey-computer.service`.
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is async-signal-safe and
+    // applies only to the forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -767,10 +860,19 @@ fn expand_target_memory_path(raw: &str, state_dir: Option<&Path>) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Verify `target_path` is an absolute path outside `vault` (checking both
-/// lexical normalization and symlink canonicalization) and not a read-only
-/// secret/store mount.
-pub fn validate_memory_target_path(target_path: &Path, vault: &Path) -> Result<PathBuf> {
+/// Verify `target_path` is an absolute path outside `config.instructions.vault`
+/// (checking both lexical normalization and symlink canonicalization), is not a
+/// symlink or read-only secret/store mount, and strictly resolves to one of the
+/// explicitly allowlisted memory paths:
+/// - `config.instructions.memory_file` (when non-empty)
+/// - any entry in `config.instructions.memory_files`
+/// - `<state_dir>/memory.md` (when `state_dir` is `Some`)
+/// - `<state_dir>/projects/<slug>/memory.md` (with a valid project slug, when `state_dir` is `Some`)
+pub fn validate_memory_target_path(
+    target_path: &Path,
+    config: &Config,
+    state_dir: Option<&Path>,
+) -> Result<PathBuf> {
     if target_path.as_os_str().is_empty() || !target_path.is_absolute() {
         bail!(
             "target memory file `{}` must be an absolute path",
@@ -778,8 +880,9 @@ pub fn validate_memory_target_path(target_path: &Path, vault: &Path) -> Result<P
         );
     }
     let lexical = normalize_lexical(target_path);
+    let resolved_target = canonicalize_with_missing_tail(&lexical);
     for ro_prefix in ["/nix/store", "/run/agenix", "/run/secrets"] {
-        if lexical.starts_with(ro_prefix) {
+        if lexical.starts_with(ro_prefix) || resolved_target.starts_with(ro_prefix) {
             bail!(
                 "target memory file `{}` is inside read-only path `{ro_prefix}`",
                 target_path.display()
@@ -787,17 +890,21 @@ pub fn validate_memory_target_path(target_path: &Path, vault: &Path) -> Result<P
         }
     }
 
-    // Refuse writing through a symlink at `target_path` itself so atomic rename
-    // never clobbers a symlink or escapes via symlink target.
-    if let Ok(meta) = std::fs::symlink_metadata(target_path)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to overwrite symlinked memory file `{}`",
-            target_path.display()
-        );
+    // Refuse writing through a symlink at `target_path` itself (or its lexically
+    // normalized form) so atomic rename never clobbers a symlink or escapes via
+    // a symlink target.
+    for candidate in [target_path, lexical.as_path()] {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "refusing to overwrite symlinked memory file `{}`",
+                target_path.display()
+            );
+        }
     }
 
+    let vault = &config.instructions.vault;
     if !vault.as_os_str().is_empty() {
         let norm_vault = normalize_lexical(vault);
         if lexical.starts_with(&norm_vault) {
@@ -809,7 +916,6 @@ pub fn validate_memory_target_path(target_path: &Path, vault: &Path) -> Result<P
         }
 
         let canon_vault = std::fs::canonicalize(vault).unwrap_or_else(|_| norm_vault.clone());
-        let resolved_target = canonicalize_with_missing_tail(target_path);
         if resolved_target.starts_with(&canon_vault) {
             bail!(
                 "target memory file `{}` resolves inside instructions.vault (`{}`)",
@@ -819,7 +925,39 @@ pub fn validate_memory_target_path(target_path: &Path, vault: &Path) -> Result<P
         }
     }
 
-    Ok(lexical)
+    // Strict allowlist: target must resolve to an explicitly configured memory
+    // path, `<state_dir>/memory.md`, or `<state_dir>/projects/<slug>/memory.md`.
+    let mut allowed_exact: Vec<PathBuf> = Vec::new();
+    if !config.instructions.memory_file.as_os_str().is_empty()
+        && config.instructions.memory_file.is_absolute()
+    {
+        allowed_exact.push(canonicalize_with_missing_tail(&normalize_lexical(
+            &config.instructions.memory_file,
+        )));
+    }
+    for extra in &config.instructions.memory_files {
+        if !extra.as_os_str().is_empty() && extra.is_absolute() {
+            allowed_exact.push(canonicalize_with_missing_tail(&normalize_lexical(extra)));
+        }
+    }
+    if let Some(sd) = state_dir.filter(|p| !p.as_os_str().is_empty()) {
+        allowed_exact.push(canonicalize_with_missing_tail(&normalize_lexical(
+            &sd.join("memory.md"),
+        )));
+    }
+
+    if allowed_exact.iter().any(|a| a == &resolved_target) {
+        return Ok(resolved_target);
+    }
+
+    if detect_project_memory_slug(state_dir, &lexical)?.is_some() {
+        return Ok(resolved_target);
+    }
+
+    bail!(
+        "target memory file `{}` is not an allowlisted memory path",
+        target_path.display()
+    );
 }
 
 fn canonicalize_with_missing_tail(path: &Path) -> PathBuf {
@@ -885,7 +1023,7 @@ fn compute_combined_memory_chars(
 
 /// Detect whether `target_file` targets a per-project scoped memory file
 /// `<state_dir>/projects/<slug>/memory.md`, validating `<slug>` with
-/// [`hey_computer::projects::validate_slug`].
+/// [`hey_computer::projects::validate_slug`] and refusing symlinked project dirs.
 fn detect_project_memory_slug(
     state_dir: Option<&Path>,
     target_file: &Path,
@@ -894,20 +1032,10 @@ fn detect_project_memory_slug(
         return Ok(None);
     };
     let projects_root_lex = normalize_lexical(&sd.join("projects"));
-    let target_lex = normalize_lexical(target_file);
+    let projects_root_canon = canonicalize_with_missing_tail(&projects_root_lex);
+    let target_canon = canonicalize_with_missing_tail(&normalize_lexical(target_file));
 
-    let rel = if let Ok(r) = target_lex.strip_prefix(&projects_root_lex) {
-        Some(r.to_path_buf())
-    } else {
-        let projects_root_canon = canonicalize_with_missing_tail(&projects_root_lex);
-        let target_canon = canonicalize_with_missing_tail(target_file);
-        target_canon
-            .strip_prefix(&projects_root_canon)
-            .ok()
-            .map(Path::to_path_buf)
-    };
-
-    let Some(rel) = rel else {
+    let Ok(rel) = target_canon.strip_prefix(&projects_root_canon) else {
         return Ok(None);
     };
 
@@ -921,6 +1049,15 @@ fn detect_project_memory_slug(
 
     if parts.len() == 2 && parts[1] == "memory.md" {
         hey_computer::projects::validate_slug(&parts[0])?;
+        let slug_dir = projects_root_canon.join(&parts[0]);
+        if let Ok(meta) = std::fs::symlink_metadata(&slug_dir)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "refusing to write through symlinked project directory `{}`",
+                slug_dir.display()
+            );
+        }
         return Ok(Some(parts[0].clone()));
     }
 
@@ -952,7 +1089,7 @@ pub fn approve_distill_changes(
     }
 
     let expanded_target = expand_target_memory_path(raw_target, state_dir);
-    let target_file = validate_memory_target_path(&expanded_target, &config.instructions.vault)?;
+    let target_file = validate_memory_target_path(&expanded_target, config, state_dir)?;
     let project_slug = detect_project_memory_slug(state_dir, &target_file)?;
 
     let accepted_hunks = resolve_accepted_hunks(payload, fallback_widget_data)?;

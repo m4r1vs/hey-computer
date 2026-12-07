@@ -46,12 +46,12 @@ use webkit6::{
 
 use self::actions::{
     REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, allocate_unique_export_path,
-    approve_distill_changes, copy_to_clipboard_persistent, execute_snippet_with_timeout,
-    export_text_document_to_dir, is_remarkable_available, load_viewer_resume_state,
-    normalize_lexical, open_obsidian_note, open_path_with_xdg, plan_openhue_commands,
-    resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
-    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
-    validate_remarkable_url,
+    approve_distill_changes, check_snippet_denied, copy_to_clipboard_persistent,
+    execute_snippet_with_timeout, export_text_document_to_dir, format_snippet_confirm_preview,
+    is_remarkable_available, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
+    open_path_with_xdg, plan_openhue_commands, resolve_downloads_dir, run_album_play,
+    run_album_spin, run_openhue_plan, save_skill_files, save_to_vault, save_viewer_resume_state,
+    send_url_to_remarkable, toggle_vault_journal_task, validate_remarkable_url,
 };
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
@@ -331,13 +331,18 @@ const START_BRIDGE_JS: &str = r#"
 (() => {
   if (window.heyComputer) return;
 
+  const IPC_TOKEN = "__HC_IPC_TOKEN__";
+  const hcHandler =
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.hc;
   const listeners = new Set();
 
   function post(payload) {
     try {
-      const msg = typeof payload === "string" ? payload : JSON.stringify(payload);
-      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hc) {
-        window.webkit.messageHandlers.hc.postMessage(msg);
+      const obj = typeof payload === "string" ? JSON.parse(payload) : payload;
+      if (hcHandler && typeof hcHandler.postMessage === "function") {
+        hcHandler.postMessage(JSON.stringify({ token: IPC_TOKEN, payload: obj }));
       }
     } catch (err) {
       console.error("[hc-bridge] post failed", err);
@@ -627,6 +632,65 @@ const START_BRIDGE_JS: &str = r#"
   });
 })();
 "#;
+
+#[derive(Debug, Deserialize)]
+struct IpcEnvelope {
+    token: String,
+    payload: IncomingMessage,
+}
+
+fn generate_random_hex_token(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+        .is_ok();
+    if !filled {
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (u64::from(std::process::id()) << 32)
+            ^ NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        for b in &mut buf {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed & 0xff) as u8;
+        }
+    }
+    let mut hex = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn build_start_bridge_js(ipc_token: &str) -> String {
+    START_BRIDGE_JS.replace("__HC_IPC_TOKEN__", ipc_token)
+}
+
+fn verify_ipc_envelope(raw_json: &str, expected_token: &str) -> Option<IncomingMessage> {
+    if expected_token.is_empty() {
+        return None;
+    }
+    let env: IpcEnvelope = serde_json::from_str(raw_json).ok()?;
+    if !constant_time_eq(env.token.as_bytes(), expected_token.as_bytes()) {
+        return None;
+    }
+    Some(env.payload)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1322,10 +1386,11 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         );
     });
 
+    let ipc_token = generate_random_hex_token(32);
     let ucm = UserContentManager::new();
     let bridge_script = UserScript::new(
-        START_BRIDGE_JS,
-        UserContentInjectedFrames::AllFrames,
+        &build_start_bridge_js(&ipc_token),
+        UserContentInjectedFrames::TopFrame,
         UserScriptInjectionTime::Start,
         &[],
         &[],
@@ -1473,7 +1538,10 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             && let Some(uri) = req.uri()
         {
             let uri_str = uri.as_str();
-            if uri_str.starts_with("hc://") || uri_str.starts_with("about:blank") {
+            if uri_str.starts_with("hc://")
+                || uri_str.starts_with("about:blank")
+                || uri_str == "about:srcdoc"
+            {
                 decision.use_();
                 return true;
             }
@@ -1503,14 +1571,17 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let state_for_ipc = Rc::clone(state);
     let wv_for_ipc = webview.clone();
     let win_for_ipc = window.clone();
+    let expected_ipc_token = ipc_token;
     ucm.connect_script_message_received(Some("hc"), move |_ucm, js_val| {
         let raw_json = if js_val.is_string() {
             js_val.to_str().to_string()
         } else {
             js_val.to_json(0).map(|s| s.to_string()).unwrap_or_default()
         };
-        if let Ok(msg) = serde_json::from_str::<IncomingMessage>(&raw_json) {
+        if let Some(msg) = verify_ipc_envelope(&raw_json, &expected_ipc_token) {
             handle_ipc_message(&msg, &state_for_ipc, &wv_for_ipc, &win_for_ipc);
+        } else {
+            tracing::warn!("ignoring viewer IPC message with missing or invalid bridge token");
         }
     });
 
@@ -2762,24 +2833,116 @@ fn handle_ipc_message(
             let run_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let caller_key = msg.id.clone().unwrap_or_else(|| json!(code_index));
 
-            dispatch_to_js(
-                webview,
-                &json!({
-                    "type": "code_run_started",
-                    "id": caller_key,
-                    "runId": run_id,
-                    "codeIndex": code_index,
-                    "index": code_index,
-                    "blockId": block_id,
-                    "lang": lang,
-                }),
-            );
+            // 1. Refuse snippets referencing commands blocked by `permissions.deny`.
+            if let Some(denied) = check_snippet_denied(&state.config.permissions.deny, &code, &lang)
+            {
+                let stderr = format!(
+                    "[hey-computer-viewer] Refused to execute snippet: `{denied}` is blocked by permissions.deny."
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "code_run_finished",
+                        "id": caller_key,
+                        "runId": run_id,
+                        "codeIndex": code_index,
+                        "index": code_index,
+                        "blockId": block_id,
+                        "lang": lang,
+                        "stdout": "",
+                        "stderr": stderr,
+                        "exitCode": 126,
+                        "durationMs": 0,
+                        "timedOut": false,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "warn",
+                        "message": format!("Blocked snippet containing denied command `{denied}`"),
+                    }),
+                );
+                return;
+            }
+
+            // 2. Never execute snippets without an interactive visible window.
+            if state.cli.snapshot.is_some() || !window.is_visible() {
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "code_run_finished",
+                        "id": caller_key,
+                        "runId": run_id,
+                        "codeIndex": code_index,
+                        "index": code_index,
+                        "blockId": block_id,
+                        "lang": lang,
+                        "stdout": "",
+                        "stderr": "[hey-computer-viewer] Snippet execution requires interactive confirmation.",
+                        "exitCode": 130,
+                        "durationMs": 0,
+                        "timedOut": false,
+                        "cancelled": true,
+                    }),
+                );
+                return;
+            }
+
+            // 3. Require explicit confirmation in a native GTK4 AlertDialog (Cancel is default).
+            let (heading, detail) = format_snippet_confirm_preview(&code, &lang);
+            let dialog = gtk4::AlertDialog::builder()
+                .modal(true)
+                .message(&heading)
+                .detail(&detail)
+                .buttons(["Cancel", "Run"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
 
             let wv = webview.clone();
+            let win = window.clone();
             let lang_for_done = lang.clone();
             let block_for_done = block_id;
             let key_for_done = caller_key;
             glib::spawn_future_local(async move {
+                let confirmed = matches!(dialog.choose_future(Some(&win)).await, Ok(1));
+                if !confirmed {
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "code_run_finished",
+                            "id": key_for_done,
+                            "runId": run_id,
+                            "codeIndex": code_index,
+                            "index": code_index,
+                            "blockId": block_for_done,
+                            "lang": lang_for_done,
+                            "stdout": "",
+                            "stderr": "[hey-computer-viewer] Snippet execution cancelled by user.",
+                            "exitCode": 130,
+                            "durationMs": 0,
+                            "timedOut": false,
+                            "cancelled": true,
+                        }),
+                    );
+                    return;
+                }
+
+                dispatch_to_js(
+                    &wv,
+                    &json!({
+                        "type": "code_run_started",
+                        "id": key_for_done,
+                        "runId": run_id,
+                        "codeIndex": code_index,
+                        "index": code_index,
+                        "blockId": block_for_done,
+                        "lang": lang_for_done,
+                    }),
+                );
+
                 let outcome = gio::spawn_blocking(move || {
                     execute_snippet_with_timeout(&code, &lang, Duration::from_secs(15))
                 })
@@ -6019,6 +6182,25 @@ pub fn build_shell_html(
     system_dark: bool,
     palette: Option<&WallpaperPalette>,
 ) -> String {
+    let widget_nonce = generate_random_hex_token(16);
+    build_shell_html_with_nonce(
+        boot_json,
+        theme_attr,
+        resolved_theme,
+        system_dark,
+        palette,
+        &widget_nonce,
+    )
+}
+
+pub fn build_shell_html_with_nonce(
+    boot_json: &str,
+    theme_attr: &str,
+    resolved_theme: &str,
+    system_dark: bool,
+    palette: Option<&WallpaperPalette>,
+    widget_nonce: &str,
+) -> String {
     let dark_class = if resolved_theme == "dark" {
         " class=\"theme-dark dark\""
     } else {
@@ -6032,8 +6214,14 @@ pub fn build_shell_html(
         ),
         None => String::new(),
     };
+    // Strict CSP: disallow arbitrary inline scripts and network exfiltration in
+    // the top shell while permitting `hc://app` assets and per-load nonced
+    // scripts inside sandboxed `srcdoc` custom_html iframes.
+    let csp = format!(
+        "default-src 'none'; script-src 'self' hc://app 'nonce-{widget_nonce}'; style-src 'self' hc://app 'unsafe-inline'; img-src 'self' hc://app data: https: http:; font-src 'self' hc://app data:; frame-src about: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    );
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script>window.__HC_BOOT__ = {boot_json};</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
     )
 }
 
@@ -8458,5 +8646,362 @@ mod tests {
         );
         assert_eq!(msg_camel.title, None);
         assert_eq!(msg_camel.request_id.as_deref(), Some("rm-2"));
+    }
+
+    #[test]
+    fn shell_html_sets_strict_csp_nonced_scripts_and_json_boot_block() {
+        let html = super::build_shell_html_with_nonce(
+            r#"{"theme":"auto"}"#,
+            "auto",
+            "dark",
+            true,
+            None,
+            "deadbeef01234567",
+        );
+        assert!(html.contains(r#"<meta http-equiv="Content-Security-Policy""#));
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("script-src 'self' hc://app 'nonce-deadbeef01234567'"));
+        assert!(html.contains("connect-src 'none'"));
+        assert!(html.contains("object-src 'none'"));
+        assert!(html.contains("base-uri 'none'"));
+        assert!(html.contains("form-action 'none'"));
+        assert!(html.contains("frame-src about: data:"));
+        // Extract script-src directive and ensure `'unsafe-inline'` is absent.
+        let script_src_start = html.find("script-src ").expect("script-src directive");
+        let script_src_end = html[script_src_start..]
+            .find(';')
+            .map(|i| script_src_start + i)
+            .expect("script-src terminator");
+        assert!(
+            !html[script_src_start..script_src_end].contains("'unsafe-inline'"),
+            "script-src must never allow unsafe-inline"
+        );
+        assert!(
+            html.contains(
+                r#"<script type="application/json" id="hc-boot-data">{"theme":"auto"}</script>"#
+            ),
+            "boot JSON must live in non-executable application/json script block"
+        );
+        assert!(
+            !html.contains("window.__HC_BOOT__ ="),
+            "must not emit executable inline boot script"
+        );
+
+        let a = build_shell_html("{}", "auto", "light", false, None);
+        let b = build_shell_html("{}", "auto", "light", false, None);
+        assert_ne!(a, b, "each shell load should generate a fresh random nonce");
+    }
+
+    #[test]
+    fn ipc_bridge_requires_valid_per_session_token_and_top_frame_only() {
+        let token = super::generate_random_hex_token(32);
+        assert_eq!(token.len(), 64);
+
+        let bridge = super::build_start_bridge_js(&token);
+        assert!(bridge.contains(&token));
+        assert!(!bridge.contains("__HC_IPC_TOKEN__"));
+
+        let valid_envelope = json!({
+            "token": token,
+            "payload": { "type": "copy", "text": "hello" }
+        })
+        .to_string();
+        let msg = super::verify_ipc_envelope(&valid_envelope, &token).expect("accept valid token");
+        assert_eq!(msg.msg_type, "copy");
+        assert_eq!(msg.text.as_deref(), Some("hello"));
+
+        // Direct raw payload from an iframe without the top-frame bridge token is rejected.
+        let forged_raw = json!({ "type": "run_code", "code": "id", "lang": "sh" }).to_string();
+        assert!(super::verify_ipc_envelope(&forged_raw, &token).is_none());
+
+        // Wrong token or empty expected token is rejected.
+        let wrong_token = json!({
+            "token": "0".repeat(64),
+            "payload": { "type": "run_code", "code": "id", "lang": "sh" }
+        })
+        .to_string();
+        assert!(super::verify_ipc_envelope(&wrong_token, &token).is_none());
+        assert!(super::verify_ipc_envelope(&valid_envelope, "").is_none());
+
+        // Static check: bridge injection is strictly TopFrame and custom_html uses sandboxed iframe.
+        let mod_src = include_str!("mod.rs");
+        let prod_src = mod_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(mod_src);
+        assert!(prod_src.contains("UserContentInjectedFrames::TopFrame"));
+        assert!(!prod_src.contains("UserContentInjectedFrames::AllFrames"));
+
+        let widgets_js = include_str!("../../assets/widgets.js");
+        let viewer_js = include_str!("../../assets/viewer.js");
+        assert!(
+            !widgets_js.contains("function activateEmbeddedScripts"),
+            "custom_html must not execute embedded scripts in top document"
+        );
+        assert!(
+            !widgets_js.contains("host.innerHTML = data.html"),
+            "custom_html must not inject raw HTML into top document"
+        );
+        assert!(
+            widgets_js.contains(r#"iframe.setAttribute("sandbox", "allow-scripts")"#),
+            "custom_html iframe must be sandboxed with allow-scripts only"
+        );
+        // Ensure no quoted sandbox token ever grants allow-same-origin.
+        assert!(
+            !widgets_js.contains(r#""allow-same-origin""#)
+                && !widgets_js.contains("allow-scripts allow-same-origin")
+                && !widgets_js.contains("allow-same-origin allow-scripts"),
+            "custom_html iframe must never grant allow-same-origin"
+        );
+        assert!(widgets_js.contains(r#"if (ev.origin !== "null") return;"#));
+        assert!(widgets_js.contains("if (ev.source !== entry.iframe.contentWindow) continue;"));
+
+        // Verify all viewer JS scripts (and the generated srcdoc bridge shim)
+        // parse cleanly in JavaScriptCore without executing them.
+        let jsc_ctx = webkit6::javascriptcore::Context::new();
+        for (name, src) in [
+            ("start_bridge.js", bridge.as_str()),
+            ("widgets.js", widgets_js),
+            ("viewer.js", viewer_js),
+        ] {
+            let quoted = serde_json::to_string(src).expect("quote JS source");
+            let _ = jsc_ctx.evaluate(&format!("new Function({quoted});"));
+            let exc = jsc_ctx.exception();
+            assert!(
+                exc.is_none(),
+                "{name} failed JSC syntax check: {:?}",
+                exc.and_then(|e| e.message())
+            );
+        }
+        let bridge_fn_start = widgets_js
+            .find("function buildCustomWidgetBridgeScript()")
+            .expect("buildCustomWidgetBridgeScript present");
+        let bridge_fn_end = widgets_js[bridge_fn_start..]
+            .find("function buildCustomWidgetSrcdoc(")
+            .map(|i| bridge_fn_start + i)
+            .expect("end of buildCustomWidgetBridgeScript");
+        let bridge_eval = format!(
+            "const CUSTOM_WIDGET_MIN_HEIGHT = 48, CUSTOM_WIDGET_MAX_HEIGHT = 2400, CUSTOM_WIDGET_MAX_PROMPT_CHARS = 8192;\n{}\nnew Function(buildCustomWidgetBridgeScript());",
+            &widgets_js[bridge_fn_start..bridge_fn_end]
+        );
+        let _ = jsc_ctx.evaluate(&bridge_eval);
+        let exc = jsc_ctx.exception();
+        assert!(
+            exc.is_none(),
+            "generated srcdoc bridge script failed JSC syntax check: {:?}",
+            exc.and_then(|e| e.message())
+        );
+    }
+
+    #[test]
+    fn snippet_runner_enforces_deny_list_preview_and_no_new_privs() {
+        let deny = vec![
+            "sudo".to_string(),
+            "nixos-rebuild".to_string(),
+            "systemd-run".to_string(),
+        ];
+        assert_eq!(
+            super::check_snippet_denied(&deny, "sudo id", "sh").as_deref(),
+            Some("sudo")
+        );
+        assert_eq!(
+            super::check_snippet_denied(&deny, "echo hi\nenv FOO=1 sudo whoami", "bash").as_deref(),
+            Some("sudo")
+        );
+        assert_eq!(
+            super::check_snippet_denied(&deny, "echo $(nixos-rebuild switch)", "sh").as_deref(),
+            Some("nixos-rebuild")
+        );
+        assert_eq!(
+            super::check_snippet_denied(&deny, "systemd-run --user id", "sh").as_deref(),
+            Some("systemd-run")
+        );
+        assert_eq!(
+            super::check_snippet_denied(&["python3".to_string()], "print(1)", "python").as_deref(),
+            Some("python3")
+        );
+        assert!(super::check_snippet_denied(&deny, "printf 'safe'", "sh").is_none());
+
+        let (heading, detail) =
+            super::format_snippet_confirm_preview("echo hello\necho world", "bash");
+        assert_eq!(heading, "Run bash snippet?");
+        assert_eq!(detail, "echo hello\necho world");
+
+        let long_code = (0..30)
+            .map(|i| format!("echo line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, truncated) = super::format_snippet_confirm_preview(&long_code, "sh");
+        assert!(truncated.contains("truncated; 30 lines"));
+
+        // Verify PR_SET_NO_NEW_PRIVS is active inside the spawned child process.
+        let nnp = execute_snippet_with_timeout(
+            "grep '^NoNewPrivs:' /proc/self/status",
+            "sh",
+            Duration::from_secs(5),
+        );
+        assert_eq!(nnp.exit_code, 0, "stderr: {}", nnp.stderr);
+        assert!(
+            nnp.stdout.trim().ends_with('1'),
+            "expected NoNewPrivs: 1, got: {:?}",
+            nnp.stdout
+        );
+    }
+
+    #[test]
+    fn approve_distill_changes_strictly_allowlists_configured_memory_paths() {
+        let dir = temp_test_dir("distill-allowlist");
+        let vault_dir = dir.join("vault");
+        let state_dir = dir.join("state");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let primary_mem = dir.join("primary-memory.md");
+        let extra_mem = dir.join("extra-memory.md");
+        let default_state_mem = state_dir.join("memory.md");
+        let arbitrary_file = outside_dir.join(".bashrc");
+        std::fs::write(&arbitrary_file, "# original\n").unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.instructions.vault = vault_dir.clone();
+        cfg.instructions.memory_file = primary_mem.clone();
+        cfg.instructions.memory_files = vec![extra_mem.clone()];
+        cfg.instructions.memory_max_chars = 2000;
+
+        let hunk = json!([{
+            "id": "h1",
+            "kind": "add",
+            "section": "## Notes",
+            "after": "- verified entry"
+        }]);
+
+        // 1. Rejects arbitrary user files outside configured memory paths.
+        for forbidden in [
+            arbitrary_file.clone(),
+            outside_dir.join(".ssh").join("authorized_keys"),
+            state_dir.join("other.md"),
+            state_dir
+                .join("projects")
+                .join("demo-proj")
+                .join("agent.toml"),
+            state_dir
+                .join("projects")
+                .join("demo-proj")
+                .join("..")
+                .join("..")
+                .join("outside")
+                .join(".bashrc"),
+        ] {
+            let err = approve_distill_changes(
+                &cfg,
+                Some(&state_dir),
+                None,
+                &json!({ "targetFile": forbidden, "hunks": hunk }),
+                None,
+            );
+            assert!(
+                err.is_err(),
+                "must reject non-allowlisted target {}",
+                forbidden.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&arbitrary_file).unwrap(),
+            "# original\n",
+            "arbitrary file must remain untouched"
+        );
+
+        // 2. Rejects symlinked memory file pointing outside allowlist.
+        let symlink_mem = state_dir.join("memory.md");
+        std::os::unix::fs::symlink(&arbitrary_file, &symlink_mem).unwrap();
+        assert!(
+            approve_distill_changes(
+                &cfg,
+                Some(&state_dir),
+                None,
+                &json!({ "targetFile": symlink_mem, "hunks": hunk }),
+                None,
+            )
+            .is_err(),
+            "must refuse symlink at <state_dir>/memory.md"
+        );
+        std::fs::remove_file(&symlink_mem).unwrap();
+
+        // 3. Rejects symlinked project directory escaping <state_dir>/projects/.
+        let projects_dir = state_dir.join("projects");
+        std::fs::create_dir_all(&projects_dir).unwrap();
+        let symlink_proj = projects_dir.join("evil-proj");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_proj).unwrap();
+        assert!(
+            approve_distill_changes(
+                &cfg,
+                Some(&state_dir),
+                None,
+                &json!({ "targetFile": symlink_proj.join("memory.md"), "hunks": hunk }),
+                None,
+            )
+            .is_err(),
+            "must refuse symlinked project directory"
+        );
+
+        // 4. Rejects read-only store/secret paths even if configured.
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.instructions.memory_file = PathBuf::from("/nix/store/fake-memory.md");
+        assert!(
+            approve_distill_changes(
+                &ro_cfg,
+                Some(&state_dir),
+                None,
+                &json!({ "targetFile": "/nix/store/fake-memory.md", "hunks": hunk }),
+                None,
+            )
+            .is_err()
+        );
+
+        // 5. Fails closed when no memory files are configured and state_dir is None.
+        let empty_cfg = Config::default();
+        assert!(
+            approve_distill_changes(
+                &empty_cfg,
+                None,
+                None,
+                &json!({ "targetFile": arbitrary_file, "hunks": hunk }),
+                None,
+            )
+            .is_err()
+        );
+
+        // 6. Accepts all four allowlisted targets: memory_file, memory_files,
+        //    <state_dir>/memory.md, and <state_dir>/projects/<slug>/memory.md.
+        for allowed in [
+            primary_mem.clone(),
+            extra_mem.clone(),
+            default_state_mem.clone(),
+            state_dir
+                .join("projects")
+                .join("valid-proj")
+                .join("memory.md"),
+        ] {
+            let res = approve_distill_changes(
+                &cfg,
+                Some(&state_dir),
+                None,
+                &json!({ "targetFile": allowed, "hunks": hunk }),
+                None,
+            );
+            assert!(
+                res.is_ok(),
+                "expected allowlisted path {} to succeed: {:?}",
+                allowed.display(),
+                res
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

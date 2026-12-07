@@ -10,6 +10,180 @@
   // leaks detached DOM trees or permanent `window.addEventListener` closures.
   const widgetAckSubscribers = new Set();
   const widgetErrorSubscribers = new Set();
+  const customWidgetFrames = new Set();
+
+  function ensureBootPayload() {
+    if (window.__HC_BOOT__ && typeof window.__HC_BOOT__ === "object") {
+      return window.__HC_BOOT__;
+    }
+    const node = document.getElementById("hc-boot-data");
+    if (node && node.textContent) {
+      try {
+        window.__HC_BOOT__ = JSON.parse(node.textContent);
+        return window.__HC_BOOT__;
+      } catch (err) {
+        console.error("[hc-widgets] failed to parse hc-boot-data", err);
+      }
+    }
+    return {};
+  }
+
+  ensureBootPayload();
+
+  const WIDGET_CSP_NONCE = (function readWidgetCspNonce() {
+    const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+    const content = meta ? String(meta.getAttribute("content") || "") : "";
+    const match = content.match(/'nonce-([A-Za-z0-9+/_=-]+)'/);
+    return match ? match[1] : "";
+  })();
+
+  const CUSTOM_WIDGET_MIN_HEIGHT = 48;
+  const CUSTOM_WIDGET_MAX_HEIGHT = 2400;
+  const CUSTOM_WIDGET_MAX_PROMPT_CHARS = 8192;
+
+  const THEME_CSS_VARS = [
+    "--bg-color",
+    "--secondary-bg-color",
+    "--tertiary-bg-color",
+    "--hover-bg-color",
+    "--primary-text-color",
+    "--secondary-text-color",
+    "--muted-text-color",
+    "--primary-color",
+    "--secondary-color",
+    "--on-primary-color",
+    "--fx-red",
+    "--fx-red-rgb",
+    "--fx-orange",
+    "--fx-orange-rgb",
+    "--fx-yellow",
+    "--fx-yellow-rgb",
+    "--fx-green",
+    "--fx-green-rgb",
+    "--fx-cyan",
+    "--fx-cyan-rgb",
+    "--fx-blue",
+    "--fx-blue-rgb",
+    "--fx-purple",
+    "--fx-purple-rgb",
+    "--fx-magenta",
+    "--fx-magenta-rgb",
+    "--tk-fg",
+    "--tk-comment",
+    "--tk-doc",
+    "--tk-kw",
+    "--tk-op",
+    "--tk-str",
+    "--tk-fn",
+    "--tk-entity",
+    "--tk-type",
+    "--tk-prop",
+    "--tk-num",
+    "--tk-meta",
+    "--font-sans",
+    "--fg",
+    "--fg-muted",
+    "--paper",
+    "--bg-2",
+    "--border",
+    "--accent",
+    "--red",
+    "--card-border",
+    "--card-border-strong",
+    "--hairline-border",
+    "--shadow-soft",
+    "--shadow-float",
+    "--shadow-modal"
+  ];
+
+  function collectThemeSnapshot() {
+    const root = document.documentElement;
+    const cs = window.getComputedStyle(root);
+    const vars = {};
+    for (let i = 0; i < THEME_CSS_VARS.length; i++) {
+      const name = THEME_CSS_VARS[i];
+      const val = cs.getPropertyValue(name);
+      if (val && val.trim()) {
+        vars[name] = val.trim();
+      }
+    }
+    if (vars["--bg-color"] && !vars["--bg"]) {
+      vars["--bg"] = "rgb(" + vars["--bg-color"] + ")";
+    }
+    const colorScheme = (cs.getPropertyValue("color-scheme") || "").trim() || "light dark";
+    const attrs = {
+      "data-theme": root.getAttribute("data-theme") || "auto",
+      "data-system-dark": root.getAttribute("data-system-dark") || "",
+      "data-resolved-theme":
+        root.getAttribute("data-resolved-theme") ||
+        (colorScheme.indexOf("dark") !== -1 ? "dark" : "light")
+    };
+    return {
+      vars: vars,
+      attrs: attrs,
+      className: String(root.className || ""),
+      colorScheme: colorScheme
+    };
+  }
+
+  function broadcastThemeToCustomWidgets() {
+    if (customWidgetFrames.size === 0) return;
+    const snap = collectThemeSnapshot();
+    const payload = {
+      type: "hc_widget_theme",
+      vars: snap.vars,
+      attrs: snap.attrs,
+      className: snap.className,
+      colorScheme: snap.colorScheme
+    };
+    for (const entry of Array.from(customWidgetFrames)) {
+      if (!entry.iframe || !entry.iframe.isConnected) {
+        customWidgetFrames.delete(entry);
+        continue;
+      }
+      try {
+        if (entry.iframe.contentWindow) {
+          entry.iframe.contentWindow.postMessage(payload, "*");
+        }
+      } catch (_) {}
+    }
+  }
+
+  if (typeof MutationObserver === "function" && document.documentElement) {
+    const themeObserver = new MutationObserver(function () {
+      broadcastThemeToCustomWidgets();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-system-dark", "data-resolved-theme", "class", "style"]
+    });
+  }
+  if (typeof window.matchMedia === "function") {
+    const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (darkMq && typeof darkMq.addEventListener === "function") {
+      darkMq.addEventListener("change", broadcastThemeToCustomWidgets);
+    }
+  }
+
+  window.addEventListener("message", function (ev) {
+    // Sandboxed iframe without allow-same-origin always has opaque origin "null".
+    if (ev.origin !== "null") return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    for (const entry of Array.from(customWidgetFrames)) {
+      if (!entry.iframe || !entry.iframe.isConnected) {
+        customWidgetFrames.delete(entry);
+        continue;
+      }
+      if (ev.source !== entry.iframe.contentWindow) continue;
+      try {
+        entry.onMessage(msg);
+      } catch (err) {
+        console.error("[hc-widgets] custom widget bridge error", err);
+      }
+      return;
+    }
+  });
 
   function onWidgetAck(card, handler) {
     widgetAckSubscribers.add({ card: card, handler: handler });
@@ -2291,18 +2465,273 @@
   }
 
   /* ------------------------------------------------------------------------
-     7. custom_html — Agent show_widget + Save as Template… + Error Boundary
+     7. custom_html — Sandboxed iframe show_widget + Save as Template… + Error Boundary
      ------------------------------------------------------------------------ */
-  function activateEmbeddedScripts(container) {
-    const scripts = Array.prototype.slice.call(container.querySelectorAll("script"));
-    scripts.forEach(function (oldScript) {
-      const fresh = document.createElement("script");
-      Array.prototype.forEach.call(oldScript.attributes, function (attr) {
-        fresh.setAttribute(attr.name, attr.value);
+  function escapeHtmlAttr(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function sanitizeCssValue(val) {
+    return String(val || "").replace(/<\/style/gi, "").replace(/[;\r\n]/g, " ");
+  }
+
+  function buildCustomWidgetThemeCss(snap) {
+    const lines = [":root {"];
+    if (snap.colorScheme) {
+      lines.push("  color-scheme: " + sanitizeCssValue(snap.colorScheme) + ";");
+    }
+    const keys = Object.keys(snap.vars || {});
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!k.startsWith("--")) continue;
+      lines.push("  " + k + ": " + sanitizeCssValue(snap.vars[k]) + ";");
+    }
+    lines.push("}");
+    lines.push(
+      "*, *::before, *::after { box-sizing: border-box; }",
+      "html, body { margin: 0; padding: 0; background: transparent; height: auto !important; min-height: 0; overflow-x: auto; overflow-y: hidden; }",
+      "body { font-family: var(--font-sans, monospace); font-size: 0.88rem; line-height: 1.55; color: var(--fg, rgb(var(--primary-text-color, 16, 15, 15))); }",
+      "svg, img, canvas { max-width: 100%; height: auto; }",
+      "a { color: rgb(var(--secondary-color, 74, 105, 158)); }"
+    );
+    return lines.join("\n");
+  }
+
+  function buildCustomWidgetBridgeScript() {
+    return [
+      "(function () {",
+      '  "use strict";',
+      "  const PARENT = window.parent;",
+      "  const MIN_HEIGHT = " + CUSTOM_WIDGET_MIN_HEIGHT + ";",
+      "  const MAX_HEIGHT = " + CUSTOM_WIDGET_MAX_HEIGHT + ";",
+      "  const MAX_PROMPT_CHARS = " + CUSTOM_WIDGET_MAX_PROMPT_CHARS + ";",
+      "  let lastHeight = 0;",
+      "  let resizeRaf = 0;",
+      "  let inTrustedClick = false;",
+      "",
+      "  function postError(detail) {",
+      "    try {",
+      "      PARENT.postMessage({",
+      '        type: "hc_widget_error",',
+      '        message: String((detail && detail.message) || "Uncaught widget error").slice(0, 1000),',
+      '        source: String((detail && detail.source) || "widget").slice(0, 200),',
+      '        line: typeof (detail && detail.line) === "number" ? detail.line : 0,',
+      '        column: typeof (detail && detail.column) === "number" ? detail.column : 0,',
+      '        stack: String((detail && detail.stack) || "").slice(0, 4000)',
+      '      }, "*");',
+      "    } catch (_) {}",
+      "  }",
+      "",
+      '  window.addEventListener("error", function (ev) {',
+      "    const err = ev && ev.error;",
+      "    postError({",
+      '      message: (ev && ev.message) || (err && err.message) || "Uncaught widget error",',
+      '      source: (ev && ev.filename) || "widget",',
+      "      line: ev && ev.lineno,",
+      "      column: ev && ev.colno,",
+      '      stack: err && err.stack ? err.stack : ""',
+      "    });",
+      "  });",
+      "",
+      '  window.addEventListener("unhandledrejection", function (ev) {',
+      "    const reason = ev && ev.reason;",
+      "    postError({",
+      '      message: (reason && reason.message) ? reason.message : String(reason || "Unhandled promise rejection"),',
+      '      source: "promise",',
+      "      line: 0,",
+      "      column: 0,",
+      '      stack: reason && reason.stack ? reason.stack : ""',
+      "    });",
+      "  });",
+      "",
+      "  function isUserActivated() {",
+      "    if (inTrustedClick) return true;",
+      "    try {",
+      "      if (navigator.userActivation && navigator.userActivation.isActive) return true;",
+      "    } catch (_) {}",
+      "    return false;",
+      "  }",
+      "",
+      "  function sendPromptImpl(promptText) {",
+      "    if (!isUserActivated()) return false;",
+      '    const text = typeof promptText === "string" ? promptText.trim() : "";',
+      "    if (!text) return false;",
+      "    try {",
+      "      PARENT.postMessage({",
+      '        type: "hc_widget_prompt",',
+      "        prompt: text.slice(0, MAX_PROMPT_CHARS),",
+      "        userActivated: true",
+      '      }, "*");',
+      "      return true;",
+      "    } catch (_) {",
+      "      return false;",
+      "    }",
+      "  }",
+      "",
+      '  Object.defineProperty(window, "sendPrompt", {',
+      "    value: sendPromptImpl,",
+      "    writable: false,",
+      "    configurable: false",
+      "  });",
+      "",
+      '  document.addEventListener("click", function (ev) {',
+      "    if (!ev || !ev.isTrusted) return;",
+      "    inTrustedClick = true;",
+      "    try {",
+      "      const target = ev.target && ev.target.closest",
+      '        ? ev.target.closest("[data-send-prompt], [data-prompt]")',
+      "        : null;",
+      "      if (target) {",
+      '        const promptText = target.getAttribute("data-send-prompt") || target.getAttribute("data-prompt");',
+      "        if (promptText) sendPromptImpl(promptText);",
+      "      }",
+      "    } finally {",
+      "      inTrustedClick = false;",
+      "    }",
+      "  }, true);",
+      "",
+      "  function measureHeight() {",
+      "    const body = document.body;",
+      "    if (!body) return MIN_HEIGHT;",
+      "    const rect = body.getBoundingClientRect ? body.getBoundingClientRect() : { height: 0 };",
+      "    const h = Math.max(body.scrollHeight || 0, body.offsetHeight || 0, Math.ceil(rect.height || 0));",
+      "    return Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.ceil(h)));",
+      "  }",
+      "",
+      "  function sendHeight() {",
+      "    resizeRaf = 0;",
+      "    const h = measureHeight();",
+      "    if (h !== lastHeight) {",
+      "      lastHeight = h;",
+      "      try {",
+      '        PARENT.postMessage({ type: "hc_widget_resize", height: h }, "*");',
+      "      } catch (_) {}",
+      "    }",
+      "  }",
+      "",
+      "  function scheduleResize() {",
+      "    if (resizeRaf) return;",
+      "    resizeRaf = requestAnimationFrame(sendHeight);",
+      "  }",
+      "",
+      '  window.addEventListener("message", function (ev) {',
+      "    if (ev.source !== PARENT) return;",
+      "    const msg = ev.data;",
+      '    if (!msg || typeof msg !== "object" || msg.type !== "hc_widget_theme") return;',
+      "    const root = document.documentElement;",
+      '    if (msg.attrs && typeof msg.attrs === "object") {',
+      '      ["data-theme", "data-system-dark", "data-resolved-theme"].forEach(function (k) {',
+      '        if (typeof msg.attrs[k] === "string" && msg.attrs[k]) {',
+      "          root.setAttribute(k, msg.attrs[k]);",
+      "        } else {",
+      "          root.removeAttribute(k);",
+      "        }",
+      "      });",
+      "    }",
+      '    if (typeof msg.className === "string") {',
+      "      root.className = msg.className;",
+      "    }",
+      '    if (typeof msg.colorScheme === "string" && msg.colorScheme) {',
+      "      root.style.colorScheme = msg.colorScheme;",
+      "    }",
+      '    if (msg.vars && typeof msg.vars === "object") {',
+      "      Object.keys(msg.vars).forEach(function (k) {",
+      '        if (k.startsWith("--") && typeof msg.vars[k] === "string") {',
+      "          root.style.setProperty(k, msg.vars[k]);",
+      "        }",
+      "      });",
+      "    }",
+      "    scheduleResize();",
+      "  });",
+      "",
+      '  document.addEventListener("DOMContentLoaded", function () {',
+      "    scheduleResize();",
+      "    setTimeout(scheduleResize, 60);",
+      '    if (typeof ResizeObserver === "function" && document.body) {',
+      "      new ResizeObserver(scheduleResize).observe(document.body);",
+      "    }",
+      '    if (typeof MutationObserver === "function" && document.body) {',
+      "      new MutationObserver(scheduleResize).observe(document.body, {",
+      "        childList: true,",
+      "        subtree: true,",
+      "        attributes: true,",
+      "        characterData: true",
+      "      });",
+      "    }",
+      "  });",
+      '  window.addEventListener("load", scheduleResize);',
+      "})();"
+    ].join("\n");
+  }
+
+  function buildCustomWidgetSrcdoc(rawHtml, snap) {
+    let headHtml = "";
+    let bodyHtml = "";
+    const source = String(rawHtml || "");
+    if (typeof DOMParser === "function") {
+      const parsed = new DOMParser().parseFromString(source, "text/html");
+      Array.prototype.slice
+        .call(parsed.querySelectorAll('base, meta[http-equiv="content-security-policy" i]'))
+        .forEach(function (node) {
+          if (node.parentNode) node.parentNode.removeChild(node);
+        });
+      Array.prototype.slice.call(parsed.querySelectorAll("script")).forEach(function (scriptEl) {
+        if (scriptEl.hasAttribute("src")) {
+          if (scriptEl.parentNode) scriptEl.parentNode.removeChild(scriptEl);
+          return;
+        }
+        if (WIDGET_CSP_NONCE) {
+          scriptEl.setAttribute("nonce", WIDGET_CSP_NONCE);
+        }
       });
-      fresh.textContent = oldScript.textContent;
-      oldScript.parentNode.replaceChild(fresh, oldScript);
-    });
+      headHtml = parsed.head ? parsed.head.innerHTML : "";
+      bodyHtml = parsed.body ? parsed.body.innerHTML : "";
+    } else {
+      bodyHtml = source;
+    }
+
+    const nonceAttr = WIDGET_CSP_NONCE
+      ? ' nonce="' + escapeHtmlAttr(WIDGET_CSP_NONCE) + '"'
+      : "";
+    const themeAttr = escapeHtmlAttr(snap.attrs["data-theme"] || "auto");
+    const sysDarkAttr = snap.attrs["data-system-dark"]
+      ? ' data-system-dark="' + escapeHtmlAttr(snap.attrs["data-system-dark"]) + '"'
+      : "";
+    const resolvedAttr = escapeHtmlAttr(snap.attrs["data-resolved-theme"] || "light");
+    const classAttr = snap.className
+      ? ' class="' + escapeHtmlAttr(snap.className) + '"'
+      : "";
+
+    return (
+      "<!doctype html>\n" +
+      '<html lang="en" data-theme="' +
+      themeAttr +
+      '"' +
+      sysDarkAttr +
+      ' data-resolved-theme="' +
+      resolvedAttr +
+      '"' +
+      classAttr +
+      ">\n<head>\n" +
+      '  <meta charset="utf-8">\n' +
+      '  <meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+      '  <style id="hc-widget-theme">\n' +
+      buildCustomWidgetThemeCss(snap) +
+      "\n  </style>\n" +
+      "  <script" +
+      nonceAttr +
+      ">\n" +
+      buildCustomWidgetBridgeScript() +
+      "\n  </script>\n" +
+      headHtml +
+      "\n</head>\n<body>\n" +
+      bodyHtml +
+      "\n</body>\n</html>\n"
+    );
   }
 
   function renderCustomHtml(widget, data) {
@@ -2319,19 +2748,13 @@
     shell.headerRight.appendChild(saveTemplateBtn);
 
     const host = el("div", "show-widget-host");
-    host.innerHTML = data.html || "";
-
-    host.addEventListener("click", function (ev) {
-      const target = ev.target && ev.target.closest
-        ? ev.target.closest("[data-send-prompt], [data-prompt]")
-        : null;
-      if (target) {
-        const promptText =
-          target.getAttribute("data-send-prompt") || target.getAttribute("data-prompt");
-        if (promptText) triggerPrompt(promptText);
-      }
-    });
-
+    const iframe = document.createElement("iframe");
+    iframe.className = "show-widget-frame";
+    // Strictly sandbox untrusted custom_html: allow-scripts ONLY (never allow-same-origin).
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("title", widget.title || "Custom Widget");
+    host.appendChild(iframe);
     shell.body.appendChild(host);
 
     const errBanner = el("div", "widget-error-banner");
@@ -2388,8 +2811,52 @@
       surfaceWidgetError(ev.detail || {});
     });
 
+    // Strict postMessage bridge for this iframe only: resize, errors, and
+    // click-gated sendPrompt. Never exposes run_code, widgetAction, or heyComputer.
+    customWidgetFrames.add({
+      iframe: iframe,
+      onMessage: function (msg) {
+        if (msg.type === "hc_widget_resize") {
+          const rawH = Number(msg.height);
+          if (Number.isFinite(rawH)) {
+            const clamped = Math.max(
+              CUSTOM_WIDGET_MIN_HEIGHT,
+              Math.min(CUSTOM_WIDGET_MAX_HEIGHT, Math.ceil(rawH))
+            );
+            iframe.style.height = clamped + "px";
+          }
+          return;
+        }
+        if (msg.type === "hc_widget_error") {
+          surfaceWidgetError({
+            message: String(msg.message || "Uncaught widget error").slice(0, 1000),
+            source: String(msg.source || "widget").slice(0, 200),
+            line: typeof msg.line === "number" ? msg.line : 0,
+            column: typeof msg.column === "number" ? msg.column : 0,
+            stack: String(msg.stack || "").slice(0, 4000)
+          });
+          return;
+        }
+        if (msg.type === "hc_widget_prompt") {
+          if (msg.userActivated !== true) return;
+          if (typeof msg.prompt !== "string") return;
+          if (
+            navigator.userActivation &&
+            typeof navigator.userActivation.isActive === "boolean" &&
+            !navigator.userActivation.isActive
+          ) {
+            return;
+          }
+          const promptText = msg.prompt.trim().slice(0, CUSTOM_WIDGET_MAX_PROMPT_CHARS);
+          if (promptText) {
+            triggerPrompt(promptText);
+          }
+        }
+      }
+    });
+
     try {
-      activateEmbeddedScripts(host);
+      iframe.srcdoc = buildCustomWidgetSrcdoc(data.html || "", collectThemeSnapshot());
     } catch (err) {
       surfaceWidgetError({
         message: err && err.message ? err.message : String(err),
