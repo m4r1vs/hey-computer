@@ -199,23 +199,36 @@ pub const RESTRICTED_DENY_NAMES: &[&str] = &[
     "swarm",
     "schedule",
     "send_message",
+    "ask_question",
     "manage_task",
     "run_command",
     "write_file",
     "edit_file",
 ];
 
-/// Built-in agent orchestration/subagent tool names unconditionally denied in
-/// [`LanePolicy::subagent`] to enforce strictly depth <= 1 and prevent `agy`
-/// built-in subagent hangs.
-pub const SUBAGENT_DENY_NAMES: &[&str] = &[
+/// Built-in `agy` tool names unconditionally denied across all non-restricted
+/// lanes (`Standard`, `Subagent`, and `Caller`) because they are unsupported in
+/// ACP mode or clash with `hey-computer`'s own `subagents` (`delegate`),
+/// `threads` (`ask_user`), and `hey-computer schedule` CLI.
+///
+/// Checked only against exact non-MCP ACP `toolCall.name` values (after lazy
+/// `call_mcp_tool` / `list_resources` / `read_resource` and eager `mcp_*`
+/// dispatch), so MCP tools (`threads/ask_user`, `subagents/delegate`, etc.) and
+/// shell commands (`hey-computer schedule`) are never falsely denied.
+pub const UNSUPPORTED_BUILTIN_DENY_NAMES: &[&str] = &[
     "invoke_subagent",
     "define_subagent",
     "manage_subagents",
     "run_workflow",
     "swarm",
     "send_message",
+    "schedule",
+    "ask_question",
 ];
+
+/// Alias retained for built-in orchestration/clashing tool names denied in
+/// [`LanePolicy::subagent`] (and all other non-restricted lanes).
+pub const SUBAGENT_DENY_NAMES: &[&str] = UNSUPPORTED_BUILTIN_DENY_NAMES;
 
 /// Per-lane permission profile hook.
 ///
@@ -263,7 +276,10 @@ impl LanePolicy {
             lane: PolicyLane::Standard,
             deny_commands: Policy::new(deny),
             deny_tool_kinds: Vec::new(),
-            deny_tool_names: Vec::new(),
+            deny_tool_names: UNSUPPORTED_BUILTIN_DENY_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             allow_mcp: true,
             allow_mcp_ui: true,
             allow_subagents: true,
@@ -2193,7 +2209,7 @@ mod tests {
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer --config /tmp/c.toml projects show nixconfig"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer memory add 'note'"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer recall --query nix"}}}),
-            json!({"toolCall": {"kind": "other", "name": "schedule"}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule list"}}}),
             json!({"toolCall": {
                 "kind": "execute",
                 "name": "call_mcp_tool",
@@ -2505,5 +2521,119 @@ EOF
             })),
             PermissionDecision::Allow
         );
+    }
+
+    #[test]
+    fn unsupported_builtin_agy_tools_are_denied_across_all_lanes_without_blocking_mcp_or_cli() {
+        use serde_json::json;
+
+        let mut caller_cfg = crate::config::Config::default();
+        caller_cfg.mcp.insert(
+            "slack".to_string(),
+            crate::config::McpServer {
+                command: "/bin/true".to_string(),
+                ..Default::default()
+            },
+        );
+        caller_cfg.mcp.insert(
+            "cal".to_string(),
+            crate::config::McpServer {
+                command: "/bin/true".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let standard = LanePolicy::standard(&["sudo".to_string()]);
+        let subagent = LanePolicy::subagent(
+            &["sudo".to_string()],
+            &["slack".to_string(), "cal".to_string()],
+            None,
+            vec!["slack".to_string(), "cal".to_string()],
+        );
+        let caller = LanePolicy::caller(&caller_cfg);
+        let restricted = LanePolicy::restricted();
+
+        // Every unsupported/clashing built-in `agy` tool is denied on every lane
+        // (even if reported with `kind: "read"` or mixed case) and aborts on `in_progress`.
+        for tool_name in [
+            "invoke_subagent",
+            "define_subagent",
+            "manage_subagents",
+            "run_workflow",
+            "swarm",
+            "send_message",
+            "schedule",
+            "ask_question",
+            "ASK_QUESTION",
+        ] {
+            for kind in ["other", "read"] {
+                let perm = json!({"toolCall": {"kind": kind, "name": tool_name}});
+                for policy in [&standard, &subagent, &caller, &restricted] {
+                    assert!(
+                        matches!(
+                            policy.evaluate_permission(&perm),
+                            PermissionDecision::Deny { .. }
+                        ),
+                        "{:?} lane must deny built-in `{tool_name}` (kind={kind})",
+                        policy.lane()
+                    );
+                    let info = policy
+                        .denied_update_info(&perm["toolCall"])
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{:?} lane denied_update_info must deny `{tool_name}` (kind={kind})",
+                                policy.lane()
+                            )
+                        });
+                    assert!(
+                        info.abort_on_in_progress,
+                        "{:?} lane must abort on in_progress for built-in `{tool_name}`",
+                        policy.lane()
+                    );
+                }
+            }
+        }
+
+        // Shell `hey-computer schedule ...`, `read_file` on schedule files, and
+        // MCP tools whose tool name happens to match (`threads/ask_user`,
+        // `subagents/delegate`, `slack/send_message`, `cal/schedule`) are NEVER
+        // falsely denied by `UNSUPPORTED_BUILTIN_DENY_NAMES`.
+        for allowed in [
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule list"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule add remind --schedule 'in 5m' --prompt hi"}}}),
+            json!({"toolCall": {"kind": "read", "name": "read_file", "title": "schedule.md"}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "slack", "ToolName": "send_message"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_slack_send_message"}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "cal", "ToolName": "schedule"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_cal_schedule"}}),
+        ] {
+            for policy in [&standard, &subagent, &caller] {
+                assert_eq!(
+                    policy.evaluate_permission(&allowed),
+                    PermissionDecision::Allow,
+                    "{:?} lane must NOT falsely deny {allowed}",
+                    policy.lane()
+                );
+                assert!(
+                    !policy.will_deny_update(&allowed["toolCall"]),
+                    "{:?} lane will_deny_update must NOT falsely deny {allowed}",
+                    policy.lane()
+                );
+            }
+        }
+
+        // Standard lane still permits `threads/ask_user` and `subagents/delegate`.
+        for std_only in [
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "threads", "ToolName": "ask_user"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_threads_ask_user"}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_subagents_delegate"}}),
+        ] {
+            assert_eq!(
+                standard.evaluate_permission(&std_only),
+                PermissionDecision::Allow,
+                "standard lane must allow {std_only}"
+            );
+        }
     }
 }

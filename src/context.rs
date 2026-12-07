@@ -255,7 +255,7 @@ pub fn format_caller_header(
     }
     format!(
         "<caller {attrs}>\n\
-         This request was sent by the `{}` coding CLI. Reply concisely in plain Markdown/text for a coding CLI consumer: no conversational fluff, no desktop UI or `show_widget` assumptions (`mcp-ui` and subagents are disabled), and return concrete facts, links, IDs, or brief confirmation of actions taken.\n\
+         This request was sent by the `{}` coding CLI. Reply concisely in plain Markdown/text for a coding CLI consumer: no conversational fluff, no desktop UI or `show_widget` assumptions, and return concrete facts, links, IDs, or brief confirmation of actions taken. On `--caller` turns, `mcp-ui`, `subagents`, `threads` (`notify_user`, `ask_user`, etc.), and `SILENT_OK` are all disabled — never call them or reply with `SILENT_OK`.\n\
          </caller>",
         caller.as_str(),
     )
@@ -3324,5 +3324,38 @@ fi
         assert_eq!(bounded.matches("</untrusted_threads_context>").count(), 1);
         assert!(bounded.contains("#100 "));
         assert!(bounded.contains("#200 "));
+    }
+
+    #[test]
+    fn caller_header_documents_disabled_lanes_and_sanitizes_attributes() {
+        let header = format_caller_header(
+            CallerKind::Claude,
+            Some(Path::new("/tmp/proj \"quoted\"\nline")),
+            1,
+            Some("sess-42\t<bad>"),
+        );
+        assert!(
+            header.starts_with("<caller name=\"claude\" cwd=\"/tmp/proj quoted line\" depth=\"1\" orchestrated_session_id=\"sess-42 &lt;bad&gt;\">\n"),
+            "{header}"
+        );
+        assert!(header.ends_with("\n</caller>"), "{header}");
+        for needle in [
+            "`mcp-ui`",
+            "`subagents`",
+            "`threads`",
+            "`notify_user`",
+            "`ask_user`",
+            "`SILENT_OK`",
+        ] {
+            assert!(header.contains(needle), "missing {needle} in:\n{header}");
+        }
+
+        let agy_header = format_caller_header(CallerKind::Agy, None, 0, None);
+        assert!(
+            agy_header.starts_with("<caller name=\"agy\" depth=\"0\">\n"),
+            "{agy_header}"
+        );
+        assert!(agy_header.contains("`agy` coding CLI"), "{agy_header}");
+        assert!(agy_header.contains("`SILENT_OK`"), "{agy_header}");
     }
 }
