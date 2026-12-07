@@ -402,8 +402,10 @@ impl BridgeCore {
         };
         tracing::info!(
             whatsapp_enabled = config.whatsapp.enabled,
+            whatsapp_allow_all = whatsapp_allow.allow_all(),
             whatsapp_allow_count = whatsapp_allow.len(),
             signal_enabled = config.signal.enabled,
+            signal_allow_all = signal_allow.allow_all(),
             signal_allow_count = signal_allow.len(),
             "bridge core initialized (strictly read-only)"
         );
@@ -530,7 +532,11 @@ impl BridgeCore {
                     }
                 };
                 if changed {
-                    tracing::info!(%platform, %state, "platform state transition");
+                    if let Some(detail_str) = detail.as_deref().filter(|s| !s.is_empty()) {
+                        tracing::info!(%platform, %state, detail = %detail_str, "platform state transition");
+                    } else {
+                        tracing::info!(%platform, %state, "platform state transition");
+                    }
                     vec![BridgeEvent::PlatformState {
                         platform,
                         state,

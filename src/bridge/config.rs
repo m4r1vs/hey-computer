@@ -334,12 +334,30 @@ impl Allowlist {
         Ok(list)
     }
 
+    pub fn allow_all(&self) -> bool {
+        self.allow_all
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         !self.allow_all && self.entries.is_empty()
+    }
+
+    /// Human-readable audit description distinguishing wildcard (`*`) from an
+    /// empty allowlist.
+    pub fn audit_summary(&self) -> String {
+        if self.allow_all {
+            if self.entries.is_empty() {
+                "all (*)".to_string()
+            } else {
+                format!("all (*, +{} explicit)", self.entries.len())
+            }
+        } else {
+            format!("{} explicit", self.entries.len())
+        }
     }
 
     pub fn matches_any<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> bool {
@@ -618,6 +636,28 @@ mod tests {
         assert!(list.matches_any(["4915100000001@s.whatsapp.net"]));
         assert!(list.matches_any(["550e8400-e29b-41d4-a716-446655440000"]));
         assert!(!list.matches_any(["+4915100000099"]));
+        assert!(!list.allow_all());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.audit_summary(), "2 explicit");
+
+        let wildcard = Allowlist::load(&["*".to_string()], None).unwrap();
+        assert!(wildcard.allow_all());
+        assert!(!wildcard.is_empty());
+        assert_eq!(wildcard.len(), 0);
+        assert_eq!(wildcard.audit_summary(), "all (*)");
+        assert!(wildcard.matches_any(["+4915100000099"]));
+
+        let mixed =
+            Allowlist::load(&["*".to_string(), "+49 151 0000 0001".to_string()], None).unwrap();
+        assert!(mixed.allow_all());
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed.audit_summary(), "all (*, +1 explicit)");
+
+        let empty = Allowlist::load(&[], None).unwrap();
+        assert!(!empty.allow_all());
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.audit_summary(), "0 explicit");
     }
 
     #[test]

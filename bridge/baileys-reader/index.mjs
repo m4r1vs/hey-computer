@@ -861,8 +861,45 @@ function computeBackoffMs(attempt) {
   return Math.min(60000, base + jitter);
 }
 
+function disconnectCodeLabel(statusCode) {
+  switch (statusCode) {
+    case DisconnectReason.connectionClosed:
+    case 428:
+      return "428/connectionClosed";
+    case DisconnectReason.connectionLost:
+    case 408:
+      return "408/timedOut";
+    case DisconnectReason.connectionReplaced:
+    case 440:
+      return "440/connectionReplaced";
+    case DisconnectReason.badSession:
+    case 500:
+      return "500/badSession";
+    case DisconnectReason.restartRequired:
+    case 515:
+      return "515/restartRequired";
+    default:
+      return String(statusCode);
+  }
+}
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startSocket().catch(handleFatal);
+  }, delayMs);
+}
+
 async function startSocket() {
   if (shuttingDown) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
   ensurePrivateDir(sessionDir);
   recoverCredsFromBackup(sessionDir);
@@ -898,6 +935,9 @@ async function startSocket() {
     syncFullHistory: fullHistory,
     shouldSyncHistoryMessage: () => fullHistory,
     markOnlineOnConnect: false,
+    // Keep WebSocket pings below common 30s NAT/firewall idle timers.
+    keepAliveIntervalMs: 25000,
+    connectTimeoutMs: 60000,
     getMessage: async (key) => {
       if (!key || !key.remoteJid || !key.id) {
         return { conversation: "" };
@@ -920,6 +960,8 @@ async function startSocket() {
   });
 
   sock.ev.on("connection.update", async (update) => {
+    // Ignore stale close/update events from a previously replaced socket.
+    if (sock !== activeSock) return;
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -1039,28 +1081,25 @@ async function startSocket() {
         } else {
           rawStderrWrite("Completing pairing handshake (515 restart)...\n");
         }
-        reconnectTimer = setTimeout(() => {
-          startSocket().catch(handleFatal);
-        }, 1000);
+        scheduleReconnect(1000);
         return;
       }
 
+      const codeLabel = disconnectCodeLabel(statusCode);
       const delayMs = computeBackoffMs(reconnectAttempt);
       reconnectAttempt += 1;
       if (!pairOnly) {
         emit({
           type: "state",
           state: "reconnecting",
-          detail: `Disconnected (code ${statusCode}); retrying in ${Math.round(delayMs / 1000)}s`,
+          detail: `Disconnected (${codeLabel}); retrying in ${Math.round(delayMs / 1000)}s`,
         });
       } else {
         rawStderrWrite(
-          `Disconnected during pairing (code ${statusCode}); retrying in ${Math.round(delayMs / 1000)}s...\n`,
+          `Disconnected during pairing (${codeLabel}); retrying in ${Math.round(delayMs / 1000)}s...\n`,
         );
       }
-      reconnectTimer = setTimeout(() => {
-        startSocket().catch(handleFatal);
-      }, delayMs);
+      scheduleReconnect(delayMs);
     }
   });
 
