@@ -124,7 +124,7 @@ During proposal (Morning Brief or on-demand *"plan my day"*):
 
 During proposal, **never**:
 - create, modify, or delete calendar events,
-- add tasks to the daily note's top-level `- [ ]` list or write `## Day Plan`,
+- add tasks to the daily note's `- [ ]` TODO list (flat or section-grouped) or write `## Day Plan`,
 - create or edit Google Tasks / external tasks,
 - add, edit, or remove `hey-computer schedule` jobs, or
 - send or reply to any message on any channel.
@@ -149,10 +149,10 @@ Execute these six steps only after the user clicks **Confirm & Activate Plan** o
    - Route `calendar == "work"` blocks to the work calendar with `transparency: "opaque"` and `"Focus: "` title prefix; route `calendar == "personal"` blocks to the personal calendar.
    - Include the idempotency marker `[hey-computer:day-plan:YYYY-MM-DD:<block-id>]` in every created event's description (if an event with that marker already exists on that date, update it in place instead of creating a duplicate).
 2. **Idempotently update today's daily note (if `dailyNote.enabled`):**
-   - Support frontmatter-first daily notes where top-level `- [ ]` checkboxes sit directly below YAML frontmatter (`--- ... ---`) without assuming a `# TODOs` heading.
-   - If `dailyNote.syncTodos` is true, prepend/merge deduplicated top-level `- [ ]` tasks (including tab-indented `\t- [ ]` sub-TODOs and selected reply follow-up items) into the top task list without duplicating items already present. Always indent nested Markdown checkboxes / sub-TODOs with tabs (`\t`), never two spaces.
+   - Support both flat frontmatter-first daily notes (where top-level `- [ ]` checkboxes sit directly below YAML frontmatter `--- ... ---`) and section-grouped daily notes (where `- [ ]` tasks are organized under `##` category headings); follow whichever layout today's daily note or user instructions already use instead of imposing a fixed heading structure.
+   - If `dailyNote.syncTodos` is true, merge deduplicated `- [ ]` tasks (including tab-indented `\t- [ ]` sub-TODOs and selected reply follow-up items) into the top task list or the appropriate existing `##` TODO section without duplicating items already present. Always indent nested Markdown checkboxes / sub-TODOs with tabs (`\t`), never two spaces.
    - If `dailyNote.writeDayPlan` is true, idempotently write or replace the `## Day Plan` section (summarizing the *Roter Faden*, focus blocks, and selected priorities).
-   - Strictly preserve YAML frontmatter, existing carried-over `- [ ]` tasks, and any `## Morning Brief` section.
+   - Strictly preserve YAML frontmatter, existing carried-over `- [ ]` tasks, existing `##` TODO headings, and any `## Morning Brief` section.
 3. **Create approved external dated/timed tasks (`destination == "gtasks"`):**
    - Create each selected task with `destination == "gtasks"` (setting due date/time when specified).
 4. **Atomically write the private plan state snapshot (`0600`):**
