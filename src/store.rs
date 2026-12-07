@@ -27,7 +27,7 @@ use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 7;
+pub const DB_SCHEMA_VERSION: i32 = 8;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -1294,7 +1294,8 @@ CREATE TABLE IF NOT EXISTS coding_sessions (
     updated_at          INTEGER NOT NULL,
     handed_off_at       INTEGER,
     last_summary        TEXT NOT NULL DEFAULT '',
-    last_error          TEXT
+    last_error          TEXT,
+    parent_turn_id      INTEGER
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
@@ -1441,7 +1442,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "history database was created by a newer version of hey-computer (schema v{version}, supported v{DB_SCHEMA_VERSION})"
         );
     }
-    if version < DB_SCHEMA_VERSION {
+    if version < 7 {
         tx.execute_batch(SCHEMA_META)
             .context("ensuring meta table for schema v7")?;
         tx.execute_batch(SCHEMA_SCHEDULES)
@@ -1485,6 +1486,27 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.execute_batch(SCHEMA_V7)
             .context("initializing history database schema v7")?;
+    }
+    if version < 8 {
+        // Safe additive v7 -> v8 migration: persist `parent_turn_id` on
+        // `coding_sessions` without disturbing existing turns or checkpoints.
+        tx.execute_batch(SCHEMA_CODING_SESSIONS)
+            .context("ensuring coding_sessions table for schema v8")?;
+        let has_parent_turn_id: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('coding_sessions') WHERE name = 'parent_turn_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_parent_turn_id {
+            tx.execute_batch("ALTER TABLE coding_sessions ADD COLUMN parent_turn_id INTEGER;")
+                .context("adding parent_turn_id column to coding_sessions for schema v8")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_coding_sessions_parent_turn
+                 ON coding_sessions(parent_turn_id)
+                 WHERE parent_turn_id IS NOT NULL;",
+        )
+        .context("creating idx_coding_sessions_parent_turn for schema v8")?;
         tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -5218,6 +5240,8 @@ pub struct CodingSessionRecord {
     pub last_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<u64>,
 }
 
 /// Partial state update for an existing row in `coding_sessions`.
@@ -5235,12 +5259,13 @@ pub struct CodingSessionStateUpdate {
     pub handed_off_at_ms: Option<Option<i64>>,
     pub last_summary: Option<String>,
     pub last_error: Option<Option<String>>,
+    pub parent_turn_id: Option<Option<u64>>,
     pub updated_at_ms: i64,
 }
 
 const CODING_SESSION_COLUMNS: &str = "id, cli, conv_id, project_slug, cwd, title, model, \
     owner, status, tmux_pane, tmux_window, handback_requested, created_at, updated_at, \
-    handed_off_at, last_summary, last_error";
+    handed_off_at, last_summary, last_error, parent_turn_id";
 
 fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSessionRecord> {
     let id: String = row.get(0)?;
@@ -5260,6 +5285,7 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
     let handed_off_at_ms: Option<i64> = row.get(14)?;
     let last_summary: String = row.get(15)?;
     let last_error: Option<String> = row.get(16)?;
+    let parent_turn_id: Option<i64> = row.get(17)?;
 
     Ok(CodingSessionRecord {
         id,
@@ -5279,16 +5305,19 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
         handed_off_at_ms,
         last_summary,
         last_error,
+        parent_turn_id: parent_turn_id.and_then(|v| u64::try_from(v).ok()),
     })
 }
 
 fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> Result<()> {
+    let parent_turn_id_i64 = rec.parent_turn_id.and_then(|v| i64::try_from(v).ok());
     conn.execute(
         "INSERT INTO coding_sessions (
             id, cli, conv_id, project_slug, cwd, title, model,
             owner, status, tmux_pane, tmux_window, handback_requested,
-            created_at, updated_at, handed_off_at, last_summary, last_error
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            created_at, updated_at, handed_off_at, last_summary, last_error,
+            parent_turn_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
             cli = excluded.cli,
             conv_id = excluded.conv_id,
@@ -5304,7 +5333,8 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             updated_at = excluded.updated_at,
             handed_off_at = excluded.handed_off_at,
             last_summary = excluded.last_summary,
-            last_error = excluded.last_error",
+            last_error = excluded.last_error,
+            parent_turn_id = excluded.parent_turn_id",
         params![
             rec.id,
             rec.cli,
@@ -5323,6 +5353,7 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             rec.handed_off_at_ms,
             rec.last_summary,
             rec.last_error,
+            parent_turn_id_i64,
         ],
     )
     .with_context(|| format!("upserting coding session `{}`", rec.id))?;
@@ -5384,11 +5415,15 @@ fn update_coding_session_state_conn(
     if let Some(last_error) = &update.last_error {
         rec.last_error = last_error.clone();
     }
+    if let Some(parent_turn_id) = update.parent_turn_id {
+        rec.parent_turn_id = parent_turn_id;
+    }
     rec.updated_at_ms = if update.updated_at_ms > 0 {
         update.updated_at_ms
     } else {
         unix_timestamp_ms()
     };
+    let parent_turn_id_i64 = rec.parent_turn_id.and_then(|v| i64::try_from(v).ok());
     let changed = conn.execute(
         "UPDATE coding_sessions
          SET conv_id = ?2,
@@ -5403,7 +5438,8 @@ fn update_coding_session_state_conn(
              updated_at = ?11,
              handed_off_at = ?12,
              last_summary = ?13,
-             last_error = ?14
+             last_error = ?14,
+             parent_turn_id = ?15
          WHERE id = ?1",
         params![
             rec.id,
@@ -5420,6 +5456,7 @@ fn update_coding_session_state_conn(
             rec.handed_off_at_ms,
             rec.last_summary,
             rec.last_error,
+            parent_turn_id_i64,
         ],
     )?;
     Ok(changed > 0)
@@ -5483,6 +5520,46 @@ pub fn get_coding_session(state_dir: &Path, id: &str) -> Result<Option<CodingSes
         return Ok(None);
     };
     lookup_coding_session(&conn, id)
+}
+
+/// Read-only helper: list non-terminal `coding_sessions` rows whose
+/// `parent_turn_id` matches any ID in `turn_ids`.
+pub fn list_coding_sessions_by_parent_turns(
+    state_dir: &Path,
+    turn_ids: &[u64],
+) -> Result<Vec<CodingSessionRecord>> {
+    if turn_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let placeholders = vec!["?"; turn_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT {CODING_SESSION_COLUMNS}
+         FROM coding_sessions
+         WHERE parent_turn_id IN ({placeholders})
+           AND status NOT IN ('exited', 'failed')
+         ORDER BY updated_at DESC, id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let sql_params: Vec<rusqlite::types::Value> = turn_ids
+        .iter()
+        .filter_map(|id| i64::try_from(*id).ok())
+        .map(rusqlite::types::Value::Integer)
+        .collect();
+    if sql_params.len() != turn_ids.len() {
+        return Ok(Vec::new());
+    }
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(sql_params),
+        row_to_coding_session,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 /// Read-only helper: find the most recently updated non-terminal (or any)
@@ -5783,8 +5860,9 @@ mod tests {
             conn.pragma_update(None, "user_version", 6).unwrap();
         }
         let err = load_last(&legacy_dir).unwrap_err();
+        let expected_ver = format!("v{DB_SCHEMA_VERSION}");
         assert!(
-            err.to_string().contains("schema v6") && err.to_string().contains("v7"),
+            err.to_string().contains("schema v6") && err.to_string().contains(&expected_ver),
             "unexpected reader error: {err:#}"
         );
 
@@ -7906,6 +7984,7 @@ mod tests {
             handed_off_at_ms: None,
             last_summary: "Inspecting handlers".to_string(),
             last_error: None,
+            parent_turn_id: Some(77),
         };
         store.upsert_coding_session(rec.clone()).await.unwrap();
 
@@ -7950,6 +8029,7 @@ mod tests {
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: None,
         };
         let handing_back_orphan = CodingSessionRecord {
             id: "cs-handback".to_string(),
@@ -8154,6 +8234,106 @@ mod tests {
         assert_eq!(batched.get(&s2.id), Some(&12));
 
         store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v7_to_v8_additive_migration_preserves_turns_and_adds_parent_turn_id() {
+        let dir = scratch("v7-to-v8-migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE);
+        let now = unix_timestamp_ms();
+
+        // Build a real schema v7 database WITHOUT `parent_turn_id` on `coding_sessions`,
+        // populated with existing `turns` and `coding_sessions` rows.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_META).unwrap();
+            conn.execute_batch(SCHEMA_SCHEDULES).unwrap();
+            conn.execute_batch(SCHEMA_V7).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE coding_sessions (
+                    id                  TEXT PRIMARY KEY,
+                    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+                    conv_id             TEXT,
+                    project_slug        TEXT,
+                    cwd                 TEXT NOT NULL,
+                    title               TEXT NOT NULL DEFAULT '',
+                    model               TEXT NOT NULL DEFAULT '',
+                    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
+                    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
+                    tmux_pane           TEXT,
+                    tmux_window         TEXT,
+                    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
+                    created_at          INTEGER NOT NULL,
+                    updated_at          INTEGER NOT NULL,
+                    handed_off_at       INTEGER,
+                    last_summary        TEXT NOT NULL DEFAULT '',
+                    last_error          TEXT
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
+                 VALUES (10, 'thread', 'completed', 'fast', 10, ?1, 'preserve me', 'still here')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO coding_sessions (id, cli, conv_id, cwd, owner, status, handback_requested, created_at, updated_at)
+                 VALUES ('cs-v7', 'agy', 'conv-v7', '/tmp', 'orchestrator', 'idle', 0, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 7).unwrap();
+        }
+
+        // Opening Store must upgrade v7 -> v8 additively without dropping `turns` or `coding_sessions`.
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 10);
+
+        let preserved_turn = get_turn(&dir, 10).unwrap().expect("turn 10 preserved");
+        assert_eq!(preserved_turn.answer, "still here");
+
+        let migrated_session = get_coding_session(&dir, "cs-v7")
+            .unwrap()
+            .expect("v7 coding session preserved");
+        assert_eq!(migrated_session.parent_turn_id, None);
+
+        // New session persists `parent_turn_id` and survives close/reopen.
+        let child = CodingSessionRecord {
+            id: "cs-v8-child".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("conv-v8".to_string()),
+            project_slug: None,
+            cwd: "/tmp".to_string(),
+            title: "Child session".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: Some(10),
+        };
+        store.upsert_coding_session(child.clone()).await.unwrap();
+        store.shutdown().await;
+
+        let (store2, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let reloaded = get_coding_session(&dir, "cs-v8-child")
+            .unwrap()
+            .expect("v8 child session persisted across restart");
+        assert_eq!(reloaded.parent_turn_id, Some(10));
+        let by_parent = list_coding_sessions_by_parent_turns(&dir, &[10]).unwrap();
+        assert_eq!(by_parent.len(), 1);
+        assert_eq!(by_parent[0].id, "cs-v8-child");
+
+        store2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

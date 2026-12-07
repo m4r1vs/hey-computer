@@ -7636,6 +7636,7 @@ async fn coding_wait_online_polls_until_session_finishes() {
         handed_off_at_ms: None,
         last_summary: String::new(),
         last_error: None,
+        parent_turn_id: None,
     };
     hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
 
@@ -10054,5 +10055,362 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
     })
     .await;
 
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn coding_cancel_cascade_runs_on_disconnect_and_conductor_abort_and_warns_on_ambiguous_parent()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = r#"{
+      "turns": [
+        {
+          "match": "disconnect_parent",
+          "steps": [
+            {"chunk": "starting work"},
+            "hang"
+          ]
+        },
+        {
+          "match": "abort_parent",
+          "steps": [
+            {"chunk": "working before timeout"},
+            "hang"
+          ]
+        },
+        {
+          "match": "parallel_parent",
+          "steps": [
+            {"chunk": "running"},
+            "hang"
+          ]
+        }
+      ],
+      "default": [{"chunk": "ok"}]
+    }"#;
+
+    let mut mock_agy_path = PathBuf::new();
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.max_concurrent = 4;
+        cfg.profiles.insert(
+            "short-timeout".to_string(),
+            hey_computer::config::Profile {
+                max_turn_secs: Some(0.35),
+                ..hey_computer::config::Profile::default()
+            },
+        );
+        let bin_dir = cfg.state_dir().unwrap().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_agy = bin_dir.join("mock-agy.sh");
+        std::fs::write(
+            &mock_agy,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"99990000-1111-2222-3333-444455556666"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      while IFS= read -r sub; do
+        case "$sub" in
+          *'"method":"session/cancel"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pid"
+            break
+            ;;
+          *'"method":"session/close"'*)
+            cid=$(printf '%s' "$sub" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$cid"
+            exit 0
+            ;;
+        esac
+      done
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+        mock_agy_path = mock_agy;
+    })
+    .await;
+    assert!(mock_agy_path.is_file());
+    let state_dir = h.dir.join("state");
+
+    // 1. Client disconnect on wait: true turn must cascade-stop its child coding session.
+    let mut wait_client = Client::send(
+        &h.socket,
+        &Request::Ask {
+            text: "disconnect_parent".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let disconnect_turn_id = match wait_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Accepted { id } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    h.eventually("disconnect_parent is running", || {
+        hey_computer::store::get_turn(&state_dir, disconnect_turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Running)
+    })
+    .await;
+
+    let coding_id_1 = match ipc::request(
+        &h.socket,
+        &Request::CodingStart {
+            cli: Some("agy".to_string()),
+            cwd: h.dir.clone(),
+            prompt: "child of disconnect_parent".to_string(),
+            project_slug: None,
+            title: None,
+            model: None,
+            parent_turn_id: Some(disconnect_turn_id),
+            from_agent_turn: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => {
+            assert_eq!(payload["parent_turn_id"], disconnect_turn_id);
+            payload["id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected CodingResult, got {other:?}"),
+    };
+
+    // Drop the waiting client -> daemon cancels turn and cascade-stops child coding session.
+    drop(wait_client);
+    h.eventually(
+        "child coding session cascade-stopped on client disconnect",
+        || {
+            hey_computer::store::get_coding_session(&state_dir, &coding_id_1)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == hey_computer::store::CodingSessionStatus::Exited)
+        },
+    )
+    .await;
+
+    // 2. Conductor terminal abort (TurnTimeout) must cascade-stop its child coding session.
+    let mut abort_client = Client::send(
+        &h.socket,
+        &Request::Ask {
+            text: "abort_parent".to_string(),
+            wait: true,
+            new: true,
+            profile: Some("short-timeout".to_string()),
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let abort_turn_id = match abort_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Accepted { id } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    let coding_id_2 = match ipc::request(
+        &h.socket,
+        &Request::CodingStart {
+            cli: Some("agy".to_string()),
+            cwd: h.dir.clone(),
+            prompt: "child of abort_parent".to_string(),
+            project_slug: None,
+            title: None,
+            model: None,
+            parent_turn_id: Some(abort_turn_id),
+            from_agent_turn: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => payload["id"].as_str().unwrap().to_string(),
+        other => panic!("expected CodingResult, got {other:?}"),
+    };
+    match abort_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+    {
+        Reply::Failed { id, reason, .. } => {
+            assert_eq!(id, abort_turn_id);
+            assert_eq!(reason, FailReason::Timeout);
+        }
+        other => panic!("expected Timeout failure for abort_parent, got {other:?}"),
+    }
+    h.eventually(
+        "child coding session cascade-stopped on conductor TurnTimeout abort",
+        || {
+            hey_computer::store::get_coding_session(&state_dir, &coding_id_2)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == hey_computer::store::CodingSessionStatus::Exited)
+        },
+    )
+    .await;
+
+    // 3. Omitting `--turn-id` while >=2 human turns are running includes a clear warning.
+    let mut p1 = Client::send(
+        &h.socket,
+        &Request::Ask {
+            text: "parallel_parent 1".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p1_id = match p1.next(Some(Duration::from_secs(5))).await.unwrap() {
+        Reply::Accepted { id } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    let mut p2 = Client::send(
+        &h.socket,
+        &Request::Ask {
+            text: "parallel_parent 2".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let p2_id = match p2.next(Some(Duration::from_secs(5))).await.unwrap() {
+        Reply::Accepted { id } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    h.eventually("both parallel human turns are running", || {
+        let r1 = hey_computer::store::get_turn(&state_dir, p1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Running);
+        let r2 = hey_computer::store::get_turn(&state_dir, p2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Running);
+        r1 && r2
+    })
+    .await;
+
+    match ipc::request(
+        &h.socket,
+        &Request::CodingStart {
+            cli: Some("agy".to_string()),
+            cwd: h.dir.clone(),
+            prompt: "ambiguous parent".to_string(),
+            project_slug: None,
+            title: None,
+            model: None,
+            parent_turn_id: None,
+            from_agent_turn: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => {
+            assert!(payload.get("parent_turn_id").is_none());
+            let warning = payload["warning"]
+                .as_str()
+                .expect("expected warning when --turn-id omitted with >=2 active human turns");
+            assert!(
+                warning.contains("--turn-id") && warning.contains("2 human turns"),
+                "unexpected warning text: {warning}"
+            );
+        }
+        other => panic!("expected CodingResult with warning, got {other:?}"),
+    }
+
+    drop(p1);
+    drop(p2);
     h.stop().await;
 }

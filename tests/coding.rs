@@ -512,6 +512,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             handed_off_at_ms: None,
             last_summary: "Investigating MR !98".to_string(),
             last_error: None,
+            parent_turn_id: None,
         },
         CodingSessionRecord {
             id: "cs-orphan02".to_string(),
@@ -531,6 +532,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: None,
         },
     ];
 
@@ -843,6 +845,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: None,
         },
         CodingSessionRecord {
             id: "cs-stale-unmatched".to_string(),
@@ -862,6 +865,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: None,
         },
     ];
 

@@ -1322,6 +1322,7 @@ fn projects_and_coding_cli_smoke() {
             handed_off_at_ms: None,
             last_summary: "All checks passed.".to_string(),
             last_error: None,
+            parent_turn_id: None,
         },
     )
     .unwrap();

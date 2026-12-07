@@ -8185,6 +8185,7 @@ mod tests {
                 handed_off_at_ms: None,
                 last_summary: "Running tests".to_string(),
                 last_error: None,
+                parent_turn_id: None,
             },
         )
         .unwrap();

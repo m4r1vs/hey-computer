@@ -67,8 +67,6 @@ pub struct CodingSessionView {
     #[serde(flatten)]
     pub record: CodingSessionRecord,
     pub driver_attached: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_turn_id: Option<u64>,
 }
 
 /// Result returned by [`CodingManager::takeover`].
@@ -114,6 +112,48 @@ impl ManagedSession {
     }
 }
 
+#[derive(Default)]
+struct SessionPool {
+    live: HashMap<String, Arc<ManagedSession>>,
+    /// Sessions currently awaiting `CodingDriver::spawn`: maps session ID to
+    /// `(parent_turn_id, cancelled_during_spawn)` so concurrency slots are
+    /// reserved atomically and parent cancel-cascade catches in-flight spawns.
+    starting: HashMap<String, (Option<u64>, Arc<AtomicBool>)>,
+}
+
+/// RAII concurrency-slot reservation held across `CodingDriver::spawn`.
+/// Automatically releases the reserved slot on any error, cancellation, or panic.
+struct StartSlotGuard {
+    pool: Arc<std::sync::Mutex<SessionPool>>,
+    id: String,
+    cancelled: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl StartSlotGuard {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn commit(mut self, handle: Arc<ManagedSession>) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.starting.remove(&self.id);
+            pool.live.insert(self.id.clone(), handle);
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for StartSlotGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut pool) = self.pool.lock()
+        {
+            pool.starting.remove(&self.id);
+        }
+    }
+}
+
 /// Daemon-hosted async manager for parallel orchestrated `agy` and `claude`
 /// coding sessions backed by [`Store`] (`history.db`).
 pub struct CodingManager {
@@ -123,7 +163,7 @@ pub struct CodingManager {
     state_dir: PathBuf,
     vault_root: PathBuf,
     project_memory_max_chars: usize,
-    sessions: Arc<AsyncMutex<HashMap<String, Arc<ManagedSession>>>>,
+    pool: Arc<std::sync::Mutex<SessionPool>>,
     state_tx: watch::Sender<u64>,
 }
 
@@ -145,7 +185,7 @@ impl CodingManager {
             state_dir,
             vault_root,
             project_memory_max_chars,
-            sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            pool: Arc::new(std::sync::Mutex::new(SessionPool::default())),
             state_tx,
         }
     }
@@ -178,14 +218,6 @@ impl CodingManager {
             bail!("coding session prompt must not be empty");
         }
 
-        let active_count = self.sessions.lock().await.len();
-        let max_concurrent = self.config.max_concurrent.max(1);
-        if active_count >= max_concurrent {
-            bail!(
-                "maximum concurrent orchestrated coding sessions reached ({active_count}/{max_concurrent})"
-            );
-        }
-
         let cli = params.cli.unwrap_or_else(|| {
             CodingCli::parse(&self.config.default_cli).unwrap_or(CodingCli::Agy)
         });
@@ -213,6 +245,31 @@ impl CodingManager {
             });
 
         let id = generate_coding_session_id();
+        // Reserve a concurrency slot under the pool mutex BEFORE awaiting
+        // `CodingDriver::spawn` so parallel starts cannot exceed `max_concurrent`.
+        let slot_guard = {
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            let active_count = pool.live.len() + pool.starting.len();
+            let max_concurrent = self.config.max_concurrent.max(1);
+            if active_count >= max_concurrent {
+                bail!(
+                    "maximum concurrent orchestrated coding sessions reached ({active_count}/{max_concurrent})"
+                );
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            pool.starting
+                .insert(id.clone(), (params.parent_turn_id, Arc::clone(&cancelled)));
+            StartSlotGuard {
+                pool: Arc::clone(&self.pool),
+                id: id.clone(),
+                cancelled,
+                armed: true,
+            }
+        };
+
         let now_ms = store::unix_timestamp_ms();
         let title = params
             .title
@@ -245,6 +302,7 @@ impl CodingManager {
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: params.parent_turn_id,
         };
         self.store.upsert_coding_session(rec.clone()).await?;
 
@@ -278,16 +336,33 @@ impl CodingManager {
             }
         };
 
+        if slot_guard.is_cancelled() {
+            let conv_id = driver.conv_id().map(ToOwned::to_owned);
+            driver.close().await;
+            let _ = self
+                .store
+                .update_coding_session_state(
+                    id.clone(),
+                    CodingSessionStateUpdate {
+                        conv_id: Some(conv_id),
+                        status: Some(CodingSessionStatus::Exited),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await;
+            self.notify_state_changed();
+            bail!("parent turn was cancelled while starting coding session `{id}`");
+        }
+
         rec.conv_id = driver.conv_id().map(ToOwned::to_owned);
         rec.status = CodingSessionStatus::Running;
         rec.updated_at_ms = store::unix_timestamp_ms();
         let handle = Arc::new(ManagedSession::new(driver, params.parent_turn_id));
-        // Insert live driver handle before publishing `Running` in SQLite so
-        // concurrent `status` / `send_turn` callers always observe `driver_attached`.
-        self.sessions
-            .lock()
-            .await
-            .insert(id.clone(), Arc::clone(&handle));
+        // Atomically promote reservation -> live driver handle before publishing
+        // `Running` in SQLite so concurrent `status` / `send_turn` callers always
+        // observe `driver_attached`.
+        slot_guard.commit(Arc::clone(&handle));
 
         if let Err(err) = self
             .store
@@ -333,7 +408,12 @@ impl CodingManager {
                 rec.owner
             );
         }
-        let driver_attached = self.sessions.lock().await.contains_key(&rec.id);
+        let driver_attached = self
+            .pool
+            .lock()
+            .expect("coding session pool mutex is never poisoned")
+            .live
+            .contains_key(&rec.id);
         if matches!(
             rec.status,
             CodingSessionStatus::Running
@@ -401,20 +481,19 @@ impl CodingManager {
     /// Return live + DB-persisted status JSON for one session (`Some(id)`) or
     /// all sessions (`None`).
     pub async fn status(&self, id: Option<&str>) -> Result<Value> {
-        let live_meta: HashMap<String, Option<u64>> = {
-            let map = self.sessions.lock().await;
-            map.iter()
-                .map(|(k, h)| (k.clone(), h.parent_turn_id))
-                .collect()
+        let live_ids: HashSet<String> = {
+            let pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            pool.live.keys().cloned().collect()
         };
         if let Some(target_id) = id {
             let rec = store::get_coding_session(&self.state_dir, target_id)?
                 .ok_or_else(|| anyhow!("coding session `{target_id}` not found"))?;
-            let driver_attached = live_meta.contains_key(&rec.id);
-            let parent_turn_id = live_meta.get(&rec.id).copied().flatten();
+            let driver_attached = live_ids.contains(&rec.id);
             let view = CodingSessionView {
                 driver_attached,
-                parent_turn_id,
                 record: rec,
             };
             return Ok(serde_json::to_value(view)?);
@@ -424,12 +503,10 @@ impl CodingManager {
         let views: Vec<CodingSessionView> = records
             .into_iter()
             .map(|record| {
-                let driver_attached = live_meta.contains_key(&record.id);
-                let parent_turn_id = live_meta.get(&record.id).copied().flatten();
+                let driver_attached = live_ids.contains(&record.id);
                 CodingSessionView {
                     record,
                     driver_attached,
-                    parent_turn_id,
                 }
             })
             .collect();
@@ -453,23 +530,22 @@ impl CodingManager {
         const FALLBACK_POLL: Duration = Duration::from_secs(3);
 
         loop {
-            let live_meta: HashMap<String, Option<u64>> = {
-                let map = self.sessions.lock().await;
-                map.iter()
-                    .map(|(k, h)| (k.clone(), h.parent_turn_id))
-                    .collect()
+            let live_ids: HashSet<String> = {
+                let pool = self
+                    .pool
+                    .lock()
+                    .expect("coding session pool mutex is never poisoned");
+                pool.live.keys().cloned().collect()
             };
             let mut matched = Vec::with_capacity(ids.len());
             let mut missing = Vec::new();
             for id in ids {
                 match store::get_coding_session(&self.state_dir, id)? {
                     Some(record) => {
-                        let driver_attached = live_meta.contains_key(&record.id);
-                        let parent_turn_id = live_meta.get(&record.id).copied().flatten();
+                        let driver_attached = live_ids.contains(&record.id);
                         matched.push(CodingSessionView {
                             record,
                             driver_attached,
-                            parent_turn_id,
                         });
                     }
                     None => missing.push(id.as_str()),
@@ -526,6 +602,10 @@ impl CodingManager {
             bail!("coding session `{id}` is already transitioning");
         }
 
+        let prev_owner = rec.owner;
+        let prev_status = rec.status;
+        let prev_handback_requested = rec.handback_requested;
+
         // Atomic transition: mark owner = Transitioning before closing driver.
         self.store
             .update_coding_session_state(
@@ -542,39 +622,108 @@ impl CodingManager {
         // Close live driver cleanly so SQLite / JSONL flushes before interactive resume.
         let flushed_conv_id = self.close_live_driver(&rec.id).await;
 
+        let rollback_takeover = |conv_id: Option<String>, err: &anyhow::Error| {
+            let store = self.store.clone();
+            let session_id = rec.id.clone();
+            let err_msg = format!("takeover failed: {err:#}");
+            let restored_status = if prev_owner == CodingSessionOwner::Orchestrator
+                && matches!(
+                    prev_status,
+                    CodingSessionStatus::Spawning
+                        | CodingSessionStatus::Running
+                        | CodingSessionStatus::HandingBack
+                ) {
+                if conv_id.is_some() {
+                    CodingSessionStatus::Idle
+                } else {
+                    CodingSessionStatus::Failed
+                }
+            } else {
+                prev_status
+            };
+            async move {
+                let _ = store
+                    .update_coding_session_state(
+                        session_id,
+                        CodingSessionStateUpdate {
+                            conv_id: conv_id.map(Some),
+                            owner: Some(prev_owner),
+                            status: Some(restored_status),
+                            handback_requested: Some(prev_handback_requested),
+                            last_error: Some(Some(err_msg)),
+                            updated_at_ms: store::unix_timestamp_ms(),
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+            }
+        };
+
         // Re-read record so any conv_id learned during the turn is picked up.
-        let latest = store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec);
-        let conv_id = flushed_conv_id.or(latest.conv_id.clone()).ok_or_else(|| {
-            anyhow!("coding session `{id}` has no CLI conversation ID yet; wait for initialization")
-        })?;
+        let latest = match store::get_coding_session(&self.state_dir, &rec.id) {
+            Ok(Some(row)) => row,
+            Ok(None) => rec.clone(),
+            Err(err) => {
+                rollback_takeover(flushed_conv_id.or(rec.conv_id.clone()), &err).await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+        };
+        let conv_id = match flushed_conv_id.or(latest.conv_id.clone()) {
+            Some(cid) => cid,
+            None => {
+                let err = anyhow!(
+                    "coding session `{id}` has no CLI conversation ID yet; wait for initialization"
+                );
+                rollback_takeover(None, &err).await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+        };
 
         let hc_id = latest.id.clone();
         let cwd = latest.cwd.clone();
         let cfg = self.config.clone();
         let conv_for_spawn = conv_id.clone();
-        let window = tokio::task::spawn_blocking(move || {
+        let window = match tokio::task::spawn_blocking(move || {
             jump::open_takeover_window(&hc_id, cli, &conv_for_spawn, &cwd, &cfg)
         })
         .await
-        .context("joining takeover tmux spawn")??;
+        .context("joining takeover tmux spawn")
+        .and_then(|res| res)
+        {
+            Ok(win) => win,
+            Err(err) => {
+                rollback_takeover(Some(conv_id), &err).await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+        };
 
         let now_ms = store::unix_timestamp_ms();
-        self.store
+        if let Err(err) = self
+            .store
             .update_coding_session_state(
                 latest.id.clone(),
                 CodingSessionStateUpdate {
-                    conv_id: Some(Some(conv_id)),
+                    conv_id: Some(Some(conv_id.clone())),
                     owner: Some(CodingSessionOwner::User),
                     status: Some(CodingSessionStatus::HandedOff),
                     tmux_pane: Some(Some(window.tmux_pane_id.clone())),
                     tmux_window: Some(Some(window.tmux_window_id.clone())),
                     handback_requested: Some(false),
                     handed_off_at_ms: Some(Some(now_ms)),
+                    last_error: Some(None),
                     updated_at_ms: now_ms,
                     ..CodingSessionStateUpdate::default()
                 },
             )
-            .await?;
+            .await
+        {
+            rollback_takeover(Some(conv_id), &err).await;
+            self.notify_state_changed();
+            return Err(err);
+        }
 
         self.notify_state_changed();
         let updated = store::get_coding_session(&self.state_dir, &latest.id)?.unwrap_or(latest);
@@ -596,12 +745,20 @@ impl CodingManager {
     ) -> Result<HandbackOutcome> {
         let rec = store::get_coding_session(&self.state_dir, id)?
             .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
+        if rec.owner == CodingSessionOwner::Transitioning {
+            bail!("coding session `{id}` is already transitioning");
+        }
         let cli = CodingCli::parse(&rec.cli)
             .ok_or_else(|| anyhow!("unsupported coding CLI `{}`", rec.cli))?;
         let conv_id = rec
             .conv_id
             .clone()
             .ok_or_else(|| anyhow!("coding session `{id}` has no CLI conversation ID to resume"))?;
+
+        let prev_owner = rec.owner;
+        let prev_status = rec.status;
+        let prev_tmux_pane = rec.tmux_pane.clone();
+        let prev_tmux_window = rec.tmux_window.clone();
 
         self.store
             .update_coding_session_state(
@@ -616,11 +773,74 @@ impl CodingManager {
             )
             .await?;
 
+        let rollback_handback = |pane_closed: bool, err: &anyhow::Error| {
+            let store = self.store.clone();
+            let session_id = rec.id.clone();
+            let err_msg = format!("handback failed: {err:#}");
+            let (restored_owner, restored_status, restored_pane, restored_window) = if pane_closed {
+                // Interactive pane was already closed, so control returns to the
+                // orchestrator in a non-blocking Failed state (recoverable via conv_id).
+                (
+                    CodingSessionOwner::Orchestrator,
+                    CodingSessionStatus::Failed,
+                    Some(None),
+                    Some(None),
+                )
+            } else if prev_tmux_pane.is_some() {
+                // Pane close failed; restore prior user-owned state intact.
+                let safe_status = if prev_status == CodingSessionStatus::HandingBack {
+                    CodingSessionStatus::HandedOff
+                } else {
+                    prev_status
+                };
+                (
+                    prev_owner,
+                    safe_status,
+                    Some(prev_tmux_pane.clone()),
+                    Some(prev_tmux_window.clone()),
+                )
+            } else {
+                // No interactive pane existed and driver spawn failed.
+                let safe_owner = if prev_owner == CodingSessionOwner::Transitioning {
+                    CodingSessionOwner::Orchestrator
+                } else {
+                    prev_owner
+                };
+                (safe_owner, CodingSessionStatus::Failed, None, None)
+            };
+            async move {
+                let _ = store
+                    .update_coding_session_state(
+                        session_id,
+                        CodingSessionStateUpdate {
+                            owner: Some(restored_owner),
+                            status: Some(restored_status),
+                            tmux_pane: restored_pane,
+                            tmux_window: restored_window,
+                            handback_requested: Some(false),
+                            last_error: Some(Some(err_msg)),
+                            updated_at_ms: store::unix_timestamp_ms(),
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+            }
+        };
+
         // Close interactive TUI if still running in the recorded tmux pane.
+        let mut pane_closed = false;
         if let Some(pane) = rec.tmux_pane.clone() {
-            tokio::task::spawn_blocking(move || jump::close_interactive_pane_cli(&pane, cli))
-                .await
-                .context("joining interactive pane close")??;
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || jump::close_interactive_pane_cli(&pane, cli))
+                    .await
+                    .context("joining interactive pane close")
+                    .and_then(|res| res)
+            {
+                rollback_handback(false, &err).await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+            pane_closed = true;
         }
 
         // Capture tail summary of user's turns during takeover.
@@ -645,11 +865,19 @@ impl CodingManager {
             coding_config: self.config.clone(),
             deny_policy: self.deny_policy.clone(),
         };
-        let driver = CodingDriver::spawn(cli, spawn_cfg).await?;
-        let handle = Arc::new(ManagedSession::new(driver, None));
-        self.sessions
+        let driver = match CodingDriver::spawn(cli, spawn_cfg).await {
+            Ok(d) => d,
+            Err(err) => {
+                rollback_handback(pane_closed, &err).await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+        };
+        let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
+        self.pool
             .lock()
-            .await
+            .expect("coding session pool mutex is never poisoned")
+            .live
             .insert(rec.id.clone(), Arc::clone(&handle));
 
         let followup = followup_prompt
@@ -664,7 +892,8 @@ impl CodingManager {
             CodingSessionStatus::Idle
         };
         let now_ms = store::unix_timestamp_ms();
-        self.store
+        if let Err(err) = self
+            .store
             .update_coding_session_state(
                 rec.id.clone(),
                 CodingSessionStateUpdate {
@@ -679,7 +908,13 @@ impl CodingManager {
                     ..CodingSessionStateUpdate::default()
                 },
             )
-            .await?;
+            .await
+        {
+            self.detach_dead_handle(&rec.id, &handle).await;
+            rollback_handback(pane_closed, &err).await;
+            self.notify_state_changed();
+            return Err(err);
+        }
 
         self.notify_state_changed();
         if let Some(prompt) = followup {
@@ -730,27 +965,45 @@ impl CodingManager {
         Ok(store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec))
     }
 
-    /// Cascade-stop live `Orchestrator`-owned coding sessions spawned by any of
-    /// `turn_ids`. Never stops sessions owned by `User` or `Transitioning`.
+    /// Cascade-stop `Orchestrator`-owned coding sessions spawned by any of
+    /// `turn_ids` (checking both live in-memory handles, in-flight spawns, and
+    /// persisted `parent_turn_id` rows in SQLite so cancel-cascade survives
+    /// restarts). Never stops sessions owned by `User` or `Transitioning`.
     pub async fn stop_for_parent_turns(&self, turn_ids: &[u64]) -> Vec<String> {
         if turn_ids.is_empty() {
             return Vec::new();
         }
         let wanted: HashSet<u64> = turn_ids.iter().copied().collect();
-        let candidates: Vec<(String, u64)> = {
-            let map = self.sessions.lock().await;
-            map.iter()
-                .filter_map(|(id, handle)| {
-                    handle
-                        .parent_turn_id
-                        .filter(|tid| wanted.contains(tid))
-                        .map(|tid| (id.clone(), tid))
-                })
-                .collect()
-        };
+        let mut candidate_map: HashMap<String, u64> = HashMap::new();
+        {
+            let pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            for (id, handle) in &pool.live {
+                if let Some(tid) = handle.parent_turn_id.filter(|tid| wanted.contains(tid)) {
+                    candidate_map.insert(id.clone(), tid);
+                }
+            }
+            for (id, (parent_tid, cancelled_flag)) in &pool.starting {
+                if let Some(tid) = parent_tid.filter(|tid| wanted.contains(tid)) {
+                    cancelled_flag.store(true, Ordering::SeqCst);
+                    candidate_map.insert(id.clone(), tid);
+                }
+            }
+        }
+        if let Ok(persisted) =
+            store::list_coding_sessions_by_parent_turns(&self.state_dir, turn_ids)
+        {
+            for rec in persisted {
+                if let Some(tid) = rec.parent_turn_id.filter(|tid| wanted.contains(tid)) {
+                    candidate_map.entry(rec.id).or_insert(tid);
+                }
+            }
+        }
 
         let mut stopped = Vec::new();
-        for (id, tid) in candidates {
+        for (id, tid) in candidate_map {
             let rec = match store::get_coding_session(&self.state_dir, &id) {
                 Ok(Some(rec)) => rec,
                 Ok(None) => continue,
@@ -766,10 +1019,16 @@ impl CodingManager {
                 );
                 continue;
             }
+            if matches!(
+                rec.status,
+                CodingSessionStatus::Exited | CodingSessionStatus::Failed
+            ) {
+                continue;
+            }
             match self.stop(&id).await {
                 Ok(_) => {
                     tracing::info!(
-                        "cascade-stopped coding session `{id}` spawned by cancelled turn #{tid}"
+                        "cascade-stopped coding session `{id}` spawned by cancelled/aborted turn #{tid}"
                     );
                     stopped.push(id);
                 }
@@ -786,8 +1045,14 @@ impl CodingManager {
     /// Shut down every active orchestrated driver cleanly (called on daemon exit).
     pub async fn shutdown_all(&self) {
         let handles: Vec<(String, Arc<ManagedSession>)> = {
-            let mut map = self.sessions.lock().await;
-            map.drain().collect()
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            for (_, cancelled_flag) in pool.starting.values() {
+                cancelled_flag.store(true, Ordering::SeqCst);
+            }
+            pool.live.drain().collect()
         };
         for (id, handle) in handles {
             handle.shutting_down.store(true, Ordering::SeqCst);
@@ -837,7 +1102,14 @@ impl CodingManager {
     }
 
     async fn ensure_live_driver(&self, rec: &CodingSessionRecord) -> Result<Arc<ManagedSession>> {
-        if let Some(existing) = self.sessions.lock().await.get(&rec.id).cloned() {
+        if let Some(existing) = self
+            .pool
+            .lock()
+            .expect("coding session pool mutex is never poisoned")
+            .live
+            .get(&rec.id)
+            .cloned()
+        {
             return Ok(existing);
         }
         let cli = CodingCli::parse(&rec.cli)
@@ -858,22 +1130,27 @@ impl CodingManager {
             deny_policy: self.deny_policy.clone(),
         };
         let driver = CodingDriver::spawn(cli, spawn_cfg).await?;
-        let handle = Arc::new(ManagedSession::new(driver, None));
-        self.sessions
+        let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
+        self.pool
             .lock()
-            .await
+            .expect("coding session pool mutex is never poisoned")
+            .live
             .insert(rec.id.clone(), Arc::clone(&handle));
         Ok(handle)
     }
 
     async fn detach_dead_handle(&self, id: &str, handle: &Arc<ManagedSession>) {
         let removed = {
-            let mut map = self.sessions.lock().await;
-            if map
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            if pool
+                .live
                 .get(id)
                 .is_some_and(|existing| Arc::ptr_eq(existing, handle))
             {
-                map.remove(id)
+                pool.live.remove(id)
             } else {
                 None
             }
@@ -889,7 +1166,12 @@ impl CodingManager {
     }
 
     async fn close_live_driver(&self, id: &str) -> Option<String> {
-        let handle = self.sessions.lock().await.remove(id)?;
+        let handle = self
+            .pool
+            .lock()
+            .expect("coding session pool mutex is never poisoned")
+            .live
+            .remove(id)?;
         handle.closed.store(true, Ordering::SeqCst);
         handle.cancel_active_turn();
         let mut guard = handle.driver.lock().await;
@@ -1104,15 +1386,16 @@ mod tests {
             shutting_down: AtomicBool::new(false),
             parent_turn_id: None,
         });
-        mgr.sessions
+        mgr.pool
             .lock()
-            .await
+            .unwrap()
+            .live
             .insert("cs-dead".to_string(), Arc::clone(&dead));
-        assert_eq!(mgr.sessions.lock().await.len(), 1);
+        assert_eq!(mgr.pool.lock().unwrap().live.len(), 1);
 
         // Detaching a matching handle removes it and marks it closed.
         mgr.detach_dead_handle("cs-dead", &dead).await;
-        assert!(mgr.sessions.lock().await.is_empty());
+        assert!(mgr.pool.lock().unwrap().live.is_empty());
         assert!(dead.closed.load(Ordering::SeqCst));
 
         // Detaching an old handle does NOT disturb a freshly resumed replacement handle.
@@ -1123,12 +1406,13 @@ mod tests {
             shutting_down: AtomicBool::new(false),
             parent_turn_id: None,
         });
-        mgr.sessions
+        mgr.pool
             .lock()
-            .await
+            .unwrap()
+            .live
             .insert("cs-dead".to_string(), Arc::clone(&replacement));
         mgr.detach_dead_handle("cs-dead", &dead).await;
-        assert_eq!(mgr.sessions.lock().await.len(), 1);
+        assert_eq!(mgr.pool.lock().unwrap().live.len(), 1);
         assert!(!replacement.closed.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1171,6 +1455,7 @@ mod tests {
             handed_off_at_ms: None,
             last_summary: String::new(),
             last_error: None,
+            parent_turn_id: None,
         };
         store.upsert_coding_session(rec).await.unwrap();
 
@@ -1244,7 +1529,10 @@ mod tests {
         ));
 
         let now = store::unix_timestamp_ms();
-        let make_rec = |id: &str, owner: CodingSessionOwner, status: CodingSessionStatus| {
+        let make_rec = |id: &str,
+                        owner: CodingSessionOwner,
+                        status: CodingSessionStatus,
+                        parent_turn_id: Option<u64>| {
             CodingSessionRecord {
                 id: id.to_string(),
                 cli: "agy".to_string(),
@@ -1263,6 +1551,7 @@ mod tests {
                 handed_off_at_ms: None,
                 last_summary: String::new(),
                 last_error: None,
+                parent_turn_id,
             }
         };
 
@@ -1271,6 +1560,16 @@ mod tests {
                 "cs-child-orch",
                 CodingSessionOwner::Orchestrator,
                 CodingSessionStatus::Running,
+                Some(22),
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_coding_session(make_rec(
+                "cs-child-persisted-only",
+                CodingSessionOwner::Orchestrator,
+                CodingSessionStatus::Idle,
+                Some(22),
             ))
             .await
             .unwrap();
@@ -1279,6 +1578,7 @@ mod tests {
                 "cs-child-user",
                 CodingSessionOwner::User,
                 CodingSessionStatus::HandedOff,
+                Some(22),
             ))
             .await
             .unwrap();
@@ -1287,6 +1587,7 @@ mod tests {
                 "cs-other-turn",
                 CodingSessionOwner::Orchestrator,
                 CodingSessionStatus::Running,
+                Some(99),
             ))
             .await
             .unwrap();
@@ -1301,17 +1602,34 @@ mod tests {
             })
         };
         {
-            let mut map = mgr.sessions.lock().await;
-            map.insert("cs-child-orch".to_string(), mk_handle(Some(22)));
-            map.insert("cs-child-user".to_string(), mk_handle(Some(22)));
-            map.insert("cs-other-turn".to_string(), mk_handle(Some(99)));
+            let mut pool = mgr.pool.lock().unwrap();
+            pool.live
+                .insert("cs-child-orch".to_string(), mk_handle(Some(22)));
+            pool.live
+                .insert("cs-child-user".to_string(), mk_handle(Some(22)));
+            pool.live
+                .insert("cs-other-turn".to_string(), mk_handle(Some(99)));
         }
 
-        let stopped = mgr.stop_for_parent_turns(&[22]).await;
-        assert_eq!(stopped, vec!["cs-child-orch".to_string()]);
+        let mut stopped = mgr.stop_for_parent_turns(&[22]).await;
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            vec![
+                "cs-child-orch".to_string(),
+                "cs-child-persisted-only".to_string(),
+            ]
+        );
 
         assert_eq!(
             store::get_coding_session(&dir, "cs-child-orch")
+                .unwrap()
+                .unwrap()
+                .status,
+            CodingSessionStatus::Exited
+        );
+        assert_eq!(
+            store::get_coding_session(&dir, "cs-child-persisted-only")
                 .unwrap()
                 .unwrap()
                 .status,
@@ -1331,6 +1649,277 @@ mod tests {
                 .status,
             CodingSessionStatus::Running
         );
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_session_enforces_max_concurrent_without_toctou_and_releases_on_error()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-toctou-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+
+        // Slow-initializing mock agy script (sleeps 150ms during initialize) so
+        // parallel start_session calls genuinely race across the spawn await point.
+        let mock_slow = dir.join("mock-agy-slow-init.sh");
+        std::fs::write(
+            &mock_slow,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      sleep 0.15
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"aaaa0000-1111-2222-3333-444455556666"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      sleep 2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig {
+                agy_bin: mock_slow.to_string_lossy().into_owned(),
+                max_concurrent: 2,
+                ..CodingConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            6000,
+            Policy::default(),
+        ));
+
+        // Fire 5 concurrent starts when max_concurrent == 2: strictly 2 must succeed, 3 rejected!
+        let mut futs = Vec::new();
+        for i in 0..5 {
+            let m = Arc::clone(&mgr);
+            let cwd = dir.clone();
+            futs.push(tokio::spawn(async move {
+                m.start_session(StartCodingSessionParams {
+                    cli: Some(CodingCli::Agy),
+                    cwd,
+                    prompt: format!("Task {i}"),
+                    project_slug: None,
+                    title: None,
+                    model: None,
+                    parent_turn_id: Some(50),
+                })
+                .await
+            }));
+        }
+        let mut ok_count = 0;
+        let mut limit_err_count = 0;
+        for f in futs {
+            match f.await.unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(e) if e.to_string().contains("maximum concurrent") => limit_err_count += 1,
+                Err(e) => panic!("unexpected start error: {e:#}"),
+            }
+        }
+        assert_eq!(ok_count, 2, "exactly max_concurrent=2 sessions must start");
+        assert_eq!(limit_err_count, 3, "3 excess sessions must be rejected");
+        {
+            let pool = mgr.pool.lock().unwrap();
+            assert_eq!(pool.live.len(), 2);
+            assert!(pool.starting.is_empty());
+        }
+        mgr.shutdown_all().await;
+
+        // Failed spawn must release its reserved slot immediately via StartSlotGuard Drop.
+        let mgr_fail = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig {
+                agy_bin: dir
+                    .join("does-not-exist-bin")
+                    .to_string_lossy()
+                    .into_owned(),
+                max_concurrent: 1,
+                ..CodingConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            6000,
+            Policy::default(),
+        ));
+        assert!(
+            mgr_fail
+                .start_session(StartCodingSessionParams {
+                    cli: Some(CodingCli::Agy),
+                    cwd: dir.clone(),
+                    prompt: "Fail spawn".to_string(),
+                    project_slug: None,
+                    title: None,
+                    model: None,
+                    parent_turn_id: None,
+                })
+                .await
+                .is_err()
+        );
+        {
+            let pool = mgr_fail.pool.lock().unwrap();
+            assert!(pool.live.is_empty());
+            assert!(pool.starting.is_empty());
+        }
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn takeover_and_handback_roll_back_state_on_error_and_unblock_waiters() {
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-rollback-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+
+        let mgr = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig {
+                agy_bin: dir
+                    .join("missing-agy-binary")
+                    .to_string_lossy()
+                    .into_owned(),
+                ..CodingConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            6000,
+            Policy::default(),
+        ));
+
+        let now = store::unix_timestamp_ms();
+        // 1. takeover() fails when conv_id is missing -> must roll back out of Transitioning!
+        let rec_no_conv = CodingSessionRecord {
+            id: "cs-takeover-noconv".to_string(),
+            cli: "agy".to_string(),
+            conv_id: None,
+            project_slug: None,
+            cwd: dir.to_string_lossy().into_owned(),
+            title: "Takeover no conv".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: Some(12),
+        };
+        store.upsert_coding_session(rec_no_conv).await.unwrap();
+        assert!(mgr.takeover("cs-takeover-noconv").await.is_err());
+        let after_t1 = store::get_coding_session(&dir, "cs-takeover-noconv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_t1.owner, CodingSessionOwner::Orchestrator);
+        assert_eq!(after_t1.status, CodingSessionStatus::Failed);
+        assert!(after_t1.last_error.is_some());
+
+        // 2. takeover() fails inside open_takeover_window (rejected conv_id before touching tmux)
+        //    -> rolls back out of Transitioning to Idle + Orchestrator!
+        let rec_bad_launch = CodingSessionRecord {
+            id: "cs-takeover-badlaunch".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("invalid conv id!".to_string()),
+            project_slug: None,
+            cwd: dir.to_string_lossy().into_owned(),
+            title: "Takeover bad launch".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: Some(12),
+        };
+        store.upsert_coding_session(rec_bad_launch).await.unwrap();
+        assert!(mgr.takeover("cs-takeover-badlaunch").await.is_err());
+        let after_t2 = store::get_coding_session(&dir, "cs-takeover-badlaunch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_t2.owner, CodingSessionOwner::Orchestrator);
+        assert_eq!(after_t2.status, CodingSessionStatus::Idle);
+        assert!(after_t2.last_error.is_some());
+
+        // 3. handback() fails when CodingDriver::spawn fails -> must NOT stay in Transitioning / HandingBack,
+        //    and wait_sessions must return immediately instead of hanging forever!
+        let rec_hb = CodingSessionRecord {
+            id: "cs-handback-fail".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("22222222-3333-4444-5555-666666666666".to_string()),
+            project_slug: None,
+            cwd: dir.to_string_lossy().into_owned(),
+            title: "Handback spawn fail".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::User,
+            status: CodingSessionStatus::HandedOff,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: Some(now),
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: Some(12),
+        };
+        store.upsert_coding_session(rec_hb).await.unwrap();
+        assert!(mgr.handback("cs-handback-fail", None).await.is_err());
+        let after_hb = store::get_coding_session(&dir, "cs-handback-fail")
+            .unwrap()
+            .unwrap();
+        assert_ne!(after_hb.owner, CodingSessionOwner::Transitioning);
+        assert_ne!(after_hb.status, CodingSessionStatus::HandingBack);
+        assert_eq!(after_hb.status, CodingSessionStatus::Failed);
+        assert!(!after_hb.handback_requested);
+        assert!(after_hb.last_error.is_some());
+
+        // wait_sessions must return promptly (not hang on HandingBack).
+        let (views, timed_out) = tokio::time::timeout(
+            Duration::from_secs(1),
+            mgr.wait_sessions(&["cs-handback-fail".to_string()], None),
+        )
+        .await
+        .expect("wait_sessions must not hang after failed handback")
+        .unwrap();
+        assert!(!timed_out);
+        assert_eq!(views[0].record.status, CodingSessionStatus::Failed);
 
         store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

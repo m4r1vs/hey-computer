@@ -798,6 +798,10 @@ struct Shared {
     agents_md_bytes: Option<usize>,
     automated_agents_md_bytes: Option<usize>,
     handled: u64,
+    /// Optional daemon coding-session manager notified on conductor terminal
+    /// aborts (`TurnTimeout`, `ToolLimit`, `Quiet`, `DeniedTool`,
+    /// `FabricatedProtocolTag`, etc.) to cascade-stop child coding sessions.
+    coding_manager: Option<Arc<crate::coding::CodingManager>>,
 }
 
 impl Shared {
@@ -1852,6 +1856,29 @@ impl Handle {
         }
     }
 
+    /// Return the `turn_id`s of all currently running visible human threads.
+    pub fn running_human_turn_ids(&self) -> Vec<u64> {
+        self.shared
+            .lock()
+            .map(|s| {
+                s.human_active_threads
+                    .iter()
+                    .map(|t| t.summary.turn_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Attach the daemon's [`crate::coding::CodingManager`] so conductor
+    /// terminal aborts (`TurnTimeout`, `ToolLimit`, `Quiet`, `DeniedTool`,
+    /// `FabricatedProtocolTag`, etc.) cascade-stop orchestrator-owned child
+    /// coding sessions.
+    pub fn set_coding_manager(&self, coding: Arc<crate::coding::CodingManager>) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.coding_manager = Some(coding);
+        }
+    }
+
     pub fn status(&self) -> Status {
         let shared = self
             .shared
@@ -2035,6 +2062,7 @@ pub fn spawn_with_deps_and_socket(
         agents_md_bytes: None,
         automated_agents_md_bytes: None,
         handled: 0,
+        coding_manager: None,
     }));
     let stop = Arc::new(CancelToken::default());
     let route = config.automation_route();
@@ -5809,6 +5837,32 @@ impl Conductor {
                 shared.needs_attention.remove(&ask.conversation_id);
             }
             shared.handled += 1;
+        }
+        let coding_to_cascade = if matches!(
+            &outcome,
+            Outcome::Failed { reason, .. } if *reason != FailReason::Cancelled
+        ) {
+            self.shared
+                .lock()
+                .ok()
+                .and_then(|s| s.coding_manager.clone())
+        } else {
+            None
+        };
+        if let Some(coding) = coding_to_cascade {
+            let mut turn_ids = Vec::with_capacity(1 + ask.absorbed_turn_ids.len());
+            turn_ids.push(ask.id);
+            turn_ids.extend(ask.absorbed_turn_ids.iter().copied());
+            tokio::spawn(async move {
+                let stopped = coding.stop_for_parent_turns(&turn_ids).await;
+                if !stopped.is_empty() {
+                    tracing::info!(
+                        "cascade-stopped {} coding session(s) on terminal abort of turn(s) {:?}",
+                        stopped.len(),
+                        turn_ids
+                    );
+                }
+            });
         }
         let explicit_suppress = ask.suppress_token.is_some();
         if let Some(store) = &self.store {
@@ -11031,6 +11085,7 @@ mod tests {
             agents_md_bytes: None,
             automated_agents_md_bytes: None,
             handled: 0,
+            coding_manager: None,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();

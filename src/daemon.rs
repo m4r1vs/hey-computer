@@ -180,6 +180,7 @@ pub async fn serve_with_deps(
         config.projects.memory_max_chars,
         crate::policy::Policy::new(&config.permissions.deny),
     ));
+    handle.set_coding_manager(Arc::clone(&coding));
     let services = DaemonServices {
         config: Arc::clone(&config),
         state_dir: paths.state_dir.clone(),
@@ -585,7 +586,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                                 detach_stream_rx(&mut rx);
                             } else {
                                 tracing::debug!("the streaming client of request {id} left");
-                                handle.cancel(Some(id), FailReason::Cancelled);
+                                let (_, cancelled_turns) =
+                                    handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
+                                if !cancelled_turns.is_empty() {
+                                    let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                                }
                             }
                             return Ok(());
                         }
@@ -605,7 +610,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                                     detach_stream_rx(&mut rx);
                                     return Ok(());
                                 }
-                                handle.cancel(Some(id), FailReason::Cancelled);
+                                let (_, cancelled_turns) =
+                                    handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
+                                if !cancelled_turns.is_empty() {
+                                    let _ =
+                                        svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                                }
                                 return Err(err);
                             }
                             if terminal {
@@ -644,7 +654,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 reply = rx => reply,
                 () = hung_up(&mut reader) => {
                     tracing::debug!("the client of request {id} left");
-                    handle.cancel(Some(id), FailReason::Cancelled);
+                    let (_, cancelled_turns) =
+                        handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
+                    if !cancelled_turns.is_empty() {
+                        let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                    }
                     return Ok(());
                 }
             };
@@ -1041,11 +1055,29 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     prompt.trim()
                 )
             };
-            let effective_parent_turn_id = parent_turn_id.or_else(|| {
-                from_agent_turn
-                    .then(|| handle.resolve_unique_running_human_turn())
-                    .flatten()
-            });
+            let mut parent_turn_warning: Option<String> = None;
+            let effective_parent_turn_id = if let Some(tid) = parent_turn_id {
+                Some(tid)
+            } else if from_agent_turn {
+                let active = handle.running_human_turn_ids();
+                match active.as_slice() {
+                    [only] => Some(*only),
+                    [] => None,
+                    many => {
+                        let msg = format!(
+                            "coding start omitted --turn-id while {} human turns are running ({:?}); \
+                             cannot auto-link parent_turn_id for cancel-cascade — pass --turn-id explicitly",
+                            many.len(),
+                            many
+                        );
+                        tracing::warn!("{msg}");
+                        parent_turn_warning = Some(msg);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             match svc
                 .coding
                 .start_session(StartCodingSessionParams {
@@ -1060,7 +1092,14 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .await
             {
                 Ok(rec) => match serde_json::to_value(rec) {
-                    Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                    Ok(mut payload) => {
+                        if let Some(warning) = parent_turn_warning
+                            && let Some(obj) = payload.as_object_mut()
+                        {
+                            obj.insert("warning".to_string(), serde_json::Value::String(warning));
+                        }
+                        send(&mut write, &Reply::CodingResult { payload }).await
+                    }
                     Err(e) => {
                         send(
                             &mut write,

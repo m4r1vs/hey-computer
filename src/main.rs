@@ -4200,7 +4200,6 @@ async fn coding_cmd(
                         serde_json::to_value(coding::CodingSessionView {
                             record,
                             driver_attached: false,
-                            parent_turn_id: None,
                         })?
                     } else {
                         let rows = store::list_coding_sessions(&state_dir, None, true)?;
@@ -4209,7 +4208,6 @@ async fn coding_cmd(
                             .map(|record| coding::CodingSessionView {
                                 record,
                                 driver_attached: false,
-                                parent_turn_id: None,
                             })
                             .collect();
                         serde_json::to_value(views)?
@@ -4274,7 +4272,6 @@ async fn coding_cmd(
                         serde_json::to_value(coding::CodingSessionView {
                             record,
                             driver_attached: false,
-                            parent_turn_id: None,
                         })
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()?;
