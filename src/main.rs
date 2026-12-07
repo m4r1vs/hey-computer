@@ -116,6 +116,9 @@ enum Command {
         /// Specific turn or conversation ID to cancel.
         #[arg(long = "id", value_name = "ID")]
         id_flag: Option<u64>,
+        /// Keep orchestrator-owned coding sessions spawned by the cancelled turn running.
+        #[arg(long)]
+        keep_coding: bool,
     },
     /// Inspect and manage background tasks and recent turns.
     Tasks {
@@ -648,6 +651,9 @@ enum CodingCommand {
         /// Optional model override.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        /// Optional spawning assistant turn ID (from `[Turn metadata: ...]`) for cancel cascade.
+        #[arg(long, value_name = "ID")]
+        turn_id: Option<u64>,
         /// Emit structured JSON.
         #[arg(long)]
         json: bool,
@@ -1157,9 +1163,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Cancel {
             positional_id,
             id_flag,
+            keep_coding,
         } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            return cancel_id(&socket, positional_id.or(*id_flag)).await;
+            return cancel_id(&socket, positional_id.or(*id_flag), *keep_coding).await;
         }
         Command::Status { json } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -1305,9 +1312,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Cancel {
             positional_id,
             id_flag,
+            keep_coding,
         } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            cancel_id(&socket, positional_id.or(id_flag)).await
+            cancel_id(&socket, positional_id.or(id_flag), keep_coding).await
         }
         Command::Tasks { action } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -2148,8 +2156,8 @@ fn recall_cmd(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cancel_id(socket: &Path, id: Option<u64>) -> Result<ExitCode> {
-    match ipc::request(socket, &Request::Cancel { id }).await? {
+async fn cancel_id(socket: &Path, id: Option<u64>, keep_coding: bool) -> Result<ExitCode> {
+    match ipc::request(socket, &Request::Cancel { id, keep_coding }).await? {
         Reply::Cancelled { id: Some(id) } => {
             println!("cancelled request {id}");
             Ok(ExitCode::SUCCESS)
@@ -2412,7 +2420,7 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
         json: false,
     });
     match action {
-        TasksCommand::Cancel { id } => cancel_id(socket, Some(id)).await,
+        TasksCommand::Cancel { id } => cancel_id(socket, Some(id), false).await,
         TasksCommand::List {
             lane,
             status,
@@ -4127,6 +4135,7 @@ async fn coding_cmd(
             project,
             title,
             model,
+            turn_id,
             json,
             prompt,
         } => {
@@ -4134,6 +4143,8 @@ async fn coding_cmd(
             if prompt_text.trim().is_empty() {
                 anyhow::bail!("coding session prompt must not be empty");
             }
+            let from_agent_turn = std::env::var_os("HEY_COMPUTER_AGENT_TURN")
+                .is_some_and(|v| !v.is_empty() && v != "0");
             let req = Request::CodingStart {
                 cli: cli.map(|c| c.as_str().to_string()),
                 cwd,
@@ -4141,6 +4152,8 @@ async fn coding_cmd(
                 project_slug: project,
                 title,
                 model,
+                parent_turn_id: turn_id,
+                from_agent_turn,
             };
             match ipc::request(socket, &req).await? {
                 Reply::CodingResult { payload } => {
@@ -4187,6 +4200,7 @@ async fn coding_cmd(
                         serde_json::to_value(coding::CodingSessionView {
                             record,
                             driver_attached: false,
+                            parent_turn_id: None,
                         })?
                     } else {
                         let rows = store::list_coding_sessions(&state_dir, None, true)?;
@@ -4195,6 +4209,7 @@ async fn coding_cmd(
                             .map(|record| coding::CodingSessionView {
                                 record,
                                 driver_attached: false,
+                                parent_turn_id: None,
                             })
                             .collect();
                         serde_json::to_value(views)?
@@ -4210,6 +4225,41 @@ async fn coding_cmd(
             poll_secs,
             json,
         } => {
+            match ipc::request(
+                socket,
+                &Request::CodingWait {
+                    ids: ids.clone(),
+                    timeout_ms: None,
+                    caller_turn_id: None,
+                },
+            )
+            .await
+            {
+                Ok(Reply::CodingResult { payload }) => {
+                    let matched: Vec<serde_json::Value> = payload
+                        .get("sessions")
+                        .and_then(|v| v.as_array())
+                        .or_else(|| payload.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if json {
+                        println!("{}", serde_json::to_string(&matched)?);
+                    } else {
+                        for item in &matched {
+                            print_coding_payload(item, false)?;
+                        }
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Ok(Reply::Error { message }) => {
+                    eprintln!("hey-computer: {message}");
+                    return Ok(ExitCode::FAILURE);
+                }
+                Ok(other) => return unexpected(other),
+                Err(e) if e.downcast_ref::<NotRunning>().is_some() => {}
+                Err(e) => return Err(e),
+            }
+
             let interval = if poll_secs.is_finite() {
                 poll_secs.clamp(0.2, 30.0)
             } else {
@@ -4217,27 +4267,17 @@ async fn coding_cmd(
             };
             let interval = std::time::Duration::from_secs_f64(interval);
             loop {
-                let items: Vec<serde_json::Value> =
-                    match ipc::request(socket, &Request::CodingStatus { id: None }).await {
-                        Ok(Reply::CodingResult { payload }) => payload
-                            .as_array()
-                            .or_else(|| payload.get("sessions").and_then(|v| v.as_array()))
-                            .cloned()
-                            .unwrap_or_default(),
-                        Ok(other) => return unexpected(other),
-                        Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
-                            let rows = store::list_coding_sessions(&state_dir, None, true)?;
-                            rows.into_iter()
-                                .map(|record| {
-                                    serde_json::to_value(coding::CodingSessionView {
-                                        record,
-                                        driver_attached: false,
-                                    })
-                                })
-                                .collect::<std::result::Result<Vec<_>, _>>()?
-                        }
-                        Err(e) => return Err(e),
-                    };
+                let rows = store::list_coding_sessions(&state_dir, None, true)?;
+                let items: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|record| {
+                        serde_json::to_value(coding::CodingSessionView {
+                            record,
+                            driver_attached: false,
+                            parent_turn_id: None,
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
 
                 let mut matched = Vec::with_capacity(ids.len());
                 let mut missing = Vec::new();

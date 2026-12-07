@@ -1463,8 +1463,14 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
     assert_eq!(
         received,
         vec![
-            hey_computer::protocol::Request::Cancel { id: Some(42) },
-            hey_computer::protocol::Request::Cancel { id: Some(42) },
+            hey_computer::protocol::Request::Cancel {
+                id: Some(42),
+                keep_coding: false,
+            },
+            hey_computer::protocol::Request::Cancel {
+                id: Some(42),
+                keep_coding: false,
+            },
         ]
     );
 

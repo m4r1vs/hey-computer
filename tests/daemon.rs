@@ -408,9 +408,15 @@ async fn a_newer_request_runs_concurrently_without_cancelling_the_running_one() 
     assert_eq!(status.active_threads[0].turn_id, first);
     assert_eq!(status.active_threads[0].status, ThreadRunState::Running);
 
-    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: Some(first) })
-        .await
-        .unwrap();
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(first),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(cancel_reply, Reply::Cancelled { id: Some(first) });
     let first_reply = waiting.next(Some(Duration::from_secs(5))).await.unwrap();
     assert_eq!(failure(&first_reply).0, FailReason::Cancelled);
@@ -428,24 +434,42 @@ async fn cancel_stops_the_running_request_only_when_id_is_given() {
     assert_eq!(st.active_threads[0].turn_id, id);
 
     // Bare Cancel { id: None } only stops speech and leaves active threads untouched.
-    let bare = ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    let bare = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: None,
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(bare, Reply::Cancelled { id: None });
     assert_eq!(h.status().await.active_threads.len(), 1);
 
-    let reply = ipc::request(&h.socket, &Request::Cancel { id: Some(id) })
-        .await
-        .unwrap();
+    let reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(reply, Reply::Cancelled { id: Some(id) });
     let reply = waiting.next(Some(Duration::from_secs(5))).await.unwrap();
     let (reason, _) = failure(&reply);
     assert_eq!(reason, FailReason::Cancelled);
 
     // Nothing left to cancel.
-    let reply = ipc::request(&h.socket, &Request::Cancel { id: Some(id) })
-        .await
-        .unwrap();
+    let reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(reply, Reply::Cancelled { id: None });
     h.stop().await;
 }
@@ -1424,9 +1448,15 @@ async fn the_last_successful_answer_is_persisted_and_failures_do_not_overwrite_i
     let _ = h.ask("silent", false).await;
     let (slow_id, mut slow) = h.ask_waiting("slow").await;
     h.wait_log("slow").await;
-    ipc::request(&h.socket, &Request::Cancel { id: Some(slow_id) })
-        .await
-        .unwrap();
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(slow_id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     let _ = slow.next(Some(Duration::from_secs(5))).await.unwrap();
     assert_eq!(
         hey_computer::store::load_last(&state_dir)
@@ -1759,6 +1789,7 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
         &h.socket,
         &Request::Cancel {
             id: Some(running_id),
+            keep_coding: false,
         },
     )
     .await
@@ -1922,6 +1953,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
         &h.socket,
         &Request::Cancel {
             id: Some(running_id),
+            keep_coding: false,
         },
     )
     .await
@@ -1995,14 +2027,21 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
     // the first thread must keep running untouched (and bare Cancel { id: None } leaves both running).
     let (fg_slow_id, mut fg_slow) = h.ask_waiting("fg_slow").await;
     h.wait_log("prompt mock-2 fg_slow").await;
-    let bare_cancel = ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    let bare_cancel = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: None,
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(bare_cancel, Reply::Cancelled { id: None });
     let cancel_reply = ipc::request(
         &h.socket,
         &Request::Cancel {
             id: Some(fg_slow_id),
+            keep_coding: false,
         },
     )
     .await
@@ -2164,9 +2203,15 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
     assert!(matches!(bg3, Reply::Error { .. }), "{bg3:?}");
 
     // Cancel queued bg2 by id -> immediately evicted without affecting bg1.
-    let cancel2 = ipc::request(&h.socket, &Request::Cancel { id: Some(bg2) })
-        .await
-        .unwrap();
+    let cancel2 = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(bg2),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(cancel2, Reply::Cancelled { id: Some(bg2) });
     let (r2, _) = failure(&c2.next(Some(Duration::from_secs(5))).await.unwrap());
     assert_eq!(r2, FailReason::Cancelled);
@@ -2181,9 +2226,15 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
     );
 
     // Cancel running bg1 by id.
-    let cancel1 = ipc::request(&h.socket, &Request::Cancel { id: Some(bg1) })
-        .await
-        .unwrap();
+    let cancel1 = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(bg1),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(cancel1, Reply::Cancelled { id: Some(bg1) });
     let (r1, _) = failure(&c1.next(Some(Duration::from_secs(5))).await.unwrap());
     assert_eq!(r1, FailReason::Cancelled);
@@ -3166,6 +3217,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
         &h.socket,
         &Request::Cancel {
             id: Some(cancel_id),
+            keep_coding: false,
         },
     )
     .await
@@ -3850,9 +3902,15 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
     // 5c. Simulate ongoing TTS audio after the ACP turn has completed; bare `Request::Cancel`
     //     must stop active speech and return `Some(voice_id)`!
     h.recorder.simulate_speaking(Some(voice_id));
-    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: None,
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(cancel_reply, Reply::Cancelled { id: Some(voice_id) });
     assert!(h.recorder.stopped_speech().contains(&None));
 
@@ -5279,9 +5337,15 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
     assert_eq!(st2.queued_threads, 1);
 
     // 3. Cancel the blocking thread and verify the queued thread immediately dispatches & finishes.
-    ipc::request(&h.socket, &Request::Cancel { id: Some(bg_id) })
-        .await
-        .unwrap();
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(bg_id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         failure(&bg_client.next(Some(Duration::from_secs(5))).await.unwrap()).0,
         FailReason::Cancelled
@@ -6186,9 +6250,15 @@ async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and
     })
     .await;
 
-    let cancel_reply = ipc::request(&h.socket, &Request::Cancel { id: Some(p2_id) })
-        .await
-        .unwrap();
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(p2_id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(cancel_reply, Reply::Cancelled { id: Some(p2_id) });
 
     let child2_outcome = child2_client
@@ -6728,9 +6798,15 @@ async fn an_automated_request_runs_concurrently_without_replacing_a_persons_runn
     let st = h.status().await;
     assert_eq!(st.active_threads.len(), 1);
     assert_eq!(st.active_threads[0].turn_id, slow_id);
-    ipc::request(&h.socket, &Request::Cancel { id: Some(slow_id) })
-        .await
-        .unwrap();
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(slow_id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     let cancelled = slow.next(Some(Duration::from_secs(10))).await.unwrap();
     match cancelled {
         Reply::Failed { id, reason, .. } => {
@@ -7865,9 +7941,15 @@ async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {
     );
 
     // Bare Cancel { id: None } only stops speech and cancels ZERO threads!
-    let bare = ipc::request(&h.socket, &Request::Cancel { id: None })
-        .await
-        .unwrap();
+    let bare = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: None,
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(bare, Reply::Cancelled { id: None });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let st_after_bare = h.status().await;
@@ -7882,9 +7964,15 @@ async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {
     assert_eq!(st_after_bare.queued_threads, 2);
 
     // Explicit Cancel { id: Some(t1) } cancels ONLY #1 and immediately dispatches queued #3!
-    let c1_reply = ipc::request(&h.socket, &Request::Cancel { id: Some(t1) })
-        .await
-        .unwrap();
+    let c1_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(t1),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(c1_reply, Reply::Cancelled { id: Some(t1) });
     assert_eq!(
         failure(&c1.next(Some(Duration::from_secs(5))).await.unwrap()).0,
@@ -7906,12 +7994,24 @@ async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {
     );
 
     // Cleanly cancel remaining #2 and #4.
-    ipc::request(&h.socket, &Request::Cancel { id: Some(t2) })
-        .await
-        .unwrap();
-    ipc::request(&h.socket, &Request::Cancel { id: Some(t4) })
-        .await
-        .unwrap();
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(t2),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
+    ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(t4),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
     loop {
         match c2.next(Some(Duration::from_secs(5))).await.unwrap() {
             Reply::Chunk { .. } | Reply::Progress { .. } => continue,
@@ -9884,6 +9984,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
         &h.socket,
         &Request::Cancel {
             id: Some(cancel_id),
+            keep_coding: false,
         },
     )
     .await

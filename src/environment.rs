@@ -1463,7 +1463,10 @@ Turns run concurrently as background threads with access to the internal `thread
 1. **Live status (`notify_user`):** Never write \"I'm doing X now\" or \"Let me check…\" in \
    assistant message text. For tasks taking more than a few seconds (coding sessions, \
    multi-step research, file/playlist creation), call `threads` `notify_user` immediately and \
-   keep the assistant message strictly to the clean final result.\n\
+   keep the assistant message strictly to the clean final result. If a `run_command` task is \
+   backgrounded and you pause to wait for its completion notification, never try to emit an \
+   empty response — emit the exact token `WAIT_BG` alone (silently stripped by the harness) \
+   with no tool calls.\n\
 2. **Runtime questions (`ask_user`):** If a request is ambiguous upfront before taking action, \
    end the turn with a one-sentence question. Call `threads` `ask_user` (`kind: \"yes_no\"` \
    for Yes/No confirmations; `kind: \"open\"` for open input) only when genuinely blocked \

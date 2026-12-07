@@ -5,15 +5,16 @@ pub mod discovery;
 pub mod driver;
 pub mod jump;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 pub use discovery::{
     ClaudeJsonlMeta, DiscoveredCodingSession, DiscoveredSessionStatus, ManagedSessionMeta,
@@ -56,6 +57,7 @@ pub struct StartCodingSessionParams {
     pub project_slug: Option<String>,
     pub title: Option<String>,
     pub model: Option<String>,
+    pub parent_turn_id: Option<u64>,
 }
 
 /// Persisted session record enriched with live daemon driver attachment state.
@@ -64,6 +66,8 @@ pub struct CodingSessionView {
     #[serde(flatten)]
     pub record: CodingSessionRecord,
     pub driver_attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<u64>,
 }
 
 /// Result returned by [`CodingManager::takeover`].
@@ -86,15 +90,17 @@ struct ManagedSession {
     cancel_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     closed: AtomicBool,
     shutting_down: AtomicBool,
+    parent_turn_id: Option<u64>,
 }
 
 impl ManagedSession {
-    fn new(driver: CodingDriver) -> Self {
+    fn new(driver: CodingDriver, parent_turn_id: Option<u64>) -> Self {
         Self {
             driver: AsyncMutex::new(Some(driver)),
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            parent_turn_id,
         }
     }
 
@@ -116,6 +122,7 @@ pub struct CodingManager {
     vault_root: PathBuf,
     project_memory_max_chars: usize,
     sessions: Arc<AsyncMutex<HashMap<String, Arc<ManagedSession>>>>,
+    state_tx: watch::Sender<u64>,
 }
 
 impl CodingManager {
@@ -127,6 +134,7 @@ impl CodingManager {
         vault_root: PathBuf,
         project_memory_max_chars: usize,
     ) -> Self {
+        let (state_tx, _) = watch::channel(0u64);
         Self {
             store,
             config,
@@ -134,7 +142,12 @@ impl CodingManager {
             vault_root,
             project_memory_max_chars,
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            state_tx,
         }
+    }
+
+    fn notify_state_changed(&self) {
+        self.state_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// Construct a [`CodingManager`] directly from the daemon [`Config`].
@@ -254,6 +267,7 @@ impl CodingManager {
                         },
                     )
                     .await;
+                self.notify_state_changed();
                 return Err(err);
             }
         };
@@ -261,7 +275,7 @@ impl CodingManager {
         rec.conv_id = driver.conv_id().map(ToOwned::to_owned);
         rec.status = CodingSessionStatus::Running;
         rec.updated_at_ms = store::unix_timestamp_ms();
-        let handle = Arc::new(ManagedSession::new(driver));
+        let handle = Arc::new(ManagedSession::new(driver, params.parent_turn_id));
         // Insert live driver handle before publishing `Running` in SQLite so
         // concurrent `status` / `send_turn` callers always observe `driver_attached`.
         self.sessions
@@ -283,9 +297,11 @@ impl CodingManager {
             .await
         {
             self.detach_dead_handle(&id, &handle).await;
+            self.notify_state_changed();
             return Err(err);
         }
 
+        self.notify_state_changed();
         self.spawn_turn_task(id, handle, prompt, rec.project_slug.clone());
 
         Ok(rec)
@@ -371,6 +387,7 @@ impl CodingManager {
             )
             .await?;
 
+        self.notify_state_changed();
         self.spawn_turn_task(rec.id.clone(), handle, prompt, rec.project_slug.clone());
         Ok(rec)
     }
@@ -378,12 +395,20 @@ impl CodingManager {
     /// Return live + DB-persisted status JSON for one session (`Some(id)`) or
     /// all sessions (`None`).
     pub async fn status(&self, id: Option<&str>) -> Result<Value> {
-        let live_ids: Vec<String> = self.sessions.lock().await.keys().cloned().collect();
+        let live_meta: HashMap<String, Option<u64>> = {
+            let map = self.sessions.lock().await;
+            map.iter()
+                .map(|(k, h)| (k.clone(), h.parent_turn_id))
+                .collect()
+        };
         if let Some(target_id) = id {
             let rec = store::get_coding_session(&self.state_dir, target_id)?
                 .ok_or_else(|| anyhow!("coding session `{target_id}` not found"))?;
+            let driver_attached = live_meta.contains_key(&rec.id);
+            let parent_turn_id = live_meta.get(&rec.id).copied().flatten();
             let view = CodingSessionView {
-                driver_attached: live_ids.iter().any(|k| k == &rec.id),
+                driver_attached,
+                parent_turn_id,
                 record: rec,
             };
             return Ok(serde_json::to_value(view)?);
@@ -393,14 +418,92 @@ impl CodingManager {
         let views: Vec<CodingSessionView> = records
             .into_iter()
             .map(|record| {
-                let driver_attached = live_ids.iter().any(|k| k == &record.id);
+                let driver_attached = live_meta.contains_key(&record.id);
+                let parent_turn_id = live_meta.get(&record.id).copied().flatten();
                 CodingSessionView {
                     record,
                     driver_attached,
+                    parent_turn_id,
                 }
             })
             .collect();
         Ok(json!({ "sessions": views }))
+    }
+
+    /// Block until all requested coding sessions leave active states
+    /// (`Spawning | Running | HandingBack`), or until `timeout` elapses.
+    ///
+    /// Returns `(views, timed_out)`.
+    pub async fn wait_sessions(
+        &self,
+        ids: &[String],
+        timeout: Option<Duration>,
+    ) -> Result<(Vec<CodingSessionView>, bool)> {
+        if ids.is_empty() {
+            bail!("at least one coding session id is required");
+        }
+        let mut rx = self.state_tx.subscribe();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        const FALLBACK_POLL: Duration = Duration::from_secs(3);
+
+        loop {
+            let live_meta: HashMap<String, Option<u64>> = {
+                let map = self.sessions.lock().await;
+                map.iter()
+                    .map(|(k, h)| (k.clone(), h.parent_turn_id))
+                    .collect()
+            };
+            let mut matched = Vec::with_capacity(ids.len());
+            let mut missing = Vec::new();
+            for id in ids {
+                match store::get_coding_session(&self.state_dir, id)? {
+                    Some(record) => {
+                        let driver_attached = live_meta.contains_key(&record.id);
+                        let parent_turn_id = live_meta.get(&record.id).copied().flatten();
+                        matched.push(CodingSessionView {
+                            record,
+                            driver_attached,
+                            parent_turn_id,
+                        });
+                    }
+                    None => missing.push(id.as_str()),
+                }
+            }
+            if !missing.is_empty() {
+                bail!("coding session(s) not found: {}", missing.join(", "));
+            }
+            let still_running = matched.iter().any(|v| {
+                matches!(
+                    v.record.status,
+                    CodingSessionStatus::Spawning
+                        | CodingSessionStatus::Running
+                        | CodingSessionStatus::HandingBack
+                )
+            });
+            if !still_running {
+                return Ok((matched, false));
+            }
+
+            let now = tokio::time::Instant::now();
+            if let Some(dl) = deadline
+                && now >= dl
+            {
+                return Ok((matched, true));
+            }
+            let next_tick = match deadline {
+                Some(dl) => dl.min(now + FALLBACK_POLL),
+                None => now + FALLBACK_POLL,
+            };
+
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Ok((matched, false));
+                    }
+                }
+                () = tokio::time::sleep_until(next_tick) => {}
+            }
+        }
     }
 
     /// Hand live control of an orchestrated coding session over to the user:
@@ -467,6 +570,7 @@ impl CodingManager {
             )
             .await?;
 
+        self.notify_state_changed();
         let updated = store::get_coding_session(&self.state_dir, &latest.id)?.unwrap_or(latest);
         Ok(TakeoverOutcome {
             session: updated,
@@ -535,7 +639,7 @@ impl CodingManager {
             coding_config: self.config.clone(),
         };
         let driver = CodingDriver::spawn(cli, spawn_cfg).await?;
-        let handle = Arc::new(ManagedSession::new(driver));
+        let handle = Arc::new(ManagedSession::new(driver, None));
         self.sessions
             .lock()
             .await
@@ -570,6 +674,7 @@ impl CodingManager {
             )
             .await?;
 
+        self.notify_state_changed();
         if let Some(prompt) = followup {
             let effective_prompt = match &user_turn_summary {
                 Some(summary) if !summary.is_empty() => format!(
@@ -614,7 +719,61 @@ impl CodingManager {
             )
             .await?;
 
+        self.notify_state_changed();
         Ok(store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec))
+    }
+
+    /// Cascade-stop live `Orchestrator`-owned coding sessions spawned by any of
+    /// `turn_ids`. Never stops sessions owned by `User` or `Transitioning`.
+    pub async fn stop_for_parent_turns(&self, turn_ids: &[u64]) -> Vec<String> {
+        if turn_ids.is_empty() {
+            return Vec::new();
+        }
+        let wanted: HashSet<u64> = turn_ids.iter().copied().collect();
+        let candidates: Vec<(String, u64)> = {
+            let map = self.sessions.lock().await;
+            map.iter()
+                .filter_map(|(id, handle)| {
+                    handle
+                        .parent_turn_id
+                        .filter(|tid| wanted.contains(tid))
+                        .map(|tid| (id.clone(), tid))
+                })
+                .collect()
+        };
+
+        let mut stopped = Vec::new();
+        for (id, tid) in candidates {
+            let rec = match store::get_coding_session(&self.state_dir, &id) {
+                Ok(Some(rec)) => rec,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("cascade stop: failed reading coding session `{id}`: {e:#}");
+                    continue;
+                }
+            };
+            if rec.owner != CodingSessionOwner::Orchestrator {
+                tracing::debug!(
+                    "cascade stop: skipping coding session `{id}` owned by `{}` (turn #{tid})",
+                    rec.owner
+                );
+                continue;
+            }
+            match self.stop(&id).await {
+                Ok(_) => {
+                    tracing::info!(
+                        "cascade-stopped coding session `{id}` spawned by cancelled turn #{tid}"
+                    );
+                    stopped.push(id);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "cascade stop: failed stopping coding session `{id}` (turn #{tid}): {e:#}"
+                    );
+                }
+            }
+        }
+        stopped
     }
 
     /// Shut down every active orchestrated driver cleanly (called on daemon exit).
@@ -667,6 +826,7 @@ impl CodingManager {
                     .await;
             }
         }
+        self.notify_state_changed();
     }
 
     async fn ensure_live_driver(&self, rec: &CodingSessionRecord) -> Result<Arc<ManagedSession>> {
@@ -690,7 +850,7 @@ impl CodingManager {
             coding_config: self.config.clone(),
         };
         let driver = CodingDriver::spawn(cli, spawn_cfg).await?;
-        let handle = Arc::new(ManagedSession::new(driver));
+        let handle = Arc::new(ManagedSession::new(driver, None));
         self.sessions
             .lock()
             .await
@@ -717,6 +877,7 @@ impl CodingManager {
                 driver.close().await;
             }
         }
+        self.notify_state_changed();
     }
 
     async fn close_live_driver(&self, id: &str) -> Option<String> {
@@ -836,6 +997,7 @@ impl CodingManager {
                     {
                         mgr.append_project_progress_note(&slug, &id, &summary);
                     }
+                    mgr.notify_state_changed();
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
@@ -855,6 +1017,7 @@ impl CodingManager {
                     // Detach and close the dead driver so it neither leaks a
                     // `max_concurrent` slot nor poisons follow-up `coding send` retries.
                     mgr.detach_dead_handle(&id, &handle).await;
+                    mgr.notify_state_changed();
                 }
             }
         });
@@ -930,6 +1093,7 @@ mod tests {
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            parent_turn_id: None,
         });
         mgr.sessions
             .lock()
@@ -948,6 +1112,7 @@ mod tests {
             cancel_tx: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            parent_turn_id: None,
         });
         mgr.sessions
             .lock()
@@ -957,6 +1122,206 @@ mod tests {
         assert_eq!(mgr.sessions.lock().await.len(), 1);
         assert!(!replacement.closed.load(Ordering::SeqCst));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_sessions_wakes_on_state_transition_and_handles_timeout_and_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-wait-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+        let mgr = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig::default(),
+            dir.clone(),
+            dir.clone(),
+            6000,
+        ));
+
+        let now = store::unix_timestamp_ms();
+        let rec = CodingSessionRecord {
+            id: "cs-wait-1".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("conv-1".to_string()),
+            project_slug: None,
+            cwd: dir.to_string_lossy().into_owned(),
+            title: "Waiting test".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Running,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+        };
+        store.upsert_coding_session(rec).await.unwrap();
+
+        // Missing ID returns an error immediately.
+        assert!(
+            mgr.wait_sessions(&["cs-missing".to_string()], Some(Duration::from_secs(1)))
+                .await
+                .is_err()
+        );
+
+        // Short timeout returns timed_out = true while still Running.
+        let (views, timed_out) = mgr
+            .wait_sessions(&["cs-wait-1".to_string()], Some(Duration::from_millis(60)))
+            .await
+            .unwrap();
+        assert!(timed_out);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].record.status, CodingSessionStatus::Running);
+
+        // Transitioning to Idle wakes waiter promptly via watch channel.
+        let mgr_bg = Arc::clone(&mgr);
+        let store_bg = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            store_bg
+                .update_coding_session_state(
+                    "cs-wait-1".to_string(),
+                    CodingSessionStateUpdate {
+                        status: Some(CodingSessionStatus::Idle),
+                        last_summary: Some("Completed cleanly".to_string()),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await
+                .unwrap();
+            mgr_bg.notify_state_changed();
+        });
+
+        let (done_views, done_timed_out) = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.wait_sessions(&["cs-wait-1".to_string()], None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!done_timed_out);
+        assert_eq!(done_views[0].record.status, CodingSessionStatus::Idle);
+        assert_eq!(done_views[0].record.last_summary, "Completed cleanly");
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_for_parent_turns_only_stops_orchestrator_owned_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-cascade-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+        let mgr = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig::default(),
+            dir.clone(),
+            dir.clone(),
+            6000,
+        ));
+
+        let now = store::unix_timestamp_ms();
+        let make_rec = |id: &str, owner: CodingSessionOwner, status: CodingSessionStatus| {
+            CodingSessionRecord {
+                id: id.to_string(),
+                cli: "agy".to_string(),
+                conv_id: None,
+                project_slug: None,
+                cwd: dir.to_string_lossy().into_owned(),
+                title: id.to_string(),
+                model: String::new(),
+                owner,
+                status,
+                tmux_pane: None,
+                tmux_window: None,
+                handback_requested: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                handed_off_at_ms: None,
+                last_summary: String::new(),
+                last_error: None,
+            }
+        };
+
+        store
+            .upsert_coding_session(make_rec(
+                "cs-child-orch",
+                CodingSessionOwner::Orchestrator,
+                CodingSessionStatus::Running,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_coding_session(make_rec(
+                "cs-child-user",
+                CodingSessionOwner::User,
+                CodingSessionStatus::HandedOff,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_coding_session(make_rec(
+                "cs-other-turn",
+                CodingSessionOwner::Orchestrator,
+                CodingSessionStatus::Running,
+            ))
+            .await
+            .unwrap();
+
+        let mk_handle = |parent_turn_id: Option<u64>| {
+            Arc::new(ManagedSession {
+                driver: AsyncMutex::new(None),
+                cancel_tx: std::sync::Mutex::new(None),
+                closed: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                parent_turn_id,
+            })
+        };
+        {
+            let mut map = mgr.sessions.lock().await;
+            map.insert("cs-child-orch".to_string(), mk_handle(Some(22)));
+            map.insert("cs-child-user".to_string(), mk_handle(Some(22)));
+            map.insert("cs-other-turn".to_string(), mk_handle(Some(99)));
+        }
+
+        let stopped = mgr.stop_for_parent_turns(&[22]).await;
+        assert_eq!(stopped, vec!["cs-child-orch".to_string()]);
+
+        assert_eq!(
+            store::get_coding_session(&dir, "cs-child-orch")
+                .unwrap()
+                .unwrap()
+                .status,
+            CodingSessionStatus::Exited
+        );
+        assert_eq!(
+            store::get_coding_session(&dir, "cs-child-user")
+                .unwrap()
+                .unwrap()
+                .status,
+            CodingSessionStatus::HandedOff
+        );
+        assert_eq!(
+            store::get_coding_session(&dir, "cs-other-turn")
+                .unwrap()
+                .unwrap()
+                .status,
+            CodingSessionStatus::Running
+        );
+
+        store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -400,8 +400,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             )
             .await
         }
-        Request::Cancel { id } => {
-            let cancelled_id = handle.cancel(id, FailReason::Cancelled);
+        Request::Cancel { id, keep_coding } => {
+            let (cancelled_id, cancelled_turns) =
+                handle.cancel_with_turn_ids(id, FailReason::Cancelled);
+            if !keep_coding && !cancelled_turns.is_empty() {
+                let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+            }
             send(&mut write, &Reply::Cancelled { id: cancelled_id }).await
         }
         Request::Ask {
@@ -773,7 +777,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             .thread_cancel(target_conversation_id, reason, caller_turn_id)
             .await
         {
-            Ok(id) => send(&mut write, &Reply::Cancelled { id }).await,
+            Ok((id, cancelled_turns)) => {
+                if !cancelled_turns.is_empty() {
+                    let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                }
+                send(&mut write, &Reply::Cancelled { id }).await
+            }
             Err(message) => send(&mut write, &Reply::Error { message }).await,
         },
         Request::NotifyHold {
@@ -965,6 +974,8 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             project_slug,
             title,
             model,
+            parent_turn_id,
+            from_agent_turn,
         } => {
             let explicit_cli = match cli.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => match CodingCli::parse(raw) {
@@ -1029,6 +1040,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     prompt.trim()
                 )
             };
+            let effective_parent_turn_id = parent_turn_id.or_else(|| {
+                from_agent_turn
+                    .then(|| handle.resolve_unique_running_human_turn())
+                    .flatten()
+            });
             match svc
                 .coding
                 .start_session(StartCodingSessionParams {
@@ -1038,6 +1054,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     project_slug: resolved_project,
                     title,
                     model,
+                    parent_turn_id: effective_parent_turn_id,
                 })
                 .await
             {
@@ -1099,6 +1116,36 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .await
             }
         },
+        Request::CodingWait {
+            ids, timeout_ms, ..
+        } => {
+            let timeout = timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
+            let result = tokio::select! {
+                res = svc.coding.wait_sessions(&ids, timeout) => res,
+                () = hung_up(&mut reader) => {
+                    tracing::debug!("coding_wait client disconnected while waiting");
+                    return Ok(());
+                }
+            };
+            match result {
+                Ok((sessions, timed_out)) => {
+                    let payload = serde_json::json!({
+                        "sessions": sessions,
+                        "timed_out": timed_out,
+                    });
+                    send(&mut write, &Reply::CodingResult { payload }).await
+                }
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
         Request::CodingTakeover { id } => match svc.coding.takeover(&id).await {
             Ok(outcome) => match serde_json::to_value(outcome) {
                 Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,

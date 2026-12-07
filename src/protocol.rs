@@ -501,6 +501,10 @@ pub enum Request {
         /// when set, cancels the matching turn or conversation id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
+        /// When true, leave orchestrator-owned coding sessions spawned by the
+        /// cancelled turn running instead of cascade-stopping them.
+        #[serde(default, skip_serializing_if = "is_false")]
+        keep_coding: bool,
     },
     Status,
     /// Query or toggle spoken answers (`present.speak`) in the running daemon.
@@ -593,6 +597,14 @@ pub enum Request {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Optional spawning assistant turn ID (used for cancel cascade).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_turn_id: Option<u64>,
+        /// True when invoked from inside a `hey-computer` agent turn
+        /// (`HEY_COMPUTER_AGENT_TURN=1`), allowing unambiguous single-turn
+        /// parent association when `parent_turn_id` is omitted.
+        #[serde(default, skip_serializing_if = "is_false")]
+        from_agent_turn: bool,
     },
     /// Send a follow-up prompt to an idle orchestrated coding-CLI session.
     CodingSend {
@@ -603,6 +615,15 @@ pub enum Request {
     CodingStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+    },
+    /// Block until all specified orchestrated coding sessions leave active
+    /// states (`spawning`/`running`/`handing_back`) or until `timeout_ms` elapses.
+    CodingWait {
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
     },
     /// Hand live control of an orchestrated coding session over to the user.
     CodingTakeover {
@@ -986,10 +1007,31 @@ mod tests {
             }
         );
         let cancel: Request = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
-        assert_eq!(cancel, Request::Cancel { id: None });
+        assert_eq!(
+            cancel,
+            Request::Cancel {
+                id: None,
+                keep_coding: false,
+            }
+        );
         assert_eq!(encode(&cancel), r#"{"type":"cancel"}"#);
         let cancel_id: Request = serde_json::from_str(r#"{"type":"cancel","id":5}"#).unwrap();
-        assert_eq!(cancel_id, Request::Cancel { id: Some(5) });
+        assert_eq!(
+            cancel_id,
+            Request::Cancel {
+                id: Some(5),
+                keep_coding: false,
+            }
+        );
+        let cancel_keep: Request =
+            serde_json::from_str(r#"{"type":"cancel","id":5,"keep_coding":true}"#).unwrap();
+        assert_eq!(
+            cancel_keep,
+            Request::Cancel {
+                id: Some(5),
+                keep_coding: true,
+            }
+        );
     }
 
     #[test]
@@ -1062,8 +1104,14 @@ mod tests {
                 reason: Some("no longer needed".to_string()),
                 caller_turn_id: Some(42),
             },
-            Request::Cancel { id: None },
-            Request::Cancel { id: Some(9) },
+            Request::Cancel {
+                id: None,
+                keep_coding: false,
+            },
+            Request::Cancel {
+                id: Some(9),
+                keep_coding: true,
+            },
             Request::Status,
             Request::Speak {
                 action: SpeakAction::Toggle,
@@ -1135,6 +1183,8 @@ mod tests {
                 project_slug: Some("meetovo-mcp".to_string()),
                 title: Some("Fix test".to_string()),
                 model: None,
+                parent_turn_id: Some(42),
+                from_agent_turn: true,
             },
             Request::CodingSend {
                 id: "cs-1".to_string(),
@@ -1144,6 +1194,16 @@ mod tests {
                 id: Some("cs-1".to_string()),
             },
             Request::CodingStatus { id: None },
+            Request::CodingWait {
+                ids: vec!["cs-1".to_string(), "cs-2".to_string()],
+                timeout_ms: Some(300_000),
+                caller_turn_id: Some(42),
+            },
+            Request::CodingWait {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            },
             Request::CodingTakeover {
                 id: "cs-1".to_string(),
             },

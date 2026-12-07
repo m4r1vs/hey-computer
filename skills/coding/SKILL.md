@@ -30,11 +30,13 @@ hey-computer coding start \
   --title "Fix parser edge case" \
   "Investigate and fix the edge case in src/render.rs and run cargo test."
 
-# For multi-line prompts, prefer a single-quoted stdin heredoc (prompt args omitted -> reads stdin)
+# For multi-line prompts, prefer a single-quoted stdin heredoc (prompt args omitted -> reads stdin;
+# pass --turn-id from `[Turn metadata: ...]` when running in concurrent threads)
 hey-computer coding start \
   --cli agy \
   --cwd ~/Projects/hey-computer \
   --project hey-computer \
+  --turn-id <turn_id> \
   --title "Verify & fix changes" <<'EOF'
 Multi-line instructions with `backticks` and quotes stay literal and readable.
 EOF
@@ -53,7 +55,13 @@ hey-computer coding send <session-id> "Also add a regression test for empty inpu
 hey-computer coding status
 hey-computer coding status <session-id>
 
-# Wait for one or more orchestrated coding sessions to finish running (no hand-rolled polling loop needed)
+# Wait for coding sessions from inside an assistant turn:
+# ALWAYS prefer the synchronous blocking `threads` MCP tool `wait_coding_sessions`
+# (blocks cleanly inside a single tool call without backgrounding a shell task):
+#   call_mcp_tool(ServerName="threads", ToolName="wait_coding_sessions",
+#                 Arguments={"ids": ["<id1>", "<id2>"], "caller_turn_id": <turn_id>})
+#
+# CLI fallback (for interactive terminals or offline polling):
 hey-computer coding wait <id1> [id2 ...] [--poll-secs 2.0] [--json]
 
 # Hand live control to the user (flushes transcript, opens `claude/agy --resume` in tmux, focuses Ghostty)
@@ -78,7 +86,7 @@ hey-computer coding jump <cli> <conv-id>
 ## Orchestration Best Practices
 
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
-- **Parallelize independent work:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks, then wait for them cleanly with `hey-computer coding wait <id1> <id2> ... --json` (or inspect with `hey-computer coding status`). Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
+- **Parallelize independent work & wait synchronously:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait for them via the blocking `threads` MCP tool `wait_coding_sessions` (never background `hey-computer coding wait` via `run_command`). Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
   - When the user says *"take it back and finish tests"* (or presses the tmux handback keybind), `hey-computer coding handback` closes the TUI cleanly, captures a summary of what the user did interactively, and resumes the exact conversation ID under the orchestrator.

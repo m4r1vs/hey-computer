@@ -629,6 +629,7 @@ pub fn send_cancel_thread(
             &socket,
             &Request::Cancel {
                 id: Some(conversation_id),
+                keep_coding: false,
             },
         )
         .await

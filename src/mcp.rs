@@ -1232,7 +1232,7 @@ fn subagent_tool_schemas() -> Value {
     ])
 }
 
-/// Validated arguments to one of the 8 `threads` internal MCP tools.
+/// Validated arguments to one of the 9 `threads` internal MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadsToolCall {
     NotifyUser {
@@ -1268,6 +1268,11 @@ pub enum ThreadsToolCall {
     CancelThread {
         conversation_id: u64,
         reason: Option<String>,
+        caller_turn_id: Option<u64>,
+    },
+    WaitCodingSessions {
+        ids: Vec<String>,
+        timeout_ms: Option<u64>,
         caller_turn_id: Option<u64>,
     },
 }
@@ -1404,6 +1409,52 @@ pub fn parse_threads_tool_args(
                 caller_turn_id,
             })
         }
+        "wait_coding_sessions" => {
+            let raw_ids = obj.get("ids").and_then(Value::as_array).ok_or_else(|| {
+                "`ids` must be a non-empty array of coding session IDs".to_string()
+            })?;
+            if raw_ids.is_empty() {
+                return Err("`ids` must contain at least one coding session ID".to_string());
+            }
+            if raw_ids.len() > 16 {
+                return Err("`ids` may contain at most 16 coding session IDs".to_string());
+            }
+            let mut ids = Vec::with_capacity(raw_ids.len());
+            for entry in raw_ids {
+                let s = entry
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "each entry in `ids` must be a non-empty string".to_string())?;
+                if !ids.iter().any(|existing| existing == s) {
+                    ids.push(s.to_string());
+                }
+            }
+            let timeout_ms = match obj.get("timeout_secs") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let secs = v.as_f64().ok_or_else(|| {
+                        "`timeout_secs` must be a non-negative number when provided".to_string()
+                    })?;
+                    if !secs.is_finite() || secs < 0.0 {
+                        return Err(
+                            "`timeout_secs` must be a finite non-negative number".to_string()
+                        );
+                    }
+                    if secs == 0.0 {
+                        None
+                    } else {
+                        let clamped = secs.min(86_400.0);
+                        Some((clamped * 1000.0).round() as u64)
+                    }
+                }
+            };
+            Ok(ThreadsToolCall::WaitCodingSessions {
+                ids,
+                timeout_ms,
+                caller_turn_id,
+            })
+        }
         other => Err(format!("unknown threads tool `{other}`")),
     }
 }
@@ -1501,6 +1552,15 @@ async fn execute_threads_call(socket: Option<&Path>, call: ThreadsToolCall) -> V
         } => Request::ThreadCancel {
             target_conversation_id: *conversation_id,
             reason: reason.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        ThreadsToolCall::WaitCodingSessions {
+            ids,
+            timeout_ms,
+            caller_turn_id,
+        } => Request::CodingWait {
+            ids: ids.clone(),
+            timeout_ms: *timeout_ms,
             caller_turn_id: *caller_turn_id,
         },
     };
@@ -1608,6 +1668,26 @@ async fn execute_threads_call(socket: Option<&Path>, call: ThreadsToolCall) -> V
             });
             json!({
                 "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::CodingResult { payload }
+            if matches!(call, ThreadsToolCall::WaitCodingSessions { .. }) =>
+        {
+            let sessions = payload
+                .get("sessions")
+                .cloned()
+                .unwrap_or_else(|| payload.clone());
+            let timed_out = payload
+                .get("timed_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let out = json!({
+                "ok": true,
+                "timed_out": timed_out,
+                "sessions": sessions,
+            });
+            json!({
+                "content": [{ "type": "text", "text": out.to_string() }],
             })
         }
         other => mcp_error_result(format!("unexpected daemon reply: {other:?}")),
@@ -1752,9 +1832,32 @@ fn threads_tool_schemas() -> Value {
                         "type": "string",
                         "description": "Optional short reason for cancellation."
                     },
-                    "caller_turn_id": caller_turn_id_prop
+                    "caller_turn_id": caller_turn_id_prop.clone()
                 },
                 "required": ["conversation_id"]
+            }
+        },
+        {
+            "name": "wait_coding_sessions",
+            "description": "Synchronously block until all listed orchestrated coding sessions finish running (idle, exited, failed, or handed off) and return their final status and summaries without backgrounding a shell command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "description": "Orchestrated coding session IDs (e.g. [\"cs-...\"]) to wait for."
+                    },
+                    "timeout_secs": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Optional maximum seconds to wait before returning current status with timed_out=true (0 or omitted = unlimited)."
+                    },
+                    "caller_turn_id": caller_turn_id_prop
+                },
+                "required": ["ids"]
             }
         }
     ])
@@ -2710,7 +2813,7 @@ mod tests {
     fn threads_schemas_and_argument_validation_enforce_bounds() {
         let schemas = threads_tool_schemas();
         let tools = schemas.as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -2723,6 +2826,7 @@ mod tests {
                 "send_thread_message",
                 "check_inbox",
                 "cancel_thread",
+                "wait_coding_sessions",
             ]
         );
         for tool in tools {
@@ -2822,6 +2926,39 @@ mod tests {
                 reason: Some("superseded".to_string()),
                 caller_turn_id: None,
             }
+        );
+        assert_eq!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": [" cs-1 ", "cs-2", "cs-1"], "timeout_secs": 12.5, "caller_turn_id": 9})
+            )
+            .unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string(), "cs-2".to_string()],
+                timeout_ms: Some(12_500),
+                caller_turn_id: Some(9),
+            }
+        );
+        assert_eq!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": ["cs-1"], "timeout_secs": 0})
+            )
+            .unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            }
+        );
+        assert!(parse_threads_tool_args("wait_coding_sessions", &json!({"ids": []})).is_err());
+        assert!(parse_threads_tool_args("wait_coding_sessions", &json!({"ids": [""]})).is_err());
+        assert!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": ["cs-1"], "timeout_secs": -1})
+            )
+            .is_err()
         );
 
         // Exact char limits are accepted, +1 char is rejected.
@@ -3066,6 +3203,21 @@ mod tests {
                                 assert_eq!(reason.as_deref(), Some("superseded"));
                                 Reply::Cancelled { id: Some(7) }
                             }
+                            Request::CodingWait {
+                                ids,
+                                timeout_ms,
+                                caller_turn_id,
+                            } => {
+                                assert_eq!(ids, vec!["cs-1".to_string()]);
+                                assert_eq!(timeout_ms, Some(60_000));
+                                assert_eq!(caller_turn_id, Some(42));
+                                Reply::CodingResult {
+                                    payload: json!({
+                                        "timed_out": false,
+                                        "sessions": [{"id": "cs-1", "status": "idle", "last_summary": "All checks passed"}]
+                                    }),
+                                }
+                            }
                             other => panic!("unexpected threads request: {other:?}"),
                         };
                         let mut out = crate::protocol::encode(&reply);
@@ -3107,7 +3259,7 @@ mod tests {
         );
         let list_resp: Value =
             serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
 
         // Concurrent non-blocking proof: send slow blocking `ask_user` ("Deploy now?")
         // AND fast `notify_user` + `list_threads`; fast calls return BEFORE `ask_user`!
@@ -3149,6 +3301,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": "t-send", "method": "tools/call", "params": {"name": "send_thread_message", "arguments": {"conversation_id": 7, "message": "Hold daily note", "wake_if_idle": true}}}),
             json!({"jsonrpc": "2.0", "id": "t-inbox", "method": "tools/call", "params": {"name": "check_inbox"}}),
             json!({"jsonrpc": "2.0", "id": "t-cancel", "method": "tools/call", "params": {"name": "cancel_thread", "arguments": {"conversation_id": 7, "reason": "superseded"}}}),
+            json!({"jsonrpc": "2.0", "id": "t-wait-coding", "method": "tools/call", "params": {"name": "wait_coding_sessions", "arguments": {"ids": ["cs-1"], "timeout_secs": 60, "caller_turn_id": 42}}}),
             json!({"jsonrpc": "2.0", "id": "t-err", "method": "tools/call", "params": {"name": "read_thread", "arguments": {"conversation_id": 999}}}),
             json!({"jsonrpc": "2.0", "id": "t-fail", "method": "tools/call", "params": {"name": "send_thread_message", "arguments": {"conversation_id": 888, "message": "Ping"}}}),
         ] {
@@ -3187,6 +3340,13 @@ mod tests {
                 "t-cancel" => {
                     let v: Value = serde_json::from_str(text).unwrap();
                     assert_eq!(v, json!({"ok": true, "cancelled": 7}));
+                }
+                "t-wait-coding" => {
+                    let v: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(v["ok"], true);
+                    assert_eq!(v["timed_out"], false);
+                    assert_eq!(v["sessions"][0]["id"], "cs-1");
+                    assert_eq!(v["sessions"][0]["status"], "idle");
                 }
                 "t-err" => {
                     assert_eq!(resp["result"]["isError"], true);

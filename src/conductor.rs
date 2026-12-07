@@ -584,6 +584,14 @@ struct RunningHandles {
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
 }
 
+impl RunningHandles {
+    fn has_inflight_threads_tool(&self, tool_name: &str) -> bool {
+        self.inflight_threads_calls
+            .lock()
+            .is_ok_and(|calls| calls.iter().any(|(_, name)| name == tool_name))
+    }
+}
+
 struct RunningThreadState {
     turn_id: u64,
     request: String,
@@ -624,6 +632,8 @@ struct LiveThread {
     running: Option<RunningThreadState>,
     inbox: VecDeque<QueuedItem>,
 }
+
+type ThreadCancelResult = std::result::Result<(Option<u64>, Vec<u64>), String>;
 
 enum Message {
     Ask(Box<Ask>),
@@ -703,7 +713,7 @@ enum Message {
         target_conversation_id: u64,
         reason: Option<String>,
         caller_turn_id: Option<u64>,
-        reply: oneshot::Sender<std::result::Result<Option<u64>, String>>,
+        reply: oneshot::Sender<ThreadCancelResult>,
     },
     Wake,
     Shutdown,
@@ -1090,7 +1100,7 @@ impl Handle {
         target_conversation_id: u64,
         reason: Option<String>,
         caller_turn_id: Option<u64>,
-    ) -> std::result::Result<Option<u64>, String> {
+    ) -> std::result::Result<(Option<u64>, Vec<u64>), String> {
         let (tx, rx) = oneshot::channel();
         self.messages
             .send(Message::ThreadCancel {
@@ -1747,13 +1757,24 @@ impl Handle {
     /// Cancel ongoing TTS playback (`only == None`, never cancelling running threads)
     /// or cancel a specific thread / turn / subagent / caller (`only == Some(id)`).
     pub fn cancel(&self, only: Option<u64>, reason: FailReason) -> Option<u64> {
+        self.cancel_with_turn_ids(only, reason).0
+    }
+
+    /// Same as [`Self::cancel`], additionally returning every individual `turn_id`
+    /// whose cancellation token was tripped (used for coding-session cancel cascade).
+    pub fn cancel_with_turn_ids(
+        &self,
+        only: Option<u64>,
+        reason: FailReason,
+    ) -> (Option<u64>, Vec<u64>) {
         let speech_stopped = self.presenter.stop_speech(only);
         let Some(target) = only else {
             // Bare cancel (`id == None`) only stops ongoing TTS speech and leaves
             // active threads running cleanly.
-            return speech_stopped;
+            return (speech_stopped, Vec::new());
         };
 
+        let mut cancelled_turns = Vec::new();
         let cancelled = self.shared.lock().ok().and_then(|mut shared| {
             let mut matched = None;
             let exact_entry = shared
@@ -1765,12 +1786,16 @@ impl Handle {
             if let Some((conv_id, token)) = exact_entry {
                 if token.cancel(reason) {
                     matched = Some(target);
+                    cancelled_turns.push(target);
                 }
                 if conv_id == target {
                     shared.cancelled_convs.insert(conv_id);
-                    for entry in shared.thread_turns.values() {
+                    for (&turn_id, entry) in &shared.thread_turns {
                         if entry.conv_id == conv_id && entry.token.cancel(reason) {
                             matched.get_or_insert(target);
+                            if !cancelled_turns.contains(&turn_id) {
+                                cancelled_turns.push(turn_id);
+                            }
                         }
                     }
                 }
@@ -1779,6 +1804,9 @@ impl Handle {
                 for (&turn_id, entry) in &shared.thread_turns {
                     if entry.conv_id == target && entry.token.cancel(reason) {
                         matched.get_or_insert(turn_id);
+                        if !cancelled_turns.contains(&turn_id) {
+                            cancelled_turns.push(turn_id);
+                        }
                     }
                 }
             } else if let Some(token) = shared.restricted_tasks.get(&target) {
@@ -1794,7 +1822,18 @@ impl Handle {
         if cancelled.is_some() {
             self.wake();
         }
-        cancelled.or(speech_stopped)
+        (cancelled.or(speech_stopped), cancelled_turns)
+    }
+
+    /// Return the active `turn_id` when exactly one visible human thread is
+    /// currently running; returns `None` when zero or multiple threads are active.
+    pub fn resolve_unique_running_human_turn(&self) -> Option<u64> {
+        let shared = self.shared.lock().ok()?;
+        if shared.human_active_threads.len() == 1 {
+            Some(shared.human_active_threads[0].turn_id)
+        } else {
+            None
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -2308,6 +2347,7 @@ enum TurnAbort {
     ToolLimit(usize),
     RepeatToolLoop { count: usize, tool: String },
     DeniedTool(String),
+    FabricatedProtocolTag(&'static str),
     AttachedTo(u64),
     Cancelled(FailReason),
 }
@@ -7121,7 +7161,7 @@ impl Conductor {
         target_conversation_id: u64,
         reason: Option<String>,
         caller_turn_id: Option<u64>,
-    ) -> std::result::Result<Option<u64>, String> {
+    ) -> std::result::Result<(Option<u64>, Vec<u64>), String> {
         let (caller_conv_id, _) = self.correlate_threads_caller("cancel_thread", caller_turn_id)?;
         if caller_conv_id == target_conversation_id {
             return Err("a thread cannot cancel itself via cancel_thread".to_string());
@@ -7157,6 +7197,7 @@ impl Conductor {
             tracing::info!("thread #{target_conversation_id} cancelled via cancel_thread: {r}");
         }
         let mut matched = None;
+        let mut cancelled_turns = Vec::new();
         if let Ok(mut shared) = self.shared.lock() {
             shared.cancelled_convs.insert(target_conversation_id);
             for (&tid, entry) in &shared.thread_turns {
@@ -7164,6 +7205,9 @@ impl Conductor {
                     && entry.token.cancel(FailReason::Cancelled)
                 {
                     matched.get_or_insert(tid);
+                    if !cancelled_turns.contains(&tid) {
+                        cancelled_turns.push(tid);
+                    }
                 }
             }
         }
@@ -7172,8 +7216,11 @@ impl Conductor {
             && running.token.cancel(FailReason::Cancelled)
         {
             matched.get_or_insert(running.turn_id);
+            if !cancelled_turns.contains(&running.turn_id) {
+                cancelled_turns.push(running.turn_id);
+            }
         }
-        Ok(matched)
+        Ok((matched, cancelled_turns))
     }
 
     /// Start the agent ahead of any request, with a default session ready.
@@ -8516,11 +8563,160 @@ fn summarize_denied_detail(detail: &str) -> String {
     truncated
 }
 
+/// Sentinel token the assistant emits when yielding to wait for a backgrounded
+/// `run_command` task so it never attempts a zero-token EOS after `</thought>`.
+pub(crate) const WAIT_BG_TOKEN: &str = "WAIT_BG";
+
+const MAX_PROTOCOL_SCAN_BYTES: usize = 4096;
+const MAX_PROTOCOL_HOLD_CHARS: usize = 512;
+
+pub(crate) fn is_wait_sentinel(text: &str) -> bool {
+    is_suppressed(text, WAIT_BG_TOKEN, &[])
+}
+
+pub(crate) fn could_be_wait_sentinel_prefix(text: &str) -> bool {
+    could_be_suppressed_prefix(text, WAIT_BG_TOKEN)
+}
+
+/// Strip one or more leading standalone `WAIT_BG` lines from `text` in place.
+/// Returns `true` if at least one sentinel line was removed.
+pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
+    let mut stripped_any = false;
+    loop {
+        let trimmed_start = text.trim_start_matches(['\r', '\n', ' ', '\t']);
+        if let Some(nl_pos) = trimmed_start.find('\n') {
+            let first_line = &trimmed_start[..nl_pos];
+            if is_wait_sentinel(first_line) {
+                let rest = trimmed_start[nl_pos + 1..].trim_start_matches(['\r', '\n']);
+                *text = rest.to_string();
+                stripped_any = true;
+                continue;
+            }
+        }
+        break;
+    }
+    stripped_any
+}
+
+fn update_fence_state(trimmed_line: &str, in_fence: &mut Option<char>) -> bool {
+    let fence_char = if trimmed_line.starts_with("```") {
+        Some('`')
+    } else if trimmed_line.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    };
+    if let Some(ch) = fence_char {
+        match *in_fence {
+            None => {
+                *in_fence = Some(ch);
+                return true;
+            }
+            Some(open) if open == ch => {
+                *in_fence = None;
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Detect fabricated `<SYSTEM_MESSAGE>` or `<task_notification>` protocol blocks
+/// emitted outside Markdown code fences.
+pub(crate) fn detect_fabricated_protocol_tag(text: &str) -> Option<&'static str> {
+    let mut in_fence: Option<char> = None;
+    let mut saw_system_message = false;
+    let mut saw_task_notification = false;
+    let mut saw_bg_finished = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if update_fence_state(trimmed, &mut in_fence) {
+            continue;
+        }
+        if in_fence.is_some() || trimmed.is_empty() {
+            continue;
+        }
+        if saw_system_message
+            && (trimmed.starts_with("[Message] ") || trimmed == "</SYSTEM_MESSAGE>")
+        {
+            return Some("<SYSTEM_MESSAGE>");
+        }
+        if saw_task_notification
+            && (trimmed.starts_with("<task_id>")
+                || trimmed.starts_with("<status>")
+                || trimmed == "</task_notification>")
+        {
+            return Some("<task_notification>");
+        }
+        if saw_bg_finished && trimmed == "<task_notification>" {
+            return Some("<task_notification>");
+        }
+
+        if trimmed == "<SYSTEM_MESSAGE>" {
+            saw_system_message = true;
+            saw_bg_finished = false;
+        } else if trimmed == "<task_notification>" {
+            saw_task_notification = true;
+            saw_bg_finished = false;
+        } else {
+            saw_bg_finished =
+                trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]");
+        }
+    }
+    None
+}
+
+/// Returns `true` when `text` (while short) looks like the opening prefix of a
+/// fabricated `<SYSTEM_MESSAGE>` / `<task_notification>` block, so `TurnOutput`
+/// holds flushing until the confirming line arrives and triggers an abort.
+pub(crate) fn could_be_fabricated_tag_prefix(text: &str) -> bool {
+    if text.chars().count() > MAX_PROTOCOL_HOLD_CHARS {
+        return false;
+    }
+    let mut in_fence: Option<char> = None;
+    let mut last_non_empty: Option<&str> = None;
+    let mut saw_open_envelope = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if update_fence_state(trimmed, &mut in_fence) {
+            continue;
+        }
+        if in_fence.is_some() || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "<SYSTEM_MESSAGE>"
+            || trimmed == "<task_notification>"
+            || (trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]"))
+        {
+            saw_open_envelope = true;
+        }
+        last_non_empty = Some(trimmed);
+    }
+
+    if in_fence.is_some() {
+        return false;
+    }
+    if saw_open_envelope {
+        return true;
+    }
+    let Some(last) = last_non_empty else {
+        return false;
+    };
+    "<SYSTEM_MESSAGE>".starts_with(last)
+        || "<task_notification>".starts_with(last)
+        || "[Background task ".starts_with(last)
+        || last.starts_with("[Background task ")
+}
+
 /// One prompt, from `session/prompt` to its stop reason, isolated to one
 /// session via its [`SessionSubscription`].
 struct TurnOutput {
     answer: String,
     current_segment: String,
+    protocol_scan_buf: String,
     segment_flushed: bool,
     saw_exempt_tool_since_chunk: bool,
     speech_started: bool,
@@ -8532,11 +8728,44 @@ impl TurnOutput {
         Self {
             answer: String::new(),
             current_segment: String::new(),
+            protocol_scan_buf: String::new(),
             segment_flushed: false,
             saw_exempt_tool_since_chunk: false,
             speech_started: false,
             promoted_notes: Vec::new(),
         }
+    }
+
+    fn on_thought_boundary(&mut self) {
+        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
+            self.current_segment.clear();
+        }
+        self.protocol_scan_buf.clear();
+    }
+
+    fn append_protocol_scan(&mut self, delta: &str) -> Option<&'static str> {
+        self.protocol_scan_buf.push_str(delta);
+        if let Some(tag) = detect_fabricated_protocol_tag(&self.protocol_scan_buf) {
+            return Some(tag);
+        }
+        if self.protocol_scan_buf.len() > MAX_PROTOCOL_SCAN_BYTES {
+            let cut_from = self
+                .protocol_scan_buf
+                .len()
+                .saturating_sub(MAX_PROTOCOL_SCAN_BYTES / 2);
+            let mut idx = cut_from;
+            while idx < self.protocol_scan_buf.len()
+                && !self.protocol_scan_buf.is_char_boundary(idx)
+            {
+                idx += 1;
+            }
+            if let Some(nl) = self.protocol_scan_buf[idx..].find('\n') {
+                self.protocol_scan_buf.drain(..idx + nl + 1);
+            } else {
+                self.protocol_scan_buf.drain(..idx);
+            }
+        }
+        None
     }
 
     fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
@@ -8583,14 +8812,21 @@ impl TurnOutput {
         self.flush_text(seg, ctx);
     }
 
-    fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) {
+    /// Buffer or stream an assistant text delta. Returns `Some(tag)` if a
+    /// fabricated `<SYSTEM_MESSAGE>` / `<task_notification>` block is detected,
+    /// without flushing the fabricated payload.
+    fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) -> Option<&'static str> {
         if delta.is_empty() {
-            return;
+            return None;
+        }
+        if let Some(tag) = self.append_protocol_scan(delta) {
+            return Some(tag);
         }
         if self.saw_exempt_tool_since_chunk {
             self.saw_exempt_tool_since_chunk = false;
             if !self.segment_flushed
                 && !self.current_segment.is_empty()
+                && !is_wait_sentinel(&self.current_segment)
                 && !self.current_segment.ends_with(char::is_whitespace)
                 && !delta.starts_with(char::is_whitespace)
             {
@@ -8599,14 +8835,40 @@ impl TurnOutput {
         }
         if self.segment_flushed {
             self.flush_text(delta.to_string(), ctx);
-            return;
+            return None;
         }
-        self.current_segment.push_str(delta);
+        // If the prior chunk was a standalone `WAIT_BG` sentinel and the next
+        // chunk starts a new block (non-identifier char), drop the sentinel.
+        if is_wait_sentinel(&self.current_segment)
+            && delta
+                .chars()
+                .next()
+                .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            self.current_segment.clear();
+            let trimmed = delta.trim_start_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return None;
+            }
+            self.current_segment.push_str(trimmed);
+        } else {
+            self.current_segment.push_str(delta);
+        }
+        if !is_wait_sentinel(&self.current_segment) {
+            strip_leading_wait_sentinels(&mut self.current_segment);
+        }
+        if self.current_segment.is_empty() {
+            return None;
+        }
         let hold_for_silent = self.answer.is_empty()
             && ctx
                 .silent_token
                 .is_some_and(|tok| could_be_suppressed_prefix(&self.current_segment, tok));
+        let hold_for_wait = could_be_wait_sentinel_prefix(&self.current_segment);
+        let hold_for_protocol = could_be_fabricated_tag_prefix(&self.current_segment);
         if !hold_for_silent
+            && !hold_for_wait
+            && !hold_for_protocol
             && ctx.narration_max_chars.is_none_or(|max| {
                 self.current_segment.trim().chars().count() > max
                     || crate::present::is_rich(&self.current_segment)
@@ -8614,6 +8876,7 @@ impl TurnOutput {
         {
             self.flush_segment(ctx);
         }
+        None
     }
 
     fn on_tool_start(
@@ -8624,6 +8887,10 @@ impl TurnOutput {
         last_icons_len: &mut usize,
         ctx: &TurnContext<'_>,
     ) {
+        self.protocol_scan_buf.clear();
+        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
+            self.current_segment.clear();
+        }
         if is_exempt {
             self.saw_exempt_tool_since_chunk = true;
             return;
@@ -8691,6 +8958,12 @@ impl TurnOutput {
     }
 
     fn finalize(&mut self, has_widgets: bool, has_denied: bool, ctx: &TurnContext<'_>) {
+        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
+            self.current_segment.clear();
+        }
+        if !self.current_segment.is_empty() {
+            strip_leading_wait_sentinels(&mut self.current_segment);
+        }
         if !self.current_segment.is_empty() {
             let silent_match = self.answer.is_empty()
                 && !has_widgets
@@ -8950,8 +9223,12 @@ async fn turn(
         }
         was_paused = paused_question;
 
-        let hold_inactivity =
-            paused_question || ctx.delegate_state.is_some_and(|s| s.has_active_children());
+        let waiting_coding = ctx
+            .running
+            .is_some_and(|r| r.has_inflight_threads_tool("wait_coding_sessions"));
+        let hold_inactivity = paused_question
+            || waiting_coding
+            || ctx.delegate_state.is_some_and(|s| s.has_active_children());
         if held_inactivity && !hold_inactivity {
             // All delegated children have finished; give the parent a fresh
             // inactivity window to process their results.
@@ -9043,10 +9320,15 @@ async fn turn(
                 if let Some(chunk) = acp::chunk_text(&update) {
                     if !chunk.is_empty() {
                         first_text.get_or_insert_with(|| started.elapsed());
-                        out.push_chunk(chunk, ctx);
+                        if let Some(tag) = out.push_chunk(chunk, ctx) {
+                            break Err(TurnAbort::FabricatedProtocolTag(tag));
+                        }
                     }
                 } else {
                     match update.get("sessionUpdate").and_then(Value::as_str) {
+                        Some("agent_thought_chunk") => {
+                            out.on_thought_boundary();
+                        }
                         Some("tool_call") => {
                             if tracker.record_update(&update) {
                                 let kind = update
@@ -9506,6 +9788,19 @@ async fn turn(
                         FailReason::Denied,
                         format!(
                             "The assistant attempted a denied tool (`{summary}`) {context} and was stopped."
+                        ),
+                        true,
+                    )
+                }
+                TurnAbort::FabricatedProtocolTag(tag) => {
+                    tracing::warn!(
+                        "request {id}: +{:.2} s aborted fabricated {tag} block in model output",
+                        at()
+                    );
+                    (
+                        FailReason::AgentError,
+                        format!(
+                            "The assistant hallucinated an internal `{tag}` block and was stopped. Please retry."
                         ),
                         true,
                     )
@@ -11667,6 +11962,286 @@ done
         store.flush().await;
         let rehomed_rec = store::get_turn(&state_dir, t_attach).unwrap().unwrap();
         assert_eq!(rehomed_rec.conversation_id, t1);
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_output_strips_wait_bg_and_detects_fabricated_protocol_tags() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let budgets = Budgets {
+            inactivity: None,
+            max_turn: None,
+            max_tool_calls: None,
+            max_repeat_tool_calls: None,
+        };
+        fn make_ctx<'a>(
+            policy: &'a LanePolicy,
+            icons: &'a IconResolver,
+            budgets: Budgets,
+            presenter: &'a Arc<dyn Presenter>,
+        ) -> TurnContext<'a> {
+            TurnContext {
+                policy,
+                icons,
+                initial_icons: &[],
+                budgets,
+                presenter: Some(presenter),
+                emit_progress_toasts: false,
+                detach_to_present: false,
+                emit_speech: true,
+                force_speech: true,
+                stream_tx: None,
+                delegate_state: None,
+                agent_dir: None,
+                store: None,
+                id: 77,
+                conversation_id: 77,
+                profile: None,
+                project_slug: None,
+                narration_max_chars: Some(240),
+                silent_token: Some(SILENT_COMPLETION_TOKEN),
+                running: None,
+            }
+        }
+
+        // 1. Split `WAIT_BG` chunks held back, cleared on thought boundary before direct answer.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            assert_eq!(out.push_chunk("WAIT", &ctx), None);
+            assert_eq!(out.push_chunk("_BG", &ctx), None);
+            assert!(!out.speech_started && recorder.items().is_empty());
+            out.on_thought_boundary();
+            assert_eq!(out.push_chunk("Done! All checks passed.", &ctx), None);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "Done! All checks passed.");
+        }
+
+        // 2. `WAIT_BG` followed by a tool call produces ZERO promoted StatusNote.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            let mut last_progress = None;
+            let mut last_icons_len = 0;
+            assert_eq!(out.push_chunk("WAIT_BG", &ctx), None);
+            out.on_tool_start(false, &[], &mut last_progress, &mut last_icons_len, &ctx);
+            assert!(out.promoted_notes.is_empty());
+            assert_eq!(out.push_chunk("Final result.", &ctx), None);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "Final result.");
+        }
+
+        // 3. `WAIT_BG\nFinal answer` without thought boundary strips the sentinel cleanly.
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            assert_eq!(out.push_chunk("WAIT_BG", &ctx), None);
+            assert_eq!(out.push_chunk("\nAll done.", &ctx), None);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, "All done.");
+        }
+
+        // 4. Degenerate turn ending on `WAIT_BG` alone empties answer (never leaks literal token).
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            assert_eq!(out.push_chunk("  `WAIT_BG`  ", &ctx), None);
+            out.finalize(false, false, &ctx);
+            assert!(out.answer.is_empty());
+        }
+
+        // 5. Normal prose mentioning `WAIT_BG`, `<SYSTEM_MESSAGE>`, or fenced quotes is preserved.
+        let safe_prose = "We added a `WAIT_BG` sentinel to avoid hallucinated `<SYSTEM_MESSAGE>` blocks.\n\n```xml\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:40:00Z sender=task-1\n</SYSTEM_MESSAGE>\n```\n";
+        assert_eq!(detect_fabricated_protocol_tag(safe_prose), None);
+        {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            assert_eq!(out.push_chunk(safe_prose, &ctx), None);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, safe_prose);
+        }
+
+        // 6. All fabricated protocol signatures from turn #22 are detected BEFORE streaming to viewer/TTS.
+        for (chunks, expected_tag) in [
+            (
+                vec![
+                    "\n[Background task `sess/task-26` finished]\n",
+                    "<task_notification>\n",
+                    "<task_id>sess/task-26</task_id>\n",
+                ],
+                "<task_notification>",
+            ),
+            (
+                vec![
+                    "\n<SYSTEM_MES",
+                    "SAGE>\n[Message] timestamp=2026-12-07T00:42:55Z sender=task-42",
+                ],
+                "<SYSTEM_MESSAGE>",
+            ),
+        ] {
+            let recorder = crate::present::Recorder::new();
+            let presenter: Arc<dyn Presenter> = recorder.clone();
+            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
+            let mut out = TurnOutput::new();
+            let mut detected = None;
+            for chunk in chunks {
+                if let Some(tag) = out.push_chunk(chunk, &ctx) {
+                    detected = Some(tag);
+                    break;
+                }
+            }
+            assert_eq!(detected, Some(expected_tag));
+            assert!(
+                out.answer.is_empty() && !out.speech_started && recorder.items().is_empty(),
+                "fabricated {expected_tag} must not flush before abort"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fabricated_protocol_tag_aborts_turn_recycles_session_and_next_turn_succeeds() {
+        let dir =
+            std::env::temp_dir().join(format!("hc-fabricated-tag-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let script = dir.join("mock_agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -u
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if printf '%s' "$line" | grep -q 'HALLUCINATE'; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-07T00:40:00Z sender=t-1\\n</SYSTEM_MESSAGE>"}}}}\n' "$sid"
+        # Wait for session/cancel from conductor
+        while IFS= read -r next; do
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              break
+              ;;
+          esac
+        done
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Clean reply on %s"}}}}\n' "$sid" "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
+        cfg.agent.warm_start = false;
+        cfg.instructions.vault = dir.clone();
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk_ask = |text: &str| AskParams {
+            text: text.to_string(),
+            new: true,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: None,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+        };
+
+        let (tx1, rx1) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("HALLUCINATE"), Sink::Client(tx1))
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), rx1)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::AgentError);
+                assert!(message.contains("<SYSTEM_MESSAGE>"), "{message}");
+            }
+            other => panic!("expected AgentError on fabricated tag, got {other:?}"),
+        }
+
+        // Next turn succeeds cleanly on a recycled session (s-2, not poisoned s-1).
+        let (tx2, rx2) = oneshot::channel();
+        let _ = handle.ask(mk_ask("NORMAL"), Sink::Client(tx2)).unwrap();
+        match tokio::time::timeout(Duration::from_secs(5), rx2)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Clean reply on s-2"),
+            other => panic!("expected clean Answer on recycled session, got {other:?}"),
+        }
 
         handle.shutdown();
         let _ = task.await;

@@ -72,7 +72,12 @@ subcommand is a client.
   or on the next queued turn), whereas `interrupt = true` (`-I`/`--interrupt`) steers via
   `session/cancel` without closing the session. Pre-tool plain text within
   `threads.narration_max_chars` is promoted to `StatusNoteKind::Narration` + live status
-  instead of leaking into final answers. Interactive silent completion
+  instead of leaking into final answers. Standalone `WAIT_BG` wait sentinels emitted when
+  pausing for a backgrounded `run_command` are held back and silently stripped across thought,
+  tool, and finalization boundaries; bare `<SYSTEM_MESSAGE>` / `<task_notification>` protocol
+  blocks outside fenced code blocks trigger `TurnAbort::FabricatedProtocolTag` (aborting
+  before hallucination-driven tool calls fire and marking the ACP session `broken = true` for
+  recycling). Interactive silent completion
   (`present.allow_silent_completion`, `SILENT_OK`) lets visible human apparent-action turns
   complete without notifications or TTS: `could_be_suppressed_prefix` holds back streamed
   chunks/TTS only while buffered text can still match `SILENT_OK`, safety guards refuse
@@ -114,10 +119,15 @@ subcommand is a client.
   `"threads"` for internal stdio servers), loading `env_files` / `header_files` at prepare time
   (trimmed, `16 KiB` cap, skipping servers with missing secret files without logging secret
   values). Internal `mcp-threads` exposes `notify_user`, blocking `ask_user`,
-  `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`, and
-  `cancel_thread` over concurrent per-call tasks so `ask_user` never blocks `notify_user` or
-  `list_threads`. Per-profile `mcp_servers` allowlists and per-lane MCP/threads boundaries are
-  enforced on `call_mcp_tool` / `mcp_*` permission requests in `policy.rs`.
+  `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`,
+  `cancel_thread`, and blocking `wait_coding_sessions` (backed by `CodingManager::wait_sessions`
+  via `watch::Sender<u64>` and holding turn inactivity while in-flight) over concurrent per-call
+  tasks so blocking calls never stall `notify_user` or `list_threads`. Explicit `Cancel` and
+  `ThreadCancel` requests cascade-stop live `Orchestrator`-owned coding sessions associated
+  with cancelled `parent_turn_id`s (opt-out via `cancel --keep-coding`; user-owned takeover
+  sessions and steer/attach redirects are never stopped). Per-profile `mcp_servers` allowlists
+  and per-lane MCP/threads boundaries are enforced on `call_mcp_tool` / `mcp_*` permission
+  requests in `policy.rs`.
 - `environment`: the agent's private `--gemini-dir` (settings.json, linked skills;
   the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
   `triage-workspace/` (minimal JSON-only Tier 3 routing classifier), `restricted-workspace/`,

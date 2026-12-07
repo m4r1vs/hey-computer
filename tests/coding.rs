@@ -757,6 +757,7 @@ exit 0
             project_slug: Some("demo-proj".to_string()),
             title: Some("Demo Task".to_string()),
             model: None,
+            parent_turn_id: None,
         })
         .await
         .unwrap();
@@ -981,6 +982,7 @@ done
             project_slug: None,
             title: Some("Running Agy".to_string()),
             model: None,
+            parent_turn_id: None,
         })
         .await
         .unwrap();
@@ -998,6 +1000,7 @@ done
             project_slug: None,
             title: Some("Running Claude".to_string()),
             model: None,
+            parent_turn_id: None,
         })
         .await
         .unwrap();
