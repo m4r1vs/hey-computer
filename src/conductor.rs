@@ -9067,7 +9067,7 @@ async fn turn(
     let mut deadline: Option<Instant> = budgets.inactivity.map(|d| Instant::now() + d);
     let mut remaining_turn: Option<Duration> = budgets.max_turn;
     let mut turn_active_since: Option<Instant> = budgets.max_turn.map(|_| Instant::now());
-    let mut was_paused = false;
+    let mut held_timers = false;
 
     let at = || started.elapsed().as_secs_f64();
     let emit_progress = |last: &mut Option<String>,
@@ -9183,7 +9183,6 @@ async fn turn(
         out.promoted_notes.clone()
     };
 
-    let mut held_inactivity = false;
     let ended = loop {
         let delegate_notified = ctx.delegate_state.map(|s| s.activity.notified());
         tokio::pin!(delegate_notified);
@@ -9210,33 +9209,32 @@ async fn turn(
         let paused_question = ctx
             .running
             .is_some_and(|r| r.is_needs_attention.load(Ordering::Acquire));
-        if paused_question && !was_paused {
+        let waiting_coding = ctx
+            .running
+            .is_some_and(|r| r.has_inflight_threads_tool("wait_coding_sessions"));
+        // Pause both inactivity and max_turn budgets during blocking waits
+        // (`ask_user`, `wait_coding_sessions`, or active delegated subagents)
+        // so time spent waiting on a child or user does not burn the parent's
+        // turn budget.
+        let hold_timers = paused_question
+            || waiting_coding
+            || ctx.delegate_state.is_some_and(|s| s.has_active_children());
+        if hold_timers && !held_timers {
             if let (Some(rem), Some(since)) = (&mut remaining_turn, turn_active_since.take()) {
                 *rem = rem.saturating_sub(since.elapsed());
             }
             deadline = None;
-        } else if !paused_question && was_paused {
+        } else if !hold_timers && held_timers {
+            // Blocking wait finished; resume the remaining max_turn budget and
+            // grant a fresh inactivity window to process results.
             if remaining_turn.is_some() {
                 turn_active_since = Some(Instant::now());
             }
             deadline = budgets.inactivity.map(|d| Instant::now() + d);
         }
-        was_paused = paused_question;
+        held_timers = hold_timers;
 
-        let waiting_coding = ctx
-            .running
-            .is_some_and(|r| r.has_inflight_threads_tool("wait_coding_sessions"));
-        let hold_inactivity = paused_question
-            || waiting_coding
-            || ctx.delegate_state.is_some_and(|s| s.has_active_children());
-        if held_inactivity && !hold_inactivity {
-            // All delegated children have finished; give the parent a fresh
-            // inactivity window to process their results.
-            deadline = budgets.inactivity.map(|d| Instant::now() + d);
-        }
-        held_inactivity = hold_inactivity;
-
-        let cur_turn_deadline = if paused_question {
+        let cur_turn_deadline = if hold_timers {
             None
         } else {
             match (remaining_turn, turn_active_since) {
@@ -9269,7 +9267,7 @@ async fn turn(
                     None => std::future::pending::<()>().await,
                 }
             } => Step::DelegateActivity,
-            () = sleep_until(if hold_inactivity { None } else { deadline }) => Step::Quiet,
+            () = sleep_until(if hold_timers { None } else { deadline }) => Step::Quiet,
             () = sleep_until(cur_turn_deadline) => Step::TurnTimeout,
             reason = interrupts.wait() => Step::Cancelled(reason),
         };
@@ -9314,7 +9312,7 @@ async fn turn(
                 {
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                if !paused_question {
+                if !hold_timers {
                     deadline = budgets.inactivity.map(|d| Instant::now() + d);
                 }
                 if let Some(chunk) = acp::chunk_text(&update) {
@@ -9583,7 +9581,7 @@ async fn turn(
                     client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
                     break Err(TurnAbort::TurnTimeout(limit));
                 }
-                if !paused_question {
+                if !hold_timers {
                     deadline = budgets.inactivity.map(|d| Instant::now() + d);
                 }
                 let _ = tracker.record_permission(params.get("toolCall"));
@@ -12241,6 +12239,415 @@ done
         {
             Reply::Answer { text, .. } => assert_eq!(text, "Clean reply on s-2"),
             other => panic!("expected clean Answer on recycled session, got {other:?}"),
+        }
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_turn_secs_pauses_during_wait_coding_sessions_and_resumes_after() {
+        let dir =
+            std::env::temp_dir().join(format!("hc-max-turn-wait-coding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let script = dir.join("mock_agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -u
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if printf '%s' "$line" | grep -q 'WAIT_THEN_EXCEED'; then
+        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-wait-2","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{"ServerName":"threads","ToolName":"wait_coding_sessions","Arguments":{}}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
+        sleep 1.0
+        done_tc='{"sessionUpdate":"tool_call_update","toolCallId":"tc-wait-2","status":"completed"}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$done_tc"
+        (
+          i=0
+          while [ "$i" -lt 20 ]; do
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}\n' "$sid"
+            sleep 0.1
+            i=$((i + 1))
+          done
+        ) &
+        bg_pid=$!
+        while IFS= read -r next; do
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              kill "$bg_pid" 2>/dev/null || true
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              break
+              ;;
+          esac
+        done
+      elif printf '%s' "$line" | grep -q 'WAIT_COMPLETE'; then
+        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-wait-1","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{"ServerName":"threads","ToolName":"wait_coding_sessions","Arguments":{}}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
+        sleep 1.1
+        done_tc='{"sessionUpdate":"tool_call_update","toolCallId":"tc-wait-1","status":"completed"}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$done_tc"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Coding sessions finished"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
+        cfg.agent.warm_start = false;
+        cfg.agent.max_turn_secs = 0.6;
+        cfg.agent.inactivity_timeout_secs = 0.6;
+        cfg.instructions.vault = dir.clone();
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk_ask = |text: &str| AskParams {
+            text: text.to_string(),
+            new: true,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: None,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+        };
+
+        // 1. Waiting inside `wait_coding_sessions` for 1.1 s (> 0.6 s max_turn_secs) succeeds.
+        let (tx1, rx1) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("WAIT_COMPLETE"), Sink::Client(tx1))
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), rx1)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Coding sessions finished"),
+            other => panic!("expected Answer after wait_coding_sessions, got {other:?}"),
+        }
+
+        // 2. Once `wait_coding_sessions` completes, active work past max_turn_secs still triggers TurnTimeout.
+        let (tx2, rx2) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("WAIT_THEN_EXCEED"), Sink::Client(tx2))
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), rx2)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::Timeout);
+                assert!(
+                    message.contains("ran for more than"),
+                    "expected TurnTimeout message, got: {message}"
+                );
+            }
+            other => {
+                panic!("expected TurnTimeout after wait_coding_sessions resumed, got {other:?}")
+            }
+        }
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_turn_secs_pauses_during_active_delegate_subagent_and_resumes_after() {
+        let dir = std::env::temp_dir().join(format!("hc-max-turn-delegate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let p1_ready = dir.join("p1_ready");
+        let p1_release = dir.join("p1_release");
+        let p2_ready = dir.join("p2_ready");
+        let p2_release = dir.join("p2_release");
+        std::fs::write(&p1_release, b"hold").unwrap();
+        std::fs::write(&p2_release, b"hold").unwrap();
+
+        let script = dir.join("mock_agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -u
+p1_ready="$1"
+p1_release="$2"
+p2_ready="$3"
+p2_release="$4"
+seq=0
+p2_bg=""
+p2_mid=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if printf '%s' "$line" | grep -q 'SLOW_SUBAGENT'; then
+        (
+          sleep 1.1
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Subagent finished"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        ) &
+      elif printf '%s' "$line" | grep -q 'PARENT_THEN_EXCEED'; then
+        printf '%s\n' "$sid" > "$p2_ready"
+        p2_mid="$id"
+        (
+          while [ -f "$p2_release" ]; do sleep 0.02; done
+          i=0
+          while [ "$i" -lt 25 ]; do
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}\n' "$sid"
+            sleep 0.1
+            i=$((i + 1))
+          done
+        ) &
+        p2_bg=$!
+      elif printf '%s' "$line" | grep -q 'PARENT_COMPLETE'; then
+        printf '%s\n' "$sid" > "$p1_ready"
+        (
+          while [ -f "$p1_release" ]; do sleep 0.02; done
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Parent done after delegate"}}}}\n' "$sid"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        ) &
+      fi
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$p2_bg" ]; then
+        kill "$p2_bg" 2>/dev/null || true
+        p2_bg=""
+      fi
+      if [ -n "$p2_mid" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$p2_mid"
+        p2_mid=""
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            script.to_string_lossy().into_owned(),
+            p1_ready.to_string_lossy().into_owned(),
+            p1_release.to_string_lossy().into_owned(),
+            p2_ready.to_string_lossy().into_owned(),
+            p2_release.to_string_lossy().into_owned(),
+        ];
+        cfg.agent.warm_start = false;
+        cfg.agent.max_turn_secs = 0.6;
+        cfg.agent.inactivity_timeout_secs = 5.0;
+        cfg.subagents.enabled = true;
+        cfg.subagents.max_turn_secs = 10.0;
+        cfg.instructions.vault = dir.clone();
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk_ask = |text: &str| AskParams {
+            text: text.to_string(),
+            new: true,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: None,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+        };
+
+        // 1. Subagent runs 1.1 s (> parent's 0.6 s max_turn_secs); parent survives and completes.
+        let (tx1, rx1) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("PARENT_COMPLETE"), Sink::Client(tx1))
+            .unwrap();
+        for _ in 0..150 {
+            if p1_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let parent_sid_1 = std::fs::read_to_string(&p1_ready)
+            .unwrap()
+            .trim()
+            .to_string();
+        let sub1 = handle
+            .delegate(DelegateParams {
+                role: "worker".to_string(),
+                prompt: "SLOW_SUBAGENT".to_string(),
+                profile: None,
+                allowed_mcp_servers: None,
+                parent_session: Some(parent_sid_1),
+                actor: Actor::Human,
+            })
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), sub1.reply)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Subagent finished"),
+            other => panic!("expected subagent Answer, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&p1_release);
+        match tokio::time::timeout(Duration::from_secs(6), rx1)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Parent done after delegate"),
+            other => panic!("expected parent Answer after subagent finished, got {other:?}"),
+        }
+
+        // 2. After subagent finishes, active parent work exceeding remaining max_turn_secs still times out.
+        let (tx2, rx2) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("PARENT_THEN_EXCEED"), Sink::Client(tx2))
+            .unwrap();
+        for _ in 0..150 {
+            if p2_ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let parent_sid_2 = std::fs::read_to_string(&p2_ready)
+            .unwrap()
+            .trim()
+            .to_string();
+        let sub2 = handle
+            .delegate(DelegateParams {
+                role: "worker".to_string(),
+                prompt: "SLOW_SUBAGENT".to_string(),
+                profile: None,
+                allowed_mcp_servers: None,
+                parent_session: Some(parent_sid_2),
+                actor: Actor::Human,
+            })
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), sub2.reply)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Subagent finished"),
+            other => panic!("expected subagent Answer, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(&p2_release);
+        match tokio::time::timeout(Duration::from_secs(6), rx2)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::Timeout);
+                assert!(
+                    message.contains("ran for more than"),
+                    "expected TurnTimeout after delegate resumed, got: {message}"
+                );
+            }
+            other => panic!("expected TurnTimeout after subagent finished, got {other:?}"),
         }
 
         handle.shutdown();
