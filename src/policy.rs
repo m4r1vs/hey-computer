@@ -93,7 +93,7 @@ fn takes_value(wrapper: &str, option: &str) -> bool {
 /// Shells whose `-c` argument is itself a command line.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "ksh"];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Policy {
     deny: Vec<String>,
 }

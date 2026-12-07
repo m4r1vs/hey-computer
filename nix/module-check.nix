@@ -355,6 +355,8 @@
       claudePermissionMode = "auto";
       claudeBgWaitCeilingMs = 4000;
       agyModel = "gemini-4-hydrogen";
+      maxTurnSecs = 1800;
+      maxToolCalls = 200;
     };
     settings.profiles.fast.model = "gemini-3.8-flash-low";
   };
@@ -658,6 +660,8 @@
       claude_permission_mode = "auto";
       claude_bg_wait_ceiling_ms = 4000;
       agy_model = "gemini-4-hydrogen";
+      max_turn_secs = 1800;
+      max_tool_calls = 200;
     }
   )
   "projects.*, caller.*, and coding.* options lower cleanly into settings";

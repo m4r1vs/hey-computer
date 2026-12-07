@@ -586,6 +586,8 @@ agy_bin = "agy"                     # executable name or path for Antigravity CL
 claude_permission_mode = "auto"     # permission mode passed to orchestrated Claude Code sessions
 claude_bg_wait_ceiling_ms = 5000    # ceiling in milliseconds for waiting on Claude Code background tasks
 # agy_model = "gemini-4-hydrogen"   # optional default model override for orchestrated agy sessions
+max_turn_secs = 0                   # optional wall-clock turn timeout for orchestrated coding turns (0 = unlimited)
+max_tool_calls = 0                  # optional max tool calls per orchestrated coding turn (0 = unlimited)
 
 [history]
 retention_days = 90                 # prune completed/failed/cancelled turns older than this; 0 = keep
@@ -735,7 +737,7 @@ told about Obsidian.
 | `threads.{maxConcurrent,maxQueued,warmSessions,warmTtlSecs,fastReturnSecs,questionTimeoutSecs,narrationMaxChars}` | `null` | lowers any non-null fields into `settings.threads` (`max_concurrent`, `max_queued`, `warm_sessions`, `warm_ttl_secs`, `fast_return_secs`, `question_timeout_secs`, `narration_max_chars`); omitted from `config.toml` when all are `null` |
 | `projects.{enable,vaultDir,memoryMaxChars,doneVisibleDays,indexMaxChars,hubExcerptMaxChars}` | `enable = true`, others `null` | installs the bundled `projects` skill (when enabled) and lowers non-null fields into `settings.projects` |
 | `caller.{maxConcurrent,maxQueued,profile}` | `null` | lowers non-null fields into `settings.caller` (`max_concurrent`, `max_queued`, `profile`) |
-| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,agyBin,claudePermissionMode,claudeBgWaitCeilingMs,agyModel}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
+| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,agyBin,claudePermissionMode,claudeBgWaitCeilingMs,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
 | `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
 | `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui`, `subagents`, and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | null | optional path to an existing `mcp_oauth_tokens.json` (e.g. from interactive `agy`) symlinked into the agent's private directory so OAuth-authenticated remote MCP servers share tokens |

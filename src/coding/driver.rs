@@ -6,7 +6,7 @@
 //! depth (`HEY_COMPUTER_DEPTH=1`) and correlation IDs, and shut down cleanly so
 //! SQLite / JSONL transcripts flush before interactive `tmux` takeover.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::acp::{self, CallError, MAX_AGENT_LINE, RpcError, SessionEvent};
 use crate::config::CodingConfig;
 use crate::lines::{self, Line};
+use crate::policy::Policy;
 
 /// Env vars stripped from orchestrated `agy` processes so OAuth / `~/.gemini`
 /// auth is used instead of the daemon's internal API-key proxy.
@@ -91,6 +92,8 @@ pub struct DriverSpawnConfig {
     pub resume_conv_id: Option<String>,
     /// `[coding]` settings from `config.toml`.
     pub coding_config: CodingConfig,
+    /// Shell deny policy (`permissions.deny`) enforced on ACP `session/request_permission`.
+    pub deny_policy: Policy,
 }
 
 /// Result returned when one orchestrated coding turn finishes.
@@ -271,6 +274,10 @@ pub struct AgyAcpDriver {
     stderr_tail: Arc<Mutex<String>>,
     conv_id: String,
     model: Option<String>,
+    deny_policy: Policy,
+    max_turn_secs: u64,
+    max_tool_calls: usize,
+    max_turn_override: Option<Duration>,
     watchdog_interval: Duration,
     idle_silence_threshold: Duration,
     agy_dir_override: Option<PathBuf>,
@@ -336,6 +343,10 @@ impl AgyAcpDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            deny_policy: cfg.deny_policy.clone(),
+            max_turn_secs: cfg.coding_config.max_turn_secs,
+            max_tool_calls: cfg.coding_config.max_tool_calls,
+            max_turn_override: None,
             watchdog_interval: AGY_WATCHDOG_INTERVAL,
             idle_silence_threshold: AGY_IDLE_SILENCE_THRESHOLD,
             agy_dir_override: None,
@@ -442,6 +453,12 @@ impl AgyAcpDriver {
         self.agy_dir_override = agy_dir_override;
     }
 
+    #[doc(hidden)]
+    pub fn set_caps_for_test(&mut self, max_turn: Option<Duration>, max_tool_calls: usize) {
+        self.max_turn_override = max_turn;
+        self.max_tool_calls = max_tool_calls;
+    }
+
     /// Extract a title from an ACP `session_info_update` notification payload.
     pub fn extract_session_info_title(update: &Value) -> Option<String> {
         if update.get("sessionUpdate").and_then(Value::as_str) != Some("session_info_update") {
@@ -475,8 +492,18 @@ impl AgyAcpDriver {
         let mut text = String::new();
         let mut title: Option<String> = None;
         let mut cancelled = false;
-        let mut last_activity = tokio::time::Instant::now();
+        let mut abort_reason: Option<String> = None;
+        let turn_started = tokio::time::Instant::now();
+        let mut last_activity = turn_started;
         let mut idle_confirmations: u32 = 0;
+        let mut seen_tool_calls: HashSet<String> = HashSet::new();
+        let mut tool_call_count: usize = 0;
+        let max_tool_calls = (self.max_tool_calls > 0).then_some(self.max_tool_calls);
+        let turn_limit: Option<Duration> = self
+            .max_turn_override
+            .or_else(|| (self.max_turn_secs > 0).then(|| Duration::from_secs(self.max_turn_secs)));
+        let mut turn_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+            turn_limit.map(|d| Box::pin(tokio::time::sleep(d)));
         let mut watchdog = tokio::time::interval_at(
             tokio::time::Instant::now() + self.watchdog_interval,
             self.watchdog_interval,
@@ -497,18 +524,111 @@ impl AgyAcpDriver {
                         Some(SessionEvent::Update(update)) => {
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
+                            if !cancelled
+                                && let Some(limit) = turn_limit
+                                && turn_started.elapsed() >= limit
+                            {
+                                tracing::warn!(
+                                    "agy coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
+                                    self.conv_id,
+                                    limit.as_secs_f64()
+                                );
+                                abort_reason = Some(format!(
+                                    "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                                    limit.as_secs()
+                                ));
+                                cancelled = true;
+                                self.cancel_turn();
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                continue;
+                            }
                             if let Some(delta) = acp::chunk_text(&update) {
                                 text.push_str(delta);
                             }
                             if let Some(t) = Self::extract_session_info_title(&update) {
                                 title = Some(t);
                             }
+                            if !cancelled
+                                && update.get("sessionUpdate").and_then(Value::as_str)
+                                    == Some("tool_call")
+                            {
+                                count_agy_tool_call(
+                                    &mut seen_tool_calls,
+                                    &mut tool_call_count,
+                                    &update,
+                                );
+                                if let Some(limit) = max_tool_calls
+                                    && tool_call_count > limit
+                                {
+                                    tracing::warn!(
+                                        "agy coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
+                                        self.conv_id
+                                    );
+                                    abort_reason = Some(format!(
+                                        "orchestrated agy turn exceeded coding.max_tool_calls ({limit})"
+                                    ));
+                                    cancelled = true;
+                                    self.cancel_turn();
+                                    cancel_deadline =
+                                        Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                }
+                            }
                         }
                         Some(SessionEvent::Permission { id, params }) => {
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
-                            let outcome = if cancelled {
-                                json!({"outcome": {"outcome": "cancelled"}})
+                            if cancelled {
+                                self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
+                                continue;
+                            }
+                            if let Some(limit) = turn_limit
+                                && turn_started.elapsed() >= limit
+                            {
+                                tracing::warn!(
+                                    "agy coding session {} exceeded max_turn_secs ({:.1}s) at permission request; cancelling turn",
+                                    self.conv_id,
+                                    limit.as_secs_f64()
+                                );
+                                self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
+                                abort_reason = Some(format!(
+                                    "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                                    limit.as_secs()
+                                ));
+                                cancelled = true;
+                                self.cancel_turn();
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                continue;
+                            }
+                            if let Some(tc) = params.get("toolCall") {
+                                count_agy_tool_call(&mut seen_tool_calls, &mut tool_call_count, tc);
+                            }
+                            if let Some(limit) = max_tool_calls
+                                && tool_call_count > limit
+                            {
+                                tracing::warn!(
+                                    "agy coding session {} exceeded coding.max_tool_calls ({limit}) at permission request; cancelling turn",
+                                    self.conv_id
+                                );
+                                self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
+                                abort_reason = Some(format!(
+                                    "orchestrated agy turn exceeded coding.max_tool_calls ({limit})"
+                                ));
+                                cancelled = true;
+                                self.cancel_turn();
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                continue;
+                            }
+                            let denied_word = acp::permission_command(&params)
+                                .and_then(|cmd| self.deny_policy.denied_word(&cmd));
+                            let outcome = if let Some(word) = denied_word {
+                                tracing::warn!(
+                                    "agy coding session {}: refused permission request for denied command `{word}`",
+                                    self.conv_id
+                                );
+                                acp::permission_outcome(
+                                    &params,
+                                    &["reject_once", "reject_always", "reject"],
+                                )
                             } else {
                                 acp::permission_outcome(
                                     &params,
@@ -534,6 +654,26 @@ impl AgyAcpDriver {
                         None => std::future::pending::<()>().await,
                     }
                 }, if !cancelled => {
+                    cancelled = true;
+                    self.cancel_turn();
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                }
+                _ = async {
+                    match turn_deadline.as_mut() {
+                        Some(sleep) => sleep.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if !cancelled && turn_deadline.is_some() => {
+                    let limit = turn_limit.unwrap_or_default();
+                    tracing::warn!(
+                        "agy coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
+                        self.conv_id,
+                        limit.as_secs_f64()
+                    );
+                    abort_reason = Some(format!(
+                        "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                        limit.as_secs()
+                    ));
                     cancelled = true;
                     self.cancel_turn();
                     cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
@@ -615,6 +755,10 @@ impl AgyAcpDriver {
                     title = Some(t);
                 }
             }
+        }
+
+        if let Some(reason) = abort_reason {
+            return Err(anyhow!(reason));
         }
 
         match prompt_result {
@@ -775,6 +919,19 @@ impl Drop for AgySubscription {
                 .is_some_and(|(tok, _)| *tok == self.token)
         {
             map.remove(&self.session);
+        }
+    }
+}
+
+fn count_agy_tool_call(seen: &mut HashSet<String>, count: &mut usize, tool_call: &Value) {
+    match acp::tool_call_id(tool_call) {
+        Some(id) => {
+            if seen.insert(id.to_string()) {
+                *count += 1;
+            }
+        }
+        None => {
+            *count += 1;
         }
     }
 }

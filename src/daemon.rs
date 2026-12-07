@@ -178,6 +178,7 @@ pub async fn serve_with_deps(
         paths.state_dir.clone(),
         config.instructions.vault.clone(),
         config.projects.memory_max_chars,
+        crate::policy::Policy::new(&config.permissions.deny),
     ));
     let services = DaemonServices {
         config: Arc::clone(&config),

@@ -977,7 +977,9 @@
     || cfg.coding.agyBin != null
     || cfg.coding.claudePermissionMode != null
     || cfg.coding.claudeBgWaitCeilingMs != null
-    || cfg.coding.agyModel != null;
+    || cfg.coding.agyModel != null
+    || cfg.coding.maxTurnSecs != null
+    || cfg.coding.maxToolCalls != null;
 in {
   options.programs.hey-computer = {
     enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
@@ -2125,6 +2127,18 @@ in {
         default = null;
         description = "Optional default model override for orchestrated `agy` sessions (`[coding].agy_model`).";
       };
+
+      maxTurnSecs = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Optional hard wall-clock turn timeout in seconds for orchestrated coding sessions (`[coding].max_turn_secs`, default `0` = unlimited).";
+      };
+
+      maxToolCalls = mkOption {
+        type = types.nullOr types.ints.unsigned;
+        default = null;
+        description = "Optional maximum tool calls per turn for orchestrated coding sessions (`[coding].max_tool_calls`, default `0` = unlimited).";
+      };
     };
 
     service.enable = mkOption {
@@ -2281,6 +2295,8 @@ in {
         claude_permission_mode = mkIf (cfg.coding.claudePermissionMode != null) (mkDefault cfg.coding.claudePermissionMode);
         claude_bg_wait_ceiling_ms = mkIf (cfg.coding.claudeBgWaitCeilingMs != null) (mkDefault cfg.coding.claudeBgWaitCeilingMs);
         agy_model = mkIf (cfg.coding.agyModel != null) (mkDefault cfg.coding.agyModel);
+        max_turn_secs = mkIf (cfg.coding.maxTurnSecs != null) (mkDefault cfg.coding.maxTurnSecs);
+        max_tool_calls = mkIf (cfg.coding.maxToolCalls != null) (mkDefault cfg.coding.maxToolCalls);
       };
     };
 

@@ -127,6 +127,12 @@ pub struct CodingConfig {
     /// Optional default model override for orchestrated `agy` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_model: Option<String>,
+    /// Optional hard wall-clock time limit in seconds for a single orchestrated
+    /// coding turn (`0` = unlimited, default `0`).
+    pub max_turn_secs: u64,
+    /// Optional maximum number of tool calls permitted in a single orchestrated
+    /// coding turn (`0` = unlimited, default `0`).
+    pub max_tool_calls: usize,
 }
 
 impl Default for CodingConfig {
@@ -140,6 +146,8 @@ impl Default for CodingConfig {
             claude_permission_mode: "auto".to_string(),
             claude_bg_wait_ceiling_ms: 5_000,
             agy_model: None,
+            max_turn_secs: 0,
+            max_tool_calls: 0,
         }
     }
 }
@@ -1802,6 +1810,13 @@ impl Config {
         {
             bail!("coding.agy_model must be non-empty without control characters when set");
         }
+        if c.max_turn_secs > MAX_SECS as u64 {
+            bail!(
+                "coding.max_turn_secs must be at most {} seconds (a year), not {}",
+                MAX_SECS as u64,
+                c.max_turn_secs
+            );
+        }
         Ok(())
     }
 
@@ -2685,6 +2700,8 @@ mod tests {
         assert_eq!(cfg.coding.claude_permission_mode, "auto");
         assert_eq!(cfg.coding.claude_bg_wait_ceiling_ms, 5_000);
         assert_eq!(cfg.coding.agy_model, None);
+        assert_eq!(cfg.coding.max_turn_secs, 0);
+        assert_eq!(cfg.coding.max_tool_calls, 0);
 
         let with_fast: Config = toml::from_str(
             r#"
@@ -2702,11 +2719,15 @@ mod tests {
             work_cli = "agy"
             max_concurrent = 2
             agy_model = "gemini-4-neon"
+            max_turn_secs = 900
+            max_tool_calls = 150
             "#,
         )
         .unwrap();
         with_fast.validate().unwrap();
         assert_eq!(with_fast.default_caller_profile(), Some("fast"));
+        assert_eq!(with_fast.coding.max_turn_secs, 900);
+        assert_eq!(with_fast.coding.max_tool_calls, 150);
 
         // Unknown fields are rejected by `deny_unknown_fields`.
         for unknown in [

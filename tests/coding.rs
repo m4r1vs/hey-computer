@@ -22,6 +22,7 @@ use hey_computer::coding::jump::{
 };
 use hey_computer::coding::{CodingManager, DiscoveredSessionStatus, StartCodingSessionParams};
 use hey_computer::config::{CodingConfig, History as HistoryConfig};
+use hey_computer::policy::Policy;
 use hey_computer::store::{
     CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, Store, get_coding_session,
 };
@@ -132,6 +133,7 @@ fn driver_commands_enforce_flags_and_env_hygiene() {
         model: Some("opus".to_string()),
         resume_conv_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
         coding_config: CodingConfig::default(),
+        deny_policy: Policy::default(),
     };
 
     // Agy command: NO --gemini-dir, strips API key + agent turn env, sets depth & session id
@@ -652,6 +654,7 @@ done
         model: Some("gemini-3-pro".to_string()),
         resume_conv_id: None,
         coding_config: coding_cfg.clone(),
+        deny_policy: Policy::default(),
     })
     .await
     .unwrap();
@@ -670,6 +673,7 @@ done
         model: Some("gemini-3-pro".to_string()),
         resume_conv_id: Some("aaaa1111-2222-3333-4444-555555555555".to_string()),
         coding_config: coding_cfg,
+        deny_policy: Policy::default(),
     })
     .await
     .unwrap();
@@ -728,6 +732,7 @@ exit 0
         model: None,
         resume_conv_id: None,
         coding_config: coding_cfg.clone(),
+        deny_policy: Policy::default(),
     })
     .unwrap();
     let out = driver.send_turn("Do work", None).await.unwrap();
@@ -747,6 +752,7 @@ exit 0
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let started = mgr
@@ -972,6 +978,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let agy_started = mgr
@@ -1083,6 +1090,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
     let resumed = mgr2
         .send_turn(&agy_started.id, "Continue work".to_string())
@@ -1170,6 +1178,7 @@ done
             agy_bin: mock_drop.to_string_lossy().into_owned(),
             ..CodingConfig::default()
         },
+        deny_policy: Policy::default(),
     })
     .await
     .unwrap();
@@ -1236,6 +1245,7 @@ done
             agy_bin: mock_exit.to_string_lossy().into_owned(),
             ..CodingConfig::default()
         },
+        deny_policy: Policy::default(),
     })
     .await
     .unwrap();
@@ -1250,6 +1260,288 @@ done
         .expect_err("exited child must return an error");
     assert!(err.to_string().contains("agy session/prompt failed"));
     exit_driver.close().await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agy_driver_enforces_deny_policy_on_permission_requests() {
+    let dir = temp_dir("agy-deny-policy");
+    let log_file = dir.join("perm-decisions.log");
+    let mock_bin = dir.join("mock-agy-perms.sh");
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+read_reply() {{
+  IFS= read -r resp
+  echo "$resp" >> "$LOG"
+}}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"11112222-3333-4444-5555-666677778888"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      for spec in \
+        '101|execute|run_command|sudo id' \
+        '102|execute|run_command|nixos-rebuild switch' \
+        '103|execute|run_command|nh os switch' \
+        '104|execute|run_command|home-manager switch' \
+        '105|execute|run_command|systemd-run --user sudo id' \
+        '106|execute|run_command|cargo test' \
+        '107|execute|run_command|git status' \
+        '108|read|read_file|'
+      do
+        req_id=$(printf '%s' "$spec" | cut -d'|' -f1)
+        kind=$(printf '%s' "$spec" | cut -d'|' -f2)
+        name=$(printf '%s' "$spec" | cut -d'|' -f3)
+        cmd=$(printf '%s' "$spec" | cut -d'|' -f4)
+        if [ -n "$cmd" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","toolCall":{{"toolCallId":"tc-%s","kind":"%s","name":"%s","rawInput":{{"CommandLine":"%s"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$req_id" "$req_id" "$kind" "$name" "$cmd"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","toolCall":{{"toolCallId":"tc-%s","kind":"%s","name":"%s","rawInput":{{"Path":"/tmp/example.rs"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$req_id" "$req_id" "$kind" "$name"
+        fi
+        read_reply
+      done
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"All done."}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        log = log_file.display()
+    );
+    write_executable(&mock_bin, &script);
+
+    let policy = Policy::new(&[
+        "sudo".to_string(),
+        "nixos-rebuild".to_string(),
+        "nh".to_string(),
+        "home-manager".to_string(),
+    ]);
+    let mut driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-perm01".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_bin.to_string_lossy().into_owned(),
+            ..CodingConfig::default()
+        },
+        deny_policy: policy,
+    })
+    .await
+    .unwrap();
+
+    let out = driver.send_turn("Run checks", None).await.unwrap();
+    assert_eq!(out.text, "All done.");
+    driver.close().await;
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 8);
+    let decision = |id: u64| {
+        lines
+            .iter()
+            .find(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id))
+            .and_then(|v| v.pointer("/result/outcome/optionId"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    // Denied commands must receive `deny` (reject_once).
+    for denied_id in [101, 102, 103, 104, 105] {
+        assert_eq!(
+            decision(denied_id),
+            "deny",
+            "expected request {denied_id} to be rejected"
+        );
+    }
+    // Allowed commands and non-execute tools must receive `allow` (allow_once).
+    for allowed_id in [106, 107, 108] {
+        assert_eq!(
+            decision(allowed_id),
+            "allow",
+            "expected request {allowed_id} to be approved"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn agy_driver_enforces_optional_tool_and_turn_caps_while_zero_is_unlimited() {
+    let dir = temp_dir("agy-caps");
+
+    // 1. Mock script that performs 3 tool calls (each emitting tool_call + matching permission).
+    let mock_tools = dir.join("mock-agy-tools.sh");
+    let tools_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"22223333-4444-5555-6666-777788889999"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      cancelled=0
+      for n in 1 2 3; do
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"22223333-4444-5555-6666-777788889999","update":{"sessionUpdate":"tool_call","toolCallId":"tc-%s","kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo %s"}}}}\n' "$n" "$n"
+        printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"22223333-4444-5555-6666-777788889999","toolCall":{"toolCallId":"tc-%s","kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo %s"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}\n' "$((200 + n))" "$n" "$n"
+        IFS= read -r reply
+        case "$reply" in
+          *'"method":"session/cancel"'*|*'"outcome":"cancelled"'*)
+            cancelled=1
+            break
+            ;;
+        esac
+      done
+      if [ "$cancelled" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pid"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"22223333-4444-5555-6666-777788889999","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Three calls completed."}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+    write_executable(&mock_tools, tools_script);
+
+    // 1a. Default caps (`max_tool_calls = 0`, `max_turn_secs = 0`) are unlimited -> all 3 succeed.
+    let mut unlimited_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-cap0".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_tools.to_string_lossy().into_owned(),
+            max_turn_secs: 0,
+            max_tool_calls: 0,
+            ..CodingConfig::default()
+        },
+        deny_policy: Policy::default(),
+    })
+    .await
+    .unwrap();
+    let out = unlimited_driver
+        .send_turn("Run 3 tools", None)
+        .await
+        .unwrap();
+    assert_eq!(out.text, "Three calls completed.");
+    unlimited_driver.close().await;
+
+    // 1b. `max_tool_calls = 2` allows 2 deduplicated tool calls and cancels on the 3rd.
+    let mut capped_tools_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-cap2".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_tools.to_string_lossy().into_owned(),
+            max_turn_secs: 0,
+            max_tool_calls: 2,
+            ..CodingConfig::default()
+        },
+        deny_policy: Policy::default(),
+    })
+    .await
+    .unwrap();
+    let err = capped_tools_driver
+        .send_turn("Run 3 tools", None)
+        .await
+        .expect_err("3rd tool call must trigger max_tool_calls cap");
+    assert!(
+        err.to_string().contains("max_tool_calls (2)"),
+        "unexpected error: {err:#}"
+    );
+    capped_tools_driver.close().await;
+
+    // 2. Mock script that hangs until `session/cancel` to verify `max_turn_secs` enforcement.
+    let mock_slow = dir.join("mock-agy-slow.sh");
+    let slow_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"33334444-5555-6666-7777-888899990000"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      while IFS= read -r subline; do
+        case "$subline" in
+          *'"method":"session/cancel"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pid"
+            break
+            ;;
+        esac
+      done
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+    write_executable(&mock_slow, slow_script);
+
+    let mut timed_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
+        session_id: "cs-cap-time".to_string(),
+        cwd: dir.clone(),
+        model: None,
+        resume_conv_id: None,
+        coding_config: CodingConfig {
+            agy_bin: mock_slow.to_string_lossy().into_owned(),
+            max_turn_secs: 1,
+            max_tool_calls: 0,
+            ..CodingConfig::default()
+        },
+        deny_policy: Policy::default(),
+    })
+    .await
+    .unwrap();
+    timed_driver.set_caps_for_test(Some(Duration::from_millis(120)), 0);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        timed_driver.send_turn("Slow task", None),
+    )
+    .await
+    .expect("max_turn_secs must cancel slow turn promptly")
+    .expect_err("slow turn exceeding max_turn_secs must return an error");
+    assert!(
+        err.to_string().contains("max_turn_secs"),
+        "unexpected timeout error: {err:#}"
+    );
+    timed_driver.close().await;
 
     let _ = fs::remove_dir_all(&dir);
 }
