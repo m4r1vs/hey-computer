@@ -805,6 +805,8 @@ struct IncomingMessage {
     url: Option<String>,
     #[serde(default, alias = "request_id")]
     request_id: Option<String>,
+    #[serde(default)]
+    section: Option<String>,
 }
 
 fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
@@ -3337,12 +3339,19 @@ fn handle_ipc_message(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Ask Computer")
                 .to_string();
+            let section = msg.section.clone();
             let vault = state.vault.clone();
             let wv = webview.clone();
 
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
-                    save_to_vault(vault.as_deref(), &mode, &title, &markdown)
+                    save_to_vault(
+                        vault.as_deref(),
+                        &mode,
+                        &title,
+                        &markdown,
+                        section.as_deref(),
+                    )
                 })
                 .await;
                 match outcome {
@@ -6561,8 +6570,9 @@ pub fn escape_json_for_inline_script(json_str: &str) -> String {
 mod tests {
     use super::actions::{
         DistillHunk, ViewerResumeState, apply_distill_hunks, approve_distill_changes,
-        execute_snippet_with_timeout, insert_journal_task_prepend, plan_openhue_commands,
-        sanitize_skill_slug, save_skill_files, save_to_vault, toggle_journal_task_line,
+        execute_snippet_with_timeout, insert_journal_task_prepend,
+        insert_journal_task_prepend_in_section, plan_openhue_commands, sanitize_skill_slug,
+        save_skill_files, save_to_vault, toggle_journal_task_line,
     };
     use super::loader::{
         ViewerThread, ViewerTurn, is_morning_brief_turn, load_schedule_detail,
@@ -6863,7 +6873,7 @@ mod tests {
         );
 
         let dir = temp_test_dir("vault");
-        let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Review MR")
+        let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Review MR", None)
             .expect("save task to vault");
         assert!(out.saved);
         assert!(out.path.ends_with(&format!(
@@ -9001,6 +9011,221 @@ mod tests {
                 res
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_task_prepend_preserves_yaml_frontmatter_and_targets_personal_or_requested_section() {
+        // 1. Frontmatter-only note (with YAML comment that looks like `# ` heading).
+        let fm_only = "---\njournal: Journal\n# comment inside yaml\ndate: 2026-12-07\n---\n";
+        assert_eq!(
+            insert_journal_task_prepend(fm_only, "Buy coffee beans"),
+            "---\njournal: Journal\n# comment inside yaml\ndate: 2026-12-07\n---\n\n- [ ] Buy coffee beans\n"
+        );
+
+        // Frontmatter without trailing newline.
+        let fm_no_nl = "---\njournal: Journal\n---";
+        assert_eq!(
+            insert_journal_task_prepend(fm_no_nl, "Water plants"),
+            "---\njournal: Journal\n---\n\n- [ ] Water plants\n"
+        );
+
+        // 2. Frontmatter + plain prose (no heading, no tasks yet).
+        let fm_prose = "---\njournal: Journal\n---\n\nQuiet morning reflection.\n";
+        assert_eq!(
+            insert_journal_task_prepend(fm_prose, "Book dentist"),
+            "---\njournal: Journal\n---\n\n- [ ] Book dentist\n\nQuiet morning reflection.\n"
+        );
+
+        // 3. Frontmatter + `# ` heading (no tasks yet).
+        let fm_heading = "---\njournal: Journal\n---\n\n# 2026-12-07\n\nMorning notes.\n";
+        assert_eq!(
+            insert_journal_task_prepend(fm_heading, "Stretch"),
+            "---\njournal: Journal\n---\n\n# 2026-12-07\n\n- [ ] Stretch\n\nMorning notes.\n"
+        );
+
+        // 4. 6-section layout where `## Work (MCP)` and `## Personal` are populated:
+        // default prepend targets `## Personal`, NOT `## Work (MCP)`.
+        let six_section_populated = "\
+---
+journal: Journal
+date: 2026-12-07
+---
+
+## Work (MCP)
+- [ ] Review MR !101
+
+## Work (Other)
+- [ ] Sync with design
+
+## Personal
+- [ ] Call pharmacy
+
+## Side Projects
+
+## Errands
+
+## Reading
+- [ ] Finish essay
+";
+        let updated_personal =
+            insert_journal_task_prepend(six_section_populated, "Renew library card");
+        assert_eq!(
+            updated_personal,
+            "\
+---
+journal: Journal
+date: 2026-12-07
+---
+
+## Work (MCP)
+- [ ] Review MR !101
+
+## Work (Other)
+- [ ] Sync with design
+
+## Personal
+- [ ] Renew library card
+- [ ] Call pharmacy
+
+## Side Projects
+
+## Errands
+
+## Reading
+- [ ] Finish essay
+"
+        );
+
+        // 5. 6-section layout where `## Personal` is empty (followed by another section).
+        let six_section_empty_personal = "\
+---
+journal: Journal
+---
+
+## Work (MCP)
+- [ ] Review MR !101
+
+## Personal
+
+## Reading
+- [ ] Finish essay
+";
+        assert_eq!(
+            insert_journal_task_prepend(six_section_empty_personal, "Pick up parcel"),
+            "\
+---
+journal: Journal
+---
+
+## Work (MCP)
+- [ ] Review MR !101
+
+## Personal
+- [ ] Pick up parcel
+
+## Reading
+- [ ] Finish essay
+"
+        );
+
+        // Empty `## Personal` at EOF.
+        let empty_personal_eof =
+            "---\njournal: Journal\n---\n\n## Work (MCP)\n- [ ] Ship fix\n\n## Personal\n";
+        assert_eq!(
+            insert_journal_task_prepend(empty_personal_eof, "Cook dinner"),
+            "---\njournal: Journal\n---\n\n## Work (MCP)\n- [ ] Ship fix\n\n## Personal\n- [ ] Cook dinner\n"
+        );
+
+        // 6. Caller-specified section overrides default `## Personal`.
+        assert_eq!(
+            insert_journal_task_prepend_in_section(
+                six_section_populated,
+                "Check CI flake",
+                Some("Work (MCP)"),
+            ),
+            "\
+---
+journal: Journal
+date: 2026-12-07
+---
+
+## Work (MCP)
+- [ ] Check CI flake
+- [ ] Review MR !101
+
+## Work (Other)
+- [ ] Sync with design
+
+## Personal
+- [ ] Call pharmacy
+
+## Side Projects
+
+## Errands
+
+## Reading
+- [ ] Finish essay
+"
+        );
+        assert_eq!(
+            insert_journal_task_prepend_in_section(
+                six_section_populated,
+                "Audit flake inputs",
+                Some("## Side Projects"),
+            ),
+            "\
+---
+journal: Journal
+date: 2026-12-07
+---
+
+## Work (MCP)
+- [ ] Review MR !101
+
+## Work (Other)
+- [ ] Sync with design
+
+## Personal
+- [ ] Call pharmacy
+
+## Side Projects
+- [ ] Audit flake inputs
+
+## Errands
+
+## Reading
+- [ ] Finish essay
+"
+        );
+
+        // 7. End-to-end `save_to_vault` writes into the target section on disk.
+        let dir = temp_test_dir("vault-sections");
+        let journal_dir = dir.join("Journal");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let note_path = journal_dir.join(format!("{}.md", hey_computer::store::local_today_ymd()));
+        std::fs::write(&note_path, six_section_empty_personal).unwrap();
+
+        let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Order tea", None)
+            .expect("save task to personal section");
+        assert!(out.saved);
+        let disk = std::fs::read_to_string(&note_path).unwrap();
+        assert!(disk.starts_with("---\njournal: Journal\n---\n"));
+        assert!(disk.contains("## Personal\n- [ ] Order tea\n"));
+        assert!(!disk.contains("## Work (MCP)\n- [ ] Order tea"));
+
+        let out_work = save_to_vault(
+            Some(&dir),
+            "prepend_task",
+            "Journal",
+            "Triage alert",
+            Some("Work (MCP)"),
+        )
+        .expect("save task to explicit Work (MCP) section");
+        assert!(out_work.saved);
+        let disk2 = std::fs::read_to_string(&note_path).unwrap();
+        assert!(disk2.contains("## Work (MCP)\n- [ ] Triage alert\n- [ ] Review MR !101\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

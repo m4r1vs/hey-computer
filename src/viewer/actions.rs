@@ -283,19 +283,208 @@ fn is_markdown_task_line(line: &str) -> bool {
     matches!(mark, ' ' | 'x' | 'X') && chars.next() == Some(']')
 }
 
-/// Insert a `- [ ] ...` task line at the top of the first task list (`- [` line)
-/// in `existing`, or immediately after the top `# ...` heading if no tasks exist
-/// yet, or at the top of the file when neither is present.
+/// If `normalized` (LF-normalized) begins with valid YAML frontmatter
+/// (`---\n...\n---`), return the byte offset immediately after the closing
+/// delimiter line; otherwise return `0`.
+fn yaml_frontmatter_end(normalized: &str) -> usize {
+    let mut lines = normalized.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return 0;
+    };
+    if first.trim_end_matches('\n').trim_end_matches([' ', '\t']) != "---" {
+        return 0;
+    }
+    let mut offset = first.len();
+    for line in lines {
+        offset += line.len();
+        let trimmed = line.trim_end_matches('\n').trim_end_matches([' ', '\t']);
+        if trimmed == "---" || trimmed == "..." {
+            return offset;
+        }
+    }
+    0
+}
+
+fn parse_atx_heading(line: &str) -> Option<(usize, &str)> {
+    let no_nl = line.trim_end_matches('\n');
+    let trimmed = no_nl.trim_start();
+    let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let rest = &trimmed[level..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    Some((level, title))
+}
+
+fn update_fence_state(line: &str, fence: &mut Option<(char, usize)>) {
+    let trimmed = line.trim_end_matches('\n').trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return;
+    };
+    if first != '`' && first != '~' {
+        return;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return;
+    }
+    match *fence {
+        Some((ch, len)) if ch == first && count >= len && trimmed[count..].trim().is_empty() => {
+            *fence = None;
+        }
+        None => {
+            *fence = Some((first, count));
+        }
+        _ => {}
+    }
+}
+
+/// Find a Markdown heading section matching `target_section` inside `body`,
+/// returning `(heading_end, section_end)` byte offsets relative to `body`.
+///
+/// `target_section` may include leading `#` markers (e.g. `"## Personal"`) or
+/// just the heading title (e.g. `"Personal"`, `"Work (MCP)"`).
+fn find_markdown_section(body: &str, target_section: &str) -> Option<(usize, usize)> {
+    let want_raw = target_section.trim();
+    if want_raw.is_empty() {
+        return None;
+    }
+    let (want_level, want_title) = if let Some((lvl, title)) = parse_atx_heading(want_raw) {
+        (Some(lvl), title)
+    } else {
+        (None, want_raw)
+    };
+    if want_title.is_empty() {
+        return None;
+    }
+
+    let mut offset = 0usize;
+    let mut fence: Option<(char, usize)> = None;
+    let mut matched: Option<(usize, usize)> = None; // (matched_level, heading_end)
+
+    for line in body.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        let was_in_fence = fence.is_some();
+        update_fence_state(line, &mut fence);
+        if !was_in_fence
+            && fence.is_none()
+            && let Some((level, title)) = parse_atx_heading(line)
+        {
+            if let Some((matched_level, heading_end)) = matched {
+                if level <= matched_level {
+                    return Some((heading_end, line_start));
+                }
+            } else {
+                let level_ok = want_level.is_none_or(|w| w == level);
+                if level_ok && title.eq_ignore_ascii_case(want_title) {
+                    matched = Some((level, line_end));
+                }
+            }
+        }
+        offset = line_end;
+    }
+
+    matched.map(|(_, heading_end)| (heading_end, body.len()))
+}
+
+fn insert_task_into_section(
+    normalized: &str,
+    abs_heading_end: usize,
+    abs_section_end: usize,
+    clean: &str,
+) -> String {
+    let section_slice = &normalized[abs_heading_end..abs_section_end];
+
+    // 1. If the section already has a `- [` task line, prepend right before it.
+    let mut rel_offset = 0usize;
+    for line in section_slice.split_inclusive('\n') {
+        if is_markdown_task_line(line) {
+            let abs_pos = abs_heading_end + rel_offset;
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            let mut out = String::with_capacity(normalized.len() + clean.len() + indent_len + 2);
+            out.push_str(&normalized[..abs_pos]);
+            out.push_str(indent);
+            out.push_str(clean);
+            out.push('\n');
+            out.push_str(&normalized[abs_pos..]);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            return out;
+        }
+        rel_offset += line.len();
+    }
+
+    // 2. Otherwise insert immediately below the section heading.
+    let before = normalized[..abs_heading_end].trim_end_matches('\n');
+    let after_section = &normalized[abs_section_end..];
+    if section_slice.trim().is_empty() {
+        if after_section.trim().is_empty() {
+            format!("{before}\n{clean}\n")
+        } else {
+            format!(
+                "{before}\n{clean}\n\n{}",
+                ensure_trailing_newline(after_section.trim_start_matches('\n'))
+            )
+        }
+    } else {
+        let rest = normalized[abs_heading_end..].trim_start_matches('\n');
+        format!("{before}\n{clean}\n\n{}", ensure_trailing_newline(rest))
+    }
+}
+
+/// Insert a `- [ ] ...` task line into a Journal note while preserving YAML
+/// frontmatter and respecting the section-grouped TODO layout (`## Personal`)
+/// when present.
 pub fn insert_journal_task_prepend(existing: &str, task_line: &str) -> String {
+    insert_journal_task_prepend_in_section(existing, task_line, None)
+}
+
+/// Insert a `- [ ] ...` task line into a Journal note, optionally targeting a
+/// specific Markdown heading `section` (e.g. `"Personal"` or `"## Work (MCP)"`).
+///
+/// Precedence (always strictly after any YAML frontmatter `--- ... ---`):
+/// 1. Explicit `section` heading if specified and present in the note.
+/// 2. `## Personal` heading when no explicit section is given and that section
+///    exists (preventing tasks from landing in `## Work (MCP)` on 6-section notes).
+/// 3. Before the first `- [` task line in the body.
+/// 4. Immediately after the top `# ...` heading in the body.
+/// 5. Immediately after YAML frontmatter (or top of file when none exists).
+pub fn insert_journal_task_prepend_in_section(
+    existing: &str,
+    task_line: &str,
+    section: Option<&str>,
+) -> String {
     let clean = normalize_task_line(task_line);
     let normalized = existing.replace("\r\n", "\n");
     if normalized.trim().is_empty() {
         return format!("{clean}\n");
     }
 
-    // 1. Before the first `- [` task line.
-    let mut byte_offset = 0usize;
-    for line in normalized.split_inclusive('\n') {
+    let fm_end = yaml_frontmatter_end(&normalized);
+    let body = &normalized[fm_end..];
+
+    // 1. Caller-specified section (when present in the body).
+    if let Some(target_sec) = section.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((h_end, s_end)) = find_markdown_section(body, target_sec)
+    {
+        return insert_task_into_section(&normalized, fm_end + h_end, fm_end + s_end, &clean);
+    }
+
+    // 2. Default to `## Personal` when the section-grouped TODO layout is present.
+    if let Some((h_end, s_end)) = find_markdown_section(body, "## Personal") {
+        return insert_task_into_section(&normalized, fm_end + h_end, fm_end + s_end, &clean);
+    }
+
+    // 3. Before the first `- [` task line in the body (after frontmatter).
+    let mut byte_offset = fm_end;
+    for line in body.split_inclusive('\n') {
         if is_markdown_task_line(line) {
             let indent_len = line.len() - line.trim_start().len();
             let indent = &line[..indent_len];
@@ -313,9 +502,9 @@ pub fn insert_journal_task_prepend(existing: &str, task_line: &str) -> String {
         byte_offset += line.len();
     }
 
-    // 2. Immediately after the top `# ...` heading when no tasks exist yet.
-    byte_offset = 0;
-    for line in normalized.split_inclusive('\n') {
+    // 4. Immediately after the top `# ...` heading in the body when no tasks exist yet.
+    byte_offset = fm_end;
+    for line in body.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with("# ") || trimmed == "#" {
             let end_of_heading = byte_offset + line.len();
@@ -330,11 +519,21 @@ pub fn insert_journal_task_prepend(existing: &str, task_line: &str) -> String {
         byte_offset += line.len();
     }
 
-    // 3. Top of file fallback.
-    format!(
-        "{clean}\n\n{}",
-        ensure_trailing_newline(normalized.trim_start_matches('\n'))
-    )
+    // 5. After YAML frontmatter (if any), otherwise top of file.
+    if fm_end > 0 {
+        let fm = normalized[..fm_end].trim_end_matches('\n');
+        let rest = body.trim_start_matches('\n');
+        if rest.is_empty() {
+            format!("{fm}\n\n{clean}\n")
+        } else {
+            format!("{fm}\n\n{clean}\n\n{}", ensure_trailing_newline(rest))
+        }
+    } else {
+        format!(
+            "{clean}\n\n{}",
+            ensure_trailing_newline(normalized.trim_start_matches('\n'))
+        )
+    }
 }
 
 /// Toggle `- [ ]` <-> `- [x]` on the matching task line inside a Journal note.
@@ -410,6 +609,7 @@ pub fn save_to_vault(
     mode: &str,
     title: &str,
     markdown: &str,
+    section: Option<&str>,
 ) -> Result<VaultSaveOutcome> {
     let date = store::local_today_ymd();
     let rel_note = format!("Journal/{date}.md");
@@ -444,7 +644,10 @@ pub fn save_to_vault(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
         };
-        let updated = insert_journal_task_prepend(&existing, markdown);
+        let updated = match section {
+            Some(sec) => insert_journal_task_prepend_in_section(&existing, markdown, Some(sec)),
+            None => insert_journal_task_prepend(&existing, markdown),
+        };
         atomic_write_preserving_mode(&target, updated.as_bytes(), None)?;
         let msg = format!("Added task to {}", target.display());
         Ok(VaultSaveOutcome {
