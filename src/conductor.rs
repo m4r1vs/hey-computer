@@ -739,6 +739,22 @@ struct SharedNeedsAttention {
     actor: Actor,
 }
 
+/// Active or queued visible thread summary paired with its monotonic start
+/// instant so `status()` and `list_threads()` recompute `elapsed_secs` live on
+/// every read rather than serving a frozen snapshot from the last transition.
+struct SharedActiveThread {
+    summary: ActiveThreadSummary,
+    started_at: Instant,
+}
+
+impl SharedActiveThread {
+    fn snapshot(&self) -> ActiveThreadSummary {
+        let mut summary = self.summary.clone();
+        summary.elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        summary
+    }
+}
+
 /// What the socket handlers can see and do without waiting for the conductor.
 struct Shared {
     next_id: u64,
@@ -753,8 +769,8 @@ struct Shared {
     /// with `reply_to` resolves them directly without allocating a competing turn.
     needs_attention: HashMap<u64, SharedNeedsAttention>,
     /// Active or queued visible thread summaries (OAuth human agent + API-key automated).
-    human_active_threads: Vec<ActiveThreadSummary>,
-    automated_active_threads: Vec<ActiveThreadSummary>,
+    human_active_threads: Vec<SharedActiveThread>,
+    automated_active_threads: Vec<SharedActiveThread>,
     human_active_count: usize,
     automated_active_count: usize,
     human_queued_threads: usize,
@@ -1830,7 +1846,7 @@ impl Handle {
     pub fn resolve_unique_running_human_turn(&self) -> Option<u64> {
         let shared = self.shared.lock().ok()?;
         if shared.human_active_threads.len() == 1 {
-            Some(shared.human_active_threads[0].turn_id)
+            Some(shared.human_active_threads[0].summary.turn_id)
         } else {
             None
         }
@@ -1843,8 +1859,17 @@ impl Handle {
             .expect("the shared state is never poisoned");
         let (speak, speaking) = self.presenter.speak_status();
         let speaking_turn_id = self.presenter.active_speech_turn_id();
-        let mut active_threads = shared.human_active_threads.clone();
-        active_threads.extend(shared.automated_active_threads.iter().cloned());
+        let mut active_threads: Vec<ActiveThreadSummary> = shared
+            .human_active_threads
+            .iter()
+            .map(SharedActiveThread::snapshot)
+            .collect();
+        active_threads.extend(
+            shared
+                .automated_active_threads
+                .iter()
+                .map(SharedActiveThread::snapshot),
+        );
         active_threads.sort_by_key(|t| (t.conversation_id, t.turn_id));
         let needs_attention_count = active_threads
             .iter()
@@ -4653,7 +4678,12 @@ impl Conductor {
             let active = self
                 .shared
                 .lock()
-                .map(|s| s.human_active_threads.clone())
+                .map(|s| {
+                    s.human_active_threads
+                        .iter()
+                        .map(SharedActiveThread::snapshot)
+                        .collect()
+                })
                 .unwrap_or_default();
             let warm = self
                 .threads
@@ -6072,21 +6102,24 @@ impl Conductor {
                     .iter()
                     .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
                     .count();
-                summaries.push(ActiveThreadSummary {
-                    conversation_id: thread.conversation_id,
-                    turn_id: running.turn_id,
-                    status: if is_attention {
-                        ThreadRunState::NeedsAttention
-                    } else {
-                        ThreadRunState::Running
+                summaries.push(SharedActiveThread {
+                    summary: ActiveThreadSummary {
+                        conversation_id: thread.conversation_id,
+                        turn_id: running.turn_id,
+                        status: if is_attention {
+                            ThreadRunState::NeedsAttention
+                        } else {
+                            ThreadRunState::Running
+                        },
+                        profile,
+                        project_slug,
+                        title: thread.title.clone(),
+                        latest_status,
+                        pending_question: pending_q,
+                        elapsed_secs: running.started.elapsed().as_secs_f64(),
+                        queued_followups,
                     },
-                    profile,
-                    project_slug,
-                    title: thread.title.clone(),
-                    latest_status,
-                    pending_question: pending_q,
-                    elapsed_secs: running.started.elapsed().as_secs_f64(),
-                    queued_followups,
+                    started_at: running.started,
                 });
             }
         }
@@ -6104,20 +6137,23 @@ impl Conductor {
                         .count()
                 })
                 .unwrap_or(0);
-            summaries.push(ActiveThreadSummary {
-                conversation_id: ask.conversation_id,
-                turn_id: ask.id,
-                status: ThreadRunState::Queued,
-                profile: self.effective_display_profile(ask),
-                project_slug: ask.project.clone(),
-                title: store::compact_single_line(&ask.text, 72),
-                latest_status: None,
-                pending_question: None,
-                elapsed_secs: ask.accepted_at.elapsed().as_secs_f64(),
-                queued_followups,
+            summaries.push(SharedActiveThread {
+                summary: ActiveThreadSummary {
+                    conversation_id: ask.conversation_id,
+                    turn_id: ask.id,
+                    status: ThreadRunState::Queued,
+                    profile: self.effective_display_profile(ask),
+                    project_slug: ask.project.clone(),
+                    title: store::compact_single_line(&ask.text, 72),
+                    latest_status: None,
+                    pending_question: None,
+                    elapsed_secs: ask.accepted_at.elapsed().as_secs_f64(),
+                    queued_followups,
+                },
+                started_at: ask.accepted_at,
             });
         }
-        summaries.sort_by_key(|s| (s.conversation_id, s.turn_id));
+        summaries.sort_by_key(|s| (s.summary.conversation_id, s.summary.turn_id));
 
         let inbox_followups: usize = self
             .threads
@@ -6689,10 +6725,15 @@ impl Conductor {
         {
             return Err("list_threads is unavailable on this thread".to_string());
         }
-        let active = self
+        let active: Vec<ActiveThreadSummary> = self
             .shared
             .lock()
-            .map(|s| s.human_active_threads.clone())
+            .map(|s| {
+                s.human_active_threads
+                    .iter()
+                    .map(SharedActiveThread::snapshot)
+                    .collect()
+            })
             .unwrap_or_default();
         let active_cids: HashSet<u64> = active.iter().map(|t| t.conversation_id).collect();
         let warm_cids: HashSet<u64> = self
@@ -12916,6 +12957,180 @@ done
                 );
             }
             other => panic!("expected TurnTimeout after subagent finished, got {other:?}"),
+        }
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_thread_elapsed_secs_advances_in_status_and_list_threads_without_state_transitions()
+     {
+        let dir = std::env::temp_dir().join(format!("hc-elapsed-secs-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let started_flag = dir.join("started");
+        let hold_flag = dir.join("hold");
+        std::fs::write(&hold_flag, b"1").unwrap();
+
+        let script = dir.join("mock_agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -u
+started_flag="$1"
+hold_flag="$2"
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      touch "$started_flag"
+      (
+        while [ -f "$hold_flag" ]; do sleep 0.02; done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ) &
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            script.to_string_lossy().into_owned(),
+            started_flag.to_string_lossy().into_owned(),
+            hold_flag.to_string_lossy().into_owned(),
+        ];
+        cfg.agent.warm_start = false;
+        cfg.instructions.vault = dir.clone();
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let (tx, rx) = oneshot::channel();
+        let turn_id = handle
+            .ask(
+                AskParams {
+                    text: "Hold open without notify_user".to_string(),
+                    new: true,
+                    profile: None,
+                    restricted: false,
+                    suppress_token: None,
+                    attachments: Vec::new(),
+                    source: InputSource::Typed,
+                    reply_to: None,
+                    distill: false,
+                    schedule_id: None,
+                    schedule_has_script: false,
+                    initial_icons: Vec::new(),
+                    actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
+                },
+                Sink::Client(tx),
+            )
+            .unwrap();
+
+        for _ in 0..150 {
+            if started_flag.exists() && !handle.status().active_threads.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(started_flag.exists());
+
+        let status1 = handle.status();
+        assert_eq!(status1.active_threads.len(), 1);
+        let status_elapsed_1 = status1.active_threads[0].elapsed_secs;
+        let status_json = serde_json::to_value(&status1).unwrap();
+        assert!(
+            status_json["active_threads"][0]["elapsed_secs"]
+                .as_f64()
+                .is_some(),
+            "Status JSON must keep elapsed_secs f64 field"
+        );
+
+        let list_elapsed_1 = match handle.thread_list(false, Some(turn_id)).await.unwrap() {
+            Reply::ThreadList { active, .. } => {
+                assert_eq!(active.len(), 1);
+                active[0].elapsed_secs
+            }
+            other => panic!("expected ThreadList reply, got {other:?}"),
+        };
+
+        // Sleep with ZERO intermediate notify_user or state transitions.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+
+        let status2 = handle.status();
+        assert_eq!(status2.active_threads.len(), 1);
+        let status_elapsed_2 = status2.active_threads[0].elapsed_secs;
+        let list_elapsed_2 = match handle.thread_list(false, Some(turn_id)).await.unwrap() {
+            Reply::ThreadList { active, .. } => {
+                assert_eq!(active.len(), 1);
+                active[0].elapsed_secs
+            }
+            other => panic!("expected ThreadList reply, got {other:?}"),
+        };
+
+        assert!(
+            status_elapsed_2 - status_elapsed_1 >= 0.18,
+            "expected status elapsed_secs to advance live ({status_elapsed_1} -> {status_elapsed_2})"
+        );
+        assert!(
+            list_elapsed_2 - list_elapsed_1 >= 0.18,
+            "expected list_threads elapsed_secs to advance live ({list_elapsed_1} -> {list_elapsed_2})"
+        );
+
+        let _ = std::fs::remove_file(&hold_flag);
+        match tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Done"),
+            other => panic!("expected Answer, got {other:?}"),
         }
 
         handle.shutdown();
