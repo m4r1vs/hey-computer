@@ -1553,6 +1553,7 @@ fn format_status_text(status: &protocol::Status) -> String {
         let state = match thread.status {
             protocol::ThreadRunState::NeedsAttention => "needs reply",
             protocol::ThreadRunState::Running => "running",
+            protocol::ThreadRunState::WaitingCoding => "waiting (coding)",
             protocol::ThreadRunState::Queued => "queued",
         };
         let prof = thread
@@ -5072,7 +5073,18 @@ mod tests {
         let ok_status = protocol::Status {
             agent: protocol::AgentState::Ready,
             automated_agent: Some(protocol::AgentState::Ready),
-            active_threads: vec![],
+            active_threads: vec![protocol::ActiveThreadSummary {
+                conversation_id: 56,
+                turn_id: 56,
+                status: protocol::ThreadRunState::WaitingCoding,
+                profile: Some("deep".to_string()),
+                project_slug: Some("hey-computer".to_string()),
+                title: "Run E2E suite".to_string(),
+                latest_status: Some("Waiting for coding session cs-1".to_string()),
+                pending_question: None,
+                elapsed_secs: 42.0,
+                queued_followups: 0,
+            }],
             queued_threads: 0,
             needs_attention_count: 0,
             handled: 2,
@@ -5103,6 +5115,11 @@ mod tests {
         );
         assert!(
             rendered.contains("MCP OAuth warning (metrics): OAuth token refresh failed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("  #56  [waiting (coding) 42s · deep] [hey-computer]  Run E2E suite\n"),
             "{rendered}"
         );
     }

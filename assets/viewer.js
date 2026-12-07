@@ -1116,7 +1116,12 @@
 
   function isTurnActiveStatus(status) {
     const st = String(status || "").toLowerCase();
-    return st === "running" || st === "queued" || st === "needs_attention";
+    return (
+      st === "running" ||
+      st === "waiting_coding" ||
+      st === "queued" ||
+      st === "needs_attention"
+    );
   }
 
   function resolveActiveConversationId() {
@@ -2520,7 +2525,10 @@
     }
 
     if (
-      (status === "running" || status === "queued" || status === "needs_attention") &&
+      (status === "running" ||
+        status === "waiting_coding" ||
+        status === "queued" ||
+        status === "needs_attention") &&
       !hasProse &&
       !turn.pendingQuestion
     ) {
@@ -2531,7 +2539,11 @@
           "callout-title",
           status === "needs_attention"
             ? "Needs Reply"
-            : (status === "running" ? "Running" : "Queued")
+            : status === "waiting_coding"
+            ? "Waiting for Coding Session"
+            : status === "running"
+            ? "Running"
+            : "Queued"
         )
       );
       const inner = el("div", "callout-body");
@@ -2541,9 +2553,11 @@
           "",
           status === "needs_attention"
             ? "Waiting for your reply to continue."
-            : (status === "running"
-                ? "This turn is still running in the background."
-                : "This turn is queued to run.")
+            : status === "waiting_coding"
+            ? "Waiting for the coding session to finish; this turn will resume automatically."
+            : status === "running"
+            ? "This turn is still running in the background."
+            : "This turn is queued to run."
         )
       );
       aside.appendChild(inner);
@@ -2739,10 +2753,108 @@
     wrapEl.appendChild(box);
   }
 
+  function isWaitingCodingStatusText(text) {
+    return /^waiting for (?:\d+\s+)?coding sessions?/i.test(String(text || "").trim());
+  }
+
+  function syncActiveStreamIndicator(streamRef) {
+    if (!streamRef || !streamRef.refs || !streamRef.refs.streamIndicator) return;
+    const st = String((streamRef.turn && streamRef.turn.status) || "running").toLowerCase();
+    streamRef.refs.streamIndicator.dataset.status = st;
+  }
+
+  function updateActiveStreamBodyPlaceholder(streamRef, label) {
+    if (!streamRef || !streamRef.refs || !streamRef.refs.body) return;
+    if (streamRef.rawBuffer || (streamRef.turn && streamRef.turn.markdown)) return;
+    const text = String(label || "").trim();
+    if (!text) return;
+    const placeholderHtml =
+      '<div class="markdown-content"><p><em>' + escapeHtml(text) + "</em></p></div>";
+    if (streamRef.turn) {
+      streamRef.turn.html = placeholderHtml;
+    }
+    streamRef.refs.body.innerHTML = placeholderHtml;
+  }
+
+  function syncActiveThreadDrawerStatus(turn, latestStatus) {
+    if (!turn || !Array.isArray(state.activeThreads) || state.activeThreads.length === 0) {
+      return;
+    }
+    const turnId = parsePositiveTurnId(turn.turnId || turn.turn_id || turn.id);
+    const convId = parsePositiveTurnId(turn.conversationId || turn.conversation_id);
+    if (turnId === null && convId === null) return;
+
+    let match = null;
+    if (turnId !== null) {
+      match = state.activeThreads.find(function (entry) {
+        if (!entry) return false;
+        const entryTurnId = parsePositiveTurnId(entry.turnId || entry.turn_id || entry.id);
+        return entryTurnId === turnId;
+      });
+    }
+    if (!match && convId !== null) {
+      match = state.activeThreads.find(function (entry) {
+        if (!entry) return false;
+        const entryStatus = String(entry.status || "").toLowerCase();
+        if (entryStatus === "queued") return false;
+        const entryConvId = parsePositiveTurnId(
+          entry.conversationId ||
+            entry.conversation_id ||
+            entry.turnId ||
+            entry.turn_id ||
+            entry.id
+        );
+        return entryConvId === convId;
+      });
+    }
+    if (!match) return;
+
+    const nextStatus = String(turn.status || "running").toLowerCase();
+    let changed = false;
+    if (String(match.status || "").toLowerCase() !== nextStatus) {
+      match.status = nextStatus;
+      changed = true;
+    }
+    if (typeof latestStatus === "string" && latestStatus.trim()) {
+      const trimmed = latestStatus.trim();
+      const prevStatusText = String(match.latestStatus || match.latest_status || "");
+      if (prevStatusText !== trimmed) {
+        match.latestStatus = trimmed;
+        match.latest_status = trimmed;
+        changed = true;
+      }
+    }
+    if (nextStatus === "needs_attention" && turn.pendingQuestion) {
+      const prevQ = (match.pendingQuestion || match.pending_question || {}).question || "";
+      if (prevQ !== String(turn.pendingQuestion.question || "")) {
+        match.pendingQuestion = turn.pendingQuestion;
+        match.pending_question = turn.pendingQuestion;
+        changed = true;
+      }
+    } else if (
+      nextStatus !== "needs_attention" &&
+      (match.pendingQuestion || match.pending_question)
+    ) {
+      match.pendingQuestion = null;
+      match.pending_question = null;
+      changed = true;
+    }
+
+    if (changed && isHistoryDrawerOpen() && state.drawerTab === "history") {
+      renderHistoryResults(state.history);
+    }
+  }
+
   function streamStatusLabelForTurn(turn, progressText) {
     const st = String((turn && turn.status) || "running").toLowerCase();
     if (st === "needs_attention") return "Needs your reply";
     if (st === "queued") return "Queued…";
+    if (st === "waiting_coding") {
+      if (progressText && String(progressText).trim() && String(progressText).trim() !== "Thinking…") {
+        return String(progressText).trim();
+      }
+      return "Waiting for coding session…";
+    }
     if (progressText && String(progressText).trim() && String(progressText).trim() !== "Thinking…") {
       return String(progressText).trim();
     }
@@ -2796,6 +2908,7 @@
     let cancelBtn = null;
     if (isStreaming) {
       streamIndicator = el("span", "streaming-indicator");
+      streamIndicator.dataset.status = String((turn && turn.status) || "running").toLowerCase();
       streamIndicator.appendChild(el("span", "streaming-dot"));
       streamStatusSpan = el("span", "", streamStatusLabelForTurn(turn, null));
       streamIndicator.appendChild(streamStatusSpan);
@@ -4720,6 +4833,7 @@
       if (activeStreamRef.refs.streamStatusSpan) {
         activeStreamRef.refs.streamStatusSpan.textContent = statusLabel;
       }
+      syncActiveStreamIndicator(activeStreamRef);
     } else {
       if (activeStreamRef) {
         cleanupActiveStreamCard("cancelled");
@@ -4759,6 +4873,7 @@
       state.thread.projectSlug = snapTurn.projectSlug;
       renderThreadProjectBreadcrumb();
     }
+    syncActiveThreadDrawerStatus(activeStreamRef.turn, statusLabel);
     syncComposerState();
   }
 
@@ -4789,6 +4904,18 @@
       activeStreamRef.refs.activityWrap,
       activeStreamRef.turn.statusNotes
     );
+    if (note.text && isWaitingCodingStatusText(note.text) && activeStreamRef.turn.status !== "waiting_coding") {
+      activeStreamRef.turn.status = "waiting_coding";
+      syncActiveStreamIndicator(activeStreamRef);
+      syncComposerState();
+      syncActiveThreadDrawerStatus(activeStreamRef.turn, note.text);
+      if (!activeStreamRef.rawBuffer) {
+        updateActiveStreamBodyPlaceholder(
+          activeStreamRef,
+          streamStatusLabelForTurn(activeStreamRef.turn, note.text)
+        );
+      }
+    }
     if (activeStreamRef.refs.streamStatusSpan && note.text) {
       activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
         activeStreamRef.turn,
@@ -4814,6 +4941,8 @@
       asked_at_ms: Number(q.asked_at_ms !== undefined ? q.asked_at_ms : (q.askedAtMs || 0))
     };
     activeStreamRef.turn.status = "needs_attention";
+    syncActiveStreamIndicator(activeStreamRef);
+    syncActiveThreadDrawerStatus(activeStreamRef.turn, "Needs your reply");
     renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
     if (activeStreamRef.refs.streamStatusSpan) {
       activeStreamRef.refs.streamStatusSpan.textContent = "Needs your reply";
@@ -4832,6 +4961,7 @@
       : "";
     activeStreamRef.turn.pendingQuestion = null;
     activeStreamRef.turn.status = "running";
+    syncActiveStreamIndicator(activeStreamRef);
     if (prevQ && prevQ.question) {
       if (!Array.isArray(activeStreamRef.turn.statusNotes)) {
         activeStreamRef.turn.statusNotes = [];
@@ -4863,6 +4993,10 @@
         activeStreamRef.turn,
         "Resuming…"
       );
+    }
+    syncActiveThreadDrawerStatus(activeStreamRef.turn, "Resuming…");
+    if (!activeStreamRef.rawBuffer) {
+      updateActiveStreamBodyPlaceholder(activeStreamRef, "Resuming…");
     }
     syncComposerState();
   }
@@ -5084,15 +5218,37 @@
   function handleStreamProgress(ev) {
     if (!activeStreamRef) return;
     const rawStatus = String(ev.status || "").trim();
-    if (activeStreamRef.turn.status === "queued" || activeStreamRef.turn.status === "needs_attention") {
+    const curStatus = String(activeStreamRef.turn.status || "").toLowerCase();
+    let transitioned = false;
+    let resumedFromWaiting = false;
+    if (isWaitingCodingStatusText(rawStatus)) {
+      if (curStatus !== "waiting_coding") {
+        activeStreamRef.turn.status = "waiting_coding";
+        transitioned = true;
+      }
+    } else if (
+      curStatus === "queued" ||
+      curStatus === "needs_attention" ||
+      curStatus === "waiting_coding"
+    ) {
+      resumedFromWaiting = curStatus === "waiting_coding";
       activeStreamRef.turn.status = "running";
+      transitioned = true;
+    }
+    const nextLabel = streamStatusLabelForTurn(activeStreamRef.turn, rawStatus);
+    if (transitioned) {
+      syncActiveStreamIndicator(activeStreamRef);
       syncComposerState();
+      syncActiveThreadDrawerStatus(activeStreamRef.turn, rawStatus || nextLabel);
     }
     if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
-        activeStreamRef.turn,
-        rawStatus
-      );
+      activeStreamRef.refs.streamStatusSpan.textContent = nextLabel;
+    }
+    if (transitioned && !activeStreamRef.rawBuffer) {
+      const placeholderLabel = resumedFromWaiting
+        ? (rawStatus && rawStatus !== "Thinking…" ? rawStatus : "Resuming…")
+        : nextLabel;
+      updateActiveStreamBodyPlaceholder(activeStreamRef, placeholderLabel);
     }
   }
 
@@ -5116,6 +5272,13 @@
       activeStreamRef.rawBuffer = fullMd;
     } else if (delta) {
       activeStreamRef.rawBuffer += delta;
+    }
+
+    if (activeStreamRef.rawBuffer && activeStreamRef.turn.status === "waiting_coding") {
+      activeStreamRef.turn.status = "running";
+      syncActiveStreamIndicator(activeStreamRef);
+      syncComposerState();
+      syncActiveThreadDrawerStatus(activeStreamRef.turn, "Streaming…");
     }
 
     if (!hadText && activeStreamRef.rawBuffer && activeStreamRef.refs.streamStatusSpan) {
@@ -5696,10 +5859,10 @@
       );
       activeList.forEach(function (entry) {
         const entryTurnId = parsePositiveTurnId(
-          entry.id || entry.conversation_id || entry.conversationId
+          entry.turnId || entry.turn_id || entry.id || entry.conversation_id || entry.conversationId
         );
         const entryConvId = parsePositiveTurnId(
-          entry.conversation_id || entry.conversationId || entry.id
+          entry.conversation_id || entry.conversationId || entry.turnId || entry.turn_id || entry.id
         );
         const isCurrent =
           state.viewMode === "thread" &&
@@ -5749,6 +5912,8 @@
         const statusLabel =
           rawStatus === "needs_attention"
             ? "Needs Reply"
+            : rawStatus === "waiting_coding"
+            ? "Waiting (coding)"
             : rawStatus === "queued"
             ? "Queued"
             : "Running";

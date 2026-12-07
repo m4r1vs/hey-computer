@@ -56,12 +56,19 @@ hey-computer coding status
 hey-computer coding status <session-id>
 
 # Wait for coding sessions from inside an assistant turn:
-# ALWAYS prefer the synchronous blocking `threads` MCP tool `wait_coding_sessions`
-# (blocks cleanly inside a single tool call without backgrounding a shell task):
+# ALWAYS use the `threads` MCP tool `wait_coding_sessions` (never poll in a loop
+# or background `hey-computer coding wait` via `run_command`):
 #   call_mcp_tool(ServerName="threads", ToolName="wait_coding_sessions",
 #                 Arguments={"ids": ["<id1>", "<id2>"], "caller_turn_id": <turn_id>})
+# - Optional `timeout_secs` sets a short inline grace wait (default 30s; explicit values
+#   clamp to <= 120s; 0 checks and yields immediately).
+# - If all sessions finish within the grace window, results return inline (`waiting_async: false`).
+# - If any session is still running, it returns `waiting_async: true` — end the step now
+#   with the exact token `WAIT_CODING` alone (no extra text or tool calls). The daemon watches
+#   the sessions and automatically wakes this conversation with `<coding_sessions_completed>`
+#   once all finish (zero polling, works for arbitrarily long coding sessions).
 #
-# CLI fallback (for interactive terminals or offline polling):
+# CLI fallback (for interactive terminals or scripts outside an assistant turn):
 hey-computer coding wait <id1> [id2 ...] [--poll-secs 2.0] [--json]
 
 # Hand live control to the user (flushes transcript, opens `claude/agy --resume` in tmux, focuses Ghostty)
@@ -86,7 +93,7 @@ hey-computer coding jump <cli> <conv-id>
 ## Orchestration Best Practices
 
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
-- **Parallelize independent work & wait synchronously:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait for them via the blocking `threads` MCP tool `wait_coding_sessions` (never background `hey-computer coding wait` via `run_command`). Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
+- **Parallelize independent work & use async yield-and-wake waits:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait via `threads` `wait_coding_sessions(ids, caller_turn_id)` (never poll in a loop or background `hey-computer coding wait` via `run_command`). Omitting `timeout_secs` waits briefly inline for 30 s (explicit values clamp to `<= 120` s; `0` checks and yields immediately). If it returns `waiting_async: true`, reply with the exact token `WAIT_CODING` alone (no extra text or tool calls) to yield — the thread releases its compute slot with zero polling, works for arbitrarily long coding sessions, and the daemon automatically wakes the conversation with `<coding_sessions_completed>` once all watched sessions finish. Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
   - When the user says *"take it back and finish tests"* (or presses the tmux handback keybind), `hey-computer coding handback` closes the TUI cleanly, captures a summary of what the user did interactively, and resumes the exact conversation ID under the orchestrator.

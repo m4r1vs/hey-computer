@@ -52,6 +52,10 @@ pub const MAX_THREADS_QUESTION_CHARS: usize = 600;
 /// Maximum character length for `threads` `send_thread_message` body text.
 pub const MAX_THREADS_MESSAGE_CHARS: usize = 2_000;
 
+/// Maximum inline grace window (in seconds) for `threads` `wait_coding_sessions`.
+/// Clamped safely below `agy`'s hardcoded `3m0s` MCP tool call timeout.
+pub const MAX_THREADS_WAIT_CODING_SECS: f64 = 120.0;
+
 /// Supported `kind` values for `show_widget`.
 pub const WIDGET_KINDS: &[&str] = &[
     "calendar_agenda",
@@ -1443,12 +1447,8 @@ pub fn parse_threads_tool_args(
                             "`timeout_secs` must be a finite non-negative number".to_string()
                         );
                     }
-                    if secs == 0.0 {
-                        None
-                    } else {
-                        let clamped = secs.min(86_400.0);
-                        Some((clamped * 1000.0).round() as u64)
-                    }
+                    let clamped = secs.min(MAX_THREADS_WAIT_CODING_SECS);
+                    Some((clamped * 1000.0).round() as u64)
                 }
             };
             Ok(ThreadsToolCall::WaitCodingSessions {
@@ -1560,7 +1560,7 @@ async fn execute_threads_call(socket: Option<&Path>, call: ThreadsToolCall) -> V
             ids,
             timeout_ms,
             caller_turn_id,
-        } => Request::CodingWait {
+        } => Request::ThreadWaitCoding {
             ids: ids.clone(),
             timeout_ms: *timeout_ms,
             caller_turn_id: *caller_turn_id,
@@ -1683,11 +1683,24 @@ async fn execute_threads_call(socket: Option<&Path>, call: ThreadsToolCall) -> V
                 .get("timed_out")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let out = json!({
+            let waiting_async = payload
+                .get("waiting_async")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let done = payload
+                .get("done")
+                .and_then(Value::as_bool)
+                .unwrap_or(!timed_out && !waiting_async);
+            let mut out = json!({
                 "ok": true,
+                "done": done,
+                "waiting_async": waiting_async,
                 "timed_out": timed_out,
                 "sessions": sessions,
             });
+            if let Some(instruction) = payload.get("instruction").and_then(Value::as_str) {
+                out["instruction"] = Value::String(instruction.to_string());
+            }
             json!({
                 "content": [{ "type": "text", "text": out.to_string() }],
             })
@@ -1841,7 +1854,7 @@ fn threads_tool_schemas() -> Value {
         },
         {
             "name": "wait_coding_sessions",
-            "description": "Synchronously block until all listed orchestrated coding sessions finish running (idle, exited, failed, or handed off) and return their final status and summaries without backgrounding a shell command.",
+            "description": "Wait for listed orchestrated coding sessions during a short inline grace window (default 30s, clamped to <= 120s, 0 for immediate check). If all finish in time, returns done=true with their final status and summaries. If any are still running, arms an automatic daemon-side wakeup barrier and returns waiting_async=true; end this step with the exact token `WAIT_CODING` alone (no other text or tool calls) and the daemon will automatically resume this conversation once all sessions finish.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1855,7 +1868,7 @@ fn threads_tool_schemas() -> Value {
                     "timeout_secs": {
                         "type": "number",
                         "minimum": 0,
-                        "description": "Optional maximum seconds to wait before returning current status with timed_out=true (0 or omitted = unlimited)."
+                        "description": "Optional inline grace window in seconds before arming daemon-side async wakeup (default 30s when omitted, clamped to <= 120s; pass 0 for an immediate check and async barrier)."
                     },
                     "caller_turn_id": caller_turn_id_prop
                 },
@@ -3343,6 +3356,26 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_threads_tool_args("wait_coding_sessions", &json!({"ids": ["cs-1"]})).unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": ["cs-1"], "timeout_secs": null})
+            )
+            .unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
             parse_threads_tool_args(
                 "wait_coding_sessions",
                 &json!({"ids": ["cs-1"], "timeout_secs": 0})
@@ -3350,7 +3383,31 @@ mod tests {
             .unwrap(),
             ThreadsToolCall::WaitCodingSessions {
                 ids: vec!["cs-1".to_string()],
-                timeout_ms: None,
+                timeout_ms: Some(0),
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": ["cs-1"], "timeout_secs": 60})
+            )
+            .unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: Some(60_000),
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
+            parse_threads_tool_args(
+                "wait_coding_sessions",
+                &json!({"ids": ["cs-1"], "timeout_secs": 300})
+            )
+            .unwrap(),
+            ThreadsToolCall::WaitCodingSessions {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: Some(120_000),
                 caller_turn_id: None,
             }
         );
@@ -3606,21 +3663,61 @@ mod tests {
                                 assert_eq!(reason.as_deref(), Some("superseded"));
                                 Reply::Cancelled { id: Some(7) }
                             }
-                            Request::CodingWait {
+                            Request::ThreadWaitCoding {
                                 ids,
                                 timeout_ms,
                                 caller_turn_id,
-                            } => {
-                                assert_eq!(ids, vec!["cs-1".to_string()]);
-                                assert_eq!(timeout_ms, Some(60_000));
-                                assert_eq!(caller_turn_id, Some(42));
-                                Reply::CodingResult {
-                                    payload: json!({
-                                        "timed_out": false,
-                                        "sessions": [{"id": "cs-1", "status": "idle", "last_summary": "All checks passed"}]
-                                    }),
+                            } => match ids.as_slice() {
+                                [only] if only == "cs-1" => {
+                                    assert_eq!(timeout_ms, Some(60_000));
+                                    assert_eq!(caller_turn_id, Some(42));
+                                    Reply::CodingResult {
+                                        payload: json!({
+                                            "timed_out": false,
+                                            "sessions": [{"id": "cs-1", "status": "idle", "last_summary": "All checks passed"}]
+                                        }),
+                                    }
                                 }
-                            }
+                                [only] if only == "cs-2" => {
+                                    assert_eq!(timeout_ms, Some(120_000));
+                                    assert_eq!(caller_turn_id, Some(42));
+                                    Reply::CodingResult {
+                                        payload: json!({
+                                            "done": false,
+                                            "waiting_async": true,
+                                            "timed_out": true,
+                                            "sessions": [{"id": "cs-2", "status": "running"}],
+                                            "instruction": "End this step now with the exact token `WAIT_CODING` alone."
+                                        }),
+                                    }
+                                }
+                                [only] if only == "cs-3" => {
+                                    assert_eq!(timeout_ms, None);
+                                    assert_eq!(caller_turn_id, None);
+                                    Reply::CodingResult {
+                                        payload: json!({
+                                            "done": true,
+                                            "waiting_async": false,
+                                            "timed_out": false,
+                                            "sessions": [{"id": "cs-3", "status": "idle"}]
+                                        }),
+                                    }
+                                }
+                                [only] if only == "cs-4" => {
+                                    assert_eq!(timeout_ms, Some(0));
+                                    assert_eq!(caller_turn_id, None);
+                                    Reply::CodingResult {
+                                        payload: json!({
+                                            "done": false,
+                                            "waiting_async": true,
+                                            "timed_out": true,
+                                            "sessions": [{"id": "cs-4", "status": "running"}],
+                                            "instruction": "WAIT_CODING"
+                                        }),
+                                    }
+                                }
+                                other => panic!("unexpected thread_wait_coding ids: {other:?}"),
+                            },
                             other => panic!("unexpected threads request: {other:?}"),
                         };
                         let mut out = crate::protocol::encode(&reply);
@@ -3705,6 +3802,9 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": "t-inbox", "method": "tools/call", "params": {"name": "check_inbox"}}),
             json!({"jsonrpc": "2.0", "id": "t-cancel", "method": "tools/call", "params": {"name": "cancel_thread", "arguments": {"conversation_id": 7, "reason": "superseded"}}}),
             json!({"jsonrpc": "2.0", "id": "t-wait-coding", "method": "tools/call", "params": {"name": "wait_coding_sessions", "arguments": {"ids": ["cs-1"], "timeout_secs": 60, "caller_turn_id": 42}}}),
+            json!({"jsonrpc": "2.0", "id": "t-wait-coding-async", "method": "tools/call", "params": {"name": "wait_coding_sessions", "arguments": {"ids": ["cs-2"], "timeout_secs": 300, "caller_turn_id": 42}}}),
+            json!({"jsonrpc": "2.0", "id": "t-wait-coding-default", "method": "tools/call", "params": {"name": "wait_coding_sessions", "arguments": {"ids": ["cs-3"]}}}),
+            json!({"jsonrpc": "2.0", "id": "t-wait-coding-zero", "method": "tools/call", "params": {"name": "wait_coding_sessions", "arguments": {"ids": ["cs-4"], "timeout_secs": 0}}}),
             json!({"jsonrpc": "2.0", "id": "t-err", "method": "tools/call", "params": {"name": "read_thread", "arguments": {"conversation_id": 999}}}),
             json!({"jsonrpc": "2.0", "id": "t-fail", "method": "tools/call", "params": {"name": "send_thread_message", "arguments": {"conversation_id": 888, "message": "Ping"}}}),
         ] {
@@ -3747,9 +3847,43 @@ mod tests {
                 "t-wait-coding" => {
                     let v: Value = serde_json::from_str(text).unwrap();
                     assert_eq!(v["ok"], true);
+                    assert_eq!(v["done"], true);
+                    assert_eq!(v["waiting_async"], false);
                     assert_eq!(v["timed_out"], false);
                     assert_eq!(v["sessions"][0]["id"], "cs-1");
                     assert_eq!(v["sessions"][0]["status"], "idle");
+                    assert!(v.get("instruction").is_none());
+                }
+                "t-wait-coding-async" => {
+                    let v: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(v["ok"], true);
+                    assert_eq!(v["done"], false);
+                    assert_eq!(v["waiting_async"], true);
+                    assert_eq!(v["timed_out"], true);
+                    assert_eq!(v["sessions"][0]["id"], "cs-2");
+                    assert_eq!(v["sessions"][0]["status"], "running");
+                    assert_eq!(
+                        v["instruction"],
+                        "End this step now with the exact token `WAIT_CODING` alone."
+                    );
+                }
+                "t-wait-coding-default" => {
+                    let v: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(v["ok"], true);
+                    assert_eq!(v["done"], true);
+                    assert_eq!(v["waiting_async"], false);
+                    assert_eq!(v["timed_out"], false);
+                    assert_eq!(v["sessions"][0]["id"], "cs-3");
+                    assert!(v.get("instruction").is_none());
+                }
+                "t-wait-coding-zero" => {
+                    let v: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(v["ok"], true);
+                    assert_eq!(v["done"], false);
+                    assert_eq!(v["waiting_async"], true);
+                    assert_eq!(v["timed_out"], true);
+                    assert_eq!(v["sessions"][0]["id"], "cs-4");
+                    assert_eq!(v["instruction"], "WAIT_CODING");
                 }
                 "t-err" => {
                     assert_eq!(resp["result"]["isError"], true);

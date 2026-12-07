@@ -72,9 +72,10 @@ subcommand is a client.
   or on the next queued turn), whereas `interrupt = true` (`-I`/`--interrupt`) steers via
   `session/cancel` without closing the session. Pre-tool plain text within
   `threads.narration_max_chars` is promoted to `StatusNoteKind::Narration` + live status
-  instead of leaking into final answers. Standalone `WAIT_BG` wait sentinels emitted when
-  pausing for a backgrounded `run_command` are held back and silently stripped across thought,
-  tool, and finalization boundaries; bare `<SYSTEM_MESSAGE>` / `<task_notification>` protocol
+  instead of leaking into final answers. Standalone `WAIT_BG` (pausing for a backgrounded
+  `run_command`) and `WAIT_CODING` (yielding for daemon-watched coding sessions) wait sentinels
+  are held back and silently stripped across thought, tool, and finalization boundaries; bare
+  `<SYSTEM_MESSAGE>` / `<task_notification>` protocol
   blocks outside fenced code blocks trigger `TurnAbort::FabricatedProtocolTag` (aborting
   before hallucination-driven tool calls fire and marking the ACP session `broken = true` for
   recycling). Interactive silent completion
@@ -87,7 +88,16 @@ subcommand is a client.
   Detached `Sink::Stream` turns continue running and finish through focus-safe background
   presentation (`fast_return_secs = 0.0`). `ask_user` pauses the turn in `NeedsAttention`,
   releases the compute slot, suspends `inactivity_timeout_secs`/`max_turn_secs` up to
-  `threads.question_timeout_secs`, and resumes on `AnswerQuestion` or `--reply-to`. Supports
+  `threads.question_timeout_secs`, and resumes on `AnswerQuestion` or `--reply-to`.
+  Similarly, `wait_coding_sessions` (`Request::ThreadWaitCoding`) waits briefly inline
+  (default `30 s`, clamped to `<= 120 s` below `agy`'s `3m0s` MCP ceiling) and, if any watched
+  session is still active, arms `pending_coding_wait` so an ACP `WAIT_CODING` yield suspends
+  the same logical turn (`turn_id`, `history.db` row kept `'running'`, `LiveTurnBuffer`,
+  viewer streams, and cancel-cascade linkage) in `LiveThread.waiting_coding`
+  (`ThreadRunState::WaitingCoding`), releasing its compute slot while pinning its warm ACP
+  session and watching `CodingManager::wait_sessions` in a background task; once all watched
+  sessions leave active states, `Message::CodingWaitReady` re-queues the turn on the warm
+  session (or replays from SQLite if `agy` restarted) with `<coding_sessions_completed>`. Supports
   silent `attach_to_thread` session merging (rejected on `--new`, `reply_to`, `thread_hop > 0`,
   or once side-effect tools run) and cross-thread `send_thread_message` (`thread_hop <= 1` on
   `wake_if_idle`). Automated work (`Actor::Automated`: scheduler, notification/messenger
@@ -120,9 +130,12 @@ subcommand is a client.
   (trimmed, `16 KiB` cap, skipping servers with missing secret files without logging secret
   values). Internal `mcp-threads` exposes `notify_user`, blocking `ask_user`,
   `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`,
-  `cancel_thread`, and blocking `wait_coding_sessions` (backed by `CodingManager::wait_sessions`
-  via `watch::Sender<u64>` and holding turn inactivity while in-flight) over concurrent per-call
-  tasks so blocking calls never stall `notify_user` or `list_threads`. Explicit `Cancel` and
+  `cancel_thread`, and `wait_coding_sessions` (routed to `Request::ThreadWaitCoding`, clamping
+  `timeout_secs` to `<= 120 s` with a `30 s` default inline grace wait and returning
+  `waiting_async: true` to arm a daemon-side `CodingManager::wait_sessions` watch barrier for
+  `WAIT_CODING` yield-and-wake; `Request::CodingWait` stays for the interactive CLI) over
+  concurrent per-call tasks so blocking calls never stall `notify_user` or `list_threads`.
+  Explicit `Cancel` and
   `ThreadCancel` requests cascade-stop live `Orchestrator`-owned coding sessions associated
   with cancelled `parent_turn_id`s (opt-out via `cancel --keep-coding`; user-owned takeover
   sessions and steer/attach redirects are never stopped). Per-profile `mcp_servers` allowlists
@@ -366,6 +379,11 @@ subcommand is a client.
   explicitly excludes `call_mcp_tool`, and `LanePolicy` gates `ServerName`). Stdio MCP
   children persist across `session/close` until `agy` exits (cleaned up by `Connection`'s
   process-group kill).
+- MCP tool call timeout (measured): `agy` enforces a hardcoded `3m0s` timeout on individual
+  MCP tool calls regardless of server-side activity. Long-running thread waits therefore cannot
+  hold an MCP tool call open indefinitely: `mcp-threads` `wait_coding_sessions` clamps its
+  inline grace window to `<= 120 s` (default `30 s`) and yields via `WAIT_CODING` into a
+  daemon-watched `WaitingCoding` suspended turn.
 - Workspace isolation & custom `--agent` (measured on agy 1.5.21): single-process `agy acp`
   accumulates every `session/new` `cwd` (plus its startup `cwd`) permanently into its global
   `Active Workspaces` list even after `session/close`, injecting `AGENTS.md` from all visited

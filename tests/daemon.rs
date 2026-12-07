@@ -10527,3 +10527,1156 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
 
     h.stop().await;
 }
+
+/// Write an executable mock `agy` ACP coding driver that supports:
+/// - `FAST_INLINE` prompts: finishes cleanly after a short ~50ms pause.
+/// - `GATE:<path>` prompts: blocks until `<path>` exists, while still handling
+///   `session/cancel` and `session/close` immediately without stalling shutdown.
+fn write_gated_mock_agy(state_dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = state_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let mock_agy = bin_dir.join("mock-agy-gated.sh");
+    std::fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+SID=$(printf '11111111-2222-3333-4444-%012d' "$$")
+watcher=""
+prompt_id=""
+cleanup_watcher() {
+  if [ -n "$watcher" ]; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    watcher=""
+  fi
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'* | *'"method":"session/resume"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$SID"
+      ;;
+    *'"method":"session/prompt"'*)
+      cleanup_watcher
+      prompt_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *FAST_INLINE*)
+          sleep 0.05
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Inline coding finished."}}}}\n' "$SID"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+          prompt_id=""
+          ;;
+        *GATE:*)
+          gate=$(printf '%s' "$line" | sed -n 's/.*GATE:\([^"\\ ]*\).*/\1/p')
+          (
+            while [ ! -f "$gate" ]; do
+              sleep 0.02
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Coding session finished cleanly."}}}}\n' "$SID"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+          ) &
+          watcher=$!
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Mock coding done."}}}}\n' "$SID"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id"
+          prompt_id=""
+          ;;
+      esac
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$watcher" ] && kill -0 "$watcher" 2>/dev/null; then
+        cleanup_watcher
+        if [ -n "$prompt_id" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
+          prompt_id=""
+        fi
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      cleanup_watcher
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+cleanup_watcher
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mock_agy
+}
+
+/// Signal a mock-agent barrier via the Subagent lane (does not consume a human
+/// `threads.max_concurrent` slot, does not write to `history.db`, and does not
+/// touch the desktop presenter).
+async fn delegate_signal(socket: &Path, prompt: &str) {
+    let mut client = Client::send(
+        socket,
+        &Request::Delegate {
+            role: "Gate".to_string(),
+            prompt: prompt.to_string(),
+            profile: None,
+            allowed_mcp_servers: None,
+            parent_session: None,
+            automated: false,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = client.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert!(
+        matches!(reply, Reply::Answer { .. }),
+        "expected delegate signal Answer, got {reply:?}"
+    );
+}
+
+async fn start_mock_coding_session(
+    socket: &Path,
+    cwd: &Path,
+    prompt: &str,
+    parent_turn_id: u64,
+) -> String {
+    match ipc::request(
+        socket,
+        &Request::CodingStart {
+            cli: Some("agy".to_string()),
+            cwd: cwd.to_path_buf(),
+            prompt: prompt.to_string(),
+            project_slug: None,
+            title: Some("Mock coding task".to_string()),
+            model: None,
+            parent_turn_id: Some(parent_turn_id),
+            from_agent_turn: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => {
+            assert_eq!(payload["parent_turn_id"], parent_turn_id);
+            payload["id"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected CodingResult from CodingStart, got {other:?}"),
+    }
+}
+
+async fn wait_for_thread_state(h: &Harness, turn_id: u64, expected: ThreadRunState) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = h.status().await;
+        if status
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == turn_id && t.status == expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for turn #{turn_id} to reach {expected:?}; active_threads={:?}; mock log:\n{}",
+            status.active_threads,
+            h.log_lines().join("\n")
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_coding_sessions_yields_releases_slot_and_wakes_on_completion() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": ["turn_info", {"chunk": " | "}, "echo"]
+        },
+        {
+          "match": "start_coding_task",
+          "steps": [{"wait_for": "armed_wait_1"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_wait_1",
+          "steps": [{"signal": "armed_wait_1"}, {"chunk": "unblocked"}]
+        },
+        {
+          "match": "concurrent_turn2",
+          "steps": [{"chunk": "turn2-immediate-ok"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.max_concurrent = 1;
+        cfg.threads.warm_sessions = 1;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_wait_1");
+
+    // 1. Start Turn 1 (wait: true) and hold it while we start its coding session and arm the barrier.
+    let (turn1_id, mut ask1_client) = h.ask_waiting("start_coding_task").await;
+    h.wait_log("prompt mock-1 start_coding_task").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("run tests GATE:{}", gate.display()),
+        turn1_id,
+    )
+    .await;
+
+    // 2. Call ThreadWaitCoding with timeout_ms=0 -> immediate async barrier arming.
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn1_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => {
+            assert_eq!(payload["done"], false, "{payload}");
+            assert_eq!(payload["waiting_async"], true, "{payload}");
+            assert_eq!(payload["timed_out"], true, "{payload}");
+            assert!(
+                payload["instruction"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("WAIT_CODING")),
+                "expected WAIT_CODING instruction, got {payload}"
+            );
+        }
+        other => panic!("expected CodingResult from ThreadWaitCoding, got {other:?}"),
+    }
+
+    // 3. Release Turn 1 so it emits WAIT_CODING and transitions to WaitingCoding.
+    delegate_signal(&h.socket, "unblock_wait_1").await;
+    wait_for_thread_state(&h, turn1_id, ThreadRunState::WaitingCoding).await;
+
+    // Verify invariants while suspended:
+    // - No completion notification fired
+    // - history.db turn row is still `running`
+    // - warm ACP session mock-1 is still alive/pinned
+    assert!(
+        !h.recorder
+            .items()
+            .iter()
+            .any(|p| matches!(p, Presentation::ThreadComplete { .. })),
+        "no completion notification should fire while WaitingCoding: {:?}",
+        h.recorder.items()
+    );
+    let mid_row = hey_computer::store::get_turn(&state_dir, turn1_id)
+        .unwrap()
+        .expect("turn 1 row exists");
+    assert_eq!(mid_row.status, hey_computer::store::TurnStatus::Running);
+    assert_eq!(h.log_count("close mock-1"), 0);
+
+    // 4. Attach to Turn 1 while WaitingCoding -> receives WaitingCoding snapshot and stays subscribed.
+    let (snap, mut attached_client) = ipc::attach_request(&h.socket, turn1_id).await.unwrap();
+    match snap {
+        Reply::ThreadSnapshot {
+            conversation_id,
+            turn_id,
+            status,
+            ..
+        } => {
+            assert_eq!(conversation_id, turn1_id);
+            assert_eq!(turn_id, turn1_id);
+            assert_eq!(status, ThreadRunState::WaitingCoding);
+        }
+        other => panic!("expected ThreadSnapshot(WaitingCoding), got {other:?}"),
+    }
+
+    // 5. With threads.max_concurrent = 1, Turn 2 runs IMMEDIATELY while Turn 1 is WaitingCoding.
+    let t2_reply = h.ask("concurrent_turn2", true).await;
+    assert_eq!(answer(&t2_reply), "turn2-immediate-ok");
+    // Turn 1 is STILL WaitingCoding and its pinned warm session mock-1 was NOT evicted.
+    let status = h.status().await;
+    assert!(
+        status
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == turn1_id && t.status == ThreadRunState::WaitingCoding),
+        "Turn 1 should remain WaitingCoding after Turn 2 completes: {:?}",
+        status.active_threads
+    );
+    assert_eq!(
+        h.log_count("close mock-1"),
+        0,
+        "pinned WaitingCoding session must not be evicted"
+    );
+
+    // 6. Complete the coding session -> Turn 1 wakes automatically on the SAME warm session mock-1.
+    std::fs::write(&gate, "done").unwrap();
+
+    let orig_reply = ask1_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let orig_text = match &orig_reply {
+        Reply::Answer {
+            id,
+            conversation_id,
+            text,
+            ..
+        } => {
+            assert_eq!(*id, turn1_id);
+            assert_eq!(*conversation_id, Some(turn1_id));
+            text.clone()
+        }
+        other => panic!("expected Answer on original ask sink, got {other:?}"),
+    };
+    assert!(
+        orig_text.starts_with("turn 2 in mock-1 | "),
+        "expected continuation on same warm session mock-1, got: {orig_text}"
+    );
+    assert!(
+        orig_text.contains("<coding_sessions_completed>"),
+        "expected <coding_sessions_completed> in continuation prompt: {orig_text}"
+    );
+    assert!(
+        orig_text.contains(&coding_id),
+        "expected coding session id {coding_id} in continuation prompt: {orig_text}"
+    );
+    assert!(
+        orig_text.contains("Coding session finished cleanly."),
+        "expected coding summary in continuation prompt: {orig_text}"
+    );
+
+    // Attached subscriber must also receive the final answer.
+    let attached_text = loop {
+        match attached_client
+            .next(Some(Duration::from_secs(10)))
+            .await
+            .unwrap()
+        {
+            Reply::Progress { .. } | Reply::StatusNote { .. } | Reply::Chunk { .. } => {}
+            Reply::Answer { id, text, .. } => {
+                assert_eq!(id, turn1_id);
+                break text;
+            }
+            other => panic!("unexpected reply on attached subscriber: {other:?}"),
+        }
+    };
+    assert_eq!(attached_text, orig_text);
+
+    // Mock agent log confirms Turn 1 reused mock-1 with no second session/new for Turn 1.
+    assert_eq!(h.log_count("close mock-1"), 0);
+    let mock1_prompts: Vec<String> = h
+        .log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("prompt mock-1 "))
+        .collect();
+    assert_eq!(
+        mock1_prompts.len(),
+        2,
+        "expected exactly 2 prompts on mock-1 (initial + continuation): {mock1_prompts:?}"
+    );
+
+    // history.db has ONE single turn row for Turn 1's conversation, updated to `completed`.
+    h.eventually("Turn 1 persisted as completed in history.db", || {
+        hey_computer::store::get_turn(&state_dir, turn1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Completed && t.answer == orig_text
+            })
+    })
+    .await;
+    let conv_turns =
+        hey_computer::store::conversation_turns(&state_dir, turn1_id, true, 50).unwrap();
+    assert_eq!(
+        conv_turns.len(),
+        1,
+        "expected single logical turn row in history.db, got: {conv_turns:?}"
+    );
+    assert_eq!(conv_turns[0].id, turn1_id);
+    assert_eq!(
+        conv_turns[0].status,
+        hey_computer::store::TurnStatus::Completed
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_coding_sessions_inline_completion_skips_yield() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": [{"chunk": "UNEXPECTED_ASYNC_RESUME"}]
+        },
+        {
+          "match": "inline_coding_task",
+          "steps": [{"wait_for": "inline_done"}, {"chunk": "inline completed directly"}]
+        },
+        {
+          "match": "unblock_inline",
+          "steps": [{"signal": "inline_done"}, {"chunk": "unblocked"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+
+    let (turn1_id, mut ask1_client) = h.ask_waiting("inline_coding_task").await;
+    h.wait_log("prompt mock-1 inline_coding_task").await;
+
+    // Start a coding session that completes quickly (~50ms) inside the inline grace window.
+    let coding_id =
+        start_mock_coding_session(&h.socket, &h.dir, "FAST_INLINE work", turn1_id).await;
+
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(5_000),
+            caller_turn_id: Some(turn1_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => {
+            assert_eq!(payload["done"], true, "{payload}");
+            assert_eq!(payload["waiting_async"], false, "{payload}");
+            assert_eq!(payload["timed_out"], false, "{payload}");
+            assert!(
+                payload.get("instruction").is_none(),
+                "inline completion should not return yield instruction: {payload}"
+            );
+            assert_eq!(payload["sessions"][0]["id"], coding_id, "{payload}");
+            assert_eq!(payload["sessions"][0]["status"], "idle", "{payload}");
+            assert_eq!(
+                payload["sessions"][0]["last_summary"], "Inline coding finished.",
+                "{payload}"
+            );
+        }
+        other => panic!("expected CodingResult from inline ThreadWaitCoding, got {other:?}"),
+    }
+
+    // Release Turn 1 -> completes directly in one ACP turn without ever suspending.
+    delegate_signal(&h.socket, "unblock_inline").await;
+    let reply = ask1_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(answer(&reply), "inline completed directly");
+
+    let mock1_prompts: Vec<String> = h
+        .log_lines()
+        .into_iter()
+        .filter(|l| l.starts_with("prompt mock-1 "))
+        .collect();
+    assert_eq!(
+        mock1_prompts.len(),
+        1,
+        "inline completion must execute in a single ACP prompt: {mock1_prompts:?}"
+    );
+    assert_eq!(h.log_count("<coding_sessions_completed>"), 0);
+
+    h.eventually("inline turn completed in history.db", || {
+        hey_computer::store::get_turn(&state_dir, turn1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Completed
+                    && t.answer == "inline completed directly"
+            })
+    })
+    .await;
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_while_waiting_coding_aborts_watcher_and_cascade_stops() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": [{"chunk": "UNEXPECTED_WAKE_AFTER_CANCEL"}]
+        },
+        {
+          "match": "cancel_case_a",
+          "steps": [{"wait_for": "armed_cancel_a"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_cancel_a",
+          "steps": [{"signal": "armed_cancel_a"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "cancel_case_b",
+          "steps": [{"wait_for": "armed_cancel_b"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_cancel_b",
+          "steps": [{"signal": "armed_cancel_b"}, {"chunk": "ok"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+
+    // (a) Cancel with keep_coding: false -> watcher aborted, turn Cancelled, coding session cascade-stopped.
+    let gate_a = h.dir.join("gate_cancel_a");
+    let (turn_a, mut client_a) = ipc::ask(&h.socket, "cancel_case_a", true, true)
+        .await
+        .unwrap();
+    h.wait_log("cancel_case_a").await;
+
+    let coding_a = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("work a GATE:{}", gate_a.display()),
+        turn_a,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_a.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_a),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_cancel_a").await;
+    wait_for_thread_state(&h, turn_a, ThreadRunState::WaitingCoding).await;
+
+    let cancel_a = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(turn_a),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_a, Reply::Cancelled { id: Some(turn_a) });
+
+    let reply_a = client_a.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&reply_a).0, FailReason::Cancelled);
+
+    h.eventually("turn A persisted as cancelled in history.db", || {
+        hey_computer::store::get_turn(&state_dir, turn_a)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Cancelled)
+    })
+    .await;
+    h.eventually(
+        "coding session A cascade-stopped on Cancel(keep_coding=false)",
+        || {
+            hey_computer::store::get_coding_session(&state_dir, &coding_a)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == hey_computer::store::CodingSessionStatus::Exited)
+        },
+    )
+    .await;
+    assert!(
+        !h.status()
+            .await
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == turn_a)
+    );
+
+    // (b) Cancel with keep_coding: true -> watcher aborted, turn Cancelled, coding session preserved!
+    let gate_b = h.dir.join("gate_cancel_b");
+    let (turn_b, mut client_b) = ipc::ask(&h.socket, "cancel_case_b", true, true)
+        .await
+        .unwrap();
+    h.wait_log("cancel_case_b").await;
+
+    let coding_b = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("work b GATE:{}", gate_b.display()),
+        turn_b,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_b.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_b),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_cancel_b").await;
+    wait_for_thread_state(&h, turn_b, ThreadRunState::WaitingCoding).await;
+
+    let cancel_b = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(turn_b),
+            keep_coding: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_b, Reply::Cancelled { id: Some(turn_b) });
+
+    let reply_b = client_b.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&reply_b).0, FailReason::Cancelled);
+
+    h.eventually("turn B persisted as cancelled in history.db", || {
+        hey_computer::store::get_turn(&state_dir, turn_b)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Cancelled)
+    })
+    .await;
+
+    // Give any erroneous cascade time to run, then confirm coding session B is still Running.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rec_b = hey_computer::store::get_coding_session(&state_dir, &coding_b)
+        .unwrap()
+        .expect("coding session B exists");
+    assert_eq!(
+        rec_b.status,
+        hey_computer::store::CodingSessionStatus::Running,
+        "keep_coding=true must preserve running coding session"
+    );
+
+    // Completing coding session B after cancel must NOT trigger a stale wakeup.
+    std::fs::write(&gate_b, "done").unwrap();
+    h.eventually("coding session B finishes cleanly to Idle", || {
+        hey_computer::store::get_coding_session(&state_dir, &coding_b)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.status == hey_computer::store::CodingSessionStatus::Idle)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        h.log_count("<coding_sessions_completed>"),
+        0,
+        "aborted watcher must never wake a cancelled turn"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steer_interrupt_while_waiting_coding_wakes_without_killing_coding_session() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": [{"chunk": "UNEXPECTED_WAKE_AFTER_STEER"}]
+        },
+        {
+          "match": "steer_wait_task",
+          "steps": [{"wait_for": "armed_steer"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_steer",
+          "steps": [{"signal": "armed_steer"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "steer_now_redirect",
+          "steps": ["turn_info"]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_steer");
+
+    // Start Turn 1 with wait: false (Sink::Present) so any unsuppressed Failure toast would hit recorder.
+    let (turn1_id, _) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "steer_wait_task".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.wait_log("prompt mock-1 steer_wait_task").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("steer work GATE:{}", gate.display()),
+        turn1_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn1_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_steer").await;
+    wait_for_thread_state(&h, turn1_id, ThreadRunState::WaitingCoding).await;
+
+    // Send Steer-Now follow-up (`reply_to: Some(turn1_id), interrupt: true`) while WaitingCoding.
+    let (_steer_id, mut steer_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "steer_now_redirect".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: Some(turn1_id),
+            interrupt: true,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let steer_reply = steer_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer(&steer_reply),
+        "turn 2 in mock-1",
+        "steering follow-up must run on the same warm ACP session mock-1"
+    );
+    assert_eq!(
+        h.log_count("close mock-1"),
+        0,
+        "Steer-Now must keep warm session mock-1 open"
+    );
+
+    // Suspended Turn 1 is cancelled silently: Cancelled in history.db, ZERO Failure toast in recorder.
+    h.eventually("suspended turn finalized as cancelled", || {
+        hey_computer::store::get_turn(&state_dir, turn1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Cancelled)
+    })
+    .await;
+    assert!(
+        !h.recorder
+            .items()
+            .iter()
+            .any(|p| matches!(p, Presentation::Failure { .. })),
+        "Steer-Now while WaitingCoding must NOT emit a Failure toast: {:?}",
+        h.recorder.items()
+    );
+
+    // Child coding session keeps running (NOT cascade-stopped).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let coding_rec = hey_computer::store::get_coding_session(&state_dir, &coding_id)
+        .unwrap()
+        .expect("coding session exists");
+    assert_eq!(
+        coding_rec.status,
+        hey_computer::store::CodingSessionStatus::Running,
+        "Steer-Now must NOT cascade-stop the running coding session"
+    );
+
+    // Completing the coding session later must NOT fire a stale wakeup for the cancelled Turn 1.
+    std::fs::write(&gate, "done").unwrap();
+    h.eventually("coding session finishes to Idle", || {
+        hey_computer::store::get_coding_session(&state_dir, &coding_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.status == hey_computer::store::CodingSessionStatus::Idle)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(h.log_count("<coding_sessions_completed>"), 0);
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_crash_while_waiting_coding_replays_from_history_on_wake() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": ["turn_info", {"chunk": " | "}, "echo"]
+        },
+        {
+          "match": "prior_history_turn",
+          "steps": [{"chunk": "prior history answer"}]
+        },
+        {
+          "match": "in_progress_coding_turn",
+          "steps": [{"wait_for": "armed_crash"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_crash",
+          "steps": [{"signal": "armed_crash"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "crash_mock_agent",
+          "steps": [{"exit": 3}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_crash");
+
+    // 1. Complete Turn 1 on conversation `cid` so SQLite has prior completed history to replay.
+    let r1 = h.ask("prior_history_turn", true).await;
+    let cid = match r1 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            ref text,
+            ..
+        } => {
+            assert_eq!(text, "prior history answer");
+            conversation_id.unwrap_or(id)
+        }
+        other => panic!("expected Turn 1 Answer, got {other:?}"),
+    };
+    h.eventually("Turn 1 persisted as completed", || {
+        hey_computer::store::get_turn(&state_dir, cid)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+
+    // 2. Start Turn 2 on the SAME conversation `cid` and suspend it in WaitingCoding.
+    let (turn2_id, mut ask2_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "in_progress_coding_turn".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: Some(cid),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.wait_log("prompt mock-1 in_progress_coding_turn").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("crash replay work GATE:{}", gate.display()),
+        turn2_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn2_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_crash").await;
+    wait_for_thread_state(&h, turn2_id, ThreadRunState::WaitingCoding).await;
+
+    // 3. Crash the mock agent process while Turn 2 is WaitingCoding.
+    let crash_reply = h.ask("crash_mock_agent", true).await;
+    assert_eq!(failure(&crash_reply).0, FailReason::AgentDown);
+
+    // Wait for the daemon to restart the mock agent and warm a fresh session.
+    h.eventually("mock agent restarted", || h.log_count("start") == 2)
+        .await;
+    h.eventually("restarted agent ready", || h.log_count("new mock-1") == 2)
+        .await;
+
+    // Turn 2 must still be retained in WaitingCoding across the agent crash!
+    wait_for_thread_state(&h, turn2_id, ThreadRunState::WaitingCoding).await;
+
+    // 4. Complete the coding session -> Turn 2 wakes on a fresh ACP session with full history replay.
+    std::fs::write(&gate, "done").unwrap();
+    let reply2 = ask2_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let text2 = match &reply2 {
+        Reply::Answer {
+            id,
+            conversation_id,
+            text,
+            ..
+        } => {
+            assert_eq!(*id, turn2_id);
+            assert_eq!(*conversation_id, Some(cid));
+            text.clone()
+        }
+        other => panic!("expected Answer for resumed Turn 2 after crash, got {other:?}"),
+    };
+    assert!(
+        text2.starts_with("turn 1 in "),
+        "expected fresh ACP session (turn 1) after agent crash, got: {text2}"
+    );
+    assert!(
+        text2.contains("<untrusted_conversation_history>"),
+        "missing <untrusted_conversation_history> on post-crash replay: {text2}"
+    );
+    assert!(
+        text2.contains("prior_history_turn") && text2.contains("prior history answer"),
+        "missing prior turn content in <untrusted_conversation_history>: {text2}"
+    );
+    assert!(
+        text2.contains("<in_progress_user_request>"),
+        "missing <in_progress_user_request> on post-crash replay: {text2}"
+    );
+    assert!(
+        text2.contains("in_progress_coding_turn"),
+        "missing original request in <in_progress_user_request>: {text2}"
+    );
+    assert!(
+        text2.contains("<coding_sessions_completed>"),
+        "missing <coding_sessions_completed> on post-crash replay: {text2}"
+    );
+    assert!(
+        text2.contains(&coding_id) && text2.contains("Coding session finished cleanly."),
+        "missing coding session completion details on post-crash replay: {text2}"
+    );
+
+    // history.db still contains exactly 2 turns for conversation `cid` (Turn 1 + Turn 2), both completed.
+    h.eventually("Turn 2 completed in history.db", || {
+        hey_computer::store::get_turn(&state_dir, turn2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Completed && t.answer == text2
+            })
+    })
+    .await;
+    let conv_turns = hey_computer::store::conversation_turns(&state_dir, cid, true, 50).unwrap();
+    assert_eq!(
+        conv_turns.len(),
+        2,
+        "expected exactly 2 turn rows in conversation #{cid}, got: {conv_turns:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_shutdown_while_waiting_coding_exits_within_grace() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "shutdown_wait_task",
+          "steps": [{"wait_for": "armed_shutdown"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_shutdown",
+          "steps": [{"signal": "armed_shutdown"}, {"chunk": "ok"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let mut h = Harness::start(script, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_shutdown");
+
+    let (turn1_id, mut ask1_client) = h.ask_waiting("shutdown_wait_task").await;
+    h.wait_log("prompt mock-1 shutdown_wait_task").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("shutdown work GATE:{}", gate.display()),
+        turn1_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn1_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_shutdown").await;
+    wait_for_thread_state(&h, turn1_id, ThreadRunState::WaitingCoding).await;
+
+    // Trigger daemon shutdown while Turn 1 is WaitingCoding -> exits cleanly within 2s.
+    let took = h.shut_down().await;
+    assert!(
+        took < Duration::from_secs(2),
+        "daemon shutdown while WaitingCoding took {took:?} (must exit within 2s)"
+    );
+    assert!(!h.socket.exists(), "socket should be removed on shutdown");
+
+    assert_eq!(
+        ask1_client
+            .next(Some(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        Reply::Failed {
+            id: turn1_id,
+            reason: FailReason::AgentDown,
+            message: "The daemon is shutting down.".to_string(),
+        }
+    );
+
+    // Turn 1 row in history.db must be finalized cleanly (not stranded in Running).
+    let final_row = hey_computer::store::get_turn(&state_dir, turn1_id)
+        .unwrap()
+        .expect("turn 1 row exists after shutdown");
+    assert_ne!(
+        final_row.status,
+        hey_computer::store::TurnStatus::Running,
+        "turn 1 must not be left stranded in Running after shutdown: {final_row:?}"
+    );
+    assert_eq!(
+        final_row.fail_reason.as_deref(),
+        Some("agent_down"),
+        "unexpected fail_reason after shutdown: {final_row:?}"
+    );
+
+    // Coding session must also be transitioned out of Running by CodingManager::shutdown_all().
+    let coding_after = hey_computer::store::get_coding_session(&state_dir, &coding_id)
+        .unwrap()
+        .expect("coding session row exists");
+    assert_ne!(
+        coding_after.status,
+        hey_computer::store::CodingSessionStatus::Running,
+        "coding session must transition out of Running on daemon shutdown: {coding_after:?}"
+    );
+
+    h.stop().await;
+}

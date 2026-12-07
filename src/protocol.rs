@@ -18,8 +18,8 @@
 //!   without cancelling the turn and transitions progress/completion to normal
 //!   background desktop presentation; send `cancel` explicitly to stop it.
 //! - `{"type":"attach","conversation_id":7}` → `thread_snapshot`, followed by
-//!   live stream updates for an active or `needs_attention` conversation without
-//!   owning or cancelling it on disconnect.
+//!   live stream updates for an active, `needs_attention`, or `waiting_coding`
+//!   conversation without owning or cancelling it on disconnect.
 //! - `{"type":"answer_question","conversation_id":7,"answer":"yes"}` →
 //!   `ok` (answers an active `needs_attention` runtime question).
 //! - `"new": true` on an ask forces a fresh conversation and opts out of
@@ -233,6 +233,7 @@ pub struct InboxMessage {
 pub enum ThreadRunState {
     NeedsAttention,
     Running,
+    WaitingCoding,
     Queued,
 }
 
@@ -434,8 +435,8 @@ pub enum Request {
         orchestrated_session_id: Option<String>,
     },
     /// Attach a live streaming client (such as `hey-computer-viewer`) to an
-    /// active or `needs_attention` conversation without owning/cancelling it
-    /// on disconnect.
+    /// active, `needs_attention`, or `waiting_coding` conversation without
+    /// owning/cancelling it on disconnect.
     Attach {
         conversation_id: u64,
     },
@@ -493,6 +494,15 @@ pub enum Request {
         target_conversation_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal (`mcp-threads`): wait briefly for orchestrated coding sessions
+    /// and, if still running, arm a daemon-side wakeup barrier on the calling turn.
+    ThreadWaitCoding {
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
@@ -1127,6 +1137,21 @@ mod tests {
                 reason: Some("no longer needed".to_string()),
                 caller_turn_id: Some(42),
             },
+            Request::ThreadWaitCoding {
+                ids: vec!["cs-1".to_string(), "cs-2".to_string()],
+                timeout_ms: Some(60_000),
+                caller_turn_id: Some(42),
+            },
+            Request::ThreadWaitCoding {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: Some(0),
+                caller_turn_id: None,
+            },
+            Request::ThreadWaitCoding {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            },
             Request::Cancel {
                 id: None,
                 keep_coding: false,
@@ -1372,6 +1397,20 @@ mod tests {
                 pending_question: Some(sample_question.clone()),
                 queued_messages: vec![sample_inbox.clone()],
             },
+            Reply::ThreadSnapshot {
+                conversation_id: 8,
+                turn_id: 15,
+                status: ThreadRunState::WaitingCoding,
+                request: "Run E2E suite".to_string(),
+                profile: None,
+                project_slug: None,
+                text_so_far: String::new(),
+                progress: Some("Waiting for coding session cs-1".to_string()),
+                status_notes: vec![],
+                widgets: vec![],
+                pending_question: None,
+                queued_messages: vec![],
+            },
             Reply::StatusNote {
                 id: 14,
                 note: sample_note,
@@ -1531,6 +1570,30 @@ mod tests {
         assert_eq!(FailReason::KeyringLocked.headline(), "Keyring is locked");
         assert_eq!(AgentState::Locked.to_string(), "locked");
         assert_eq!(encode(&AgentState::Locked), r#""locked""#);
+        assert_eq!(
+            encode(&ThreadRunState::WaitingCoding),
+            r#""waiting_coding""#
+        );
+        assert_eq!(
+            serde_json::from_str::<ThreadRunState>(r#""waiting_coding""#).unwrap(),
+            ThreadRunState::WaitingCoding
+        );
+        assert_eq!(
+            encode(&Request::ThreadWaitCoding {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: None,
+                caller_turn_id: None,
+            }),
+            r#"{"type":"thread_wait_coding","ids":["cs-1"]}"#
+        );
+        assert_eq!(
+            encode(&Request::ThreadWaitCoding {
+                ids: vec!["cs-1".to_string()],
+                timeout_ms: Some(0),
+                caller_turn_id: Some(42),
+            }),
+            r#"{"type":"thread_wait_coding","ids":["cs-1"],"timeout_ms":0,"caller_turn_id":42}"#
+        );
         for action in [
             DraftAction::Copy,
             DraftAction::Paste,

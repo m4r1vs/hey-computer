@@ -31,7 +31,9 @@ use gtk4::prelude::*;
 use hey_computer::config::Config;
 use hey_computer::ipc;
 use hey_computer::projects::{self, ProjectStatus};
-use hey_computer::protocol::{Request, StatusNote, ThreadRunState, WidgetSpec};
+use hey_computer::protocol::{
+    ActiveThreadSummary, Reply, Request, StatusNote, ThreadRunState, WidgetSpec,
+};
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use serde::Deserialize;
@@ -1237,7 +1239,12 @@ pub fn run() -> Result<()> {
     let initial_recall_query = cli.recall.as_deref().unwrap_or("");
     let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
     let history_feed = if load_history_eager {
-        query_history_feed(state_dir.as_deref(), initial_recall_query, 30)
+        query_history_feed_with_live_status(
+            state_dir.as_deref(),
+            socket.as_deref(),
+            initial_recall_query,
+            30,
+        )
     } else {
         ViewerHistoryFeed::default()
     };
@@ -1702,6 +1709,114 @@ fn start_tts(state: &Rc<AppState>, webview: &WebView, text: String) {
     );
 }
 
+const LIVE_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_LIVE_STATUS_REPLY_BYTES: u64 = 4 * 1024 * 1024;
+
+fn thread_run_state_as_str(state: ThreadRunState) -> &'static str {
+    match state {
+        ThreadRunState::NeedsAttention => "needs_attention",
+        ThreadRunState::Running => "running",
+        ThreadRunState::WaitingCoding => "waiting_coding",
+        ThreadRunState::Queued => "queued",
+    }
+}
+
+/// Query live active thread states from the daemon via `Request::Status` with a
+/// short timeout so an offline or slow daemon never slows the viewer.
+fn query_live_active_threads(socket: Option<&Path>) -> Vec<ActiveThreadSummary> {
+    let Some(path) = socket else {
+        return Vec::new();
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else {
+        return Vec::new();
+    };
+    let _ = stream.set_write_timeout(Some(LIVE_STATUS_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(LIVE_STATUS_TIMEOUT));
+
+    let mut payload = hey_computer::protocol::encode(&Request::Status);
+    payload.push('\n');
+    if std::io::Write::write_all(&mut stream, payload.as_bytes()).is_err() {
+        return Vec::new();
+    }
+
+    let mut line = String::new();
+    let mut reader =
+        std::io::BufReader::new(std::io::Read::take(stream, MAX_LIVE_STATUS_REPLY_BYTES));
+    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
+        return Vec::new();
+    }
+
+    match serde_json::from_str::<Reply>(line.trim()) {
+        Ok(Reply::Status(status)) => status.active_threads,
+        _ => Vec::new(),
+    }
+}
+
+/// Overlay live daemon `ThreadRunState` onto SQLite-backed `ViewerHistoryFeed`
+/// active threads so transient in-memory states like `waiting_coding` (which
+/// intentionally keep SQLite `turns.status = 'running'`) appear accurately in
+/// the History Drawer.
+fn overlay_live_active_thread_statuses(feed: &mut ViewerHistoryFeed, live: &[ActiveThreadSummary]) {
+    if feed.active_threads.is_empty() || live.is_empty() {
+        return;
+    }
+
+    for entry in &mut feed.active_threads {
+        let matched = live
+            .iter()
+            .find(|s| s.turn_id == entry.turn_id)
+            .or_else(|| {
+                if entry.status == "queued" {
+                    None
+                } else {
+                    live.iter().find(|s| {
+                        s.conversation_id == entry.conversation_id
+                            && s.status != ThreadRunState::Queued
+                    })
+                }
+            });
+
+        let Some(summary) = matched else {
+            continue;
+        };
+
+        entry.status = thread_run_state_as_str(summary.status).to_string();
+        if let Some(ref latest) = summary.latest_status
+            && !latest.trim().is_empty()
+        {
+            entry.latest_status = Some(latest.clone());
+        }
+        if summary.status == ThreadRunState::NeedsAttention {
+            if summary.pending_question.is_some() {
+                entry.pending_question = summary.pending_question.clone();
+            }
+        } else {
+            entry.pending_question = None;
+        }
+    }
+
+    feed.active_threads
+        .sort_by_key(|entry| match entry.status.as_str() {
+            "needs_attention" => 0u8,
+            "running" | "waiting_coding" => 1u8,
+            _ => 2u8,
+        });
+}
+
+fn query_history_feed_with_live_status(
+    state_dir: Option<&Path>,
+    socket: Option<&Path>,
+    query: &str,
+    limit: usize,
+) -> ViewerHistoryFeed {
+    let mut feed = query_history_feed(state_dir, query, limit);
+    if !feed.active_threads.is_empty() {
+        let live = query_live_active_threads(socket);
+        overlay_live_active_thread_statuses(&mut feed, &live);
+    }
+    feed
+}
+
 fn dispatch_history_refresh(
     state: &Rc<AppState>,
     webview: &WebView,
@@ -1716,12 +1831,18 @@ fn dispatch_history_refresh(
         state.history_search_gen.get()
     };
     let state_dir = state.state_dir.clone();
+    let socket = state.socket.clone();
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
     glib::spawn_future_local(async move {
         let query_for_bg = query.clone();
         let feed = gio::spawn_blocking(move || {
-            query_history_feed(state_dir.as_deref(), &query_for_bg, 30)
+            query_history_feed_with_live_status(
+                state_dir.as_deref(),
+                socket.as_deref(),
+                &query_for_bg,
+                30,
+            )
         })
         .await
         .unwrap_or_default();
@@ -5588,11 +5709,7 @@ fn handle_stream_ui_event(
             }
             state.active_conversation_id.set(Some(conversation_id));
             state.latest_turn_id.set(Some(turn_id));
-            let status_str = match status {
-                ThreadRunState::NeedsAttention => "needs_attention",
-                ThreadRunState::Running => "running",
-                ThreadRunState::Queued => "queued",
-            };
+            let status_str = thread_run_state_as_str(status);
             dispatch_to_js(
                 webview,
                 &json!({
@@ -5949,11 +6066,12 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
 
     let (prompt_for_ui, hide_prompt, start_profile, requested_project, status_notes) = {
         let th = state.active_thread.borrow();
-        let active_turn = th
-            .turns
-            .iter()
-            .rev()
-            .find(|t| matches!(t.status.as_str(), "needs_attention" | "running" | "queued"));
+        let active_turn = th.turns.iter().rev().find(|t| {
+            matches!(
+                t.status.as_str(),
+                "needs_attention" | "running" | "waiting_coding" | "queued"
+            )
+        });
         if let Some(turn) = active_turn {
             (
                 turn.prompt.clone(),
@@ -9229,5 +9347,159 @@ date: 2026-12-07
         assert!(disk2.contains("## Work (MCP)\n- [ ] Triage alert\n- [ ] Review MR !101\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_live_active_thread_statuses_applies_waiting_coding_and_preserves_queued() {
+        use super::loader::{ViewerActiveThread, ViewerHistoryFeed};
+        use super::overlay_live_active_thread_statuses;
+        use hey_computer::protocol::{
+            ActiveThreadSummary, PendingQuestion, QuestionKind, ThreadRunState,
+        };
+
+        let make_entry = |turn_id: u64, conversation_id: u64, status: &str| ViewerActiveThread {
+            id: format!("turn-{turn_id}"),
+            turn_id,
+            conversation_id,
+            lane: "thread".to_string(),
+            status: status.to_string(),
+            profile: "deep".to_string(),
+            project_slug: None,
+            elapsed_secs: 12,
+            title: format!("Turn {turn_id}"),
+            request: format!("Request {turn_id}"),
+            latest_status: None,
+            pending_question: None,
+            created_at: "2026-12-07 15:00".to_string(),
+        };
+
+        let mut feed = ViewerHistoryFeed {
+            active_threads: vec![
+                make_entry(10, 10, "running"),
+                make_entry(11, 10, "queued"),
+                make_entry(20, 20, "running"),
+            ],
+            items: Vec::new(),
+        };
+
+        let live = vec![
+            ActiveThreadSummary {
+                conversation_id: 10,
+                turn_id: 10,
+                status: ThreadRunState::WaitingCoding,
+                profile: Some("deep".to_string()),
+                project_slug: None,
+                title: "Turn 10".to_string(),
+                latest_status: Some("Waiting for coding session s-1…".to_string()),
+                pending_question: None,
+                elapsed_secs: 15.0,
+                queued_followups: 1,
+            },
+            ActiveThreadSummary {
+                conversation_id: 20,
+                turn_id: 999,
+                status: ThreadRunState::NeedsAttention,
+                profile: Some("deep".to_string()),
+                project_slug: None,
+                title: "Turn 20".to_string(),
+                latest_status: Some("Needs your reply".to_string()),
+                pending_question: Some(PendingQuestion {
+                    question: "Ship it?".to_string(),
+                    kind: QuestionKind::YesNo,
+                    asked_at_ms: 1_700_000_000_000,
+                }),
+                elapsed_secs: 5.0,
+                queued_followups: 0,
+            },
+        ];
+
+        overlay_live_active_thread_statuses(&mut feed, &live);
+
+        assert_eq!(feed.active_threads.len(), 3);
+        assert_eq!(feed.active_threads[0].turn_id, 20);
+        assert_eq!(feed.active_threads[0].status, "needs_attention");
+        assert_eq!(
+            feed.active_threads[0]
+                .pending_question
+                .as_ref()
+                .map(|q| q.question.as_str()),
+            Some("Ship it?")
+        );
+        assert_eq!(feed.active_threads[1].turn_id, 10);
+        assert_eq!(feed.active_threads[1].status, "waiting_coding");
+        assert_eq!(
+            feed.active_threads[1].latest_status.as_deref(),
+            Some("Waiting for coding session s-1…")
+        );
+        assert_eq!(feed.active_threads[2].turn_id, 11);
+        assert_eq!(feed.active_threads[2].status, "queued");
+    }
+
+    #[test]
+    fn query_live_active_threads_reads_daemon_status_and_handles_offline_socket() {
+        use super::query_live_active_threads;
+        use hey_computer::protocol::{
+            ActiveThreadSummary, AgentState, Reply, Request, Status, ThreadRunState,
+        };
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = temp_test_dir("live-status");
+        let missing = dir.join("does-not-exist.sock");
+        assert!(query_live_active_threads(Some(&missing)).is_empty());
+        assert!(query_live_active_threads(None).is_empty());
+
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock daemon socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept viewer status query");
+            let mut req_line = String::new();
+            {
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut req_line).expect("read request line");
+            }
+            let req: Request = serde_json::from_str(req_line.trim()).expect("parse Request");
+            assert_eq!(req, Request::Status);
+
+            let reply = Reply::Status(Status {
+                agent: AgentState::Ready,
+                automated_agent: None,
+                active_threads: vec![ActiveThreadSummary {
+                    conversation_id: 42,
+                    turn_id: 42,
+                    status: ThreadRunState::WaitingCoding,
+                    profile: Some("deep".to_string()),
+                    project_slug: Some("demo".to_string()),
+                    title: "Refactor auth".to_string(),
+                    latest_status: Some("Waiting for coding session c-1…".to_string()),
+                    pending_question: None,
+                    elapsed_secs: 30.0,
+                    queued_followups: 0,
+                }],
+                queued_threads: 0,
+                needs_attention_count: 0,
+                handled: 3,
+                speak: false,
+                speaking: false,
+                speaking_turn_id: None,
+                running_schedules: Vec::new(),
+                agents_md_bytes: None,
+                automated_agents_md_bytes: None,
+                mcp_oauth_warnings: Vec::new(),
+            });
+            let mut out = hey_computer::protocol::encode(&reply);
+            out.push('\n');
+            stream
+                .write_all(out.as_bytes())
+                .expect("write status reply");
+        });
+
+        let active = query_live_active_threads(Some(&sock));
+        server.join().expect("join mock daemon thread");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].turn_id, 42);
+        assert_eq!(active[0].status, ThreadRunState::WaitingCoding);
     }
 }

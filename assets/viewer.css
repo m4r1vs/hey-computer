@@ -2874,6 +2874,23 @@ math * {
   animation: pulseDot 1s infinite ease-in-out;
 }
 
+.streaming-indicator[data-status="waiting_coding"] {
+  color: var(--fx-blue);
+}
+
+.streaming-indicator[data-status="waiting_coding"] .streaming-dot {
+  background-color: var(--fx-blue);
+  animation-duration: 2.2s;
+}
+
+.streaming-indicator[data-status="needs_attention"] {
+  color: var(--fx-orange);
+}
+
+.streaming-indicator[data-status="needs_attention"] .streaming-dot {
+  background-color: var(--fx-orange);
+}
+
 @keyframes pulseDot {
   0%, 100% { opacity: 0.3; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.15); }
@@ -4570,6 +4587,12 @@ math * {
   border-color: rgba(var(--fx-cyan-rgb), 0.4);
   background-color: rgba(var(--fx-cyan-rgb), 0.12);
   color: var(--fx-cyan);
+}
+
+.thread-status-badge[data-status="waiting_coding"] {
+  border-color: rgba(var(--fx-blue-rgb), 0.42);
+  background-color: rgba(var(--fx-blue-rgb), 0.12);
+  color: var(--fx-blue);
 }
 
 .thread-status-badge[data-status="queued"] {

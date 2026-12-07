@@ -802,6 +802,25 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             }
             Err(message) => send(&mut write, &Reply::Error { message }).await,
         },
+        Request::ThreadWaitCoding {
+            ids,
+            timeout_ms,
+            caller_turn_id,
+        } => {
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let reply = tokio::select! {
+                reply = handle.thread_wait_coding(ids, timeout_ms, caller_turn_id, cancel_rx) => reply,
+                () = hung_up(&mut reader) => {
+                    let _ = cancel_tx.send(());
+                    tracing::debug!("thread_wait_coding client disconnected while waiting");
+                    return Ok(());
+                }
+            };
+            match reply {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(message) => send(&mut write, &Reply::Error { message }).await,
+            }
+        }
         Request::NotifyHold {
             noti_id,
             replaces_id: _,

@@ -145,6 +145,7 @@ fn format_active_thread_line(t: &ActiveThreadSummary) -> String {
     let status = match t.status {
         ThreadRunState::NeedsAttention => "needs_attention",
         ThreadRunState::Running => "running",
+        ThreadRunState::WaitingCoding => "waiting_coding",
         ThreadRunState::Queued => "queued",
     };
     let elapsed = format_elapsed_compact(t.elapsed_secs);
@@ -3324,6 +3325,33 @@ fi
         assert_eq!(bounded.matches("</untrusted_threads_context>").count(), 1);
         assert!(bounded.contains("#100 "));
         assert!(bounded.contains("#200 "));
+    }
+
+    #[test]
+    fn formats_waiting_coding_thread_in_threads_context() {
+        let now_ms = 1_764_000_600_000i64;
+        let active = vec![ActiveThreadSummary {
+            conversation_id: 19,
+            turn_id: 56,
+            status: ThreadRunState::WaitingCoding,
+            profile: Some("deep".to_string()),
+            project_slug: Some("hey-computer".to_string()),
+            title: "Run E2E Chrome test".to_string(),
+            latest_status: Some("Waiting for coding session cs-abc".to_string()),
+            pending_question: None,
+            elapsed_secs: 95.0,
+            queued_followups: 0,
+        }];
+
+        let out = format_threads_context_at(&active, &[], 42, now_ms).unwrap();
+        assert!(out.starts_with("<untrusted_threads_context>\n"), "{out}");
+        assert!(out.ends_with("\n</untrusted_threads_context>"), "{out}");
+        assert!(
+            out.contains(
+                "#19 [waiting_coding 1m · deep · proj=hey-computer] \"Run E2E Chrome test\" — status: \"Waiting for coding session cs-abc\""
+            ),
+            "{out}"
+        );
     }
 
     #[test]
