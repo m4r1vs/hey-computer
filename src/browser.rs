@@ -1120,6 +1120,140 @@ fn select_primary_browser<'a>(
     Ok(matched[0])
 }
 
+fn browser_supports_feature(info: &BrowserInstanceInfo, feature: &str) -> bool {
+    info.features
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(feature))
+}
+
+fn format_extension_version(info: &BrowserInstanceInfo) -> String {
+    let v = info.extension_version.trim().trim_start_matches('v');
+    if v.is_empty() {
+        "unknown".to_string()
+    } else {
+        format!("v{v}")
+    }
+}
+
+fn format_missing_feature_error(
+    info: &BrowserInstanceInfo,
+    feature: &str,
+    all_browsers: &[ConnectedBrowser],
+) -> String {
+    let ver = format_extension_version(info);
+    let caps = if info.features.is_empty() {
+        "none".to_string()
+    } else {
+        info.features.join(", ")
+    };
+    let capable_others: Vec<&str> = all_browsers
+        .iter()
+        .filter(|b| b.info.browser != info.browser && browser_supports_feature(&b.info, feature))
+        .map(|b| b.info.browser.as_str())
+        .collect();
+    let alt = if capable_others.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (browsers advertising `{feature}`: {})",
+            capable_others.join(", ")
+        )
+    };
+    format!(
+        "browser `{}` (extension {ver}; features: {caps}) does not advertise the `{feature}` capability — reload or update the browser extension{alt}",
+        info.browser
+    )
+}
+
+fn ensure_browser_feature(
+    target: &ConnectedBrowser,
+    all_browsers: &[ConnectedBrowser],
+    feature: &str,
+) -> Result<()> {
+    if browser_supports_feature(&target.info, feature) {
+        return Ok(());
+    }
+    bail!(
+        "{}",
+        format_missing_feature_error(&target.info, feature, all_browsers)
+    )
+}
+
+struct FeatureFilteredBrowsers<'a> {
+    targets: Vec<&'a ConnectedBrowser>,
+    skipped: Vec<&'a ConnectedBrowser>,
+}
+
+fn filter_browsers_for_feature<'a>(
+    browsers: &'a [ConnectedBrowser],
+    filter: Option<&str>,
+    feature: &str,
+) -> Result<FeatureFilteredBrowsers<'a>> {
+    let matched = filter_browsers(browsers, filter)?;
+    let mut targets = Vec::new();
+    let mut skipped = Vec::new();
+    for b in matched {
+        if browser_supports_feature(&b.info, feature) {
+            targets.push(b);
+        } else {
+            skipped.push(b);
+        }
+    }
+    if targets.is_empty() {
+        let explicit = filter.map(str::trim).filter(|s| !s.is_empty());
+        if explicit.is_some() || skipped.len() == 1 {
+            bail!(
+                "{}",
+                format_missing_feature_error(&skipped[0].info, feature, browsers)
+            );
+        }
+        let summary = skipped
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} (ext {})",
+                    b.info.browser,
+                    format_extension_version(&b.info)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "no connected browser advertises the `{feature}` capability ({summary}) — reload or update the browser extension"
+        );
+    }
+    Ok(FeatureFilteredBrowsers { targets, skipped })
+}
+
+fn select_primary_browser_for_feature<'a>(
+    browsers: &'a [ConnectedBrowser],
+    filter: Option<&str>,
+    feature: &str,
+) -> Result<(&'a ConnectedBrowser, Vec<&'a ConnectedBrowser>)> {
+    let filtered = filter_browsers_for_feature(browsers, filter, feature)?;
+    Ok((filtered.targets[0], filtered.skipped))
+}
+
+fn note_skipped_browsers(feature: &str, skipped: &[&ConnectedBrowser]) {
+    if skipped.is_empty() {
+        return;
+    }
+    let summary = skipped
+        .iter()
+        .map(|b| {
+            format!(
+                "{} (ext {})",
+                b.info.browser,
+                format_extension_version(&b.info)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "hey-computer browser: skipped {summary} lacking `{feature}` capability — reload or update the browser extension"
+    );
+}
+
 /// Resolve a bare or qualified tab ref to its owning [`ConnectedBrowser`] and `tab_id`.
 async fn resolve_tab_target<'a>(
     browsers: &'a [ConnectedBrowser],
@@ -1854,6 +1988,7 @@ async fn execute_in(
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase);
             let mut tabs: Vec<TabInfo> = Vec::new();
+            let mut succeeded = 0usize;
             let mut errors: Vec<String> = Vec::new();
             while let Some(joined) = set.join_next().await {
                 let Ok((bname, res)) = joined else {
@@ -1861,6 +1996,7 @@ async fn execute_in(
                 };
                 match res {
                     Ok(resp) => {
+                        succeeded += 1;
                         for mut tab in resp.tabs {
                             if tab.incognito {
                                 continue;
@@ -1883,8 +2019,14 @@ async fn execute_in(
                     Err(e) => errors.push(format!("{bname}: {e:#}")),
                 }
             }
-            if tabs.is_empty() && !errors.is_empty() {
+            if succeeded == 0 && !errors.is_empty() {
                 bail!("failed to list tabs: {}", errors.join("; "));
+            }
+            if !errors.is_empty() {
+                eprintln!(
+                    "hey-computer browser: partial tabs error: {}",
+                    errors.join("; ")
+                );
             }
             tabs.sort_by(|a, b| {
                 a.browser
@@ -1957,7 +2099,9 @@ async fn execute_in(
             space,
             json: as_json,
         } => {
-            let targets = filter_browsers(&browsers, browser.as_deref())?;
+            let filtered = filter_browsers_for_feature(&browsers, browser.as_deref(), "read")?;
+            note_skipped_browsers("read", &filtered.skipped);
+            let targets = filtered.targets;
             let timeout = if in_content {
                 SLOW_RPC_TIMEOUT
             } else {
@@ -1990,6 +2134,7 @@ async fn execute_in(
             }
             let mut matches: Vec<TabSearchMatch> = Vec::new();
             let mut skipped_discarded = 0usize;
+            let mut succeeded = 0usize;
             let mut errors = Vec::new();
             while let Some(joined) = set.join_next().await {
                 let Ok((bname, res)) = joined else {
@@ -1997,6 +2142,7 @@ async fn execute_in(
                 };
                 match res {
                     Ok(resp) => {
+                        succeeded += 1;
                         skipped_discarded += resp.skipped_discarded;
                         for mut m in resp.matches {
                             if m.tab.incognito {
@@ -2011,8 +2157,14 @@ async fn execute_in(
                     Err(e) => errors.push(format!("{bname}: {e:#}")),
                 }
             }
-            if matches.is_empty() && !errors.is_empty() {
+            if succeeded == 0 && !errors.is_empty() {
                 bail!("tab search failed: {}", errors.join("; "));
+            }
+            if !errors.is_empty() {
+                eprintln!(
+                    "hey-computer browser: partial search error: {}",
+                    errors.join("; ")
+                );
             }
             matches.sort_by(|a, b| {
                 a.tab
@@ -2081,7 +2233,9 @@ async fn execute_in(
             json: as_json,
         } => {
             if visible {
-                let target = select_primary_browser(&browsers, browser.as_deref())?;
+                let (target, skipped) =
+                    select_primary_browser_for_feature(&browsers, browser.as_deref(), "read")?;
+                note_skipped_browsers("read", &skipped);
                 let resp: PageReadMultiResponse = call_socket(
                     &target.socket,
                     "page.readActive",
@@ -2111,6 +2265,7 @@ async fn execute_in(
                 Some(raw_ref) => {
                     let parsed = parse_tab_ref(&raw_ref, browser.as_deref())?;
                     let (target, tab_id) = resolve_tab_target(&browsers, &parsed).await?;
+                    ensure_browser_feature(target, &browsers, "read")?;
                     let r = call_socket(
                         &target.socket,
                         "page.readTab",
@@ -2126,7 +2281,9 @@ async fn execute_in(
                     (target, r)
                 }
                 None => {
-                    let target = select_primary_browser(&browsers, browser.as_deref())?;
+                    let (target, skipped) =
+                        select_primary_browser_for_feature(&browsers, browser.as_deref(), "read")?;
+                    note_skipped_browsers("read", &skipped);
                     let r = call_socket(
                         &target.socket,
                         "page.readActive",
@@ -2159,6 +2316,7 @@ async fn execute_in(
             for (idx, raw) in refs.iter().enumerate() {
                 let parsed = parse_tab_ref(raw, browser.as_deref())?;
                 let (target, tab_id) = resolve_tab_target(&browsers, &parsed).await?;
+                ensure_browser_feature(target, &browsers, "read")?;
                 resolved.push((
                     idx,
                     target.info.browser.clone(),
@@ -2296,7 +2454,9 @@ async fn execute_in(
             full,
             json: as_json,
         } => {
-            let target = select_primary_browser(&browsers, browser.as_deref())?;
+            let (target, skipped) =
+                select_primary_browser_for_feature(&browsers, browser.as_deref(), "read")?;
+            note_skipped_browsers("read", &skipped);
             let mut params = json!({
                 "url": url,
                 "mode": mode.as_str(),
@@ -2370,7 +2530,9 @@ async fn execute_in(
             browser,
             json: as_json,
         } => {
-            let targets = filter_browsers(&browsers, browser.as_deref())?;
+            let filtered = filter_browsers_for_feature(&browsers, browser.as_deref(), "history")?;
+            note_skipped_browsers("history", &filtered.skipped);
+            let targets = filtered.targets;
             let max_results = limit.clamp(1, 500);
             let start_time = match since.as_deref() {
                 Some(spec) => Some(store::parse_time_spec(spec, now_unix_ms())?),
@@ -2403,6 +2565,7 @@ async fn execute_in(
             }
 
             let mut entries: Vec<HistoryEntry> = Vec::new();
+            let mut succeeded = 0usize;
             let mut errors = Vec::new();
             while let Some(joined) = set.join_next().await {
                 let Ok((bname, res)) = joined else {
@@ -2410,6 +2573,7 @@ async fn execute_in(
                 };
                 match res {
                     Ok(resp) => {
+                        succeeded += 1;
                         for mut e in resp.entries {
                             if e.browser.trim().is_empty() {
                                 e.browser = bname.clone();
@@ -2420,8 +2584,14 @@ async fn execute_in(
                     Err(e) => errors.push(format!("{bname}: {e:#}")),
                 }
             }
-            if entries.is_empty() && !errors.is_empty() {
+            if succeeded == 0 && !errors.is_empty() {
                 bail!("history search failed: {}", errors.join("; "));
+            }
+            if !errors.is_empty() {
+                eprintln!(
+                    "hey-computer browser: partial history error: {}",
+                    errors.join("; ")
+                );
             }
             entries.sort_by(|a, b| {
                 b.last_visit_time
@@ -2470,6 +2640,7 @@ async fn execute_in(
             if let Some(raw_ref) = tab_ref {
                 let parsed = parse_tab_ref(&raw_ref, browser.as_deref())?;
                 let (target, tab_id) = resolve_tab_target(&browsers, &parsed).await?;
+                ensure_browser_feature(target, &browsers, "diagnostics")?;
                 tab_attr = Some(format!("{}:{tab_id}", target.info.browser));
                 let resp: DiagnosticErrorsResponse = call_socket(
                     &target.socket,
@@ -2490,7 +2661,10 @@ async fn execute_in(
                     entries.push(e);
                 }
             } else {
-                let targets = filter_browsers(&browsers, browser.as_deref())?;
+                let filtered =
+                    filter_browsers_for_feature(&browsers, browser.as_deref(), "diagnostics")?;
+                note_skipped_browsers("diagnostics", &filtered.skipped);
+                let targets = filtered.targets;
                 let mut set = JoinSet::new();
                 for t in targets {
                     let sock = t.socket.clone();
@@ -2511,12 +2685,14 @@ async fn execute_in(
                         (bname, res)
                     });
                 }
+                let mut succeeded = 0usize;
                 while let Some(joined) = set.join_next().await {
                     let Ok((bname, res)) = joined else {
                         continue;
                     };
                     match res {
                         Ok(resp) => {
+                            succeeded += 1;
                             for mut e in resp.entries {
                                 if e.browser.trim().is_empty() {
                                     e.browser = bname.clone();
@@ -2527,8 +2703,14 @@ async fn execute_in(
                         Err(e) => errors.push(format!("{bname}: {e:#}")),
                     }
                 }
-                if entries.is_empty() && !errors.is_empty() {
+                if succeeded == 0 && !errors.is_empty() {
                     bail!("diagnostics query failed: {}", errors.join("; "));
+                }
+                if !errors.is_empty() {
+                    eprintln!(
+                        "hey-computer browser: partial diagnostics error: {}",
+                        errors.join("; ")
+                    );
                 }
             }
 
@@ -2741,8 +2923,8 @@ mod tests {
                 "browser": "zen",
                 "browserName": "Zen Browser",
                 "version": "161.0",
-                "extensionVersion": "0.2.0",
-                "features": ["core", "read"],
+                "extensionVersion": "0.3.2",
+                "features": ["core", "read", "diagnostics"],
                 "pid": 100,
                 "browserPid": 5000,
                 "focused": false,
@@ -2765,8 +2947,8 @@ mod tests {
                 "browser": "helium",
                 "browserName": "Helium",
                 "version": "140.0",
-                "extensionVersion": "0.2.0",
-                "features": ["core", "read"],
+                "extensionVersion": "0.3.2",
+                "features": ["core", "read", "diagnostics"],
                 "pid": 200,
                 "browserPid": 6000,
                 "focused": true,
@@ -2920,8 +3102,8 @@ mod tests {
                 "browser": "helium",
                 "browserName": "Helium",
                 "version": "140.0",
-                "extensionVersion": "0.2.0",
-                "features": ["core", "read"],
+                "extensionVersion": "0.3.2",
+                "features": ["core", "read", "diagnostics"],
                 "pid": 202,
                 "browserPid": 6002,
                 "focused": false,
@@ -3311,6 +3493,289 @@ mod tests {
         assert!(hist.contains("Old Doc") && hist.contains("(3x)"), "{hist}");
 
         zen_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&artifacts);
+        let _ = std::fs::remove_dir_all(&captures);
+    }
+
+    #[tokio::test]
+    async fn feature_filtering_skips_stale_extension_prefers_capable_and_explains_explicit_target()
+    {
+        let dir = temp_private_dir("cli-features");
+        let artifacts = temp_private_dir("artifacts-features");
+        let captures = temp_private_dir("captures-features");
+        let uid = current_euid();
+
+        // Helium is FOCUSED but runs stale extension v0.2.0 lacking read/history/diagnostics.
+        let helium_sock = dir.join("bridge-401.sock");
+        let helium_task = spawn_mock_bridge(&helium_sock, |method, _| match method {
+            "host.info" => Ok(json!({
+                "browser": "helium",
+                "browserName": "Helium",
+                "version": "140.0",
+                "extensionVersion": "0.2.0",
+                "features": ["core", "extract", "actions"],
+                "pid": 401,
+                "focused": true,
+                "lastFocusedAt": 9000,
+                "connectedAt": 1000,
+                "activeTab": {
+                    "id": 501,
+                    "windowId": 1,
+                    "url": "https://example.test/stale",
+                    "title": "Stale Browser"
+                }
+            })),
+            "tabs.list" => Ok(json!({
+                "tabs": [{
+                    "id": 501,
+                    "windowId": 1,
+                    "url": "https://example.test/stale",
+                    "title": "Stale Browser",
+                    "active": true,
+                    "browser": "helium"
+                }]
+            })),
+            _ => Err((
+                "METHOD_NOT_FOUND".to_string(),
+                format!("Unknown RPC method: {method}"),
+            )),
+        })
+        .await;
+
+        // Zen is unfocused but runs v0.3.2 with full features and returns 0 entries on history/errors.
+        let zen_sock = dir.join("bridge-402.sock");
+        let zen_task = spawn_mock_bridge(&zen_sock, |method, _| match method {
+            "host.info" => Ok(json!({
+                "browser": "zen",
+                "browserName": "Zen",
+                "version": "137.0",
+                "extensionVersion": "0.3.2",
+                "features": ["core", "extract", "read", "history", "diagnostics", "actions"],
+                "pid": 402,
+                "focused": false,
+                "lastFocusedAt": 5000,
+                "connectedAt": 1000,
+                "activeTab": {
+                    "id": 601,
+                    "windowId": 1,
+                    "url": "https://example.test/capable",
+                    "title": "Capable Browser"
+                }
+            })),
+            "page.readActive" => Ok(json!({
+                "page": {
+                    "tabId": 601,
+                    "browser": "zen",
+                    "url": "https://example.test/capable",
+                    "title": "Capable Browser",
+                    "markdown": "Readable content from Zen"
+                }
+            })),
+            "page.searchTabs" => Ok(json!({
+                "matches": [],
+                "skippedDiscarded": 0
+            })),
+            "history.search" => Ok(json!({ "entries": [] })),
+            "diagnostics.errors" => Ok(json!({ "entries": [] })),
+            _ => Err(("UNKNOWN".to_string(), format!("unhandled {method}"))),
+        })
+        .await;
+
+        // 1. Bare `read` prefers Zen even though Helium is [focused].
+        let read_out = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::Read {
+                tab_ref: None,
+                browser: None,
+                mode: ReadMode::Auto,
+                visible: false,
+                reload_discarded: false,
+                full: false,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(read_out.contains("Readable content from Zen"), "{read_out}");
+
+        // 2. Bare `history` skips Helium and returns clean 0 entries instead of METHOD_NOT_FOUND.
+        let hist_out = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::History {
+                query: "nothing".into(),
+                since: None,
+                limit: 10,
+                browser: None,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hist_out, "No matching browser history entries.");
+
+        // 3. Bare `errors` skips Helium and returns clean 0 entries instead of METHOD_NOT_FOUND.
+        let err_out = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::Errors {
+                tab_ref: None,
+                browser: None,
+                kind: ErrorKindFilter::All,
+                limit: 10,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(err_out, "No captured localhost console or network errors.");
+
+        // 4. Bare `search` skips Helium and returns clean 0 matches.
+        let search_out = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::Search {
+                query: "nothing".into(),
+                in_content: false,
+                browser: None,
+                space: None,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(search_out, "No matching tabs.");
+
+        // 5. Explicitly targeting Helium emits a clear actionable error with version, feature, and fix advice.
+        let explicit_hist = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::History {
+                query: "test".into(),
+                since: None,
+                limit: 10,
+                browser: Some("helium".into()),
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            explicit_hist.contains("helium")
+                && explicit_hist.contains("v0.2.0")
+                && explicit_hist.contains("history")
+                && explicit_hist.contains("reload or update")
+                && explicit_hist.contains("zen"),
+            "{explicit_hist}"
+        );
+
+        let explicit_read_tab = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::Read {
+                tab_ref: Some("helium:501".into()),
+                browser: None,
+                mode: ReadMode::Auto,
+                visible: false,
+                reload_discarded: false,
+                full: false,
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            explicit_read_tab.contains("helium")
+                && explicit_read_tab.contains("v0.2.0")
+                && explicit_read_tab.contains("read")
+                && explicit_read_tab.contains("reload or update"),
+            "{explicit_read_tab}"
+        );
+
+        // 6. Partial fan-out error with a second capable browser still succeeds cleanly when Zen succeeds with 0 entries.
+        let flaky_sock = dir.join("bridge-403.sock");
+        let flaky_task = spawn_mock_bridge(&flaky_sock, |method, _| match method {
+            "host.info" => Ok(json!({
+                "browser": "firefox",
+                "browserName": "Firefox",
+                "version": "137.0",
+                "extensionVersion": "0.3.2",
+                "features": ["core", "read", "history", "diagnostics"],
+                "pid": 403,
+                "focused": false,
+                "lastFocusedAt": 2000,
+                "connectedAt": 1000
+            })),
+            "history.search" => Err((
+                "INTERNAL".to_string(),
+                "transient backend error".to_string(),
+            )),
+            _ => Err(("UNKNOWN".to_string(), format!("unhandled {method}"))),
+        })
+        .await;
+        let partial_hist = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::History {
+                query: "nothing".into(),
+                since: None,
+                limit: 10,
+                browser: None,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_hist, "No matching browser history entries.");
+
+        flaky_task.abort();
+        zen_task.abort();
+        // 7. When NO connected browser advertises the feature, emit clear error.
+        let _ = std::fs::remove_file(&zen_sock);
+        let _ = std::fs::remove_file(&flaky_sock);
+        let none_err = execute_in(
+            &dir,
+            uid,
+            &artifacts,
+            &captures,
+            BrowserCommand::Errors {
+                tab_ref: None,
+                browser: None,
+                kind: ErrorKindFilter::All,
+                limit: 10,
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            none_err.contains("helium")
+                && none_err.contains("v0.2.0")
+                && none_err.contains("diagnostics")
+                && none_err.contains("reload or update"),
+            "{none_err}"
+        );
+
+        helium_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&artifacts);
         let _ = std::fs::remove_dir_all(&captures);
