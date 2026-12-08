@@ -49,11 +49,12 @@ use webkit6::{
 use self::actions::{
     REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, allocate_unique_export_path,
     approve_distill_changes, check_snippet_denied, copy_to_clipboard_persistent,
-    execute_snippet_with_timeout, export_text_document_to_dir, format_snippet_confirm_preview,
-    is_remarkable_available, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
-    open_path_with_xdg, plan_openhue_commands, resolve_downloads_dir, run_album_play,
-    run_album_spin, run_openhue_plan, save_skill_files, save_to_vault, save_viewer_resume_state,
-    send_url_to_remarkable, toggle_vault_journal_task, validate_remarkable_url,
+    dedupe_camel_snake_keys, execute_snippet_with_timeout, export_text_document_to_dir,
+    format_snippet_confirm_preview, is_remarkable_available, load_viewer_resume_state,
+    normalize_lexical, open_obsidian_note, open_path_with_xdg, plan_openhue_commands,
+    resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
+    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
+    validate_remarkable_url,
 };
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
@@ -636,9 +637,28 @@ const START_BRIDGE_JS: &str = r#"
 "#;
 
 #[derive(Debug, Deserialize)]
-struct IpcEnvelope {
-    token: String,
-    payload: IncomingMessage,
+struct TokenProbe<'a> {
+    #[serde(borrow)]
+    token: std::borrow::Cow<'a, str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PayloadEnvelope {
+    payload: Value,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InvalidPayloadContext {
+    msg_type: Option<String>,
+    request_id: Option<String>,
+    url: Option<String>,
+    error: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IpcEnvelopeError {
+    InvalidEnvelopeOrToken,
+    InvalidPayload(InvalidPayloadContext),
 }
 
 fn generate_random_hex_token(num_bytes: usize) -> String {
@@ -683,15 +703,164 @@ fn build_start_bridge_js(ipc_token: &str) -> String {
     START_BRIDGE_JS.replace("__HC_IPC_TOKEN__", ipc_token)
 }
 
-fn verify_ipc_envelope(raw_json: &str, expected_token: &str) -> Option<IncomingMessage> {
+fn verify_ipc_envelope(
+    raw_json: &str,
+    expected_token: &str,
+) -> Result<IncomingMessage, IpcEnvelopeError> {
     if expected_token.is_empty() {
-        return None;
+        return Err(IpcEnvelopeError::InvalidEnvelopeOrToken);
     }
-    let env: IpcEnvelope = serde_json::from_str(raw_json).ok()?;
-    if !constant_time_eq(env.token.as_bytes(), expected_token.as_bytes()) {
-        return None;
+    let probe: TokenProbe<'_> =
+        serde_json::from_str(raw_json).map_err(|_| IpcEnvelopeError::InvalidEnvelopeOrToken)?;
+    if !constant_time_eq(probe.token.as_bytes(), expected_token.as_bytes()) {
+        return Err(IpcEnvelopeError::InvalidEnvelopeOrToken);
     }
-    Some(env.payload)
+
+    let mut env: PayloadEnvelope = serde_json::from_str(raw_json).map_err(|err| {
+        IpcEnvelopeError::InvalidPayload(InvalidPayloadContext {
+            msg_type: None,
+            request_id: None,
+            url: None,
+            error: err.to_string(),
+        })
+    })?;
+
+    dedupe_camel_snake_keys(&mut env.payload);
+
+    let msg_type = env
+        .payload
+        .get("type")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let request_id = env
+        .payload
+        .get("requestId")
+        .or_else(|| env.payload.get("request_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let url = env
+        .payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    serde_json::from_value::<IncomingMessage>(env.payload).map_err(|err| {
+        IpcEnvelopeError::InvalidPayload(InvalidPayloadContext {
+            msg_type,
+            request_id,
+            url,
+            error: err.to_string(),
+        })
+    })
+}
+
+fn invalid_ipc_payload_events(ctx: &InvalidPayloadContext) -> Vec<Value> {
+    let clean_type: String = ctx
+        .msg_type
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    let user_msg = if clean_type.is_empty() {
+        "Viewer action failed: malformed IPC payload".to_string()
+    } else {
+        format!("Viewer action failed ({clean_type}): malformed IPC payload")
+    };
+
+    match ctx.msg_type.as_deref() {
+        Some("send_to_remarkable") => vec![json!({
+            "type": "remarkable_result",
+            "requestId": ctx.request_id,
+            "ok": false,
+            "url": ctx.url,
+            "message": user_msg,
+        })],
+        Some("queue_prompt") => vec![
+            json!({
+                "type": "queue_prompt_error",
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        Some("answer_question") => vec![
+            json!({
+                "type": "question_answer_error",
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        Some("cancel_thread") => vec![
+            json!({
+                "type": "cancel_thread_error",
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        Some("steer_prompt") | Some("send_prompt") => vec![
+            json!({
+                "type": "stream_error",
+                "optimisticOnly": true,
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        Some("export_answer") => vec![json!({
+            "type": "export_failed",
+            "message": user_msg,
+        })],
+        Some("save_memory") | Some("load_memory") => vec![
+            json!({
+                "type": "memory_error",
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        Some("save_project_memory") => vec![
+            json!({
+                "type": "project_memory_error",
+                "message": &user_msg,
+            }),
+            json!({
+                "type": "toast",
+                "kind": "error",
+                "message": user_msg,
+            }),
+        ],
+        _ => vec![json!({
+            "type": "toast",
+            "kind": "error",
+            "message": user_msg,
+        })],
+    }
+}
+
+fn dispatch_invalid_ipc_payload(webview: &WebView, ctx: &InvalidPayloadContext) {
+    for ev in invalid_ipc_payload_events(ctx) {
+        dispatch_to_js(webview, &ev);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1587,10 +1756,21 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         } else {
             js_val.to_json(0).map(|s| s.to_string()).unwrap_or_default()
         };
-        if let Some(msg) = verify_ipc_envelope(&raw_json, &expected_ipc_token) {
-            handle_ipc_message(&msg, &state_for_ipc, &wv_for_ipc, &win_for_ipc);
-        } else {
-            tracing::warn!("ignoring viewer IPC message with missing or invalid bridge token");
+        match verify_ipc_envelope(&raw_json, &expected_ipc_token) {
+            Ok(msg) => {
+                handle_ipc_message(&msg, &state_for_ipc, &wv_for_ipc, &win_for_ipc);
+            }
+            Err(IpcEnvelopeError::InvalidEnvelopeOrToken) => {
+                tracing::warn!("ignoring viewer IPC message with missing or invalid bridge token");
+            }
+            Err(IpcEnvelopeError::InvalidPayload(ctx)) => {
+                tracing::warn!(
+                    msg_type = ?ctx.msg_type,
+                    error = %ctx.error,
+                    "failed to deserialize viewer IPC payload"
+                );
+                dispatch_invalid_ipc_payload(&wv_for_ipc, &ctx);
+            }
         }
     });
 
@@ -3180,12 +3360,20 @@ fn handle_ipc_message(
                 return;
             }
             let Some(conv_id) = resolve_thread_conversation_id(msg, state) else {
+                let err_msg = "No active conversation to queue follow-up into";
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "queue_prompt_error",
+                        "message": err_msg,
+                    }),
+                );
                 dispatch_to_js(
                     webview,
                     &json!({
                         "type": "toast",
                         "kind": "error",
-                        "message": "No active conversation to queue follow-up into",
+                        "message": err_msg,
                     }),
                 );
                 return;
@@ -3201,12 +3389,21 @@ fn handle_ipc_message(
             if let Some(ref slug) = project
                 && let Err(err) = projects::validate_slug(slug)
             {
+                let err_msg = format!("Invalid project slug `{slug}`: {err:#}");
                 dispatch_to_js(
                     webview,
                     &json!({
                         "type": "queue_prompt_error",
                         "conversationId": conv_id,
-                        "message": format!("Invalid project slug `{slug}`: {err:#}"),
+                        "message": &err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": err_msg,
                     }),
                 );
                 return;
@@ -3335,15 +3532,40 @@ fn handle_ipc_message(
             )
             .or_else(|| state.active_conversation_id.get())
             .or_else(|| state.latest_turn_id.get()) else {
-                return;
-            };
-            let Some(socket_path) = state.socket.clone() else {
+                let err_msg = "No active thread to cancel";
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "cancel_thread_error",
+                        "message": err_msg,
+                    }),
+                );
                 dispatch_to_js(
                     webview,
                     &json!({
                         "type": "toast",
                         "kind": "error",
-                        "message": "No daemon socket path configured",
+                        "message": err_msg,
+                    }),
+                );
+                return;
+            };
+            let Some(socket_path) = state.socket.clone() else {
+                let err_msg = "No daemon socket path configured";
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "cancel_thread_error",
+                        "conversationId": target_id,
+                        "message": err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": err_msg,
                     }),
                 );
                 return;
@@ -3359,12 +3581,21 @@ fn handle_ipc_message(
                     dispatch_history_refresh(&state_clone, &wv, String::new(), false);
                 }
                 Ok(None) => {
+                    let info_msg = "Thread is no longer running";
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "cancel_thread_error",
+                            "conversationId": target_id,
+                            "message": info_msg,
+                        }),
+                    );
                     dispatch_to_js(
                         &wv,
                         &json!({
                             "type": "toast",
                             "kind": "info",
-                            "message": "Thread is no longer running",
+                            "message": info_msg,
                         }),
                     );
                     if state_clone.active_stream_seq.get() == 0 {
@@ -3373,12 +3604,21 @@ fn handle_ipc_message(
                     dispatch_history_refresh(&state_clone, &wv, String::new(), false);
                 }
                 Err(err) => {
+                    let err_msg = format!("Cancel failed: {err:#}");
+                    dispatch_to_js(
+                        &wv,
+                        &json!({
+                            "type": "cancel_thread_error",
+                            "conversationId": target_id,
+                            "message": &err_msg,
+                        }),
+                    );
                     dispatch_to_js(
                         &wv,
                         &json!({
                             "type": "toast",
                             "kind": "error",
-                            "message": format!("Cancel failed: {err:#}"),
+                            "message": err_msg,
                         }),
                     );
                 }
@@ -3386,6 +3626,22 @@ fn handle_ipc_message(
         }
         "answer_question" => {
             let Some(conv_id) = resolve_thread_conversation_id(msg, state) else {
+                let err_msg = "No active conversation to answer question for";
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "question_answer_error",
+                        "message": err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": err_msg,
+                    }),
+                );
                 return;
             };
             let answer = msg
@@ -3396,6 +3652,23 @@ fn handle_ipc_message(
                 .trim()
                 .to_string();
             if answer.is_empty() {
+                let err_msg = "Answer cannot be empty";
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "question_answer_error",
+                        "conversationId": conv_id,
+                        "message": err_msg,
+                    }),
+                );
+                dispatch_to_js(
+                    webview,
+                    &json!({
+                        "type": "toast",
+                        "kind": "error",
+                        "message": err_msg,
+                    }),
+                );
                 return;
             }
             let Some(socket_path) = state.socket.clone() else {
@@ -8841,7 +9114,10 @@ mod tests {
 
         // Direct raw payload from an iframe without the top-frame bridge token is rejected.
         let forged_raw = json!({ "type": "run_code", "code": "id", "lang": "sh" }).to_string();
-        assert!(super::verify_ipc_envelope(&forged_raw, &token).is_none());
+        assert_eq!(
+            super::verify_ipc_envelope(&forged_raw, &token).unwrap_err(),
+            super::IpcEnvelopeError::InvalidEnvelopeOrToken
+        );
 
         // Wrong token or empty expected token is rejected.
         let wrong_token = json!({
@@ -8849,8 +9125,14 @@ mod tests {
             "payload": { "type": "run_code", "code": "id", "lang": "sh" }
         })
         .to_string();
-        assert!(super::verify_ipc_envelope(&wrong_token, &token).is_none());
-        assert!(super::verify_ipc_envelope(&valid_envelope, "").is_none());
+        assert_eq!(
+            super::verify_ipc_envelope(&wrong_token, &token).unwrap_err(),
+            super::IpcEnvelopeError::InvalidEnvelopeOrToken
+        );
+        assert_eq!(
+            super::verify_ipc_envelope(&valid_envelope, "").unwrap_err(),
+            super::IpcEnvelopeError::InvalidEnvelopeOrToken
+        );
 
         // Static check: bridge injection is strictly TopFrame and custom_html uses sandboxed iframe.
         let mod_src = include_str!("mod.rs");
@@ -9501,5 +9783,867 @@ date: 2026-12-07
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].turn_id, 42);
         assert_eq!(active[0].status, ThreadRunState::WaitingCoding);
+    }
+
+    #[test]
+    fn verify_ipc_envelope_separates_token_auth_from_payload_errors() {
+        use super::{IpcEnvelopeError, verify_ipc_envelope};
+
+        let token = "tok_test_abc123";
+
+        // Invalid token + malformed payload must fail at TokenProbe (never InvalidPayload).
+        let bad_token_bad_payload = json!({
+            "token": "wrong-token",
+            "payload": { "type": "export_answer", "turnIndex": "not-a-number" }
+        })
+        .to_string();
+        assert_eq!(
+            verify_ipc_envelope(&bad_token_bad_payload, token).unwrap_err(),
+            IpcEnvelopeError::InvalidEnvelopeOrToken
+        );
+
+        // Valid token with JSON-escaped characters works with TokenProbe Cow<'a, str>.
+        let escaped_token = "tok\"quote\\slash";
+        let escaped_env = r#"{"token":"tok\"quote\\slash","payload":{"type":"copy","text":"ok"}}"#;
+        let msg = verify_ipc_envelope(escaped_env, escaped_token)
+            .expect("escaped token should authenticate cleanly");
+        assert_eq!(msg.msg_type, "copy");
+        assert_eq!(msg.text.as_deref(), Some("ok"));
+
+        // Valid token + missing payload key -> InvalidPayload with msg_type: None.
+        let missing_payload = json!({ "token": token }).to_string();
+        match verify_ipc_envelope(&missing_payload, token).unwrap_err() {
+            IpcEnvelopeError::InvalidPayload(ctx) => {
+                assert_eq!(ctx.msg_type, None);
+                assert_eq!(ctx.request_id, None);
+                assert_eq!(ctx.url, None);
+                assert!(!ctx.error.is_empty());
+            }
+            other => panic!("expected InvalidPayload, got {other:?}"),
+        }
+
+        // Valid token + non-object payload (null, 123, []) -> InvalidPayload with msg_type: None.
+        for bad_payload in [json!(null), json!(123), json!([])] {
+            let env = json!({ "token": token, "payload": bad_payload }).to_string();
+            match verify_ipc_envelope(&env, token).unwrap_err() {
+                IpcEnvelopeError::InvalidPayload(ctx) => {
+                    assert_eq!(ctx.msg_type, None);
+                    assert_eq!(ctx.request_id, None);
+                    assert_eq!(ctx.url, None);
+                }
+                other => panic!("expected InvalidPayload for {bad_payload}, got {other:?}"),
+            }
+        }
+
+        // Valid token + wrong field type preserves msg_type, request_id, and url.
+        let bad_export = json!({
+            "token": token,
+            "payload": { "type": "export_answer", "turnIndex": "bad" }
+        })
+        .to_string();
+        match verify_ipc_envelope(&bad_export, token).unwrap_err() {
+            IpcEnvelopeError::InvalidPayload(ctx) => {
+                assert_eq!(ctx.msg_type.as_deref(), Some("export_answer"));
+                assert_eq!(ctx.request_id, None);
+                assert_eq!(ctx.url, None);
+            }
+            other => panic!("expected InvalidPayload, got {other:?}"),
+        }
+
+        let bad_rm = json!({
+            "token": token,
+            "payload": {
+                "type": "send_to_remarkable",
+                "requestId": "rm-9",
+                "url": "https://example.org",
+                "turnIndex": "bad"
+            }
+        })
+        .to_string();
+        match verify_ipc_envelope(&bad_rm, token).unwrap_err() {
+            IpcEnvelopeError::InvalidPayload(ctx) => {
+                assert_eq!(ctx.msg_type.as_deref(), Some("send_to_remarkable"));
+                assert_eq!(ctx.request_id.as_deref(), Some("rm-9"));
+                assert_eq!(ctx.url.as_deref(), Some("https://example.org"));
+            }
+            other => panic!("expected InvalidPayload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_ipc_payload_events_routes_every_action_safely() {
+        use super::{InvalidPayloadContext, invalid_ipc_payload_events};
+
+        // send_to_remarkable -> 1 event (no double toast), preserves requestId & url.
+        let rm_events = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("send_to_remarkable".to_string()),
+            request_id: Some("rm-7".to_string()),
+            url: Some("https://example.org/a".to_string()),
+            error: "serde err".to_string(),
+        });
+        assert_eq!(rm_events.len(), 1);
+        assert_eq!(rm_events[0]["type"], "remarkable_result");
+        assert_eq!(rm_events[0]["requestId"], "rm-7");
+        assert_eq!(rm_events[0]["ok"], false);
+        assert_eq!(rm_events[0]["url"], "https://example.org/a");
+        assert!(
+            rm_events[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("(send_to_remarkable)")
+        );
+
+        // queue_prompt -> queue_prompt_error + error toast.
+        let qp = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("queue_prompt".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(qp.len(), 2);
+        assert_eq!(qp[0]["type"], "queue_prompt_error");
+        assert_eq!(qp[1]["type"], "toast");
+        assert_eq!(qp[1]["kind"], "error");
+
+        // answer_question -> question_answer_error + error toast.
+        let aq = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("answer_question".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(aq.len(), 2);
+        assert_eq!(aq[0]["type"], "question_answer_error");
+        assert_eq!(aq[1]["type"], "toast");
+
+        // cancel_thread -> cancel_thread_error + error toast.
+        let ct = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("cancel_thread".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(ct.len(), 2);
+        assert_eq!(ct[0]["type"], "cancel_thread_error");
+        assert_eq!(ct[1]["type"], "toast");
+
+        // steer_prompt & send_prompt -> stream_error { optimisticOnly: true } + error toast.
+        for ty in ["steer_prompt", "send_prompt"] {
+            let evs = invalid_ipc_payload_events(&InvalidPayloadContext {
+                msg_type: Some(ty.to_string()),
+                request_id: None,
+                url: None,
+                error: "err".to_string(),
+            });
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[0]["type"], "stream_error");
+            assert_eq!(evs[0]["optimisticOnly"], true);
+            assert_eq!(evs[1]["type"], "toast");
+        }
+
+        // export_answer -> 1 event (export_failed, no double toast).
+        let ex = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("export_answer".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0]["type"], "export_failed");
+
+        // save_memory & load_memory -> memory_error + toast.
+        for ty in ["save_memory", "load_memory"] {
+            let evs = invalid_ipc_payload_events(&InvalidPayloadContext {
+                msg_type: Some(ty.to_string()),
+                request_id: None,
+                url: None,
+                error: "err".to_string(),
+            });
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[0]["type"], "memory_error");
+            assert_eq!(evs[1]["type"], "toast");
+        }
+
+        // save_project_memory -> project_memory_error + toast.
+        let pm = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("save_project_memory".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(pm.len(), 2);
+        assert_eq!(pm[0]["type"], "project_memory_error");
+        assert_eq!(pm[1]["type"], "toast");
+
+        // Unknown type -> single error toast.
+        let unk = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some("mystery_action".to_string()),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        assert_eq!(unk.len(), 1);
+        assert_eq!(unk[0]["type"], "toast");
+        assert_eq!(
+            unk[0]["message"],
+            "Viewer action failed (mystery_action): malformed IPC payload"
+        );
+
+        // None / empty / control-char-only msg_type omits parentheses cleanly.
+        for raw_ty in [None, Some(""), Some("  \n\t\r  ")] {
+            let evs = invalid_ipc_payload_events(&InvalidPayloadContext {
+                msg_type: raw_ty.map(ToString::to_string),
+                request_id: None,
+                url: None,
+                error: "err".to_string(),
+            });
+            assert_eq!(evs.len(), 1);
+            assert_eq!(
+                evs[0]["message"],
+                "Viewer action failed: malformed IPC payload"
+            );
+        }
+
+        // Control chars stripped and multi-byte UTF-8 truncated safely without panic.
+        let long_utf8 = format!("héllo\n\x07{}", "🚀".repeat(60));
+        let utf8_evs = invalid_ipc_payload_events(&InvalidPayloadContext {
+            msg_type: Some(long_utf8),
+            request_id: None,
+            url: None,
+            error: "err".to_string(),
+        });
+        let msg = utf8_evs[0]["message"].as_str().unwrap();
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('\x07'));
+        assert!(msg.starts_with("Viewer action failed (héllo"));
+    }
+
+    #[test]
+    fn verify_ipc_envelope_handles_duplicate_camel_and_snake_aliases() {
+        use super::verify_ipc_envelope;
+
+        let token = "tok_alias_test";
+        let wrap = |payload: serde_json::Value| {
+            json!({
+                "token": token,
+                "payload": payload,
+            })
+            .to_string()
+        };
+
+        // send_to_remarkable variations.
+        for (payload, expected_req) in [
+            (
+                json!({ "type": "send_to_remarkable", "url": "https://a.org", "requestId": "rm-1" }),
+                "rm-1",
+            ),
+            (
+                json!({ "type": "send_to_remarkable", "url": "https://a.org", "request_id": "rm-2" }),
+                "rm-2",
+            ),
+            (
+                json!({ "type": "send_to_remarkable", "url": "https://a.org", "requestId": "rm-both", "request_id": "rm-both" }),
+                "rm-both",
+            ),
+            (
+                json!({ "type": "send_to_remarkable", "url": "https://a.org", "requestId": "", "request_id": "rm-3" }),
+                "rm-3",
+            ),
+            (
+                json!({ "type": "send_to_remarkable", "url": "https://a.org", "requestId": null, "request_id": "rm-4" }),
+                "rm-4",
+            ),
+        ] {
+            let msg = verify_ipc_envelope(&wrap(payload), token)
+                .expect("send_to_remarkable should deserialize");
+            assert_eq!(msg.msg_type, "send_to_remarkable");
+            assert_eq!(msg.request_id.as_deref(), Some(expected_req));
+        }
+
+        // cancel_thread, answer_question, queue_prompt, steer_prompt variations.
+        for ty in [
+            "cancel_thread",
+            "answer_question",
+            "queue_prompt",
+            "steer_prompt",
+        ] {
+            for payload in [
+                json!({ "type": ty, "conversationId": 42 }),
+                json!({ "type": ty, "conversation_id": 42 }),
+                json!({ "type": ty, "conversationId": 42, "conversation_id": 42 }),
+            ] {
+                let msg = verify_ipc_envelope(&wrap(payload), token)
+                    .unwrap_or_else(|e| panic!("{ty} should deserialize: {e:?}"));
+                assert_eq!(msg.msg_type, ty);
+                assert_eq!(msg.conversation_id, Some(json!(42)));
+            }
+        }
+
+        // All 14 aliased fields on IncomingMessage present in both camelCase and snake_case.
+        let all_aliases = json!({
+            "type": "sync_active_thread",
+            "turnId": 10,
+            "turn_id": 99,
+            "latestTurnId": 11,
+            "latest_turn_id": 99,
+            "replyTo": 12,
+            "reply_to": 99,
+            "hidePrompt": false,
+            "hide_prompt": true,
+            "viewMode": "thread",
+            "view_mode": "legacy",
+            "scheduleTarget": "morning",
+            "schedule_target": "evening",
+            "scrollY": 123.5,
+            "scroll_y": 999.0,
+            "includeAll": true,
+            "include_all": false,
+            "projectSlug": "alpha",
+            "project_slug": "beta",
+            "relPath": "docs/a.md",
+            "rel_path": "docs/b.md",
+            "conversationId": 77,
+            "conversation_id": 88,
+            "turnIndex": "",
+            "turn_index": 2,
+            "widgetHtmlByTurn": ["<div>a</div>", null],
+            "widget_html_by_turn": ["<div>b</div>"],
+            "requestId": "req-1",
+            "request_id": "req-2"
+        });
+        let msg = verify_ipc_envelope(&wrap(all_aliases), token)
+            .expect("all 14 duplicate aliases should deserialize");
+        assert_eq!(msg.turn_id, Some(json!(10)));
+        assert_eq!(msg.latest_turn_id, Some(json!(11)));
+        assert_eq!(msg.reply_to, Some(json!(12)));
+        assert!(
+            !msg.hide_prompt,
+            "explicit camel false must beat snake true"
+        );
+        assert_eq!(msg.view_mode.as_deref(), Some("thread"));
+        assert_eq!(msg.schedule_target.as_deref(), Some("morning"));
+        assert_eq!(msg.scroll_y, Some(123.5));
+        assert!(msg.include_all);
+        assert_eq!(msg.project_slug.as_deref(), Some("alpha"));
+        assert_eq!(msg.rel_path.as_deref(), Some("docs/a.md"));
+        assert_eq!(msg.conversation_id, Some(json!(77)));
+        assert_eq!(msg.turn_index, Some(2));
+        assert_eq!(
+            msg.widget_html_by_turn,
+            Some(vec![Some("<div>a</div>".to_string()), None])
+        );
+        assert_eq!(msg.request_id.as_deref(), Some("req-1"));
+
+        // Both-null on bool fields defaults cleanly to false.
+        let both_null_bools = json!({
+            "type": "send_prompt",
+            "hidePrompt": null,
+            "hide_prompt": null,
+            "includeAll": null,
+            "include_all": null
+        });
+        let msg = verify_ipc_envelope(&wrap(both_null_bools), token)
+            .expect("both-null bool aliases should use #[serde(default)]");
+        assert!(!msg.hide_prompt);
+        assert!(!msg.include_all);
+    }
+
+    #[test]
+    fn js_ipc_emitters_never_send_duplicate_camel_and_snake_keys() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum JsTok {
+            Ident(String),
+            Str(String),
+            Num,
+            Punct(char),
+            Spread,
+        }
+
+        fn is_ident_start(b: u8) -> bool {
+            b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+        }
+        fn is_ident_cont(b: u8) -> bool {
+            b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+        }
+
+        fn prev_allows_regex(prev: Option<&JsTok>) -> bool {
+            match prev {
+                None => true,
+                Some(JsTok::Punct(c)) => matches!(
+                    c,
+                    '(' | '['
+                        | '{'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '!'
+                        | '?'
+                        | '&'
+                        | '|'
+                        | '^'
+                        | '~'
+                        | '+'
+                        | '-'
+                        | '*'
+                        | '%'
+                        | '<'
+                        | '>'
+                ),
+                Some(JsTok::Ident(kw)) => matches!(
+                    kw.as_str(),
+                    "return"
+                        | "typeof"
+                        | "in"
+                        | "of"
+                        | "case"
+                        | "void"
+                        | "delete"
+                        | "throw"
+                        | "new"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                ),
+                Some(JsTok::Spread) => true,
+                Some(JsTok::Str(_)) | Some(JsTok::Num) => false,
+            }
+        }
+
+        fn lex_js(src: &str) -> Vec<JsTok> {
+            let bytes = src.as_bytes();
+            let mut i = 0usize;
+            let mut toks = Vec::new();
+            // Stack of brace depths for active `${ ... }` template interpolations.
+            let mut tpl_braces: Vec<usize> = Vec::new();
+            let mut brace_depth = 0usize;
+
+            let scan_template_tail =
+                |i: &mut usize, tpl_braces: &mut Vec<usize>, brace_depth: usize| {
+                    while *i < bytes.len() {
+                        match bytes[*i] {
+                            b'\\' => {
+                                *i = (*i + 2).min(bytes.len());
+                            }
+                            b'`' => {
+                                *i += 1;
+                                break;
+                            }
+                            b'$' if *i + 1 < bytes.len() && bytes[*i + 1] == b'{' => {
+                                *i += 2;
+                                tpl_braces.push(brace_depth);
+                                break;
+                            }
+                            _ => *i += 1,
+                        }
+                    }
+                };
+
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                // Line comment.
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Block comment.
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                // Regex literal vs division operator.
+                if b == b'/' && prev_allows_regex(toks.last()) {
+                    i += 1;
+                    let mut in_class = false;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => i = (i + 2).min(bytes.len()),
+                            b'[' => {
+                                in_class = true;
+                                i += 1;
+                            }
+                            b']' => {
+                                in_class = false;
+                                i += 1;
+                            }
+                            b'/' if !in_class => {
+                                i += 1;
+                                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            b'\n' => break,
+                            _ => i += 1,
+                        }
+                    }
+                    toks.push(JsTok::Num); // regex literal is an expression value
+                    continue;
+                }
+                // Single or double quoted string.
+                if b == b'"' || b == b'\'' {
+                    let quote = b;
+                    i += 1;
+                    let mut val = String::new();
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            val.push(bytes[i + 1] as char);
+                            i += 2;
+                        } else if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        } else {
+                            let ch = src[i..].chars().next().unwrap();
+                            val.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                    toks.push(JsTok::Str(val));
+                    continue;
+                }
+                // Template literal start.
+                if b == b'`' {
+                    i += 1;
+                    scan_template_tail(&mut i, &mut tpl_braces, brace_depth);
+                    toks.push(JsTok::Str(String::new()));
+                    continue;
+                }
+                // Template interpolation closing brace.
+                if b == b'}' && tpl_braces.last().copied() == Some(brace_depth) {
+                    tpl_braces.pop();
+                    i += 1;
+                    scan_template_tail(&mut i, &mut tpl_braces, brace_depth);
+                    continue;
+                }
+                // Spread operator `...`.
+                if b == b'.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.'
+                {
+                    toks.push(JsTok::Spread);
+                    i += 3;
+                    continue;
+                }
+                // Identifier.
+                if is_ident_start(b) {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && is_ident_cont(bytes[i]) {
+                        i += 1;
+                    }
+                    toks.push(JsTok::Ident(src[start..i].to_string()));
+                    continue;
+                }
+                // Number literal.
+                if b.is_ascii_digit() {
+                    i += 1;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'.'
+                            || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    toks.push(JsTok::Num);
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                toks.push(JsTok::Punct(ch));
+                i += ch.len_utf8();
+            }
+            toks
+        }
+
+        fn snake_to_camel(key: &str) -> Option<String> {
+            if !key.contains('_')
+                || key.starts_with('_')
+                || key.ends_with('_')
+                || key.contains("__")
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return None;
+            }
+            let mut out = String::with_capacity(key.len());
+            let mut upper = false;
+            for ch in key.chars() {
+                if ch == '_' {
+                    upper = true;
+                } else if upper {
+                    out.push(ch.to_ascii_uppercase());
+                    upper = false;
+                } else {
+                    out.push(ch);
+                }
+            }
+            (out != key).then_some(out)
+        }
+
+        struct ScannedCall {
+            callee: String,
+            msg_type: Option<String>,
+            keys: Vec<String>,
+            collisions: Vec<(String, String)>,
+        }
+
+        fn extract_object_keys(
+            toks: &[JsTok],
+            open_brace: usize,
+        ) -> (Vec<String>, Option<String>, usize) {
+            let mut keys = Vec::new();
+            let mut msg_type = None;
+            let mut i = open_brace + 1;
+            let mut depth = 0usize;
+            let mut expect_key = true;
+
+            while i < toks.len() {
+                match &toks[i] {
+                    JsTok::Punct('{') | JsTok::Punct('[') | JsTok::Punct('(') => {
+                        depth += 1;
+                        expect_key = false;
+                    }
+                    JsTok::Punct('}') if depth == 0 => {
+                        return (keys, msg_type, i);
+                    }
+                    JsTok::Punct('}') | JsTok::Punct(']') | JsTok::Punct(')') => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    JsTok::Punct(',') if depth == 0 => {
+                        expect_key = true;
+                    }
+                    JsTok::Spread if depth == 0 && expect_key => {
+                        expect_key = false;
+                    }
+                    JsTok::Ident(k) | JsTok::Str(k) if depth == 0 && expect_key => {
+                        let next = toks.get(i + 1);
+                        if matches!(
+                            next,
+                            Some(JsTok::Punct(':'))
+                                | Some(JsTok::Punct(','))
+                                | Some(JsTok::Punct('}'))
+                        ) {
+                            keys.push(k.clone());
+                            if k == "type"
+                                && matches!(next, Some(JsTok::Punct(':')))
+                                && let Some(JsTok::Str(v)) = toks.get(i + 2)
+                            {
+                                msg_type = Some(v.clone());
+                            }
+                            expect_key = false;
+                        }
+                    }
+                    _ if depth == 0 && expect_key => {
+                        expect_key = false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            (keys, msg_type, i)
+        }
+
+        fn scan_ipc_calls(src: &str, include_bare_post: bool) -> Vec<ScannedCall> {
+            let toks = lex_js(src);
+            let mut results = Vec::new();
+            let direct_fns = [
+                "hostPost",
+                "hostSendToRemarkable",
+                "hostQueuePrompt",
+                "hostSteerPrompt",
+                "hostUpdateProjectMeta",
+            ];
+
+            for idx in 0..toks.len() {
+                if toks[idx] != JsTok::Punct('(') {
+                    continue;
+                }
+                let callee = if idx >= 1
+                    && let JsTok::Ident(ref name) = toks[idx - 1]
+                {
+                    let prev_is_decl =
+                        idx >= 2 && matches!(&toks[idx - 2], JsTok::Ident(kw) if kw == "function");
+                    let prev_is_dot = idx >= 2 && toks[idx - 2] == JsTok::Punct('.');
+                    if prev_is_decl {
+                        None
+                    } else if !prev_is_dot
+                        && (direct_fns.contains(&name.as_str())
+                            || (include_bare_post && name == "post"))
+                    {
+                        Some(name.clone())
+                    } else if idx >= 3
+                        && toks[idx - 2] == JsTok::Punct('.')
+                        && let JsTok::Ident(ref obj) = toks[idx - 3]
+                        && (obj == "rawHost" || obj == "hc")
+                        && !(idx >= 4 && toks[idx - 4] == JsTok::Punct('.'))
+                    {
+                        Some(format!("{obj}.{name}"))
+                    } else if idx >= 5
+                        && toks[idx - 2] == JsTok::Punct('.')
+                        && toks[idx - 3] == JsTok::Ident("heyComputer".to_string())
+                        && toks[idx - 4] == JsTok::Punct('.')
+                        && toks[idx - 5] == JsTok::Ident("window".to_string())
+                    {
+                        Some(format!("window.heyComputer.{name}"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let Some(callee) = callee else {
+                    continue;
+                };
+
+                // Scan top-level `{ ... }` object literal arguments inside `(...)`.
+                let mut i = idx + 1;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut brace_depth = 0usize;
+                while i < toks.len() {
+                    match toks[i] {
+                        JsTok::Punct('(') => paren_depth += 1,
+                        JsTok::Punct(')') if paren_depth == 0 => break,
+                        JsTok::Punct(')') => paren_depth -= 1,
+                        JsTok::Punct('[') => bracket_depth += 1,
+                        JsTok::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+                        JsTok::Punct('{')
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
+                        {
+                            let (keys, msg_type, end_brace) = extract_object_keys(&toks, i);
+                            let mut collisions = Vec::new();
+                            for k in &keys {
+                                if let Some(camel) = snake_to_camel(k)
+                                    && keys.iter().any(|other| other == &camel)
+                                {
+                                    collisions.push((camel, k.clone()));
+                                }
+                            }
+                            results.push(ScannedCall {
+                                callee: callee.clone(),
+                                msg_type,
+                                keys,
+                                collisions,
+                            });
+                            i = end_brace;
+                        }
+                        JsTok::Punct('{') => brace_depth += 1,
+                        JsTok::Punct('}') => brace_depth = brace_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            results
+        }
+
+        // Negative self-test: synthetic JS with tricky regexes, templates, and a deliberate collision.
+        let synthetic_bad = r#"
+            const re1 = /"/g;
+            const re2 = /`([^`]+)`/g;
+            const tpl = `prefix ${foo({ a: 1 })} suffix`;
+            hostSendToRemarkable({ url: "https://example.org", requestId: "x", request_id: "x" });
+        "#;
+        let synthetic_hits = scan_ipc_calls(synthetic_bad, false);
+        assert_eq!(
+            synthetic_hits.len(),
+            1,
+            "self-test must find the call after regex/template literals"
+        );
+        assert_eq!(
+            synthetic_hits[0].collisions,
+            vec![("requestId".to_string(), "request_id".to_string())],
+            "self-test must catch deliberate camel/snake key collision"
+        );
+
+        let viewer_calls = scan_ipc_calls(include_str!("../../assets/viewer.js"), false);
+        let widgets_calls = scan_ipc_calls(include_str!("../../assets/widgets.js"), false);
+        let bridge_calls = scan_ipc_calls(super::START_BRIDGE_JS, true);
+
+        // Non-vacuous minimum scan counts per file.
+        assert!(
+            viewer_calls.len() >= 25,
+            "expected >= 25 scanned IPC object literals in viewer.js, got {}",
+            viewer_calls.len()
+        );
+        assert!(
+            widgets_calls.len() >= 2,
+            "expected >= 2 scanned IPC object literals in widgets.js, got {}",
+            widgets_calls.len()
+        );
+        assert!(
+            bridge_calls.len() >= 20,
+            "expected >= 20 scanned IPC object literals in START_BRIDGE_JS, got {}",
+            bridge_calls.len()
+        );
+
+        // Verify all 5 previously broken emitters were actually visited and checked.
+        assert!(
+            viewer_calls
+                .iter()
+                .any(|c| c.msg_type.as_deref() == Some("cancel_thread")
+                    && c.keys.iter().any(|k| k == "conversationId")),
+            "cancel_thread emitter in viewer.js must be scanned"
+        );
+        assert!(
+            viewer_calls
+                .iter()
+                .any(|c| c.msg_type.as_deref() == Some("answer_question")
+                    && c.keys.iter().any(|k| k == "conversationId")),
+            "answer_question emitter in viewer.js must be scanned"
+        );
+        assert!(
+            viewer_calls
+                .iter()
+                .any(|c| c.callee == "hostSendToRemarkable"
+                    && c.keys.iter().any(|k| k == "requestId")),
+            "hostSendToRemarkable emitter in viewer.js must be scanned"
+        );
+        assert!(
+            viewer_calls
+                .iter()
+                .any(|c| c.callee == "hostQueuePrompt"
+                    && c.keys.iter().any(|k| k == "conversationId")),
+            "hostQueuePrompt emitter in viewer.js must be scanned"
+        );
+        assert!(
+            viewer_calls
+                .iter()
+                .any(|c| c.callee == "hostSteerPrompt"
+                    && c.keys.iter().any(|k| k == "conversationId")),
+            "hostSteerPrompt emitter in viewer.js must be scanned"
+        );
+
+        for (file, calls) in [
+            ("assets/viewer.js", viewer_calls),
+            ("assets/widgets.js", widgets_calls),
+            ("START_BRIDGE_JS", bridge_calls),
+        ] {
+            for call in calls {
+                assert!(
+                    call.collisions.is_empty(),
+                    "{file}: IPC call `{}` (type={:?}) emits duplicate camelCase/snake_case keys: {:?}",
+                    call.callee,
+                    call.msg_type,
+                    call.collisions
+                );
+            }
+        }
     }
 }

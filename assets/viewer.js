@@ -318,8 +318,7 @@
   function hostCancelThread(conversationId) {
     return hostPost({
       type: "cancel_thread",
-      conversationId: conversationId,
-      conversation_id: conversationId
+      conversationId: conversationId
     });
   }
 
@@ -327,7 +326,6 @@
     return hostPost({
       type: "answer_question",
       conversationId: conversationId,
-      conversation_id: conversationId,
       answer: String(answer || "")
     });
   }
@@ -2103,7 +2101,6 @@
       const sent = hostSendToRemarkable({
         url: url,
         title: title || undefined,
-        request_id: requestId,
         requestId: requestId
       });
       if (!sent) {
@@ -2123,17 +2120,24 @@
     const entry = reqId ? remarkableRequestsById.get(reqId) : null;
     if (reqId) remarkableRequestsById.delete(reqId);
 
-    const url = String(ev.url || (entry && entry.url) || "");
+    const entryUrl = entry && entry.url ? String(entry.url) : "";
+    const evUrl = ev.url ? String(ev.url) : "";
+    const primaryUrl = entryUrl || evUrl;
     const ok = Boolean(ev.ok);
     const msg = String(
       ev.message || (ok ? "Sent to reMarkable" : "Failed to send to reMarkable")
     );
     const nextStatus = ok ? "sent" : "error";
 
-    if (url) {
-      remarkableStateByUrl.set(url, { status: nextStatus, message: msg });
-      syncRemarkableButtonsForUrl(url, nextStatus, msg);
-    } else if (entry && entry.btn) {
+    if (primaryUrl) {
+      remarkableStateByUrl.set(primaryUrl, { status: nextStatus, message: msg });
+      syncRemarkableButtonsForUrl(primaryUrl, nextStatus, msg);
+    }
+    if (evUrl && evUrl !== primaryUrl) {
+      remarkableStateByUrl.set(evUrl, { status: nextStatus, message: msg });
+      syncRemarkableButtonsForUrl(evUrl, nextStatus, msg);
+    }
+    if (!primaryUrl && entry && entry.btn) {
       applyRemarkableButtonState(entry.btn, nextStatus, msg);
     }
 
@@ -4542,12 +4546,12 @@
 
     if (!hostQueuePrompt({
       conversationId: convId,
-      conversation_id: convId,
       prompt: cleanText,
       text: cleanText,
       profile: profile || undefined,
       project: effectiveProject || undefined
     })) {
+      handleQueuePromptError();
       showToast("Viewer host bridge is not available.", "error");
     }
   }
@@ -4583,7 +4587,6 @@
 
     if (!hostSteerPrompt({
       conversationId: convId,
-      conversation_id: convId,
       replyTo: convId,
       prompt: cleanText,
       text: cleanText,
@@ -5066,10 +5069,19 @@
   }
 
   function handleQuestionAnswerError() {
-    if (!activeStreamRef || !activeStreamRef.turn) return;
-    if (activeStreamRef.turn.pendingQuestion) {
+    document.querySelectorAll(".turn-question-btn:disabled").forEach(function (btn) {
+      btn.disabled = false;
+    });
+    if (activeStreamRef && activeStreamRef.turn && activeStreamRef.turn.pendingQuestion) {
       renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
     }
+  }
+
+  function handleCancelThreadError() {
+    document.querySelectorAll(".turn-cancel-btn:disabled").forEach(function (btn) {
+      btn.disabled = false;
+      btn.textContent = "Cancel";
+    });
   }
 
   function handleStreamStart(ev) {
@@ -5462,6 +5474,9 @@
   }
 
   function handleStreamError(ev) {
+    if (ev && ev.optimisticOnly && (!activeStreamRef || activeStreamRef.boundId)) {
+      return;
+    }
     const errMsg = String((ev && ev.message) || "Request failed.");
     const isCancelled = /cancel/i.test(errMsg);
     if (activeStreamRef) {
@@ -5497,7 +5512,7 @@
       }
       activeStreamRef = null;
     }
-    if (state.thread) {
+    if (state.thread && !(ev && ev.optimisticOnly)) {
       state.thread.activeConversationId = null;
     }
     syncComposerState();
@@ -6872,6 +6887,10 @@
 
       case "question_answer_error":
         handleQuestionAnswerError(ev);
+        break;
+
+      case "cancel_thread_error":
+        handleCancelThreadError(ev);
         break;
 
       case "stream_chunk":

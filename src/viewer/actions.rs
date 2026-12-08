@@ -1482,22 +1482,107 @@ fn resolve_accepted_hunks(
     Ok(out)
 }
 
+/// Convert a strict lowercase ASCII `snake_case` identifier (only `a-z`, `0-9`,
+/// `_`; no leading/trailing `_` or `__`) to its `camelCase` twin, returning
+/// `None` if not a valid `snake_case` identifier or unchanged.
+fn snake_to_camel_key(key: &str) -> Option<String> {
+    if !key.contains('_')
+        || key.starts_with('_')
+        || key.ends_with('_')
+        || key.contains("__")
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(key.len());
+    let mut upper_next = false;
+    for ch in key.chars() {
+        if ch == '_' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    (out != key).then_some(out)
+}
+
+/// Deduplicate top-level `snake_case` / `camelCase` twin keys on a JSON object
+/// before Serde deserialization into `#[serde(rename_all = "camelCase")]`
+/// structs with `#[serde(alias = "...")]` fields.
+///
+/// Resolution rules when both `camel` and `snake` exist:
+/// - Both `Null` -> remove **both** so `#[serde(default)]` works for non-`Option`
+///   fields (`bool`, `String`) as well as `Option<T>`.
+/// - `camel` is `Null` and `snake` is non-`Null` -> promote `snake` into `camel`.
+/// - `camel` is `""` (empty string) and `snake` is non-`Null` and not `""` ->
+///   promote `snake` into `camel` (handles both non-empty strings and typed
+///   values like numbers).
+/// - Otherwise (including explicit `Bool(false)`) -> drop `snake`, keep `camel`.
+/// - If `camel` was already removed by an earlier multi-key collision, leave
+///   `snake` untouched instead of deleting it.
+pub fn dedupe_camel_snake_keys(val: &mut Value) {
+    let Some(map) = val.as_object_mut() else {
+        return;
+    };
+    let collisions: Vec<(String, String)> = map
+        .keys()
+        .filter_map(|snake| {
+            let camel = snake_to_camel_key(snake)?;
+            map.contains_key(&camel).then(|| (camel, snake.clone()))
+        })
+        .collect();
+
+    for (camel, snake) in collisions {
+        match (map.get(&camel), map.get(&snake)) {
+            (Some(Value::Null), Some(Value::Null)) => {
+                map.remove(&camel);
+                map.remove(&snake);
+            }
+            (Some(Value::Null), Some(_)) => {
+                if let Some(v) = map.remove(&snake) {
+                    map.insert(camel, v);
+                }
+            }
+            (Some(Value::String(c)), Some(s))
+                if c.is_empty()
+                    && !s.is_null()
+                    && !matches!(s, Value::String(sv) if sv.is_empty()) =>
+            {
+                if let Some(v) = map.remove(&snake) {
+                    map.insert(camel, v);
+                }
+            }
+            (Some(_), Some(_)) => {
+                map.remove(&snake);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn resolve_skill_draft(
     payload: &Value,
     fallback_widget_data: Option<&Value>,
 ) -> Option<SkillDraftInput> {
     let raw = payload
         .get("skillDraft")
-        .or_else(|| payload.get("skill_draft"))
         .filter(|v| !v.is_null())
+        .or_else(|| payload.get("skill_draft").filter(|v| !v.is_null()))
         .or_else(|| {
             fallback_widget_data.and_then(|d| {
                 d.get("skillDraft")
-                    .or_else(|| d.get("skill_draft"))
                     .filter(|v| !v.is_null())
+                    .or_else(|| d.get("skill_draft").filter(|v| !v.is_null()))
             })
         })?;
-    serde_json::from_value::<SkillDraftInput>(raw.clone()).ok()
+    let mut normalized = raw.clone();
+    dedupe_camel_snake_keys(&mut normalized);
+    serde_json::from_value::<SkillDraftInput>(normalized).ok()
 }
 
 /* --------------------------------------------------------------------------
@@ -3281,5 +3366,141 @@ mod tests {
         assert!(err.to_string().contains("upload rejected"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedupe_camel_snake_keys_handles_all_collision_rules() {
+        // Both null -> remove both so #[serde(default)] works for bool/String/Option.
+        let mut both_null = serde_json::json!({
+            "hidePrompt": null,
+            "hide_prompt": null,
+            "keep": true
+        });
+        dedupe_camel_snake_keys(&mut both_null);
+        assert_eq!(both_null, serde_json::json!({ "keep": true }));
+
+        // camel: null + snake: value -> promote snake into camel.
+        let mut camel_null = serde_json::json!({
+            "requestId": null,
+            "request_id": "rm-42"
+        });
+        dedupe_camel_snake_keys(&mut camel_null);
+        assert_eq!(camel_null, serde_json::json!({ "requestId": "rm-42" }));
+
+        // camel: "" + snake: non-empty string -> promote snake into camel.
+        let mut empty_str = serde_json::json!({
+            "requestId": "",
+            "request_id": "rm-99"
+        });
+        dedupe_camel_snake_keys(&mut empty_str);
+        assert_eq!(empty_str, serde_json::json!({ "requestId": "rm-99" }));
+
+        // camel: "" + snake: non-string typed value -> promote snake into camel.
+        let mut empty_vs_num = serde_json::json!({
+            "turnIndex": "",
+            "turn_index": 42
+        });
+        dedupe_camel_snake_keys(&mut empty_vs_num);
+        assert_eq!(empty_vs_num, serde_json::json!({ "turnIndex": 42 }));
+
+        // Explicit camel: false beats snake: true.
+        let mut explicit_false = serde_json::json!({
+            "hidePrompt": false,
+            "hide_prompt": true
+        });
+        dedupe_camel_snake_keys(&mut explicit_false);
+        assert_eq!(explicit_false, serde_json::json!({ "hidePrompt": false }));
+
+        // Multi-key collision where first pair removes camel leaves subsequent snake untouched.
+        let mut multi = serde_json::json!({
+            "a1B": null,
+            "a1_b": null,
+            "a_1_b": "keep"
+        });
+        dedupe_camel_snake_keys(&mut multi);
+        assert_eq!(multi, serde_json::json!({ "a_1_b": "keep" }));
+
+        // Non-aliased field promotion into camelCase works generically.
+        let mut non_aliased = serde_json::json!({
+            "skillName": "",
+            "skill_name": "foo"
+        });
+        dedupe_camel_snake_keys(&mut non_aliased);
+        assert_eq!(non_aliased, serde_json::json!({ "skillName": "foo" }));
+
+        // Mixed-case, uppercase, leading/trailing/double underscores are ignored.
+        let mut ignored = serde_json::json!({
+            "requestId": "a",
+            "request_Id": "b",
+            "REQUEST_ID": "c",
+            "_optimistic": true,
+            "optimistic": false,
+            "foo_": 1,
+            "foo__bar": 2
+        });
+        let expected_ignored = ignored.clone();
+        dedupe_camel_snake_keys(&mut ignored);
+        assert_eq!(ignored, expected_ignored);
+    }
+
+    #[test]
+    fn resolve_skill_draft_dedupes_aliases_and_skips_null_shadowing() {
+        // Both previewMarkdown and preview_markdown present -> succeeds.
+        let both = serde_json::json!({
+            "skillDraft": {
+                "name": "daily-brief",
+                "path": "daily-brief/SKILL.md",
+                "previewMarkdown": "# Canonical",
+                "preview_markdown": "# Legacy"
+            }
+        });
+        let draft = resolve_skill_draft(&both, None).expect("resolve with duplicate aliases");
+        assert_eq!(draft.name, "daily-brief");
+        assert_eq!(draft.preview_markdown, "# Canonical");
+
+        // Empty camel + populated snake -> promotes snake.
+        let empty_camel = serde_json::json!({
+            "skillDraft": {
+                "name": "daily-brief",
+                "path": "daily-brief/SKILL.md",
+                "previewMarkdown": "",
+                "preview_markdown": "# From Snake"
+            }
+        });
+        let draft = resolve_skill_draft(&empty_camel, None).expect("promote non-empty snake");
+        assert_eq!(draft.preview_markdown, "# From Snake");
+
+        // Both previewMarkdown and preview_markdown null -> defaults to empty string.
+        let both_null = serde_json::json!({
+            "skillDraft": {
+                "name": "daily-brief",
+                "path": "daily-brief/SKILL.md",
+                "previewMarkdown": null,
+                "preview_markdown": null
+            }
+        });
+        let draft = resolve_skill_draft(&both_null, None).expect("both null falls back to default");
+        assert_eq!(draft.preview_markdown, "");
+
+        // skillDraft: null must not short-circuit skill_draft fallback.
+        let null_shadow = serde_json::json!({
+            "skillDraft": null,
+            "skill_draft": {
+                "name": "fallback-skill",
+                "path": "fallback-skill/SKILL.md",
+                "preview_markdown": "# Recovered"
+            }
+        });
+        let draft =
+            resolve_skill_draft(&null_shadow, None).expect("skip null skillDraft to skill_draft");
+        assert_eq!(draft.name, "fallback-skill");
+        assert_eq!(draft.preview_markdown, "# Recovered");
+
+        // Same null-shadowing protection on fallback_widget_data.
+        let empty_payload = serde_json::json!({});
+        let draft = resolve_skill_draft(&empty_payload, Some(&null_shadow))
+            .expect("skip null skillDraft in fallback widget data");
+        assert_eq!(draft.name, "fallback-skill");
+        assert_eq!(draft.preview_markdown, "# Recovered");
     }
 }
