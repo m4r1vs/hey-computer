@@ -563,11 +563,9 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
 
     let agent = load_agent_config(&state_dir, "meetovo-mcp").unwrap();
     assert_eq!(agent.preferred_cli.as_deref(), Some("claude"));
-    assert!(agent.workflow_instructions.contains("CLAUDE.md"));
-    assert!(agent.workflow_instructions.contains("worktrees"));
     assert!(
-        !agent.workflow_instructions.contains("dev worktree add"),
-        "expected clean pointer without clipped CLAUDE.md excerpt: {}",
+        agent.workflow_instructions.is_empty(),
+        "expected empty default workflow_instructions since CLIs auto-load root CLAUDE.md/AGENTS.md: {}",
         agent.workflow_instructions
     );
 

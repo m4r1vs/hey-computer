@@ -24,9 +24,10 @@ pub use discovery::{
     scan_live_orchestrated_driver_ids,
 };
 pub use driver::{
-    AgyAcpDriver, ClaudeStreamDriver, ClaudeStreamEvent, CodingCli, CodingDriver,
-    DriverSpawnConfig, DriverTurnOutput, build_agy_command, build_claude_command,
-    format_claude_user_turn, parse_claude_stream_line,
+    AcpCodingDriver, CodingCli, CodingDriver, CodingElicitationReply, DIRENV_EXPORT_TIMEOUT,
+    DriverSpawnConfig, DriverTurnOutput, ElicitationFuture, ElicitationSink, build_agy_command,
+    build_agy_command_with_env, build_claude_acp_command, build_claude_acp_command_with_env,
+    parse_elicitation_params, resolve_direnv_env, resolve_direnv_env_with_bin,
 };
 pub use jump::{
     HyprlandClient, JumpOutcome, TakeoverWindowTarget, build_resume_shell_command,
@@ -40,8 +41,8 @@ use crate::config::{CodingConfig, Config};
 use crate::memory;
 use crate::policy::Policy;
 use crate::store::{
-    self, CodingSessionOwner, CodingSessionRecord, CodingSessionStateUpdate, CodingSessionStatus,
-    Store,
+    self, CodingPendingQuestion, CodingQuestionItem, CodingSessionOwner, CodingSessionRecord,
+    CodingSessionStateUpdate, CodingSessionStatus, Store,
 };
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -84,9 +85,17 @@ pub struct HandbackOutcome {
     pub user_turn_summary: Option<String>,
 }
 
+type PendingElicitationSlot = std::sync::Mutex<
+    Option<(
+        CodingPendingQuestion,
+        oneshot::Sender<CodingElicitationReply>,
+    )>,
+>;
+
 struct ManagedSession {
     driver: AsyncMutex<Option<CodingDriver>>,
     cancel_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    pending_elicitation: PendingElicitationSlot,
     closed: AtomicBool,
     shutting_down: AtomicBool,
     parent_turn_id: Option<u64>,
@@ -97,13 +106,23 @@ impl ManagedSession {
         Self {
             driver: AsyncMutex::new(Some(driver)),
             cancel_tx: std::sync::Mutex::new(None),
+            pending_elicitation: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             parent_turn_id,
         }
     }
 
+    fn cancel_pending_elicitation(&self) {
+        if let Ok(mut slot) = self.pending_elicitation.lock()
+            && let Some((_, tx)) = slot.take()
+        {
+            let _ = tx.send(CodingElicitationReply::Cancel);
+        }
+    }
+
     fn cancel_active_turn(&self) {
+        self.cancel_pending_elicitation();
         if let Ok(mut slot) = self.cancel_tx.lock()
             && let Some(tx) = slot.take()
         {
@@ -303,6 +322,7 @@ impl CodingManager {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: params.parent_turn_id,
+            pending_question: None,
         };
         self.store.upsert_coding_session(rec.clone()).await?;
 
@@ -408,6 +428,12 @@ impl CodingManager {
                 rec.owner
             );
         }
+        if rec.status == CodingSessionStatus::NeedsAttention {
+            bail!(
+                "coding session `{id}` is waiting for an answer to a pending question; \
+                 respond with `hey-computer coding answer {id} ...` or take over with `hey-computer coding takeover {id}`"
+            );
+        }
         let driver_attached = self
             .pool
             .lock()
@@ -460,6 +486,7 @@ impl CodingManager {
 
         rec.status = CodingSessionStatus::Running;
         rec.last_error = None;
+        rec.pending_question = None;
         rec.updated_at_ms = store::unix_timestamp_ms();
         self.store
             .update_coding_session_state(
@@ -467,6 +494,7 @@ impl CodingManager {
                 CodingSessionStateUpdate {
                     status: Some(CodingSessionStatus::Running),
                     last_error: Some(None),
+                    pending_question: Some(None),
                     updated_at_ms: rec.updated_at_ms,
                     ..CodingSessionStateUpdate::default()
                 },
@@ -476,6 +504,99 @@ impl CodingManager {
         self.notify_state_changed();
         self.spawn_turn_task(rec.id.clone(), handle, prompt, rec.project_slug.clone());
         Ok(rec)
+    }
+
+    /// Answer, decline, or cancel a pending `elicitation/create` question on a
+    /// coding session currently in [`CodingSessionStatus::NeedsAttention`].
+    pub async fn answer_question(
+        &self,
+        id: &str,
+        action: &str,
+        answers: Option<Value>,
+        text: Option<String>,
+    ) -> Result<CodingSessionRecord> {
+        let normalized_action = action.trim().to_ascii_lowercase();
+        if !matches!(normalized_action.as_str(), "accept" | "decline" | "cancel") {
+            bail!(
+                "invalid coding answer action `{action}` (expected `accept`, `decline`, or `cancel`)"
+            );
+        }
+
+        let rec = store::get_coding_session(&self.state_dir, id)?
+            .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
+        let handle = self
+            .pool
+            .lock()
+            .expect("coding session pool mutex is never poisoned")
+            .live
+            .get(&rec.id)
+            .cloned();
+        let Some(handle) = handle else {
+            if rec.status != CodingSessionStatus::NeedsAttention {
+                bail!(
+                    "coding session `{id}` is not waiting for an answer (status: {})",
+                    rec.status
+                );
+            }
+            bail!("coding session `{id}` has no live driver attached to receive the answer");
+        };
+
+        // Validate and build reply BEFORE taking the oneshot sender so invalid
+        // input leaves the pending question intact for retry.
+        let (reply, taken_question, reply_tx) = {
+            let mut slot = handle
+                .pending_elicitation
+                .lock()
+                .expect("pending elicitation mutex is never poisoned");
+            let Some((question, _)) = slot.as_ref() else {
+                bail!("coding session `{id}` has no pending question");
+            };
+            let reply = match normalized_action.as_str() {
+                "decline" => CodingElicitationReply::Decline,
+                "cancel" => CodingElicitationReply::Cancel,
+                _ => {
+                    let content = build_elicitation_content(id, question, answers, text)?;
+                    CodingElicitationReply::Accept(content)
+                }
+            };
+            let (q, tx) = slot
+                .take()
+                .expect("pending elicitation present under same lock");
+            (reply, q, tx)
+        };
+
+        if reply_tx.is_closed() {
+            bail!("coding session `{id}` turn ended before the answer could be delivered");
+        }
+
+        // Update DB BEFORE releasing the ACP driver so the resumed turn cannot
+        // finish (`Idle`) before we write `Running`.
+        let now_ms = store::unix_timestamp_ms();
+        if let Err(err) = self
+            .store
+            .update_coding_session_state(
+                rec.id.clone(),
+                CodingSessionStateUpdate {
+                    status: Some(CodingSessionStatus::Running),
+                    pending_question: Some(None),
+                    updated_at_ms: now_ms,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+        {
+            if let Ok(mut slot) = handle.pending_elicitation.lock() {
+                *slot = Some((taken_question, reply_tx));
+            }
+            return Err(err);
+        }
+
+        if reply_tx.send(reply).is_err() {
+            bail!("coding session `{id}` turn ended while delivering answer");
+        }
+
+        self.notify_state_changed();
+        Ok(store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec))
     }
 
     /// Return live + DB-persisted status JSON for one session (`Some(id)`) or
@@ -632,6 +753,7 @@ impl CodingManager {
                     CodingSessionStatus::Spawning
                         | CodingSessionStatus::Running
                         | CodingSessionStatus::HandingBack
+                        | CodingSessionStatus::NeedsAttention
                 ) {
                 if conv_id.is_some() {
                     CodingSessionStatus::Idle
@@ -651,6 +773,7 @@ impl CodingManager {
                             status: Some(restored_status),
                             handback_requested: Some(prev_handback_requested),
                             last_error: Some(Some(err_msg)),
+                            pending_question: Some(None),
                             updated_at_ms: store::unix_timestamp_ms(),
                             ..CodingSessionStateUpdate::default()
                         },
@@ -714,6 +837,7 @@ impl CodingManager {
                     handback_requested: Some(false),
                     handed_off_at_ms: Some(Some(now_ms)),
                     last_error: Some(None),
+                    pending_question: Some(None),
                     updated_at_ms: now_ms,
                     ..CodingSessionStateUpdate::default()
                 },
@@ -904,6 +1028,7 @@ impl CodingManager {
                     handback_requested: Some(false),
                     last_summary: user_turn_summary.clone(),
                     last_error: Some(None),
+                    pending_question: Some(None),
                     updated_at_ms: now_ms,
                     ..CodingSessionStateUpdate::default()
                 },
@@ -955,6 +1080,7 @@ impl CodingManager {
                     tmux_pane: Some(None),
                     tmux_window: Some(None),
                     handback_requested: Some(false),
+                    pending_question: Some(None),
                     updated_at_ms: now_ms,
                     ..CodingSessionStateUpdate::default()
                 },
@@ -1091,6 +1217,7 @@ impl CodingManager {
                             conv_id: effective_conv.map(Some),
                             status: Some(next_status),
                             handback_requested: Some(false),
+                            pending_question: Some(None),
                             updated_at_ms: store::unix_timestamp_ms(),
                             ..CodingSessionStateUpdate::default()
                         },
@@ -1157,6 +1284,7 @@ impl CodingManager {
         };
         if let Some(dead) = removed {
             dead.closed.store(true, Ordering::SeqCst);
+            dead.cancel_active_turn();
             let mut guard = dead.driver.lock().await;
             if let Some(driver) = guard.take() {
                 driver.close().await;
@@ -1195,14 +1323,58 @@ impl CodingManager {
                 *slot = Some(cancel_tx);
             }
 
+            let elicitation_sink: ElicitationSink = {
+                let mgr_for_sink = Arc::clone(&mgr);
+                let handle_for_sink = Arc::clone(&handle);
+                let id_for_sink = id.clone();
+                Arc::new(move |question, reply_tx| {
+                    let mgr_inner = Arc::clone(&mgr_for_sink);
+                    let handle_inner = Arc::clone(&handle_for_sink);
+                    let id_inner = id_for_sink.clone();
+                    Box::pin(async move {
+                        if handle_inner.closed.load(Ordering::SeqCst) {
+                            let _ = reply_tx.send(CodingElicitationReply::Cancel);
+                            return;
+                        }
+                        let _ = mgr_inner
+                            .store
+                            .update_coding_session_state(
+                                id_inner,
+                                CodingSessionStateUpdate {
+                                    status: Some(CodingSessionStatus::NeedsAttention),
+                                    pending_question: Some(Some(question.clone())),
+                                    updated_at_ms: store::unix_timestamp_ms(),
+                                    ..CodingSessionStateUpdate::default()
+                                },
+                            )
+                            .await;
+                        if handle_inner.closed.load(Ordering::SeqCst) {
+                            let _ = reply_tx.send(CodingElicitationReply::Cancel);
+                            return;
+                        }
+                        if let Ok(mut slot) = handle_inner.pending_elicitation.lock()
+                            && let Some((_, prev_tx)) = slot.replace((question, reply_tx))
+                        {
+                            let _ = prev_tx.send(CodingElicitationReply::Cancel);
+                        }
+                        mgr_inner.notify_state_changed();
+                    })
+                })
+            };
+
             let turn_result = {
                 let mut guard = handle.driver.lock().await;
                 match guard.as_mut() {
-                    Some(driver) => driver.send_turn(&prompt, Some(cancel_rx)).await,
+                    Some(driver) => {
+                        driver
+                            .send_turn(&prompt, Some(cancel_rx), Some(elicitation_sink))
+                            .await
+                    }
                     None => Err(anyhow!("coding driver closed before turn started")),
                 }
             };
 
+            handle.cancel_pending_elicitation();
             if let Ok(mut slot) = handle.cancel_tx.lock() {
                 slot.take();
             }
@@ -1231,6 +1403,7 @@ impl CodingManager {
                                 conv_id: effective_conv.map(Some),
                                 status: Some(next_status),
                                 handback_requested: Some(false),
+                                pending_question: Some(None),
                                 updated_at_ms: store::unix_timestamp_ms(),
                                 ..CodingSessionStateUpdate::default()
                             },
@@ -1275,6 +1448,7 @@ impl CodingManager {
                                 status: Some(status),
                                 last_summary: (!summary.is_empty()).then_some(summary.clone()),
                                 last_error,
+                                pending_question: Some(None),
                                 updated_at_ms: store::unix_timestamp_ms(),
                                 ..CodingSessionStateUpdate::default()
                             },
@@ -1299,6 +1473,7 @@ impl CodingManager {
                             CodingSessionStateUpdate {
                                 status: Some(CodingSessionStatus::Failed),
                                 last_error: Some(Some(msg)),
+                                pending_question: Some(None),
                                 updated_at_ms: store::unix_timestamp_ms(),
                                 ..CodingSessionStateUpdate::default()
                             },
@@ -1337,6 +1512,214 @@ impl CodingManager {
             true,
         ) {
             tracing::debug!("skipped coding progress note for project `{slug}`: {e:#}");
+        }
+    }
+}
+
+fn match_option_label<'a>(item: &'a CodingQuestionItem, candidate: &str) -> Option<&'a str> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = item.options.iter().find(|opt| opt.label == trimmed) {
+        return Some(exact.label.as_str());
+    }
+    item.options
+        .iter()
+        .find(|opt| opt.label.eq_ignore_ascii_case(trimmed))
+        .map(|opt| opt.label.as_str())
+}
+
+fn find_question_by_alias<'a>(
+    questions: &'a [CodingQuestionItem],
+    raw_key: &str,
+) -> Option<&'a CodingQuestionItem> {
+    if let Some(q) = questions.iter().find(|q| q.key == raw_key) {
+        return Some(q);
+    }
+    if let Ok(idx) = raw_key.parse::<usize>()
+        && let Some(q) = questions.get(idx)
+    {
+        return Some(q);
+    }
+    questions.iter().find(|q| {
+        q.header
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(raw_key))
+            || q.question.eq_ignore_ascii_case(raw_key)
+    })
+}
+
+fn apply_answer_for_question(
+    out: &mut serde_json::Map<String, Value>,
+    q: &CodingQuestionItem,
+    val: Value,
+) {
+    if q.multi_select {
+        match val {
+            Value::String(s) => {
+                if let Some(matched) = match_option_label(q, &s) {
+                    out.insert(
+                        q.key.clone(),
+                        Value::Array(vec![Value::String(matched.to_string())]),
+                    );
+                } else if let Some(ck) = &q.custom_key {
+                    out.insert(ck.clone(), Value::String(s));
+                } else {
+                    out.insert(q.key.clone(), Value::Array(vec![Value::String(s)]));
+                }
+            }
+            Value::Array(arr) => {
+                let mut selected = Vec::new();
+                let mut custom_parts = Vec::new();
+                for item in arr {
+                    if let Value::String(s) = item {
+                        if let Some(matched) = match_option_label(q, &s) {
+                            selected.push(Value::String(matched.to_string()));
+                        } else if q.custom_key.is_some() && !q.options.is_empty() {
+                            custom_parts.push(s);
+                        } else {
+                            selected.push(Value::String(s));
+                        }
+                    } else {
+                        selected.push(item);
+                    }
+                }
+                if !selected.is_empty() {
+                    out.insert(q.key.clone(), Value::Array(selected));
+                }
+                if !custom_parts.is_empty()
+                    && let Some(ck) = &q.custom_key
+                {
+                    out.insert(ck.clone(), Value::String(custom_parts.join(", ")));
+                }
+            }
+            other => {
+                out.insert(q.key.clone(), other);
+            }
+        }
+    } else if let Value::String(s) = val {
+        if let Some(matched) = match_option_label(q, &s) {
+            out.insert(q.key.clone(), Value::String(matched.to_string()));
+        } else if !q.options.is_empty()
+            && let Some(ck) = &q.custom_key
+        {
+            out.insert(ck.clone(), Value::String(s));
+        } else {
+            out.insert(q.key.clone(), Value::String(s));
+        }
+    } else {
+        out.insert(q.key.clone(), val);
+    }
+}
+
+fn build_elicitation_content(
+    session_id: &str,
+    question: &CodingPendingQuestion,
+    answers: Option<Value>,
+    text: Option<String>,
+) -> Result<serde_json::Map<String, Value>> {
+    if let Some(raw_answers) = answers {
+        let Some(raw_map) = raw_answers.as_object() else {
+            bail!("answers must be a JSON object mapping question keys to values");
+        };
+        let mut out = serde_json::Map::new();
+        for (k, v) in raw_map {
+            // Preserve explicit custom keys directly.
+            if question
+                .questions
+                .iter()
+                .any(|q| q.custom_key.as_deref() == Some(k.as_str()))
+            {
+                out.insert(k.clone(), v.clone());
+                continue;
+            }
+            if let Some(q) = find_question_by_alias(&question.questions, k) {
+                apply_answer_for_question(&mut out, q, v.clone());
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        return Ok(out);
+    }
+
+    let Some(raw_text) = text else {
+        bail!(
+            "accepting a pending question on `{session_id}` requires answer text or --answers-json (or use --decline / --cancel)"
+        );
+    };
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "answer text for `{session_id}` must not be empty (or pass --answers-json, --decline, or --cancel)"
+        );
+    }
+
+    match question.questions.as_slice() {
+        [single] => {
+            let mut out = serde_json::Map::new();
+            if single.multi_select {
+                if let Some(matched) = match_option_label(single, trimmed) {
+                    out.insert(
+                        single.key.clone(),
+                        Value::Array(vec![Value::String(matched.to_string())]),
+                    );
+                } else {
+                    let parts: Vec<&str> = trimmed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let matched_all: Option<Vec<Value>> = if parts.len() > 1 {
+                        parts
+                            .iter()
+                            .map(|p| {
+                                match_option_label(single, p).map(|m| Value::String(m.to_string()))
+                            })
+                            .collect()
+                    } else {
+                        None
+                    };
+                    if let Some(vals) = matched_all {
+                        out.insert(single.key.clone(), Value::Array(vals));
+                    } else if let Some(ck) = &single.custom_key {
+                        out.insert(ck.clone(), Value::String(trimmed.to_string()));
+                    } else {
+                        out.insert(
+                            single.key.clone(),
+                            Value::Array(vec![Value::String(trimmed.to_string())]),
+                        );
+                    }
+                }
+            } else {
+                apply_answer_for_question(&mut out, single, Value::String(trimmed.to_string()));
+            }
+            Ok(out)
+        }
+        [] => {
+            if let Some(props) = question
+                .requested_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+                && props.len() == 1
+                && let Some((only_key, _)) = props.iter().next()
+            {
+                let mut out = serde_json::Map::new();
+                out.insert(only_key.clone(), Value::String(trimmed.to_string()));
+                return Ok(out);
+            }
+            bail!(
+                "coding session `{session_id}` requires structured --answers-json matching requested_schema"
+            );
+        }
+        many => {
+            let keys: Vec<&str> = many.iter().map(|q| q.key.as_str()).collect();
+            bail!(
+                "coding session `{session_id}` has {} pending questions ({}); pass --answers-json with an object keyed by them",
+                many.len(),
+                keys.join(", ")
+            );
         }
     }
 }
@@ -1382,6 +1765,7 @@ mod tests {
         let dead = Arc::new(ManagedSession {
             driver: AsyncMutex::new(None),
             cancel_tx: std::sync::Mutex::new(None),
+            pending_elicitation: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             parent_turn_id: None,
@@ -1402,6 +1786,7 @@ mod tests {
         let replacement = Arc::new(ManagedSession {
             driver: AsyncMutex::new(None),
             cancel_tx: std::sync::Mutex::new(None),
+            pending_elicitation: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             parent_turn_id: None,
@@ -1456,6 +1841,7 @@ mod tests {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         };
         store.upsert_coding_session(rec).await.unwrap();
 
@@ -1552,6 +1938,7 @@ mod tests {
                 last_summary: String::new(),
                 last_error: None,
                 parent_turn_id,
+                pending_question: None,
             }
         };
 
@@ -1596,6 +1983,7 @@ mod tests {
             Arc::new(ManagedSession {
                 driver: AsyncMutex::new(None),
                 cancel_tx: std::sync::Mutex::new(None),
+                pending_elicitation: std::sync::Mutex::new(None),
                 closed: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
                 parent_turn_id,
@@ -1836,6 +2224,7 @@ done
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: Some(12),
+            pending_question: None,
         };
         store.upsert_coding_session(rec_no_conv).await.unwrap();
         assert!(mgr.takeover("cs-takeover-noconv").await.is_err());
@@ -1867,6 +2256,7 @@ done
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: Some(12),
+            pending_question: None,
         };
         store.upsert_coding_session(rec_bad_launch).await.unwrap();
         assert!(mgr.takeover("cs-takeover-badlaunch").await.is_err());
@@ -1898,6 +2288,7 @@ done
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: Some(12),
+            pending_question: None,
         };
         store.upsert_coding_session(rec_hb).await.unwrap();
         assert!(mgr.handback("cs-handback-fail", None).await.is_err());

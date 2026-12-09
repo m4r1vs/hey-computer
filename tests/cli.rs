@@ -1323,6 +1323,7 @@ fn projects_and_coding_cli_smoke() {
             last_summary: "All checks passed.".to_string(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         },
     )
     .unwrap();
@@ -1345,6 +1346,77 @@ fn projects_and_coding_cli_smoke() {
     assert_eq!(waited[0]["id"], "cs-done-1");
     assert_eq!(waited[0]["status"], "idle");
     assert_eq!(waited[0]["last_summary"], "All checks passed.");
+
+    // Verify `coding status <id>` renders pending_question cleanly when offline/persisted.
+    hey_computer::store::upsert_coding_session(
+        &state,
+        &hey_computer::store::CodingSessionRecord {
+            id: "cs-ask-1".to_string(),
+            cli: "claude".to_string(),
+            conv_id: Some("conv-ask-1".to_string()),
+            project_slug: None,
+            cwd: "/tmp".to_string(),
+            title: "Needs input".to_string(),
+            model: String::new(),
+            owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+            status: hey_computer::store::CodingSessionStatus::NeedsAttention,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1,
+            updated_at_ms: 3,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: None,
+            pending_question: Some(hey_computer::store::CodingPendingQuestion {
+                message: "Select target database".to_string(),
+                mode: "form".to_string(),
+                tool_call_id: Some("tc-1".to_string()),
+                questions: vec![hey_computer::store::CodingQuestionItem {
+                    key: "question_0".to_string(),
+                    custom_key: Some("question_0_custom".to_string()),
+                    header: Some("DB".to_string()),
+                    question: "Which DB engine?".to_string(),
+                    multi_select: false,
+                    options: vec![hey_computer::store::CodingQuestionOption {
+                        label: "PostgreSQL".to_string(),
+                        description: Some("Relational".to_string()),
+                    }],
+                }],
+                requested_schema: None,
+            }),
+        },
+    )
+    .unwrap();
+
+    let status_q = run(&["coding", "status", "cs-ask-1"]);
+    assert!(
+        status_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_q.stderr)
+    );
+    let status_out = String::from_utf8_lossy(&status_q.stdout);
+    assert!(
+        status_out.contains("Pending question: Select target database"),
+        "{status_out}"
+    );
+    assert!(
+        status_out.contains("[question_0] DB: Which DB engine?"),
+        "{status_out}"
+    );
+    assert!(
+        status_out.contains("- PostgreSQL: Relational"),
+        "{status_out}"
+    );
+    assert!(
+        status_out.contains("hey-computer coding answer cs-ask-1"),
+        "{status_out}"
+    );
+
+    // Verify `--decline` and `--cancel` conflict on `coding answer`.
+    let bad_answer = run(&["coding", "answer", "cs-ask-1", "--decline", "--cancel"]);
+    assert!(!bad_answer.status.success());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

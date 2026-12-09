@@ -118,11 +118,17 @@ pub struct CodingConfig {
     pub max_concurrent: usize,
     /// Executable name or path for Claude Code.
     pub claude_bin: String,
+    /// Executable name or path for the Claude ACP adapter (`@agentclientprotocol/claude-agent-acp`).
+    pub claude_acp_bin: String,
     /// Executable name or path for Antigravity CLI.
     pub agy_bin: String,
     /// Permission mode passed to orchestrated Claude Code sessions.
     pub claude_permission_mode: String,
-    /// Ceiling in milliseconds for waiting on Claude Code background tasks.
+    /// Enable Claude-in-Chrome (`--chrome`) for orchestrated Claude Code sessions.
+    pub claude_chrome: bool,
+    /// Resolve `direnv export json` in the session working directory before spawning `agy` or `claude`.
+    pub direnv: bool,
+    /// Deprecated: ignored by the ACP driver; kept for backward `config.toml` compatibility.
     pub claude_bg_wait_ceiling_ms: u64,
     /// Optional default model override for orchestrated `agy` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,8 +148,11 @@ impl Default for CodingConfig {
             work_cli: "claude".to_string(),
             max_concurrent: 4,
             claude_bin: "claude".to_string(),
+            claude_acp_bin: "claude-agent-acp".to_string(),
             agy_bin: "agy".to_string(),
             claude_permission_mode: "auto".to_string(),
+            claude_chrome: true,
+            direnv: true,
             claude_bg_wait_ceiling_ms: 5_000,
             agy_model: None,
             max_turn_secs: 0,
@@ -1797,6 +1806,7 @@ impl Config {
         }
         for (key, val) in [
             ("coding.claude_bin", c.claude_bin.as_str()),
+            ("coding.claude_acp_bin", c.claude_acp_bin.as_str()),
             ("coding.agy_bin", c.agy_bin.as_str()),
             (
                 "coding.claude_permission_mode",
@@ -2704,8 +2714,11 @@ mod tests {
         assert_eq!(cfg.coding.work_cli, "claude");
         assert_eq!(cfg.coding.max_concurrent, 4);
         assert_eq!(cfg.coding.claude_bin, "claude");
+        assert_eq!(cfg.coding.claude_acp_bin, "claude-agent-acp");
         assert_eq!(cfg.coding.agy_bin, "agy");
         assert_eq!(cfg.coding.claude_permission_mode, "auto");
+        assert!(cfg.coding.claude_chrome);
+        assert!(cfg.coding.direnv);
         assert_eq!(cfg.coding.claude_bg_wait_ceiling_ms, 5_000);
         assert_eq!(cfg.coding.agy_model, None);
         assert_eq!(cfg.coding.max_turn_secs, 0);
@@ -2726,6 +2739,9 @@ mod tests {
             default_cli = "claude"
             work_cli = "agy"
             max_concurrent = 2
+            claude_acp_bin = "/usr/local/bin/claude-agent-acp"
+            claude_chrome = false
+            direnv = false
             agy_model = "gemini-4-neon"
             max_turn_secs = 900
             max_tool_calls = 150
@@ -2734,6 +2750,12 @@ mod tests {
         .unwrap();
         with_fast.validate().unwrap();
         assert_eq!(with_fast.default_caller_profile(), Some("fast"));
+        assert_eq!(
+            with_fast.coding.claude_acp_bin,
+            "/usr/local/bin/claude-agent-acp"
+        );
+        assert!(!with_fast.coding.claude_chrome);
+        assert!(!with_fast.coding.direnv);
         assert_eq!(with_fast.coding.max_turn_secs, 900);
         assert_eq!(with_fast.coding.max_tool_calls, 150);
 
@@ -2764,6 +2786,8 @@ mod tests {
             "[coding]\nwork_cli = \"vim\"\n",
             "[coding]\nmax_concurrent = 0\n",
             "[coding]\nclaude_bin = \"\"\n",
+            "[coding]\nclaude_acp_bin = \"\"\n",
+            "[coding]\nclaude_acp_bin = \"   \"\n",
             "[coding]\nagy_bin = \"   \"\n",
             "[coding]\nclaude_permission_mode = \"\"\n",
             "[coding]\nagy_model = \"\"\n",

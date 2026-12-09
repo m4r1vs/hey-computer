@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,9 @@ use hey_computer::coding::discovery::{
     parse_proc_stat, parse_tmux_panes_output,
 };
 use hey_computer::coding::driver::{
-    AgyAcpDriver, ClaudeStreamDriver, ClaudeStreamEvent, CodingCli, DriverSpawnConfig,
-    build_agy_command, build_claude_command, format_claude_user_turn, parse_claude_stream_line,
+    AcpCodingDriver, CodingCli, CodingElicitationReply, DriverSpawnConfig, build_agy_command,
+    build_agy_command_with_env, build_claude_acp_command, build_claude_acp_command_with_env,
+    parse_elicitation_params, resolve_direnv_env_with_bin,
 };
 use hey_computer::coding::jump::{
     build_resume_shell_command, filter_ghostty_default_clients, hyprland_focus_command,
@@ -50,94 +51,127 @@ fn write_executable(path: &Path, content: &str) {
 }
 
 #[test]
-fn claude_ndjson_stream_parsing_handles_unknown_events_and_deltas() {
-    // 1. system/init
-    let init = r#"{"type":"system","subtype":"init","session_id":"11111111-2222-3333-4444-555555555555","model":"claude-opus-5-5"}"#;
-    assert_eq!(
-        parse_claude_stream_line(init),
-        Some(ClaudeStreamEvent::Init {
-            session_id: "11111111-2222-3333-4444-555555555555".to_string(),
-            model: Some("claude-opus-5-5".to_string()),
-        })
-    );
+fn elicitation_schema_parsing_handles_single_multi_custom_and_numeric_order() {
+    let params = serde_json::json!({
+        "sessionId": "11111111-2222-3333-4444-555555555555",
+        "mode": "form",
+        "toolCallId": "tc-ask-1",
+        "message": "Please clarify deployment options.",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "question_10": {
+                    "type": "string",
+                    "title": "Notes",
+                    "description": "Any rollout notes?"
+                },
+                "question_0": {
+                    "type": "string",
+                    "title": "Database",
+                    "description": "Which database engine should we use?",
+                    "oneOf": [
+                        {"const": "PostgreSQL", "title": "PostgreSQL", "description": "Primary SQL DB"},
+                        {"const": "SQLite", "title": "SQLite"}
+                    ]
+                },
+                "question_0_custom": {
+                    "type": "string",
+                    "title": "Other database"
+                },
+                "question_1": {
+                    "type": "array",
+                    "title": "Features",
+                    "description": "Select features to enable",
+                    "items": {
+                        "anyOf": [
+                            {"const": "Auth", "title": "Auth", "description": "OAuth2 login"},
+                            {"const": "Metrics", "title": "Metrics"}
+                        ]
+                    }
+                },
+                "question_1_custom": {
+                    "type": "string"
+                }
+            }
+        }
+    });
 
-    // 2. Unknown system subtype (`status`) — must NOT fail
-    let status = r#"{"type":"system","subtype":"status","status":"compacting","session_id":"11111111-2222-3333-4444-555555555555"}"#;
-    assert_eq!(
-        parse_claude_stream_line(status),
-        Some(ClaudeStreamEvent::Ignored {
-            event_type: "system/status".to_string(),
-            session_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
-        })
-    );
+    let parsed = parse_elicitation_params(&params);
+    assert_eq!(parsed.message, "Please clarify deployment options.");
+    assert_eq!(parsed.mode, "form");
+    assert_eq!(parsed.tool_call_id.as_deref(), Some("tc-ask-1"));
+    assert!(parsed.requested_schema.is_some());
+    assert_eq!(parsed.questions.len(), 3);
 
-    // 3. Unknown top-level event (`rate_limit_event`) — must NOT fail
-    let rate_limit =
-        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#;
+    // Numeric ordering: question_0, question_1, question_10 (and *_custom paired, not duplicated).
+    assert_eq!(parsed.questions[0].key, "question_0");
     assert_eq!(
-        parse_claude_stream_line(rate_limit),
-        Some(ClaudeStreamEvent::Ignored {
-            event_type: "rate_limit_event".to_string(),
-            session_id: None,
-        })
+        parsed.questions[0].custom_key.as_deref(),
+        Some("question_0_custom")
     );
-
-    // 4. Streaming text_delta
-    let delta = r#"{"type":"stream_event","session_id":"11111111-2222-3333-4444-555555555555","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}}"#;
+    assert_eq!(parsed.questions[0].header.as_deref(), Some("Database"));
     assert_eq!(
-        parse_claude_stream_line(delta),
-        Some(ClaudeStreamEvent::TextDelta {
-            text: "Hello ".to_string(),
-            session_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
-        })
+        parsed.questions[0].question,
+        "Which database engine should we use?"
     );
-
-    // 5. Full assistant message
-    let assistant = r#"{"type":"assistant","session_id":"11111111-2222-3333-4444-555555555555","message":{"role":"assistant","content":[{"type":"text","text":"Hello "},{"type":"text","text":"world!"}]}}"#;
+    assert!(!parsed.questions[0].multi_select);
+    assert_eq!(parsed.questions[0].options.len(), 2);
+    assert_eq!(parsed.questions[0].options[0].label, "PostgreSQL");
     assert_eq!(
-        parse_claude_stream_line(assistant),
-        Some(ClaudeStreamEvent::AssistantMessage {
-            text: "Hello world!".to_string(),
-            session_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
-        })
+        parsed.questions[0].options[0].description.as_deref(),
+        Some("Primary SQL DB")
     );
+    assert_eq!(parsed.questions[0].options[1].label, "SQLite");
+    assert_eq!(parsed.questions[0].options[1].description, None);
 
-    // 6. Terminal result
-    let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"All tests pass.","session_id":"11111111-2222-3333-4444-555555555555","total_cost_usd":0.042}"#;
+    assert_eq!(parsed.questions[1].key, "question_1");
     assert_eq!(
-        parse_claude_stream_line(result),
-        Some(ClaudeStreamEvent::Result {
-            result: "All tests pass.".to_string(),
-            is_error: false,
-            session_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
-            total_cost_usd: Some(0.042),
-            subtype: Some("success".to_string()),
-        })
+        parsed.questions[1].custom_key.as_deref(),
+        Some("question_1_custom")
     );
+    assert!(parsed.questions[1].multi_select);
+    assert_eq!(parsed.questions[1].options.len(), 2);
+    assert_eq!(parsed.questions[1].options[0].label, "Auth");
+    assert_eq!(parsed.questions[1].options[1].label, "Metrics");
 
-    // 7. User turn NDJSON payload
-    let user_turn: serde_json::Value =
-        serde_json::from_str(&format_claude_user_turn("Fix bug")).unwrap();
-    assert_eq!(user_turn["type"], "user");
-    assert_eq!(user_turn["message"]["role"], "user");
-    assert_eq!(user_turn["message"]["content"], "Fix bug");
-    assert!(user_turn["parent_tool_use_id"].is_null());
+    assert_eq!(parsed.questions[2].key, "question_10");
+    assert_eq!(parsed.questions[2].custom_key, None);
+    assert!(!parsed.questions[2].multi_select);
 }
 
 #[test]
-fn driver_commands_enforce_flags_and_env_hygiene() {
+fn driver_commands_enforce_flags_direnv_precedence_and_env_hygiene() {
     let dir = temp_dir("cmd-hygiene");
+    let fake_claude = dir.join("fake-claude");
+    write_executable(&fake_claude, "#!/bin/sh\nexit 0\n");
+
     let cfg = DriverSpawnConfig {
         session_id: "cs-deadbeef0001".to_string(),
         cwd: dir.clone(),
         model: Some("opus".to_string()),
         resume_conv_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
-        coding_config: CodingConfig::default(),
+        coding_config: CodingConfig {
+            claude_bin: fake_claude.to_string_lossy().into_owned(),
+            claude_acp_bin: "custom-claude-acp".to_string(),
+            ..CodingConfig::default()
+        },
         deny_policy: Policy::default(),
     };
 
-    // Agy command: NO --gemini-dir, strips API key + agent turn env, sets depth & session id
-    let agy_cmd = build_agy_command(&cfg);
+    // Malicious/overriding direnv map attempting to re-introduce stripped vars & override depth.
+    let mut direnv_map = BTreeMap::new();
+    direnv_map.insert("PROJECT_TOOLCHAIN".to_string(), Some("nix-dev".to_string()));
+    direnv_map.insert("UNSET_ME".to_string(), None);
+    direnv_map.insert("GEMINI_API_KEY".to_string(), Some("leaked".to_string()));
+    direnv_map.insert("HEY_COMPUTER_AGENT_TURN".to_string(), Some("1".to_string()));
+    direnv_map.insert("HEY_COMPUTER_DEPTH".to_string(), Some("0".to_string()));
+    direnv_map.insert(
+        "CLAUDE_AGENT_ACP_PROTOCOL".to_string(),
+        Some("legacy".to_string()),
+    );
+
+    // Agy command: NO --gemini-dir, direnv applied first, strips API key + agent turn env, sets depth & session id.
+    let agy_cmd = build_agy_command_with_env(&cfg, Some(&direnv_map));
     let agy_args: Vec<String> = agy_cmd
         .as_std()
         .get_args()
@@ -155,6 +189,11 @@ fn driver_commands_enforce_flags_and_env_hygiene() {
             )
         })
         .collect();
+    assert_eq!(
+        agy_envs.get("PROJECT_TOOLCHAIN"),
+        Some(&Some("nix-dev".to_string()))
+    );
+    assert_eq!(agy_envs.get("UNSET_ME"), Some(&None));
     for stripped in [
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -165,7 +204,7 @@ fn driver_commands_enforce_flags_and_env_hygiene() {
         assert_eq!(
             agy_envs.get(stripped),
             Some(&None),
-            "agy should strip {stripped}"
+            "agy should strip {stripped} even when present in direnv"
         );
     }
     assert_eq!(
@@ -177,22 +216,15 @@ fn driver_commands_enforce_flags_and_env_hygiene() {
         Some(&Some("cs-deadbeef0001".to_string()))
     );
 
-    // Claude command: stream-json flags, --resume, --model, bg wait ceiling env
-    let claude_cmd = build_claude_command(&cfg);
-    let claude_args: Vec<String> = claude_cmd
-        .as_std()
-        .get_args()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    assert!(claude_args.contains(&"-p".to_string()));
-    assert!(claude_args.contains(&"--system-prompt-snapshot".to_string()));
-    assert!(claude_args.contains(&"off".to_string()));
-    assert!(claude_args.contains(&"--permission-mode".to_string()));
-    assert!(claude_args.contains(&"auto".to_string()));
-    assert!(claude_args.contains(&"--resume".to_string()));
-    assert!(claude_args.contains(&"11111111-2222-3333-4444-555555555555".to_string()));
-    assert!(claude_args.contains(&"--model".to_string()));
-    assert!(claude_args.contains(&"opus".to_string()));
+    // Smoke-check build_agy_command without direnv.
+    let plain_agy = build_agy_command(&cfg);
+    assert_eq!(plain_agy.as_std().get_program(), "agy");
+
+    // Claude ACP command: spawns claude_acp_bin, sets CLAUDE_AGENT_ACP_PROTOCOL=v1 and CLAUDE_CODE_EXECUTABLE,
+    // applies direnv BEFORE stripping CLAUDE_STRIP_ENV and setting guards.
+    let claude_cmd = build_claude_acp_command_with_env(&cfg, Some(&direnv_map));
+    assert_eq!(claude_cmd.as_std().get_program(), "custom-claude-acp");
+    assert_eq!(claude_cmd.as_std().get_args().count(), 0);
     let claude_envs: HashMap<String, Option<String>> = claude_cmd
         .as_std()
         .get_envs()
@@ -204,14 +236,31 @@ fn driver_commands_enforce_flags_and_env_hygiene() {
         })
         .collect();
     assert_eq!(
-        claude_envs.get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"),
-        Some(&Some("5000".to_string()))
+        claude_envs.get("PROJECT_TOOLCHAIN"),
+        Some(&Some("nix-dev".to_string()))
+    );
+    assert_eq!(claude_envs.get("UNSET_ME"), Some(&None));
+    assert_eq!(
+        claude_envs.get("CLAUDE_AGENT_ACP_PROTOCOL"),
+        Some(&Some("v1".to_string()))
+    );
+    assert_eq!(
+        claude_envs.get("CLAUDE_CODE_EXECUTABLE"),
+        Some(&Some(fake_claude.to_string_lossy().into_owned()))
     );
     assert_eq!(claude_envs.get("HEY_COMPUTER_AGENT_TURN"), Some(&None));
+    assert_eq!(claude_envs.get("HEY_COMPUTER_SCHEDULE_ID"), Some(&None));
     assert_eq!(
         claude_envs.get("HEY_COMPUTER_DEPTH"),
         Some(&Some("1".to_string()))
     );
+    assert_eq!(
+        claude_envs.get("HEY_COMPUTER_ORCHESTRATED_SESSION_ID"),
+        Some(&Some("cs-deadbeef0001".to_string()))
+    );
+
+    let plain_claude = build_claude_acp_command(&cfg);
+    assert_eq!(plain_claude.as_std().get_program(), "custom-claude-acp");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -513,6 +562,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             last_summary: "Investigating MR !98".to_string(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         },
         CodingSessionRecord {
             id: "cs-orphan02".to_string(),
@@ -533,6 +583,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         },
     ];
 
@@ -650,33 +701,39 @@ done
     };
 
     // New session with explicit model
-    let mut driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-agy01".to_string(),
-        cwd: dir.clone(),
-        model: Some("gemini-3-pro".to_string()),
-        resume_conv_id: None,
-        coding_config: coding_cfg.clone(),
-        deny_policy: Policy::default(),
-    })
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-agy01".to_string(),
+            cwd: dir.clone(),
+            model: Some("gemini-3-pro".to_string()),
+            resume_conv_id: None,
+            coding_config: coding_cfg.clone(),
+            deny_policy: Policy::default(),
+        },
+    )
     .await
     .unwrap();
     assert_eq!(driver.conv_id(), "aaaa1111-2222-3333-4444-555555555555");
 
-    let out = driver.send_turn("Fix it", None).await.unwrap();
+    let out = driver.send_turn("Fix it", None, None).await.unwrap();
     assert_eq!(out.text, "Fixed the bug.");
     assert_eq!(out.title.as_deref(), Some("Mock Agy Title"));
     assert_eq!(out.stop_reason.as_deref(), Some("end_turn"));
     driver.close().await;
 
     // Resume session MUST re-apply session/set_model!
-    let driver2 = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-agy01".to_string(),
-        cwd: dir.clone(),
-        model: Some("gemini-3-pro".to_string()),
-        resume_conv_id: Some("aaaa1111-2222-3333-4444-555555555555".to_string()),
-        coding_config: coding_cfg,
-        deny_policy: Policy::default(),
-    })
+    let driver2 = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-agy01".to_string(),
+            cwd: dir.clone(),
+            model: Some("gemini-3-pro".to_string()),
+            resume_conv_id: Some("aaaa1111-2222-3333-4444-555555555555".to_string()),
+            coding_config: coding_cfg,
+            deny_policy: Policy::default(),
+        },
+    )
     .await
     .unwrap();
     driver2.close().await;
@@ -709,44 +766,69 @@ async fn claude_driver_and_coding_manager_round_trip_with_mock_script() {
     let project_dir = state_dir.join("projects").join("demo-proj");
     fs::create_dir_all(&project_dir).unwrap();
 
-    let mock_bin = dir.join("mock-claude.sh");
+    let mock_acp = dir.join("mock-claude-acp.sh");
     let script = r#"#!/bin/sh
-while IFS= read -r _line; do
-  printf '{"type":"system","subtype":"init","session_id":"99999999-aaaa-bbbb-cccc-dddddddddddd"}\n'
-  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"ok"}}\n'
-  printf '{"type":"system","subtype":"status","status":"thinking"}\n'
-  printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Done "}}}\n'
-  printf '{"type":"result","subtype":"success","is_error":false,"result":"Implemented feature and tests pass.","session_id":"99999999-aaaa-bbbb-cccc-dddddddddddd","total_cost_usd":0.01}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"99999999-aaaa-bbbb-cccc-dddddddddddd","modes":{"currentModeId":"default"}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"99999999-aaaa-bbbb-cccc-dddddddddddd","update":{"sessionUpdate":"session_info_update","title":"Claude ACP AI Title"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"99999999-aaaa-bbbb-cccc-dddddddddddd","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Implemented feature and tests pass."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
 done
-exit 0
 "#;
-    write_executable(&mock_bin, script);
+    write_executable(&mock_acp, script);
 
     let coding_cfg = CodingConfig {
-        claude_bin: mock_bin.to_string_lossy().into_owned(),
+        claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+        direnv: false,
         ..CodingConfig::default()
     };
 
     // Direct driver test
-    let mut driver = ClaudeStreamDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-direct".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: coding_cfg.clone(),
-        deny_policy: Policy::default(),
-    })
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-direct".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: coding_cfg.clone(),
+            deny_policy: Policy::default(),
+        },
+    )
+    .await
     .unwrap();
-    let out = driver.send_turn("Do work", None).await.unwrap();
+    let out = driver.send_turn("Do work", None, None).await.unwrap();
     assert_eq!(
         out.conv_id.as_deref(),
         Some("99999999-aaaa-bbbb-cccc-dddddddddddd")
     );
     assert_eq!(out.text, "Implemented feature and tests pass.");
+    assert_eq!(out.title.as_deref(), Some("Claude ACP AI Title"));
     assert!(!out.is_error);
     driver.close().await;
 
-    // CodingManager start_session + async completion + project memory.md append + stop
+    // CodingManager start_session + async completion + AI title + project memory.md append + stop
     let (store, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
     let mgr = Arc::new(CodingManager::new(
         store,
@@ -770,6 +852,10 @@ exit 0
         .await
         .unwrap();
     assert_eq!(started.status, CodingSessionStatus::Running);
+    assert_eq!(
+        started.conv_id.as_deref(),
+        Some("99999999-aaaa-bbbb-cccc-dddddddddddd")
+    );
 
     // Wait briefly for the async turn to finish and flush to SQLite.
     let mut final_rec = None;
@@ -787,6 +873,7 @@ exit 0
         rec.conv_id.as_deref(),
         Some("99999999-aaaa-bbbb-cccc-dddddddddddd")
     );
+    assert_eq!(rec.title, "Claude ACP AI Title");
     assert_eq!(rec.last_summary, "Implemented feature and tests pass.");
 
     // Project memory.md should have received the concise progress note.
@@ -846,6 +933,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         },
         CodingSessionRecord {
             id: "cs-stale-unmatched".to_string(),
@@ -866,6 +954,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         },
     ];
 
@@ -958,20 +1047,45 @@ done
 "#,
     );
 
-    // Mock claude that hangs on first turn without emitting `init` (so `conv_id` is None).
-    let mock_claude = dir.join("mock-claude-hang.sh");
+    // Mock claude ACP that initializes + creates session, then hangs on `session/prompt`
+    // until `session/cancel` / `session/close`.
+    let mock_claude = dir.join("mock-claude-acp-hang.sh");
     write_executable(
         &mock_claude,
         r#"#!/bin/sh
-while IFS= read -r _line; do
-  sleep 30
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"bbbb1111-2222-3333-4444-555555555555","modes":{"currentModeId":"auto"}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      prompt_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "${prompt_id:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id"
+        prompt_id=""
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
 done
 "#,
     );
 
     let coding_cfg = CodingConfig {
         agy_bin: mock_agy.to_string_lossy().into_owned(),
-        claude_bin: mock_claude.to_string_lossy().into_owned(),
+        claude_acp_bin: mock_claude.to_string_lossy().into_owned(),
+        direnv: false,
         ..CodingConfig::default()
     };
 
@@ -1016,7 +1130,10 @@ done
         .await
         .unwrap();
     assert_eq!(claude_started.status, CodingSessionStatus::Running);
-    assert!(claude_started.conv_id.is_none());
+    assert_eq!(
+        claude_started.conv_id.as_deref(),
+        Some("bbbb1111-2222-3333-4444-555555555555")
+    );
 
     let agy_status_before = mgr.status(Some(&agy_started.id)).await.unwrap();
     assert_eq!(agy_status_before["driver_attached"], true);
@@ -1032,7 +1149,7 @@ done
     let claude_after = get_coding_session(&state_dir, &claude_started.id)
         .unwrap()
         .unwrap();
-    assert_eq!(claude_after.status, CodingSessionStatus::Exited);
+    assert_eq!(claude_after.status, CodingSessionStatus::Idle);
 
     let agy_status_after = mgr.status(Some(&agy_started.id)).await.unwrap();
     assert_eq!(agy_status_after["driver_attached"], false);
@@ -1173,17 +1290,21 @@ done
 "#,
     );
 
-    let mut driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-watch01".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_drop.to_string_lossy().into_owned(),
-            ..CodingConfig::default()
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-watch01".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_drop.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
         },
-        deny_policy: Policy::default(),
-    })
+    )
     .await
     .unwrap();
     driver.set_watchdog_for_test(
@@ -1207,10 +1328,13 @@ done
     });
 
     assert_eq!(driver.conversation_id(), Some(conv_id));
-    let out = tokio::time::timeout(Duration::from_secs(3), driver.send_turn("Do work", None))
-        .await
-        .expect("watchdog must synthesize completion instead of hanging")
-        .expect("synthesized completion should succeed");
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        driver.send_turn("Do work", None, None),
+    )
+    .await
+    .expect("watchdog must synthesize completion instead of hanging")
+    .expect("synthesized completion should succeed");
     assert_eq!(out.text, "Partial text before drop");
     assert_eq!(out.title.as_deref(), Some("Dropped Reply Title"));
     assert!(!out.is_error);
@@ -1240,17 +1364,21 @@ while IFS= read -r line; do
 done
 "#,
     );
-    let mut exit_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-watch02".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_exit.to_string_lossy().into_owned(),
-            ..CodingConfig::default()
+    let mut exit_driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-watch02".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_exit.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
         },
-        deny_policy: Policy::default(),
-    })
+    )
     .await
     .unwrap();
     exit_driver.set_watchdog_for_test(
@@ -1258,10 +1386,13 @@ done
         Duration::from_secs(30),
         Some(agy_dir),
     );
-    let err = tokio::time::timeout(Duration::from_secs(2), exit_driver.send_turn("Crash", None))
-        .await
-        .expect("child exit watchdog must unblock prompt wait")
-        .expect_err("exited child must return an error");
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        exit_driver.send_turn("Crash", None, None),
+    )
+    .await
+    .expect("child exit watchdog must unblock prompt wait")
+    .expect_err("exited child must return an error");
     assert!(err.to_string().contains("agy session/prompt failed"));
     exit_driver.close().await;
 
@@ -1334,21 +1465,25 @@ done
         "nh".to_string(),
         "home-manager".to_string(),
     ]);
-    let mut driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-perm01".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_bin.to_string_lossy().into_owned(),
-            ..CodingConfig::default()
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-perm01".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_bin.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: policy,
         },
-        deny_policy: policy,
-    })
+    )
     .await
     .unwrap();
 
-    let out = driver.send_turn("Run checks", None).await.unwrap();
+    let out = driver.send_turn("Run checks", None, None).await.unwrap();
     assert_eq!(out.text, "All done.");
     driver.close().await;
 
@@ -1436,46 +1571,54 @@ done
     write_executable(&mock_tools, tools_script);
 
     // 1a. Default caps (`max_tool_calls = 0`, `max_turn_secs = 0`) are unlimited -> all 3 succeed.
-    let mut unlimited_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-cap0".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_tools.to_string_lossy().into_owned(),
-            max_turn_secs: 0,
-            max_tool_calls: 0,
-            ..CodingConfig::default()
+    let mut unlimited_driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-cap0".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_tools.to_string_lossy().into_owned(),
+                max_turn_secs: 0,
+                max_tool_calls: 0,
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
         },
-        deny_policy: Policy::default(),
-    })
+    )
     .await
     .unwrap();
     let out = unlimited_driver
-        .send_turn("Run 3 tools", None)
+        .send_turn("Run 3 tools", None, None)
         .await
         .unwrap();
     assert_eq!(out.text, "Three calls completed.");
     unlimited_driver.close().await;
 
     // 1b. `max_tool_calls = 2` allows 2 deduplicated tool calls and cancels on the 3rd.
-    let mut capped_tools_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-cap2".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_tools.to_string_lossy().into_owned(),
-            max_turn_secs: 0,
-            max_tool_calls: 2,
-            ..CodingConfig::default()
+    let mut capped_tools_driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-cap2".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_tools.to_string_lossy().into_owned(),
+                max_turn_secs: 0,
+                max_tool_calls: 2,
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
         },
-        deny_policy: Policy::default(),
-    })
+    )
     .await
     .unwrap();
     let err = capped_tools_driver
-        .send_turn("Run 3 tools", None)
+        .send_turn("Run 3 tools", None, None)
         .await
         .expect_err("3rd tool call must trigger max_tool_calls cap");
     assert!(
@@ -1518,25 +1661,29 @@ done
 "#;
     write_executable(&mock_slow, slow_script);
 
-    let mut timed_driver = AgyAcpDriver::spawn(DriverSpawnConfig {
-        session_id: "cs-cap-time".to_string(),
-        cwd: dir.clone(),
-        model: None,
-        resume_conv_id: None,
-        coding_config: CodingConfig {
-            agy_bin: mock_slow.to_string_lossy().into_owned(),
-            max_turn_secs: 1,
-            max_tool_calls: 0,
-            ..CodingConfig::default()
+    let mut timed_driver = AcpCodingDriver::spawn(
+        CodingCli::Agy,
+        DriverSpawnConfig {
+            session_id: "cs-cap-time".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                agy_bin: mock_slow.to_string_lossy().into_owned(),
+                max_turn_secs: 1,
+                max_tool_calls: 0,
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
         },
-        deny_policy: Policy::default(),
-    })
+    )
     .await
     .unwrap();
     timed_driver.set_caps_for_test(Some(Duration::from_millis(120)), 0);
     let err = tokio::time::timeout(
         Duration::from_secs(2),
-        timed_driver.send_turn("Slow task", None),
+        timed_driver.send_turn("Slow task", None, None),
     )
     .await
     .expect("max_turn_secs must cancel slow turn promptly")
@@ -1546,6 +1693,670 @@ done
         "unexpected timeout error: {err:#}"
     );
     timed_driver.close().await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn claude_acp_driver_capabilities_chrome_mode_model_fallback_and_deny_policy() {
+    let dir = temp_dir("claude-acp-full");
+    let rpc_log = dir.join("rpc.jsonl");
+    let env_log = dir.join("env.log");
+    let fake_claude_bin = dir.join("fake-claude");
+    write_executable(&fake_claude_bin, "#!/bin/sh\nexit 0\n");
+
+    let mock_acp = dir.join("mock-claude-acp.sh");
+    let script = format!(
+        r#"#!/bin/sh
+RPC_LOG="{rpc}"
+ENV_LOG="{env}"
+printf 'PROTO=%s EXEC=%s\n' "${{CLAUDE_AGENT_ACP_PROTOCOL:-}}" "${{CLAUDE_CODE_EXECUTABLE:-}}" >> "$ENV_LOG"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$RPC_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"77771111-2222-3333-4444-555555555555","modes":{{"currentModeId":"default"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"77771111-2222-3333-4444-555555555555","modes":{{"currentModeId":"auto"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      # Reject set_config_option to test fallback to session/set_model.
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"not supported"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":501,"method":"session/request_permission","params":{{"sessionId":"77771111-2222-3333-4444-555555555555","toolCall":{{"toolCallId":"tc-1","kind":"execute","name":"Bash","rawInput":{{"command":"sudo rm -rf /tmp/x"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n'
+      IFS= read -r perm1
+      printf '%s\n' "$perm1" >> "$RPC_LOG"
+      printf '{{"jsonrpc":"2.0","id":502,"method":"session/request_permission","params":{{"sessionId":"77771111-2222-3333-4444-555555555555","toolCall":{{"toolCallId":"tc-2","kind":"execute","name":"Bash","rawInput":{{"command":"cargo test"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n'
+      IFS= read -r perm2
+      printf '%s\n' "$perm2" >> "$RPC_LOG"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"77771111-2222-3333-4444-555555555555","update":{{"sessionUpdate":"session_info_update","title":"Verified Claude Title"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"77771111-2222-3333-4444-555555555555","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Claude ACP reply."}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        rpc = rpc_log.display(),
+        env = env_log.display()
+    );
+    write_executable(&mock_acp, &script);
+
+    // 1. New session with claude_chrome = true, permission_mode = "auto" (differs from "default"),
+    //    model = "claude-sonnet-4-6" (falls back to session/set_model).
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-claude-1".to_string(),
+            cwd: dir.clone(),
+            model: Some("claude-sonnet-4-6".to_string()),
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                claude_bin: fake_claude_bin.to_string_lossy().into_owned(),
+                claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+                claude_permission_mode: "auto".to_string(),
+                claude_chrome: true,
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::new(&["sudo".to_string()]),
+        },
+    )
+    .await
+    .unwrap();
+
+    let out = driver
+        .send_turn("Check permissions", None, None)
+        .await
+        .unwrap();
+    assert_eq!(out.text, "Claude ACP reply.");
+    assert_eq!(out.title.as_deref(), Some("Verified Claude Title"));
+    driver.close().await;
+
+    // 2. Resume session with claude_chrome = false and currentModeId already matching "auto" ->
+    //    must omit _meta and skip session/set_mode!
+    let driver2 = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-claude-1".to_string(),
+            cwd: dir.clone(),
+            model: Some("claude-sonnet-4-6".to_string()),
+            resume_conv_id: Some("77771111-2222-3333-4444-555555555555".to_string()),
+            coding_config: CodingConfig {
+                claude_bin: fake_claude_bin.to_string_lossy().into_owned(),
+                claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+                claude_permission_mode: "auto".to_string(),
+                claude_chrome: false,
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
+        },
+    )
+    .await
+    .unwrap();
+    driver2.close().await;
+
+    let env_text = fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_text.contains(&format!(
+            "PROTO=v1 EXEC={}",
+            fake_claude_bin.to_string_lossy()
+        )),
+        "expected CLAUDE_AGENT_ACP_PROTOCOL=v1 and CLAUDE_CODE_EXECUTABLE: {env_text}"
+    );
+
+    let msgs: Vec<serde_json::Value> = fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Verify initialize advertises clientCapabilities.elicitation.form
+    let init = msgs
+        .iter()
+        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("initialize"))
+        .unwrap();
+    assert!(
+        init.pointer("/params/clientCapabilities/elicitation/form")
+            .is_some(),
+        "initialize must advertise elicitation.form: {init}"
+    );
+
+    // Verify session/new includes chrome extraArgs
+    let new_req = msgs
+        .iter()
+        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/new"))
+        .unwrap();
+    assert_eq!(
+        new_req.pointer("/params/_meta/claudeCode/options/extraArgs/chrome"),
+        Some(&serde_json::json!(""))
+    );
+
+    // Verify session/resume (claude_chrome = false) omits _meta
+    let resume_req = msgs
+        .iter()
+        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/resume"))
+        .unwrap();
+    assert!(
+        resume_req.pointer("/params/_meta").is_none(),
+        "claude_chrome=false must omit _meta: {resume_req}"
+    );
+
+    // Verify session/set_mode called exactly once (only for session/new where currentModeId was "default")
+    let set_modes: Vec<&serde_json::Value> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(set_modes.len(), 1);
+    assert_eq!(
+        set_modes[0].pointer("/params/modeId"),
+        Some(&serde_json::json!("auto"))
+    );
+
+    // Verify model fallback: both new and resume tried set_config_option then fell back to set_model
+    let set_cfg_count = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/set_config_option"))
+        .count();
+    let set_model_count = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/set_model"))
+        .count();
+    assert_eq!(set_cfg_count, 2);
+    assert_eq!(set_model_count, 2);
+
+    // Verify permission decisions: sudo rejected ("deny"), cargo test approved ("allow")
+    let p501 = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(501))
+        .unwrap();
+    assert_eq!(
+        p501.pointer("/result/outcome/optionId"),
+        Some(&serde_json::json!("deny"))
+    );
+    let p502 = msgs
+        .iter()
+        .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(502))
+        .unwrap();
+    assert_eq!(
+        p502.pointer("/result/outcome/optionId"),
+        Some(&serde_json::json!("allow"))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn claude_elicitation_flow_wakes_waiters_answers_validates_and_pauses_turn_timer() {
+    let dir = temp_dir("claude-elicit");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let reply_log = dir.join("elicit-replies.jsonl");
+
+    // Mock claude-agent-acp that sends 4 sequential `elicitation/create` requests in one turn:
+    // 1. Single-select (answered with case-insensitive plain text -> PostgreSQL)
+    // 2. Single-select with custom_key (answered with custom free text -> DuckDB)
+    // 3. Multi-question (single-select + multi-select; plain text rejected, --answers-json accepted)
+    // 4. Decline (answered with action = "decline")
+    let mock_acp = dir.join("mock-claude-elicit.sh");
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"88881111-2222-3333-4444-555555555555","modes":{{"currentModeId":"auto"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      # Q1: single-select
+      printf '{{"jsonrpc":"2.0","id":901,"method":"elicitation/create","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","mode":"form","toolCallId":"tc-q1","message":"Pick a DB","requestedSchema":{{"type":"object","properties":{{"question_0":{{"type":"string","title":"DB","description":"Which DB?","oneOf":[{{"const":"PostgreSQL","title":"PostgreSQL","description":"SQL"}},{{"const":"SQLite","title":"SQLite"}}]}},"question_0_custom":{{"type":"string"}}}}}}}}}}\n'
+      IFS= read -r r1
+      printf '%s\n' "$r1" >> "$LOG"
+      # Q2: custom free-text fallback
+      printf '{{"jsonrpc":"2.0","id":902,"method":"elicitation/create","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","mode":"form","toolCallId":"tc-q2","message":"Pick analytics DB","requestedSchema":{{"type":"object","properties":{{"question_0":{{"type":"string","title":"Analytics","oneOf":[{{"const":"ClickHouse","title":"ClickHouse"}}]}},"question_0_custom":{{"type":"string"}}}}}}}}}}\n'
+      IFS= read -r r2
+      printf '%s\n' "$r2" >> "$LOG"
+      # Q3: multi-question (single + multi-select)
+      printf '{{"jsonrpc":"2.0","id":903,"method":"elicitation/create","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","mode":"form","toolCallId":"tc-q3","message":"Configure stack","requestedSchema":{{"type":"object","properties":{{"question_0":{{"type":"string","title":"Runtime","oneOf":[{{"const":"Tokio","title":"Tokio"}}]}},"question_1":{{"type":"array","title":"Modules","items":{{"anyOf":[{{"const":"Auth","title":"Auth"}},{{"const":"Metrics","title":"Metrics"}}]}}}},"question_1_custom":{{"type":"string"}}}}}}}}}}\n'
+      IFS= read -r r3
+      printf '%s\n' "$r3" >> "$LOG"
+      # Q4: decline
+      printf '{{"jsonrpc":"2.0","id":904,"method":"elicitation/create","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","mode":"form","toolCallId":"tc-q4","message":"Optional telemetry?","requestedSchema":{{"type":"object","properties":{{"question_0":{{"type":"string","oneOf":[{{"const":"Yes","title":"Yes"}}]}}}}}}}}}}\n'
+      IFS= read -r r4
+      printf '%s\n' "$r4" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"All 4 elicitations handled."}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        log = reply_log.display()
+    );
+    write_executable(&mock_acp, &script);
+
+    let (store, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+    let mgr = Arc::new(CodingManager::new(
+        store,
+        CodingConfig {
+            claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+            direnv: false,
+            ..CodingConfig::default()
+        },
+        state_dir.clone(),
+        PathBuf::new(),
+        6000,
+        Policy::default(),
+    ));
+
+    let started = mgr
+        .start_session(StartCodingSessionParams {
+            cli: Some(CodingCli::Claude),
+            cwd: dir.clone(),
+            prompt: "Ask questions".to_string(),
+            project_slug: None,
+            title: None,
+            model: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. wait_sessions must wake immediately on NeedsAttention for Q1!
+    let (views, timed_out) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!timed_out);
+    assert_eq!(views[0].record.status, CodingSessionStatus::NeedsAttention);
+    let q1 = views[0].record.pending_question.as_ref().unwrap();
+    assert_eq!(q1.message, "Pick a DB");
+    assert_eq!(q1.questions[0].key, "question_0");
+
+    // send_turn must be rejected while in NeedsAttention.
+    let send_err = mgr
+        .send_turn(&started.id, "try sending".to_string())
+        .await
+        .expect_err("send_turn must fail while NeedsAttention");
+    assert!(send_err.to_string().contains("coding answer"));
+
+    // Answer Q1 with case-insensitive plain text -> canonical "PostgreSQL".
+    let after_q1 = mgr
+        .answer_question(&started.id, "accept", None, Some("postgresql".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(after_q1.status, CodingSessionStatus::Running);
+    assert!(after_q1.pending_question.is_none());
+
+    // 2. Wait for Q2 and answer with custom free text -> question_0_custom.
+    let (views2, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(views2[0].record.status, CodingSessionStatus::NeedsAttention);
+    assert_eq!(
+        views2[0].record.pending_question.as_ref().unwrap().message,
+        "Pick analytics DB"
+    );
+    mgr.answer_question(&started.id, "accept", None, Some("DuckDB".to_string()))
+        .await
+        .unwrap();
+
+    // 3. Wait for Q3 (multi-question). Plain text MUST fail with helpful key list AND leave Q3 pending!
+    let (views3, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(views3[0].record.status, CodingSessionStatus::NeedsAttention);
+    let multi_err = mgr
+        .answer_question(&started.id, "accept", None, Some("Tokio".to_string()))
+        .await
+        .expect_err("plain text on multi-question must return an error");
+    assert!(multi_err.to_string().contains("question_0"));
+    assert!(multi_err.to_string().contains("question_1"));
+
+    // Structured JSON succeeds!
+    mgr.answer_question(
+        &started.id,
+        "accept",
+        Some(serde_json::json!({
+            "question_0": "tokio",
+            "question_1": ["auth", "metrics"]
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 4. Wait for Q4 and decline.
+    let (views4, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(views4[0].record.status, CodingSessionStatus::NeedsAttention);
+    mgr.answer_question(&started.id, "decline", None, None)
+        .await
+        .unwrap();
+
+    // 5. Wait for final Idle completion.
+    let (done_views, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done_views[0].record.status, CodingSessionStatus::Idle);
+    assert_eq!(done_views[0].record.pending_question, None);
+    assert_eq!(
+        done_views[0].record.last_summary,
+        "All 4 elicitations handled."
+    );
+
+    let replies: Vec<serde_json::Value> = fs::read_to_string(&reply_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(
+        replies[0]["result"],
+        serde_json::json!({"action": "accept", "content": {"question_0": "PostgreSQL"}})
+    );
+    assert_eq!(
+        replies[1]["result"],
+        serde_json::json!({"action": "accept", "content": {"question_0_custom": "DuckDB"}})
+    );
+    assert_eq!(
+        replies[2]["result"],
+        serde_json::json!({
+            "action": "accept",
+            "content": {
+                "question_0": "Tokio",
+                "question_1": ["Auth", "Metrics"]
+            }
+        })
+    );
+    assert_eq!(
+        replies[3]["result"],
+        serde_json::json!({"action": "decline"})
+    );
+
+    mgr.shutdown_all().await;
+
+    // 6. Verify max_turn_secs pauses while waiting on elicitation!
+    let mock_timer = dir.join("mock-claude-timer.sh");
+    write_executable(
+        &mock_timer,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"88882222-3333-4444-5555-666666666666","modes":{"currentModeId":"auto"}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":950,"method":"elicitation/create","params":{"sessionId":"88882222-3333-4444-5555-666666666666","mode":"form","message":"Wait a moment?","requestedSchema":{"type":"object","properties":{"question_0":{"type":"string"}}}}}\n'
+      IFS= read -r _reply
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"88882222-3333-4444-5555-666666666666","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Resumed after pause."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+
+    let mut timer_driver = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-timer".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                claude_acp_bin: mock_timer.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
+        },
+    )
+    .await
+    .unwrap();
+    // 200ms turn budget, but we park in elicitation for 350ms -> must NOT time out!
+    timer_driver.set_caps_for_test(Some(Duration::from_millis(200)), 0);
+    let sink: hey_computer::coding::ElicitationSink = Arc::new(|_q, tx| {
+        Box::pin(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let mut content = serde_json::Map::new();
+                content.insert("question_0".to_string(), serde_json::json!("ok"));
+                let _ = tx.send(CodingElicitationReply::Accept(content));
+            });
+        })
+    });
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        timer_driver.send_turn("Pause timer test", None, Some(sink)),
+    )
+    .await
+    .expect("turn should complete promptly after answer")
+    .expect("turn timer must be paused during elicitation");
+    assert_eq!(out.text, "Resumed after pause.");
+    timer_driver.close().await;
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stop_and_shutdown_during_needs_attention_cancel_elicitation_cleanly() {
+    let dir = temp_dir("claude-elicit-cancel");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let reply_log = dir.join("cancel-replies.jsonl");
+
+    let mock_acp = dir.join("mock-claude-elicit-hang.sh");
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"66661111-2222-3333-4444-555555555555","modes":{{"currentModeId":"auto"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":999,"method":"elicitation/create","params":{{"sessionId":"66661111-2222-3333-4444-555555555555","mode":"form","message":"Proceed?","requestedSchema":{{"type":"object","properties":{{"question_0":{{"type":"string"}}}}}}}}}}\n'
+      IFS= read -r r1
+      printf '%s\n' "$r1" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        log = reply_log.display()
+    );
+    write_executable(&mock_acp, &script);
+
+    let (store, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+    let mgr = Arc::new(CodingManager::new(
+        store,
+        CodingConfig {
+            claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+            direnv: false,
+            ..CodingConfig::default()
+        },
+        state_dir.clone(),
+        PathBuf::new(),
+        6000,
+        Policy::default(),
+    ));
+
+    let started = mgr
+        .start_session(StartCodingSessionParams {
+            cli: Some(CodingCli::Claude),
+            cwd: dir.clone(),
+            prompt: "Wait on question".to_string(),
+            project_slug: None,
+            title: None,
+            model: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+
+    let (views, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        mgr.wait_sessions(std::slice::from_ref(&started.id), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(views[0].record.status, CodingSessionStatus::NeedsAttention);
+
+    // Calling stop() while parked in NeedsAttention must cancel elicitation and unwind immediately.
+    let stopped = tokio::time::timeout(Duration::from_secs(3), mgr.stop(&started.id))
+        .await
+        .expect("stop during NeedsAttention must not hang")
+        .unwrap();
+    assert_eq!(stopped.status, CodingSessionStatus::Exited);
+    assert_eq!(stopped.pending_question, None);
+
+    let logged: serde_json::Value =
+        serde_json::from_str(fs::read_to_string(&reply_log).unwrap().trim()).unwrap();
+    assert_eq!(logged["result"], serde_json::json!({"action": "cancel"}));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resolve_direnv_env_parses_entries_and_fails_open() {
+    let dir = temp_dir("direnv-resolve");
+
+    // 1. Valid JSON with Some and None values
+    let ok_bin = dir.join("direnv-ok.sh");
+    write_executable(
+        &ok_bin,
+        r#"#!/bin/sh
+printf '{"FOO":"bar","REMOVED":null}\n'
+"#,
+    );
+    let resolved =
+        resolve_direnv_env_with_bin(ok_bin.to_str().unwrap(), &dir, Duration::from_secs(2))
+            .await
+            .expect("valid direnv export json must parse");
+    assert_eq!(resolved.get("FOO"), Some(&Some("bar".to_string())));
+    assert_eq!(resolved.get("REMOVED"), Some(&None));
+
+    // 2. Empty stdout (no .envrc) -> None
+    let empty_bin = dir.join("direnv-empty.sh");
+    write_executable(&empty_bin, "#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        resolve_direnv_env_with_bin(empty_bin.to_str().unwrap(), &dir, Duration::from_secs(2))
+            .await,
+        None
+    );
+
+    // 3. Non-zero exit -> fail-open None
+    let err_bin = dir.join("direnv-err.sh");
+    write_executable(&err_bin, "#!/bin/sh\necho 'blocked' >&2\nexit 1\n");
+    assert_eq!(
+        resolve_direnv_env_with_bin(err_bin.to_str().unwrap(), &dir, Duration::from_secs(2)).await,
+        None
+    );
+
+    // 4. Malformed JSON -> fail-open None
+    let bad_json = dir.join("direnv-bad.sh");
+    write_executable(&bad_json, "#!/bin/sh\nprintf 'not-json'\n");
+    assert_eq!(
+        resolve_direnv_env_with_bin(bad_json.to_str().unwrap(), &dir, Duration::from_secs(2)).await,
+        None
+    );
+
+    // 5. Timeout -> fail-open None
+    let slow_bin = dir.join("direnv-slow.sh");
+    write_executable(&slow_bin, "#!/bin/sh\nsleep 5\n");
+    assert_eq!(
+        resolve_direnv_env_with_bin(slow_bin.to_str().unwrap(), &dir, Duration::from_millis(80))
+            .await,
+        None
+    );
+
+    // 6. Missing binary -> fail-open None
+    assert_eq!(
+        resolve_direnv_env_with_bin(
+            dir.join("no-such-direnv").to_str().unwrap(),
+            &dir,
+            Duration::from_secs(2)
+        )
+        .await,
+        None
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -7637,6 +7637,7 @@ async fn coding_wait_online_polls_until_session_finishes() {
         last_summary: String::new(),
         last_error: None,
         parent_turn_id: None,
+        pending_question: None,
     };
     hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
 

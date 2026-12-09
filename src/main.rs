@@ -671,6 +671,26 @@ enum CodingCommand {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
+    /// Answer, decline, or cancel a pending question on a coding session in `needs_attention`.
+    Answer {
+        /// Managed coding session ID.
+        id: String,
+        /// Structured JSON object mapping question keys (e.g. `question_0`) to answers.
+        #[arg(long, value_name = "JSON")]
+        answers_json: Option<String>,
+        /// Decline the pending question (`action = "decline"`).
+        #[arg(long, conflicts_with = "cancel")]
+        decline: bool,
+        /// Cancel the pending question (`action = "cancel"`).
+        #[arg(long, conflicts_with = "decline")]
+        cancel: bool,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Plain-text answer for a single pending question (joined with spaces).
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
     /// Query status of one or all orchestrated coding sessions (falls back offline when daemon is stopped).
     Status {
         /// Optional managed session ID (omit to list all).
@@ -3960,6 +3980,15 @@ fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()
             let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = item.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             println!("{id}  [{cli} / {status} / {owner}]  {title}  ({cwd})");
+            if let Some(msg) = item
+                .get("pending_question")
+                .and_then(|pq| pq.get("message"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                println!("  Pending question: {msg}");
+            }
         }
         return Ok(());
     }
@@ -3972,6 +4001,56 @@ fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()
         let owner = payload.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
         let title = payload.get("title").and_then(|v| v.as_str()).unwrap_or("");
         println!("{id}  [{cli} / {status} / {owner}]  {title}");
+        if let Some(pq) = payload.get("pending_question").and_then(|v| v.as_object()) {
+            let msg = pq
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !msg.is_empty() {
+                println!("Pending question: {msg}");
+            } else {
+                println!("Pending question:");
+            }
+            if let Some(questions) = pq.get("questions").and_then(|v| v.as_array()) {
+                for q in questions {
+                    let key = q.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let header = q
+                        .get("header")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let qtext = q.get("question").and_then(|v| v.as_str()).unwrap_or("");
+                    let multi = q
+                        .get("multi_select")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let multi_tag = if multi { " [multi-select]" } else { "" };
+                    match header {
+                        Some(h) => println!("  [{key}] {h}: {qtext}{multi_tag}"),
+                        None => println!("  [{key}] {qtext}{multi_tag}"),
+                    }
+                    if let Some(opts) = q.get("options").and_then(|v| v.as_array()) {
+                        for opt in opts {
+                            let label = opt.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                            let desc = opt
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty());
+                            match desc {
+                                Some(d) => println!("    - {label}: {d}"),
+                                None => println!("    - {label}"),
+                            }
+                        }
+                    }
+                    if q.get("custom_key").and_then(|v| v.as_str()).is_some() {
+                        println!("    (or provide custom free-text)");
+                    }
+                }
+            }
+            println!(
+                "Answer with: hey-computer coding answer {id} <answer> (or --answers-json / --decline / --cancel)"
+            );
+        }
         if let Some(summary) = payload
             .get("last_summary")
             .and_then(|v| v.as_str())
@@ -4181,6 +4260,57 @@ async fn coding_cmd(
                 &Request::CodingSend {
                     id,
                     prompt: prompt_text,
+                },
+            )
+            .await?
+            {
+                Reply::CodingResult { payload } => {
+                    print_coding_payload(&payload, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        CodingCommand::Answer {
+            id,
+            answers_json,
+            decline,
+            cancel,
+            json,
+            text,
+        } => {
+            let action = if decline {
+                "decline"
+            } else if cancel {
+                "cancel"
+            } else {
+                "accept"
+            };
+            let answers = match answers_json {
+                Some(raw) => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&raw).context("parsing --answers-json as JSON")?;
+                    if !parsed.is_object() {
+                        anyhow::bail!(
+                            "--answers-json must be a JSON object mapping question keys to answers"
+                        );
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let joined = text.join(" ");
+            let text_opt = (!joined.trim().is_empty()).then_some(joined);
+            if action == "accept" && answers.is_none() && text_opt.is_none() {
+                anyhow::bail!("provide answer text, --answers-json, --decline, or --cancel");
+            }
+            match ipc::request(
+                socket,
+                &Request::CodingAnswer {
+                    id,
+                    action: action.to_string(),
+                    answers,
+                    text: text_opt,
                 },
             )
             .await?

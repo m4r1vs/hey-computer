@@ -1067,7 +1067,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     });
                     (fallback, explicit_project, String::new())
                 });
-            let effective_prompt = if workflow_instructions.trim().is_empty() {
+            let skip_workflow = resolved_cli == CodingCli::Claude
+                && is_legacy_claude_md_boilerplate(&workflow_instructions, &cwd);
+            let effective_prompt = if workflow_instructions.trim().is_empty() || skip_workflow {
                 prompt
             } else {
                 format!(
@@ -1143,6 +1145,38 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             }
         }
         Request::CodingSend { id, prompt } => match svc.coding.send_turn(&id, prompt).await {
+            Ok(rec) => match serde_json::to_value(rec) {
+                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Err(e) => {
+                    send(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("serializing coding session: {e}"),
+                        },
+                    )
+                    .await
+                }
+            },
+            Err(e) => {
+                send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                )
+                .await
+            }
+        },
+        Request::CodingAnswer {
+            id,
+            action,
+            answers,
+            text,
+        } => match svc
+            .coding
+            .answer_question(&id, &action, answers, text)
+            .await
+        {
             Ok(rec) => match serde_json::to_value(rec) {
                 Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
                 Err(e) => {
@@ -1329,6 +1363,38 @@ fn resolve_coding_start_defaults(
         .unwrap_or_else(|| CodingCli::parse(&config.coding.default_cli).unwrap_or(CodingCli::Agy));
 
     (resolved_cli, project_slug, agent_cfg.workflow_instructions)
+}
+
+/// Returns true when `instructions` consists solely of the legacy auto-generated
+/// `"Follow <cwd>/CLAUDE.md (read it before making changes...)"` boilerplate
+/// pointing at `<cwd>/CLAUDE.md`, which Claude Code already loads automatically.
+fn is_legacy_claude_md_boilerplate(instructions: &str, cwd: &Path) -> bool {
+    let trimmed = instructions.trim();
+    let Some(rest) = trimmed.strip_prefix("Follow ") else {
+        return false;
+    };
+    let Some((raw_path, suffix)) = rest.split_once(" (read it before making changes") else {
+        return false;
+    };
+    if !(suffix.ends_with(").") || suffix.ends_with(')')) {
+        return false;
+    }
+    let path_str = raw_path.trim();
+    if path_str.is_empty() {
+        return false;
+    }
+    let target = Path::new(path_str);
+    let expected = cwd.join("CLAUDE.md");
+    if target == expected {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(target),
+        std::fs::canonicalize(&expected),
+    ) {
+        return a == b;
+    }
+    false
 }
 
 fn show_raw_reply(reason: impl Into<String>) -> Reply {
@@ -2140,5 +2206,29 @@ done
         let _ = stop_tx.send(());
         daemon_task.await.unwrap().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_claude_md_boilerplate_detection_only_matches_cwd_claude_md() {
+        let cwd = Path::new("/tmp/sample-repo");
+        assert!(is_legacy_claude_md_boilerplate(
+            "Follow /tmp/sample-repo/CLAUDE.md (read it before making changes; do not create git worktrees unless instructed there or requested).",
+            cwd,
+        ));
+        // Different directory -> keep.
+        assert!(!is_legacy_claude_md_boilerplate(
+            "Follow /tmp/other-repo/CLAUDE.md (read it before making changes; do not create git worktrees unless instructed there or requested).",
+            cwd,
+        ));
+        // AGENTS.md -> keep.
+        assert!(!is_legacy_claude_md_boilerplate(
+            "Follow /tmp/sample-repo/AGENTS.md (read it before making changes; do not create git worktrees unless instructed there or requested).",
+            cwd,
+        ));
+        // Custom user-authored instructions -> keep.
+        assert!(!is_legacy_claude_md_boilerplate(
+            "Always run cargo nextest before finishing.",
+            cwd,
+        ));
     }
 }

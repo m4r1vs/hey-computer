@@ -20,9 +20,7 @@ use crate::projects::frontmatter::{
     FrontmatterValue, ProjectStatus, atomic_write_obsidian_safe, format_yaml_scalar,
     normalize_iso_date, patch_frontmatter_file, slugify, strip_frontmatter, validate_slug,
 };
-use crate::projects::scan::{
-    ProjectSummary, expand_tilde_path, get_project, list_projects, local_today_ymd,
-};
+use crate::projects::scan::{ProjectSummary, get_project, list_projects, local_today_ymd};
 use crate::store;
 
 const AGENT_CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -1005,32 +1003,10 @@ fn looks_work_related(opts: &CreateProjectOpts) -> bool {
     })
 }
 
-fn discover_repo_workflow_summary(default_cwd: Option<&str>, paths: &[String]) -> String {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(cwd) = default_cwd {
-        candidates.push(expand_tilde_path(cwd));
-    }
-    for p in paths {
-        let exp = expand_tilde_path(p);
-        if !candidates.contains(&exp) {
-            candidates.push(exp);
-        }
-    }
-
-    for dir in candidates {
-        for filename in ["CLAUDE.md", "AGENTS.md"] {
-            let doc_path = dir.join(filename);
-            if let Ok(meta) = std::fs::symlink_metadata(&doc_path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                return format!(
-                    "Follow {} (read it before making changes; do not create git worktrees unless instructed there or requested).",
-                    doc_path.display()
-                );
-            }
-        }
-    }
+fn discover_repo_workflow_summary(_default_cwd: Option<&str>, _paths: &[String]) -> String {
+    // Both Claude Code and `agy` auto-load root `CLAUDE.md` / `AGENTS.md` from `cwd`,
+    // so auto-generating a boilerplate pointer would be redundant. Leave explicit
+    // user-authored `workflow_instructions` untouched.
     String::new()
 }
 

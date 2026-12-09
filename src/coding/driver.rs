@@ -1,30 +1,39 @@
-//! Subprocess drivers for orchestrated coding-CLI sessions:
-//! - [`AgyAcpDriver`]: `agy acp --process-per-session` over JSON-RPC 2.0 (default `~/.gemini`).
-//! - [`ClaudeStreamDriver`]: `claude -p --input-format stream-json --output-format stream-json`.
+//! Unified ACP v1 subprocess driver for orchestrated coding-CLI sessions:
+//! - [`CodingCli::Agy`][]: `agy acp --process-per-session` over JSON-RPC 2.0 (default `~/.gemini`).
+//! - [`CodingCli::Claude`][]: `claude-agent-acp` (`@agentclientprotocol/claude-agent-acp`)
+//!   over ACP v1 stdio JSON-RPC 2.0, delegating to `CLAUDE_CODE_EXECUTABLE`.
 //!
-//! Both drivers strip internal `hey-computer` daemon env vars, inject recursion
-//! depth (`HEY_COMPUTER_DEPTH=1`) and correlation IDs, and shut down cleanly so
-//! SQLite / JSONL transcripts flush before interactive `tmux` takeover.
+//! Both CLIs optionally load project-local environment variables via
+//! `direnv export json` (fail-open), then strip internal `hey-computer` daemon
+//! env vars, inject recursion depth (`HEY_COMPUTER_DEPTH=1`) and correlation IDs,
+//! enforce `permissions.deny` on `session/request_permission`, surface
+//! `AskUserQuestion` via ACP `elicitation/create`, and shut down cleanly
+//! (`session/cancel` → `session/close` → EOF → SIGTERM → SIGKILL) so SQLite /
+//! JSONL transcripts flush before interactive `tmux` takeover.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::acp::{self, CallError, MAX_AGENT_LINE, RpcError, SessionEvent};
+use crate::acp::{self, CallError, MAX_AGENT_LINE, RpcError};
 use crate::config::CodingConfig;
 use crate::lines::{self, Line};
 use crate::policy::Policy;
+use crate::store::{CodingPendingQuestion, CodingQuestionItem, CodingQuestionOption};
 
 /// Env vars stripped from orchestrated `agy` processes so OAuth / `~/.gemini`
 /// auth is used instead of the daemon's internal API-key proxy.
@@ -39,14 +48,16 @@ pub const AGY_STRIP_ENV: &[&str] = &[
 /// Env vars stripped from orchestrated `claude` processes.
 pub const CLAUDE_STRIP_ENV: &[&str] = &["HEY_COMPUTER_AGENT_TURN", "HEY_COMPUTER_SCHEDULE_ID"];
 
+/// Default timeout for resolving `direnv export json` in a session's working directory.
+pub const DIRENV_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
 const STDERR_TAIL_BYTES: usize = 4096;
-const AGY_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const AGY_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const AGY_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
+const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 const AGY_IDLE_SILENCE_THRESHOLD: Duration = Duration::from_secs(30);
 const AGY_IDLE_CONFIRMATIONS: u32 = 2;
-const AGY_CANCEL_GRACE: Duration = Duration::from_secs(3);
-const CLAUDE_EXIT_WAIT: Duration = Duration::from_secs(5);
+const ACP_CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 /// Supported coding CLIs for orchestration, discovery, and jump-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -107,33 +118,54 @@ pub struct DriverTurnOutput {
     pub total_cost_usd: Option<f64>,
 }
 
-/// Unified driver handle over `agy acp` and `claude -p stream-json`.
-pub enum CodingDriver {
-    Agy(AgyAcpDriver),
-    Claude(ClaudeStreamDriver),
+/// Client reply sent back in response to an ACP `elicitation/create` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodingElicitationReply {
+    Accept(serde_json::Map<String, Value>),
+    Decline,
+    Cancel,
 }
 
-impl CodingDriver {
-    /// Spawn a new or resumed driver for `cli`.
-    pub async fn spawn(cli: CodingCli, cfg: DriverSpawnConfig) -> Result<Self> {
-        match cli {
-            CodingCli::Agy => Ok(Self::Agy(AgyAcpDriver::spawn(cfg).await?)),
-            CodingCli::Claude => Ok(Self::Claude(ClaudeStreamDriver::spawn(cfg)?)),
+impl CodingElicitationReply {
+    /// Serialize into the ACP v1 `elicitation/create` JSON-RPC `result` object.
+    pub fn to_acp_result(&self) -> Value {
+        match self {
+            Self::Accept(content) => json!({
+                "action": "accept",
+                "content": Value::Object(content.clone()),
+            }),
+            Self::Decline => json!({ "action": "decline" }),
+            Self::Cancel => json!({ "action": "cancel" }),
         }
+    }
+}
+
+/// Future returned by [`ElicitationSink`] after persisting `NeedsAttention`
+/// state and registering the reply channel.
+pub type ElicitationFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Callback invoked when an ACP driver receives `elicitation/create` during a turn.
+pub type ElicitationSink = Arc<
+    dyn Fn(CodingPendingQuestion, oneshot::Sender<CodingElicitationReply>) -> ElicitationFuture
+        + Send
+        + Sync,
+>;
+
+/// Unified driver handle over ACP v1 (`agy acp` and `claude-agent-acp`).
+pub struct CodingDriver(AcpCodingDriver);
+
+impl CodingDriver {
+    /// Spawn a new or resumed ACP driver for `cli`.
+    pub async fn spawn(cli: CodingCli, cfg: DriverSpawnConfig) -> Result<Self> {
+        Ok(Self(AcpCodingDriver::spawn(cli, cfg).await?))
     }
 
     pub fn cli(&self) -> CodingCli {
-        match self {
-            Self::Agy(_) => CodingCli::Agy,
-            Self::Claude(_) => CodingCli::Claude,
-        }
+        self.0.cli()
     }
 
     pub fn conv_id(&self) -> Option<&str> {
-        match self {
-            Self::Agy(d) => Some(d.conv_id()),
-            Self::Claude(d) => d.conv_id(),
-        }
+        self.0.conversation_id()
     }
 
     /// Execute one prompt turn and wait until completion (or cancellation).
@@ -141,31 +173,164 @@ impl CodingDriver {
         &mut self,
         prompt: &str,
         cancel: Option<oneshot::Receiver<()>>,
+        elicitation_sink: Option<ElicitationSink>,
     ) -> Result<DriverTurnOutput> {
-        match self {
-            Self::Agy(d) => d.send_turn(prompt, cancel).await,
-            Self::Claude(d) => d.send_turn(prompt, cancel).await,
-        }
+        self.0.send_turn(prompt, cancel, elicitation_sink).await
     }
 
-    /// Best-effort cancellation of an in-flight turn (no-op for Claude stdin driver).
+    /// Best-effort cancellation of an in-flight turn via ACP `session/cancel`.
     pub fn cancel_turn(&self) {
-        if let Self::Agy(d) = self {
-            d.cancel_turn();
-        }
+        self.0.cancel_turn();
     }
 
     /// Cleanly close the driver so SQLite / JSONL state flushes before takeover or exit.
     pub async fn close(self) {
-        match self {
-            Self::Agy(d) => d.close().await,
-            Self::Claude(d) => d.close().await,
+        self.0.close().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `direnv` resolution and command builders
+// ---------------------------------------------------------------------------
+
+/// Resolve project-local environment changes via `direnv export json` in `cwd`.
+///
+/// Fails open (returning `None`) when `direnv` is absent, exits non-zero,
+/// produces empty stdout (no `.envrc` changes), emits malformed JSON, or times
+/// out. Never logs environment variable values.
+pub async fn resolve_direnv_env(
+    cwd: &Path,
+    timeout: Duration,
+) -> Option<BTreeMap<String, Option<String>>> {
+    resolve_direnv_env_with_bin("direnv", cwd, timeout).await
+}
+
+/// Same as [`resolve_direnv_env`] but allows specifying the `direnv` executable
+/// path (used by tests to avoid mutating process-global `PATH`).
+pub async fn resolve_direnv_env_with_bin(
+    bin: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> Option<BTreeMap<String, Option<String>>> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["export", "json"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("direnv not found on PATH; skipping env resolution");
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!("failed spawning direnv in {}: {err}", cwd.display());
+            return None;
+        }
+    };
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            tracing::warn!("direnv wait failed in {}: {err}", cwd.display());
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                "direnv export json timed out after {:.1}s in {}; proceeding without direnv",
+                timeout.as_secs_f64(),
+                cwd.display()
+            );
+            return None;
+        }
+    };
+
+    if !output.status.success() {
+        tracing::debug!(
+            "direnv export json exited with {} in {}; proceeding without direnv",
+            output.status,
+            cwd.display()
+        );
+        return None;
+    }
+
+    if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+
+    match serde_json::from_slice::<BTreeMap<String, Option<String>>>(&output.stdout) {
+        Ok(map) if map.is_empty() => None,
+        Ok(map) => {
+            tracing::debug!(
+                "direnv resolved {} env entries for {}",
+                map.len(),
+                cwd.display()
+            );
+            Some(map)
+        }
+        Err(err) => {
+            // Never log stdout (it holds environment variable values).
+            tracing::warn!(
+                "direnv export json returned invalid JSON in {}: {err}",
+                cwd.display()
+            );
+            None
         }
     }
 }
 
+fn apply_direnv_env(cmd: &mut Command, direnv_env: Option<&BTreeMap<String, Option<String>>>) {
+    if let Some(env_map) = direnv_env {
+        for (key, val) in env_map {
+            match val {
+                Some(v) => {
+                    cmd.env(key, v);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+    }
+}
+
+fn resolve_executable_path(bin: &str, path_override: Option<&str>) -> String {
+    if bin.contains(std::path::MAIN_SEPARATOR) || bin.contains('/') {
+        return bin.to_string();
+    }
+    let search_paths: Vec<PathBuf> = match path_override {
+        Some(raw) => std::env::split_paths(raw).collect(),
+        None => std::env::var_os("PATH")
+            .map(|raw| std::env::split_paths(&raw).collect())
+            .unwrap_or_default(),
+    };
+    for dir in search_paths {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    bin.to_string()
+}
+
 /// Build the `agy acp --process-per-session` child [`Command`] with verified env hygiene.
 pub fn build_agy_command(cfg: &DriverSpawnConfig) -> Command {
+    build_agy_command_with_env(cfg, None)
+}
+
+/// Build the `agy acp --process-per-session` child [`Command`], applying optional
+/// `direnv` environment overrides BEFORE stripping internal daemon vars and
+/// injecting recursion guards.
+pub fn build_agy_command_with_env(
+    cfg: &DriverSpawnConfig,
+    direnv_env: Option<&BTreeMap<String, Option<String>>>,
+) -> Command {
     let bin = if cfg.coding_config.agy_bin.trim().is_empty() {
         "agy"
     } else {
@@ -179,6 +344,8 @@ pub fn build_agy_command(cfg: &DriverSpawnConfig) -> Command {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    // Precedence invariant: apply direnv first, then strip daemon vars, then inject guards.
+    apply_direnv_env(&mut cmd, direnv_env);
     for key in AGY_STRIP_ENV {
         cmd.env_remove(key);
     }
@@ -190,64 +357,46 @@ pub fn build_agy_command(cfg: &DriverSpawnConfig) -> Command {
     cmd
 }
 
-/// Build the `claude -p --input-format stream-json --output-format stream-json`
-/// child [`Command`] with verified flags and env hygiene.
-pub fn build_claude_command(cfg: &DriverSpawnConfig) -> Command {
-    let bin = if cfg.coding_config.claude_bin.trim().is_empty() {
-        "claude"
+/// Build the `claude-agent-acp` child [`Command`] with verified ACP v1 env hygiene.
+pub fn build_claude_acp_command(cfg: &DriverSpawnConfig) -> Command {
+    build_claude_acp_command_with_env(cfg, None)
+}
+
+/// Build the `claude-agent-acp` child [`Command`], applying optional `direnv`
+/// environment overrides BEFORE stripping internal daemon vars and injecting
+/// `HEY_COMPUTER_DEPTH`, `CLAUDE_AGENT_ACP_PROTOCOL=v1`, and `CLAUDE_CODE_EXECUTABLE`.
+pub fn build_claude_acp_command_with_env(
+    cfg: &DriverSpawnConfig,
+    direnv_env: Option<&BTreeMap<String, Option<String>>>,
+) -> Command {
+    let bin = if cfg.coding_config.claude_acp_bin.trim().is_empty() {
+        "claude-agent-acp"
     } else {
-        cfg.coding_config.claude_bin.trim()
-    };
-    let perm_mode = if cfg.coding_config.claude_permission_mode.trim().is_empty() {
-        "auto"
-    } else {
-        cfg.coding_config.claude_permission_mode.trim()
+        cfg.coding_config.claude_acp_bin.trim()
     };
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--system-prompt-snapshot",
-        "off",
-        "--permission-mode",
-        perm_mode,
-    ]);
-    if let Some(sid) = cfg
-        .resume_conv_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.args(["--resume", sid]);
-    }
-    if let Some(model) = cfg
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.args(["--model", model]);
-    }
     cmd.current_dir(&cfg.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    // Precedence invariant: apply direnv first, then strip daemon vars, then inject guards & ACP vars.
+    apply_direnv_env(&mut cmd, direnv_env);
     for key in CLAUDE_STRIP_ENV {
         cmd.env_remove(key);
     }
-    cmd.env(
-        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
-        cfg.coding_config.claude_bg_wait_ceiling_ms.to_string(),
-    )
-    .env("HEY_COMPUTER_DEPTH", "1")
-    .env("HEY_COMPUTER_ORCHESTRATED_SESSION_ID", &cfg.session_id);
+    cmd.env("HEY_COMPUTER_DEPTH", "1")
+        .env("HEY_COMPUTER_ORCHESTRATED_SESSION_ID", &cfg.session_id)
+        .env("CLAUDE_AGENT_ACP_PROTOCOL", "v1");
+    let claude_bin = cfg.coding_config.claude_bin.trim();
+    if !claude_bin.is_empty() {
+        let path_override = direnv_env
+            .and_then(|map| map.get("PATH"))
+            .and_then(|v| v.as_deref());
+        let resolved = resolve_executable_path(claude_bin, path_override);
+        cmd.env("CLAUDE_CODE_EXECUTABLE", resolved);
+    }
     if let Some(tmux_tmpdir) = crate::context::detect_tmux_tmpdir() {
         cmd.env("TMUX_TMPDIR", tmux_tmpdir);
     }
@@ -255,15 +404,206 @@ pub fn build_claude_command(cfg: &DriverSpawnConfig) -> Command {
 }
 
 // ---------------------------------------------------------------------------
-// AgyAcpDriver (`agy 1.5.21` ACP over stdio)
+// Elicitation (`elicitation/create`) schema parsing
 // ---------------------------------------------------------------------------
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CallError>>>>>;
-type SessionSubMap = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<SessionEvent>)>>>;
+/// Parse an ACP v1 `elicitation/create` request's `params` payload into a
+/// structured [`CodingPendingQuestion`].
+pub fn parse_elicitation_params(params: &Value) -> CodingPendingQuestion {
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("form")
+        .to_string();
+    let tool_call_id = params
+        .get("toolCallId")
+        .or_else(|| params.get("tool_call_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let requested_schema = params
+        .get("requestedSchema")
+        .or_else(|| params.get("requested_schema"))
+        .cloned();
 
-/// Unified ACP driver for `agy acp --process-per-session` targeting the user's
-/// default `~/.gemini` directory so sessions persist for `agy --resume <uuid>`.
-pub struct AgyAcpDriver {
+    let questions = requested_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        .map(|props| extract_elicitation_questions(props, &message))
+        .unwrap_or_default();
+
+    CodingPendingQuestion {
+        message,
+        mode,
+        tool_call_id,
+        questions,
+        requested_schema,
+    }
+}
+
+fn extract_elicitation_questions(
+    props: &serde_json::Map<String, Value>,
+    fallback_message: &str,
+) -> Vec<CodingQuestionItem> {
+    let mut numbered: Vec<(usize, String)> = Vec::new();
+    let mut paired_custom_keys: HashSet<String> = HashSet::new();
+
+    for key in props.keys() {
+        if let Some(rest) = key.strip_prefix("question_")
+            && let Ok(idx) = rest.parse::<usize>()
+        {
+            numbered.push((idx, key.clone()));
+            let custom = format!("{key}_custom");
+            if props.contains_key(&custom) {
+                paired_custom_keys.insert(custom);
+            }
+        }
+    }
+    numbered.sort_by_key(|(idx, _)| *idx);
+
+    let mut ordered_keys: Vec<String> = numbered.into_iter().map(|(_, k)| k).collect();
+    let numbered_set: HashSet<String> = ordered_keys.iter().cloned().collect();
+
+    let mut other_keys: Vec<String> = props
+        .keys()
+        .filter(|k| !numbered_set.contains(*k) && !paired_custom_keys.contains(*k))
+        .cloned()
+        .collect();
+    other_keys.sort();
+    ordered_keys.extend(other_keys);
+
+    let total = ordered_keys.len();
+    let mut items = Vec::with_capacity(total);
+    for key in ordered_keys {
+        let Some(prop) = props.get(&key) else {
+            continue;
+        };
+        let custom_candidate = format!("{key}_custom");
+        let custom_key = props
+            .contains_key(&custom_candidate)
+            .then_some(custom_candidate);
+
+        let multi_select = prop.get("type").and_then(Value::as_str) == Some("array")
+            || prop.get("items").is_some();
+
+        let options = if multi_select {
+            extract_schema_options(prop.get("items").unwrap_or(&Value::Null))
+        } else {
+            extract_schema_options(prop)
+        };
+
+        let title = prop
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let description = prop
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (header, question) = match (title, description) {
+            (Some(t), Some(d)) if t != d => (Some(t.to_string()), d.to_string()),
+            (Some(t), _) => (None, t.to_string()),
+            (None, Some(d)) => (None, d.to_string()),
+            (None, None) => {
+                let q = if total == 1 && !fallback_message.is_empty() {
+                    fallback_message.to_string()
+                } else {
+                    key.clone()
+                };
+                (None, q)
+            }
+        };
+
+        items.push(CodingQuestionItem {
+            key,
+            custom_key,
+            header,
+            question,
+            multi_select,
+            options,
+        });
+    }
+    items
+}
+
+fn extract_schema_options(schema: &Value) -> Vec<CodingQuestionOption> {
+    let variants = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array);
+    if let Some(arr) = variants {
+        let mut opts = Vec::new();
+        for entry in arr {
+            let label = entry
+                .get("const")
+                .or_else(|| entry.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(label) = label else {
+                continue;
+            };
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            opts.push(CodingQuestionOption {
+                label: label.to_string(),
+                description,
+            });
+        }
+        return opts;
+    }
+
+    if let Some(arr) = schema.get("enum").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| CodingQuestionOption {
+                label: s.to_string(),
+                description: None,
+            })
+            .collect();
+    }
+
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// AcpCodingDriver (unified ACP v1 stdio driver for `agy` and `claude`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum CodingSessionEvent {
+    Update(Value),
+    Permission { id: Value, params: Value },
+    Elicitation { id: Value, params: Value },
+}
+
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CallError>>>>>;
+type SessionSubMap = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<CodingSessionEvent>)>>>;
+
+/// Unified ACP v1 coding driver supporting both `agy acp --process-per-session`
+/// and `claude-agent-acp`.
+pub struct AcpCodingDriver {
+    cli: CodingCli,
     child: Child,
     pgid: Option<i32>,
     out: Option<mpsc::UnboundedSender<String>>,
@@ -283,20 +623,47 @@ pub struct AgyAcpDriver {
     agy_dir_override: Option<PathBuf>,
 }
 
-impl AgyAcpDriver {
-    /// Spawn `agy acp --process-per-session`, perform the `initialize` →
-    /// `session/new` (or `session/resume`) handshake, and apply `session/set_model`
-    /// when a non-default model is configured.
-    pub async fn spawn(cfg: DriverSpawnConfig) -> Result<Self> {
-        let mut cmd = build_agy_command(&cfg);
+impl AcpCodingDriver {
+    /// Spawn `agy acp` or `claude-agent-acp`, resolve optional `direnv` env,
+    /// perform the `initialize` → `session/new` (or `session/resume`) handshake,
+    /// and apply permission mode / model overrides.
+    pub async fn spawn(cli: CodingCli, cfg: DriverSpawnConfig) -> Result<Self> {
+        let direnv_env = if cfg.coding_config.direnv {
+            resolve_direnv_env(&cfg.cwd, DIRENV_EXPORT_TIMEOUT).await
+        } else {
+            None
+        };
+
+        let (mut cmd, bin_label, log_tag) = match cli {
+            CodingCli::Agy => (
+                build_agy_command_with_env(&cfg, direnv_env.as_ref()),
+                cfg.coding_config.agy_bin.clone(),
+                "coding-agy",
+            ),
+            CodingCli::Claude => (
+                build_claude_acp_command_with_env(&cfg, direnv_env.as_ref()),
+                cfg.coding_config.claude_acp_bin.clone(),
+                "coding-claude",
+            ),
+        };
+
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("spawning `{}` acp", cfg.coding_config.agy_bin))?;
+            .with_context(|| format!("spawning `{bin_label}` ({cli} ACP)"))?;
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
 
-        let stdin = child.stdin.take().context("agy acp missing stdin")?;
-        let stdout = child.stdout.take().context("agy acp missing stdout")?;
-        let stderr = child.stderr.take().context("agy acp missing stderr")?;
+        let stdin = child
+            .stdin
+            .take()
+            .with_context(|| format!("{cli} ACP missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .with_context(|| format!("{cli} ACP missing stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .with_context(|| format!("{cli} ACP missing stderr"))?;
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
@@ -315,19 +682,21 @@ impl AgyAcpDriver {
         tokio::spawn(drain_stderr_lossy(
             BufReader::new(stderr),
             Arc::clone(&stderr_tail),
-            "coding-agy",
+            log_tag,
         ));
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let sessions: SessionSubMap = Arc::new(Mutex::new(HashMap::new()));
-        tokio::spawn(agy_read_loop(
+        tokio::spawn(acp_read_loop(
             BufReader::new(stdout),
             Arc::clone(&pending),
             Arc::clone(&sessions),
             out_tx.clone(),
+            log_tag,
         ));
 
         let mut driver = Self {
+            cli,
             child,
             pgid,
             out: Some(out_tx),
@@ -347,90 +716,200 @@ impl AgyAcpDriver {
             max_turn_secs: cfg.coding_config.max_turn_secs,
             max_tool_calls: cfg.coding_config.max_tool_calls,
             max_turn_override: None,
-            watchdog_interval: AGY_WATCHDOG_INTERVAL,
+            watchdog_interval: ACP_WATCHDOG_INTERVAL,
             idle_silence_threshold: AGY_IDLE_SILENCE_THRESHOLD,
             agy_dir_override: None,
         };
 
         // 1. initialize
-        driver
-            .call(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientInfo": {
-                        "name": "hey-computer-coding",
-                        "version": "0.1.0",
+        let init_params = match cli {
+            CodingCli::Claude => json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "elicitation": {
+                        "form": {}
                     }
-                }),
-                AGY_RPC_TIMEOUT,
-            )
+                },
+                "clientInfo": {
+                    "name": "hey-computer-coding",
+                    "version": "0.1.0",
+                }
+            }),
+            CodingCli::Agy => json!({
+                "protocolVersion": 1,
+                "clientInfo": {
+                    "name": "hey-computer-coding",
+                    "version": "0.1.0",
+                }
+            }),
+        };
+        driver
+            .call("initialize", init_params, ACP_RPC_TIMEOUT)
             .await
-            .map_err(|e| driver.annotate_error("agy initialize failed", e))?;
+            .map_err(|e| driver.annotate_error(&format!("{cli} initialize failed"), e))?;
 
         let cwd_str = cfg.cwd.to_string_lossy().into_owned();
 
-        // 2. session/new or session/resume (0 replay)
-        let conv_id = if let Some(sid) = cfg
+        // 2. session/new or session/resume
+        let (session_res, conv_id) = if let Some(sid) = cfg
             .resume_conv_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let mut params = json!({
+                "sessionId": sid,
+                "cwd": cwd_str,
+                "mcpServers": [],
+            });
+            if cli == CodingCli::Claude && cfg.coding_config.claude_chrome {
+                params["_meta"] = json!({
+                    "claudeCode": {
+                        "options": {
+                            "extraArgs": {
+                                "chrome": ""
+                            }
+                        }
+                    }
+                });
+            }
             let res = driver
-                .call(
-                    "session/resume",
-                    json!({
-                        "sessionId": sid,
-                        "cwd": cwd_str,
-                        "mcpServers": [],
-                    }),
-                    AGY_RPC_TIMEOUT,
-                )
+                .call("session/resume", params, ACP_RPC_TIMEOUT)
                 .await
-                .map_err(|e| driver.annotate_error("agy session/resume failed", e))?;
-            res.get("sessionId")
+                .map_err(|e| driver.annotate_error(&format!("{cli} session/resume failed"), e))?;
+            let cid = res
+                .get("sessionId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(sid)
-                .to_string()
+                .to_string();
+            (res, cid)
         } else {
+            let mut params = json!({
+                "cwd": cwd_str,
+                "mcpServers": [],
+            });
+            if cli == CodingCli::Claude && cfg.coding_config.claude_chrome {
+                params["_meta"] = json!({
+                    "claudeCode": {
+                        "options": {
+                            "extraArgs": {
+                                "chrome": ""
+                            }
+                        }
+                    }
+                });
+            }
             let res = driver
-                .call(
-                    "session/new",
-                    json!({
-                        "cwd": cwd_str,
-                        "mcpServers": [],
-                    }),
-                    AGY_RPC_TIMEOUT,
-                )
+                .call("session/new", params, ACP_RPC_TIMEOUT)
                 .await
-                .map_err(|e| driver.annotate_error("agy session/new failed", e))?;
-            res.get("sessionId")
+                .map_err(|e| driver.annotate_error(&format!("{cli} session/new failed"), e))?;
+            let cid = res
+                .get("sessionId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .ok_or_else(|| anyhow!("agy session/new returned no sessionId: {res}"))?
+                .ok_or_else(|| anyhow!("{cli} session/new returned no sessionId: {res}"))?;
+            (res, cid)
         };
         driver.conv_id = conv_id;
 
-        // 3. Apply model (required on BOTH new and resume, since session/resume
-        //    resets currentModelId to default!).
+        // 3. Apply permission mode for Claude when configured and differing from currentModeId.
+        if cli == CodingCli::Claude {
+            let desired_mode = cfg.coding_config.claude_permission_mode.trim();
+            let current_mode = session_res
+                .pointer("/modes/currentModeId")
+                .and_then(Value::as_str);
+            if !desired_mode.is_empty() && current_mode != Some(desired_mode) {
+                match driver
+                    .call(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": driver.conv_id,
+                            "modeId": desired_mode,
+                        }),
+                        ACP_RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(CallError::Closed) => {
+                        return Err(driver
+                            .annotate_error("claude session/set_mode failed", CallError::Closed));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "claude coding session {}: session/set_mode({desired_mode}) failed (continuing): {err}",
+                            driver.conv_id
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Apply model override (required on BOTH new and resume).
         if let Some(model_id) = driver.model.clone() {
-            driver
-                .call(
-                    "session/set_model",
-                    json!({
-                        "sessionId": driver.conv_id,
-                        "modelId": model_id,
-                    }),
-                    AGY_RPC_TIMEOUT,
-                )
-                .await
-                .map_err(|e| driver.annotate_error("agy session/set_model failed", e))?;
+            match cli {
+                CodingCli::Agy => {
+                    driver
+                        .call(
+                            "session/set_model",
+                            json!({
+                                "sessionId": driver.conv_id,
+                                "modelId": model_id,
+                            }),
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| driver.annotate_error("agy session/set_model failed", e))?;
+                }
+                CodingCli::Claude => {
+                    match driver
+                        .call(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": driver.conv_id,
+                                "configId": "model",
+                                "value": model_id,
+                            }),
+                            ACP_RPC_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(CallError::Rpc(rpc_err)) => {
+                            tracing::debug!(
+                                "claude session/set_config_option(model) rejected ({rpc_err}); falling back to session/set_model"
+                            );
+                            driver
+                                .call(
+                                    "session/set_model",
+                                    json!({
+                                        "sessionId": driver.conv_id,
+                                        "modelId": model_id,
+                                    }),
+                                    ACP_RPC_TIMEOUT,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    driver.annotate_error("claude session/set_model failed", e)
+                                })?;
+                        }
+                        Err(e) => {
+                            return Err(
+                                driver.annotate_error("claude session/set_config_option failed", e)
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         Ok(driver)
+    }
+
+    pub fn cli(&self) -> CodingCli {
+        self.cli
     }
 
     pub fn conv_id(&self) -> &str {
@@ -474,12 +953,15 @@ impl AgyAcpDriver {
     }
 
     /// Execute one `session/prompt` turn, collecting `agent_message_chunk` text
-    /// deltas and `session_info_update` titles until `session/prompt` returns.
+    /// deltas, `session_info_update` titles, permission checks, and
+    /// `elicitation/create` interactive questions until `session/prompt` returns.
     pub async fn send_turn(
         &mut self,
         prompt: &str,
         mut cancel: Option<oneshot::Receiver<()>>,
+        elicitation_sink: Option<ElicitationSink>,
     ) -> Result<DriverTurnOutput> {
+        let cli = self.cli;
         let mut sub = self.subscribe(&self.conv_id);
         let mut prompt_rx = self.start_call(
             "session/prompt",
@@ -493,8 +975,8 @@ impl AgyAcpDriver {
         let mut title: Option<String> = None;
         let mut cancelled = false;
         let mut abort_reason: Option<String> = None;
-        let turn_started = tokio::time::Instant::now();
-        let mut last_activity = turn_started;
+        let mut turn_segment_started = tokio::time::Instant::now();
+        let mut last_activity = turn_segment_started;
         let mut idle_confirmations: u32 = 0;
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
         let mut tool_call_count: usize = 0;
@@ -502,44 +984,46 @@ impl AgyAcpDriver {
         let turn_limit: Option<Duration> = self
             .max_turn_override
             .or_else(|| (self.max_turn_secs > 0).then(|| Duration::from_secs(self.max_turn_secs)));
-        let mut turn_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
-            turn_limit.map(|d| Box::pin(tokio::time::sleep(d)));
+        let mut remaining_turn_budget: Option<Duration> = turn_limit;
+        let mut turn_deadline: Option<Pin<Box<tokio::time::Sleep>>> =
+            remaining_turn_budget.map(|d| Box::pin(tokio::time::sleep(d)));
         let mut watchdog = tokio::time::interval_at(
             tokio::time::Instant::now() + self.watchdog_interval,
             self.watchdog_interval,
         );
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut cancel_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut cancel_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
-        let prompt_result = loop {
+        let prompt_result = 'turn: loop {
             tokio::select! {
                 res = &mut prompt_rx => {
-                    break match res {
+                    break 'turn match res {
                         Ok(inner) => inner,
                         Err(_) => Err(CallError::Closed),
                     };
                 }
                 event = sub.rx.recv() => {
                     match event {
-                        Some(SessionEvent::Update(update)) => {
+                        Some(CodingSessionEvent::Update(update)) => {
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
                             if !cancelled
-                                && let Some(limit) = turn_limit
-                                && turn_started.elapsed() >= limit
+                                && let Some(rem) = remaining_turn_budget
+                                && turn_segment_started.elapsed() >= rem
                             {
+                                let limit = turn_limit.unwrap_or(rem);
                                 tracing::warn!(
-                                    "agy coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
+                                    "{cli} coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
                                     self.conv_id,
                                     limit.as_secs_f64()
                                 );
                                 abort_reason = Some(format!(
-                                    "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                                    "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
                                     limit.as_secs()
                                 ));
                                 cancelled = true;
                                 self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                                 continue;
                             }
                             if let Some(delta) = acp::chunk_text(&update) {
@@ -552,7 +1036,7 @@ impl AgyAcpDriver {
                                 && update.get("sessionUpdate").and_then(Value::as_str)
                                     == Some("tool_call")
                             {
-                                count_agy_tool_call(
+                                count_tool_call(
                                     &mut seen_tool_calls,
                                     &mut tool_call_count,
                                     &update,
@@ -561,85 +1045,200 @@ impl AgyAcpDriver {
                                     && tool_call_count > limit
                                 {
                                     tracing::warn!(
-                                        "agy coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
+                                        "{cli} coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
                                         self.conv_id
                                     );
                                     abort_reason = Some(format!(
-                                        "orchestrated agy turn exceeded coding.max_tool_calls ({limit})"
+                                        "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
                                     ));
                                     cancelled = true;
                                     self.cancel_turn();
                                     cancel_deadline =
-                                        Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                        Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                                 }
                             }
                         }
-                        Some(SessionEvent::Permission { id, params }) => {
+                        Some(CodingSessionEvent::Permission { id, params }) => {
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
                             if cancelled {
                                 self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
                                 continue;
                             }
-                            if let Some(limit) = turn_limit
-                                && turn_started.elapsed() >= limit
+                            if let Some(rem) = remaining_turn_budget
+                                && turn_segment_started.elapsed() >= rem
                             {
+                                let limit = turn_limit.unwrap_or(rem);
                                 tracing::warn!(
-                                    "agy coding session {} exceeded max_turn_secs ({:.1}s) at permission request; cancelling turn",
+                                    "{cli} coding session {} exceeded max_turn_secs ({:.1}s) at permission request; cancelling turn",
                                     self.conv_id,
                                     limit.as_secs_f64()
                                 );
                                 self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
                                 abort_reason = Some(format!(
-                                    "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                                    "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
                                     limit.as_secs()
                                 ));
                                 cancelled = true;
                                 self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                                 continue;
                             }
                             if let Some(tc) = params.get("toolCall") {
-                                count_agy_tool_call(&mut seen_tool_calls, &mut tool_call_count, tc);
+                                count_tool_call(&mut seen_tool_calls, &mut tool_call_count, tc);
                             }
                             if let Some(limit) = max_tool_calls
                                 && tool_call_count > limit
                             {
                                 tracing::warn!(
-                                    "agy coding session {} exceeded coding.max_tool_calls ({limit}) at permission request; cancelling turn",
+                                    "{cli} coding session {} exceeded coding.max_tool_calls ({limit}) at permission request; cancelling turn",
                                     self.conv_id
                                 );
                                 self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
                                 abort_reason = Some(format!(
-                                    "orchestrated agy turn exceeded coding.max_tool_calls ({limit})"
+                                    "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
                                 ));
                                 cancelled = true;
                                 self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                                 continue;
                             }
-                            let denied_word = acp::permission_command(&params)
-                                .and_then(|cmd| self.deny_policy.denied_word(&cmd));
-                            let outcome = if let Some(word) = denied_word {
+                            self.handle_permission_request(id, &params);
+                        }
+                        Some(CodingSessionEvent::Elicitation { id, params }) => {
+                            last_activity = tokio::time::Instant::now();
+                            idle_confirmations = 0;
+                            if cancelled {
+                                self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
+                                continue;
+                            }
+                            let Some(sink) = elicitation_sink.as_ref() else {
                                 tracing::warn!(
-                                    "agy coding session {}: refused permission request for denied command `{word}`",
+                                    "{cli} coding session {} received elicitation/create with no handler; replying cancel",
                                     self.conv_id
                                 );
-                                acp::permission_outcome(
-                                    &params,
-                                    &["reject_once", "reject_always", "reject"],
-                                )
-                            } else {
-                                acp::permission_outcome(
-                                    &params,
-                                    &["allow_once", "allow_always", "allow"],
-                                )
+                                self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
+                                continue;
                             };
-                            self.respond(id, outcome);
+
+                            // Pause max_turn_secs timer while awaiting the user/orchestrator answer.
+                            if let Some(rem) = remaining_turn_budget {
+                                remaining_turn_budget =
+                                    Some(rem.saturating_sub(turn_segment_started.elapsed()));
+                                turn_deadline = None;
+                            }
+
+                            let question = parse_elicitation_params(&params);
+                            let (reply_tx, mut reply_rx) = oneshot::channel();
+                            let sink_fut = sink(question, reply_tx);
+                            tokio::pin!(sink_fut);
+
+                            // Wait for the sink to persist `NeedsAttention` and arm the reply slot
+                            // (staying responsive to cancellation).
+                            let mut cancelled_during_sink = false;
+                            tokio::select! {
+                                () = &mut sink_fut => {}
+                                _ = async {
+                                    match cancel.as_mut() {
+                                        Some(rx) => {
+                                            let _ = rx.await;
+                                        }
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    cancelled_during_sink = true;
+                                }
+                            }
+                            if cancelled_during_sink {
+                                self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
+                                cancelled = true;
+                                self.cancel_turn();
+                                cancel_deadline =
+                                    Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
+                                continue;
+                            }
+
+                            // Await the answer while keeping child-exit & cancel handling active.
+                            loop {
+                                tokio::select! {
+                                    reply = &mut reply_rx => {
+                                        let effective = reply.unwrap_or(CodingElicitationReply::Cancel);
+                                        self.respond(id, effective.to_acp_result());
+                                        break;
+                                    }
+                                    res = &mut prompt_rx => {
+                                        break 'turn match res {
+                                            Ok(inner) => inner,
+                                            Err(_) => Err(CallError::Closed),
+                                        };
+                                    }
+                                    ev = sub.rx.recv() => {
+                                        match ev {
+                                            Some(CodingSessionEvent::Update(update)) => {
+                                                if let Some(delta) = acp::chunk_text(&update) {
+                                                    text.push_str(delta);
+                                                }
+                                                if let Some(t) = Self::extract_session_info_title(&update) {
+                                                    title = Some(t);
+                                                }
+                                            }
+                                            Some(CodingSessionEvent::Permission { id: pid, params: pparams }) => {
+                                                self.handle_permission_request(pid, &pparams);
+                                            }
+                                            Some(CodingSessionEvent::Elicitation { id: nested_id, .. }) => {
+                                                self.respond(nested_id, CodingElicitationReply::Cancel.to_acp_result());
+                                            }
+                                            None => {
+                                                break 'turn match tokio::time::timeout(Duration::from_secs(1), &mut prompt_rx).await {
+                                                    Ok(Ok(inner)) => inner,
+                                                    _ => Err(CallError::Closed),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    _ = async {
+                                        match cancel.as_mut() {
+                                            Some(rx) => {
+                                                let _ = rx.await;
+                                            }
+                                            None => std::future::pending::<()>().await,
+                                        }
+                                    }, if !cancelled => {
+                                        self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
+                                        cancelled = true;
+                                        self.cancel_turn();
+                                        cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
+                                        break;
+                                    }
+                                    _ = watchdog.tick() => {
+                                        if let Ok(Some(status)) = self.child.try_wait() {
+                                            break 'turn match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
+                                                Ok(Ok(inner)) => inner,
+                                                Ok(Err(_)) => Err(CallError::Closed),
+                                                Err(_) => {
+                                                    tracing::warn!(
+                                                        "{cli} child exited ({status}) while awaiting elicitation reply"
+                                                    );
+                                                    Err(CallError::Closed)
+                                                }
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Resume remaining max_turn_secs budget.
+                            turn_segment_started = tokio::time::Instant::now();
+                            last_activity = turn_segment_started;
+                            idle_confirmations = 0;
+                            if !cancelled {
+                                turn_deadline = remaining_turn_budget
+                                    .map(|rem| Box::pin(tokio::time::sleep(rem)));
+                            }
                         }
                         None => {
                             // Stream closed; wait briefly for prompt_rx to report Closed or final reply.
-                            break match tokio::time::timeout(Duration::from_secs(1), &mut prompt_rx).await {
+                            break 'turn match tokio::time::timeout(Duration::from_secs(1), &mut prompt_rx).await {
                                 Ok(Ok(inner)) => inner,
                                 _ => Err(CallError::Closed),
                             };
@@ -656,7 +1255,7 @@ impl AgyAcpDriver {
                 }, if !cancelled => {
                     cancelled = true;
                     self.cancel_turn();
-                    cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                 }
                 _ = async {
                     match turn_deadline.as_mut() {
@@ -666,17 +1265,17 @@ impl AgyAcpDriver {
                 }, if !cancelled && turn_deadline.is_some() => {
                     let limit = turn_limit.unwrap_or_default();
                     tracing::warn!(
-                        "agy coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
+                        "{cli} coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
                         self.conv_id,
                         limit.as_secs_f64()
                     );
                     abort_reason = Some(format!(
-                        "orchestrated agy turn exceeded coding.max_turn_secs ({}s)",
+                        "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
                         limit.as_secs()
                     ));
                     cancelled = true;
                     self.cancel_turn();
-                    cancel_deadline = Some(Box::pin(tokio::time::sleep(AGY_CANCEL_GRACE)));
+                    cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                 }
                 _ = async {
                     match cancel_deadline.as_mut() {
@@ -685,21 +1284,21 @@ impl AgyAcpDriver {
                     }
                 }, if cancelled && cancel_deadline.is_some() => {
                     tracing::warn!(
-                        "agy session {} did not reply to session/prompt after session/cancel; aborting wait",
+                        "{cli} session {} did not reply to session/prompt after session/cancel; aborting wait",
                         self.conv_id
                     );
-                    break Err(CallError::Closed);
+                    break 'turn Err(CallError::Closed);
                 }
                 _ = watchdog.tick() => {
                     match self.child.try_wait() {
                         Ok(Some(status)) => {
                             // Child exited: give prompt_rx a tiny window in case the final reply raced with exit.
-                            break match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
+                            break 'turn match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
                                 Ok(Ok(inner)) => inner,
                                 Ok(Err(_)) => Err(CallError::Closed),
                                 Err(_) => {
                                     tracing::warn!(
-                                        "agy child exited ({status}) without replying to session/prompt"
+                                        "{cli} child exited ({status}) without replying to session/prompt"
                                     );
                                     Err(CallError::Closed)
                                 }
@@ -707,11 +1306,13 @@ impl AgyAcpDriver {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            tracing::debug!("agy try_wait error: {e}");
+                            tracing::debug!("{cli} try_wait error: {e}");
                         }
                     }
 
-                    if last_activity.elapsed() >= self.idle_silence_threshold
+                    // The `conversation_summaries.db` idle watchdog applies strictly to `agy`.
+                    if cli == CodingCli::Agy
+                        && last_activity.elapsed() >= self.idle_silence_threshold
                         && let Some(conv_id) = self.conversation_id().map(ToOwned::to_owned)
                     {
                         let dir_override = self.agy_dir_override.clone();
@@ -733,7 +1334,7 @@ impl AgyAcpDriver {
                                 tracing::warn!(
                                     "agy session {conv_id} is idle in conversation_summaries.db with no prompt reply; synthesizing turn completion"
                                 );
-                                break Ok(Value::Null);
+                                break 'turn Ok(Value::Null);
                             }
                         } else {
                             idle_confirmations = 0;
@@ -747,7 +1348,7 @@ impl AgyAcpDriver {
 
         // Drain any trailing buffered updates already in the channel.
         while let Ok(ev) = sub.rx.try_recv() {
-            if let SessionEvent::Update(update) = ev {
+            if let CodingSessionEvent::Update(update) = ev {
                 if let Some(delta) = acp::chunk_text(&update) {
                     text.push_str(delta);
                 }
@@ -776,8 +1377,24 @@ impl AgyAcpDriver {
                     total_cost_usd: None,
                 })
             }
-            Err(e) => Err(self.annotate_error("agy session/prompt failed", e)),
+            Err(e) => Err(self.annotate_error(&format!("{cli} session/prompt failed"), e)),
         }
+    }
+
+    fn handle_permission_request(&self, id: Value, params: &Value) {
+        let denied_word =
+            acp::permission_command(params).and_then(|cmd| self.deny_policy.denied_word(&cmd));
+        let outcome = if let Some(word) = denied_word {
+            tracing::warn!(
+                "{} coding session {}: refused permission request for denied command `{word}`",
+                self.cli,
+                self.conv_id
+            );
+            acp::permission_outcome(params, &["reject_once", "reject_always", "reject"])
+        } else {
+            acp::permission_outcome(params, &["allow_once", "allow_always", "allow"])
+        };
+        self.respond(id, outcome);
     }
 
     pub fn cancel_turn(&self) {
@@ -787,7 +1404,7 @@ impl AgyAcpDriver {
     }
 
     /// Cleanly close the ACP session (`session/cancel` → `session/close`) so
-    /// the worker flushes SQLite and releases `presence/<uuid>.lock`.
+    /// the subprocess flushes SQLite / JSONL transcripts before takeover or exit.
     pub async fn close(mut self) {
         if !self.conv_id.is_empty() {
             self.notify("session/cancel", json!({"sessionId": self.conv_id}));
@@ -795,7 +1412,7 @@ impl AgyAcpDriver {
                 .call(
                     "session/close",
                     json!({"sessionId": self.conv_id}),
-                    AGY_CLOSE_TIMEOUT,
+                    ACP_CLOSE_TIMEOUT,
                 )
                 .await;
         }
@@ -816,13 +1433,13 @@ impl AgyAcpDriver {
         }
     }
 
-    fn subscribe(&self, session: &str) -> AgySubscription {
+    fn subscribe(&self, session: &str) -> AcpSubscription {
         let token = self.next_sub.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(session.to_string(), (token, tx));
         }
-        AgySubscription {
+        AcpSubscription {
             session: session.to_string(),
             token,
             rx,
@@ -896,7 +1513,7 @@ impl AgyAcpDriver {
     }
 }
 
-impl Drop for AgyAcpDriver {
+impl Drop for AcpCodingDriver {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             kill_pgid(self.pgid, libc::SIGKILL);
@@ -904,14 +1521,14 @@ impl Drop for AgyAcpDriver {
     }
 }
 
-struct AgySubscription {
+struct AcpSubscription {
     session: String,
     token: u64,
-    rx: mpsc::UnboundedReceiver<SessionEvent>,
+    rx: mpsc::UnboundedReceiver<CodingSessionEvent>,
     sessions: SessionSubMap,
 }
 
-impl Drop for AgySubscription {
+impl Drop for AcpSubscription {
     fn drop(&mut self) {
         if let Ok(mut map) = self.sessions.lock()
             && map
@@ -923,7 +1540,7 @@ impl Drop for AgySubscription {
     }
 }
 
-fn count_agy_tool_call(seen: &mut HashSet<String>, count: &mut usize, tool_call: &Value) {
+fn count_tool_call(seen: &mut HashSet<String>, count: &mut usize, tool_call: &Value) {
     match acp::tool_call_id(tool_call) {
         Some(id) => {
             if seen.insert(id.to_string()) {
@@ -936,26 +1553,27 @@ fn count_agy_tool_call(seen: &mut HashSet<String>, count: &mut usize, tool_call:
     }
 }
 
-async fn agy_read_loop<R: tokio::io::AsyncBufRead + Unpin>(
+async fn acp_read_loop<R: tokio::io::AsyncBufRead + Unpin>(
     mut reader: R,
     pending: PendingMap,
     sessions: SessionSubMap,
     out: mpsc::UnboundedSender<String>,
+    tag: &'static str,
 ) {
     loop {
         let line = match lines::read(&mut reader, MAX_AGENT_LINE).await {
             Ok(Line::Text(line)) => line,
             Ok(Line::Eof) => break,
             Ok(Line::TooLong(n)) => {
-                tracing::warn!("coding-agy: skipped {n}-byte line");
+                tracing::warn!("{tag}: skipped {n}-byte line");
                 continue;
             }
             Ok(Line::NotUtf8) => {
-                tracing::warn!("coding-agy: skipped non-UTF-8 line");
+                tracing::warn!("{tag}: skipped non-UTF-8 line");
                 continue;
             }
             Err(e) => {
-                tracing::debug!("coding-agy read error: {e}");
+                tracing::debug!("{tag} read error: {e}");
                 break;
             }
         };
@@ -966,7 +1584,7 @@ async fn agy_read_loop<R: tokio::io::AsyncBufRead + Unpin>(
             Ok(Value::Object(map)) => Value::Object(map),
             _ => continue,
         };
-        agy_dispatch(message, &pending, &sessions, &out);
+        acp_dispatch(message, &pending, &sessions, &out);
     }
 
     if let Ok(mut pending) = pending.lock() {
@@ -979,7 +1597,7 @@ async fn agy_read_loop<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-fn agy_dispatch(
+fn acp_dispatch(
     message: Value,
     pending: &PendingMap,
     sessions: &SessionSubMap,
@@ -1001,7 +1619,7 @@ fn agy_dispatch(
                     .ok()
                     .and_then(|map| map.get(session).map(|(_, tx)| tx.clone()))
                     .is_some_and(|tx| {
-                        tx.send(SessionEvent::Permission {
+                        tx.send(CodingSessionEvent::Permission {
                             id: id.clone(),
                             params,
                         })
@@ -1012,6 +1630,31 @@ fn agy_dispatch(
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {"outcome": {"outcome": "cancelled"}},
+                    });
+                    let _ = out.send(reply.to_string());
+                }
+            } else if method == "elicitation/create" {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                let session = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let delivered = sessions
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(session).map(|(_, tx)| tx.clone()))
+                    .is_some_and(|tx| {
+                        tx.send(CodingSessionEvent::Elicitation {
+                            id: id.clone(),
+                            params,
+                        })
+                        .is_ok()
+                    });
+                if !delivered {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"action": "cancel"},
                     });
                     let _ = out.send(reply.to_string());
                 }
@@ -1038,7 +1681,7 @@ fn agy_dispatch(
                     .ok()
                     .and_then(|map| map.get(session).map(|(_, tx)| tx.clone()))
                 {
-                    let _ = tx.send(SessionEvent::Update(update));
+                    let _ = tx.send(CodingSessionEvent::Update(update));
                 }
             }
         }
@@ -1067,360 +1710,6 @@ fn agy_dispatch(
             let _ = tx.send(res);
         }
         (None, None) => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ClaudeStreamDriver (`claude 2.1.333` native `stream-json`)
-// ---------------------------------------------------------------------------
-
-/// Parsed event from one line of `claude -p --output-format stream-json`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ClaudeStreamEvent {
-    /// `type == "system"`, `subtype == "init"` carrying the conversation UUID.
-    Init {
-        session_id: String,
-        model: Option<String>,
-    },
-    /// Streaming text delta from `stream_event` → `content_block_delta` → `text_delta`.
-    TextDelta {
-        text: String,
-        session_id: Option<String>,
-    },
-    /// Full assistant message (`type == "assistant"`).
-    AssistantMessage {
-        text: String,
-        session_id: Option<String>,
-    },
-    /// Turn completion record (`type == "result"`).
-    Result {
-        result: String,
-        is_error: bool,
-        session_id: Option<String>,
-        total_cost_usd: Option<f64>,
-        subtype: Option<String>,
-    },
-    /// Any recognized or unknown non-fatal event (e.g. `rate_limit_event`,
-    /// `system/status`, `user`, `tool_progress`, etc.).
-    Ignored {
-        event_type: String,
-        session_id: Option<String>,
-    },
-}
-
-/// Format one user turn line for `claude -p --input-format stream-json`.
-pub fn format_claude_user_turn(prompt: &str) -> String {
-    json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": prompt,
-        },
-        "parent_tool_use_id": null,
-    })
-    .to_string()
-}
-
-/// Parse one NDJSON stdout line emitted by `claude -p --output-format stream-json`.
-///
-/// Unknown `type` values (such as `rate_limit_event`) and unknown `system`
-/// subtypes (such as `status`) are gracefully returned as [`ClaudeStreamEvent::Ignored`]
-/// rather than errors. Returns `None` only for empty or non-JSON lines.
-pub fn parse_claude_stream_line(line: &str) -> Option<ClaudeStreamEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let obj = val.as_object()?;
-    let event_type = obj.get("type").and_then(Value::as_str)?;
-    let session_id = obj
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
-    match event_type {
-        "system" => {
-            let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("");
-            if subtype == "init"
-                && let Some(sid) = session_id
-            {
-                let model = obj
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                return Some(ClaudeStreamEvent::Init {
-                    session_id: sid,
-                    model,
-                });
-            }
-            Some(ClaudeStreamEvent::Ignored {
-                event_type: if subtype.is_empty() {
-                    "system".to_string()
-                } else {
-                    format!("system/{subtype}")
-                },
-                session_id,
-            })
-        }
-        "stream_event" => {
-            if let Some(ev) = obj.get("event").and_then(Value::as_object)
-                && ev.get("type").and_then(Value::as_str) == Some("content_block_delta")
-                && let Some(delta) = ev.get("delta").and_then(Value::as_object)
-                && delta.get("type").and_then(Value::as_str) == Some("text_delta")
-                && let Some(text) = delta.get("text").and_then(Value::as_str)
-            {
-                return Some(ClaudeStreamEvent::TextDelta {
-                    text: text.to_string(),
-                    session_id,
-                });
-            }
-            Some(ClaudeStreamEvent::Ignored {
-                event_type: "stream_event".to_string(),
-                session_id,
-            })
-        }
-        "assistant" => {
-            let mut text = String::new();
-            if let Some(blocks) = obj
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-            {
-                for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("text")
-                        && let Some(t) = block.get("text").and_then(Value::as_str)
-                    {
-                        text.push_str(t);
-                    }
-                }
-            }
-            Some(ClaudeStreamEvent::AssistantMessage { text, session_id })
-        }
-        "result" => {
-            let result = obj
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let is_error = obj
-                .get("is_error")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let total_cost_usd = obj.get("total_cost_usd").and_then(Value::as_f64);
-            let subtype = obj
-                .get("subtype")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            Some(ClaudeStreamEvent::Result {
-                result,
-                is_error,
-                session_id,
-                total_cost_usd,
-                subtype,
-            })
-        }
-        other => Some(ClaudeStreamEvent::Ignored {
-            event_type: other.to_string(),
-            session_id,
-        }),
-    }
-}
-
-/// Native `stream-json` driver for `claude 2.1.333`.
-pub struct ClaudeStreamDriver {
-    child: Child,
-    pgid: Option<i32>,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    stderr_tail: Arc<Mutex<String>>,
-    conv_id: Option<String>,
-}
-
-impl ClaudeStreamDriver {
-    /// Spawn `claude -p --input-format stream-json --output-format stream-json`.
-    pub fn spawn(cfg: DriverSpawnConfig) -> Result<Self> {
-        let mut cmd = build_claude_command(&cfg);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning `{}` stream-json", cfg.coding_config.claude_bin))?;
-        let pgid = child.id().and_then(|id| i32::try_from(id).ok());
-
-        let stdin = child.stdin.take().context("claude missing stdin")?;
-        let stdout = child.stdout.take().context("claude missing stdout")?;
-        let stderr = child.stderr.take().context("claude missing stderr")?;
-
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        tokio::spawn(drain_stderr_lossy(
-            BufReader::new(stderr),
-            Arc::clone(&stderr_tail),
-            "coding-claude",
-        ));
-
-        Ok(Self {
-            child,
-            pgid,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            stderr_tail,
-            conv_id: cfg
-                .resume_conv_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-        })
-    }
-
-    pub fn conv_id(&self) -> Option<&str> {
-        self.conv_id.as_deref()
-    }
-
-    /// Write one NDJSON user turn to stdin and stream stdout until `type == "result"`.
-    pub async fn send_turn(
-        &mut self,
-        prompt: &str,
-        mut cancel: Option<oneshot::Receiver<()>>,
-    ) -> Result<DriverTurnOutput> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| anyhow!("claude stdin already closed"))?;
-        let payload = format_claude_user_turn(prompt);
-        stdin
-            .write_all(payload.as_bytes())
-            .await
-            .context("writing turn to claude stdin")?;
-        stdin
-            .write_all(b"\n")
-            .await
-            .context("writing newline to claude stdin")?;
-        stdin.flush().await.context("flushing claude stdin")?;
-
-        let mut delta_text = String::new();
-        let mut last_assistant_text = String::new();
-
-        loop {
-            let line = tokio::select! {
-                read = lines::read(&mut self.stdout, MAX_AGENT_LINE) => {
-                    match read.context("reading claude stream-json stdout")? {
-                        Line::Text(line) => line,
-                        Line::Eof => {
-                            let tail = self
-                                .stderr_tail
-                                .lock()
-                                .map(|t| last_lines(t.trim(), 3))
-                                .unwrap_or_default();
-                            if tail.is_empty() {
-                                bail!("claude process exited before emitting result");
-                            }
-                            bail!("claude process exited before emitting result (stderr: {tail})");
-                        }
-                        Line::TooLong(n) => {
-                            tracing::warn!("coding-claude: skipped {n}-byte line");
-                            continue;
-                        }
-                        Line::NotUtf8 => {
-                            tracing::warn!("coding-claude: skipped non-UTF-8 line");
-                            continue;
-                        }
-                    }
-                }
-                _ = async {
-                    match cancel.as_mut() {
-                        Some(rx) => {
-                            let _ = rx.await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    bail!("claude turn cancelled");
-                }
-            };
-
-            let Some(event) = parse_claude_stream_line(&line) else {
-                continue;
-            };
-            match event {
-                ClaudeStreamEvent::Init { session_id, .. } => {
-                    self.conv_id = Some(session_id);
-                }
-                ClaudeStreamEvent::TextDelta { text, session_id } => {
-                    if self.conv_id.is_none() && session_id.is_some() {
-                        self.conv_id = session_id;
-                    }
-                    delta_text.push_str(&text);
-                }
-                ClaudeStreamEvent::AssistantMessage { text, session_id } => {
-                    if self.conv_id.is_none() && session_id.is_some() {
-                        self.conv_id = session_id;
-                    }
-                    if !text.is_empty() {
-                        last_assistant_text = text;
-                    }
-                }
-                ClaudeStreamEvent::Result {
-                    result,
-                    is_error,
-                    session_id,
-                    total_cost_usd,
-                    subtype,
-                } => {
-                    if let Some(sid) = session_id {
-                        self.conv_id = Some(sid);
-                    }
-                    let final_text = if !result.trim().is_empty() {
-                        result.trim().to_string()
-                    } else if !delta_text.trim().is_empty() {
-                        delta_text.trim().to_string()
-                    } else {
-                        last_assistant_text.trim().to_string()
-                    };
-                    return Ok(DriverTurnOutput {
-                        conv_id: self.conv_id.clone(),
-                        text: final_text,
-                        title: None,
-                        stop_reason: subtype,
-                        is_error,
-                        total_cost_usd,
-                    });
-                }
-                ClaudeStreamEvent::Ignored { session_id, .. } => {
-                    if self.conv_id.is_none() && session_id.is_some() {
-                        self.conv_id = session_id;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Drop stdin cleanly and wait up to 5 seconds for `claude` to exit and
-    /// flush its JSONL transcript before sending `SIGTERM` / `SIGKILL`.
-    pub async fn close(mut self) {
-        self.stdin.take();
-        if tokio::time::timeout(CLAUDE_EXIT_WAIT, self.child.wait())
-            .await
-            .is_err()
-        {
-            kill_pgid(self.pgid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-                .await
-                .is_err()
-            {
-                kill_pgid(self.pgid, libc::SIGKILL);
-                let _ = self.child.wait().await;
-            }
-        }
-    }
-}
-
-impl Drop for ClaudeStreamDriver {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            kill_pgid(self.pgid, libc::SIGKILL);
-        }
     }
 }
 

@@ -27,7 +27,7 @@ use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 8;
+pub const DB_SCHEMA_VERSION: i32 = 9;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -1295,7 +1295,8 @@ CREATE TABLE IF NOT EXISTS coding_sessions (
     handed_off_at       INTEGER,
     last_summary        TEXT NOT NULL DEFAULT '',
     last_error          TEXT,
-    parent_turn_id      INTEGER
+    parent_turn_id      INTEGER,
+    pending_question_json TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
@@ -1507,8 +1508,23 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                  WHERE parent_turn_id IS NOT NULL;",
         )
         .context("creating idx_coding_sessions_parent_turn for schema v8")?;
-        tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     }
+    if version < 9 {
+        // Safe additive v8 -> v9 migration: persist `pending_question_json` on
+        // `coding_sessions` for ACP `elicitation/create` (`AskUserQuestion`).
+        tx.execute_batch(SCHEMA_CODING_SESSIONS)
+            .context("ensuring coding_sessions table for schema v9")?;
+        let has_pending_question: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('coding_sessions') WHERE name = 'pending_question_json')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_pending_question {
+            tx.execute_batch("ALTER TABLE coding_sessions ADD COLUMN pending_question_json TEXT;")
+                .context("adding pending_question_json column to coding_sessions for schema v9")?;
+        }
+    }
+    tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -1687,21 +1703,22 @@ fn reconcile_orphaned_coding_sessions_conn(conn: &Connection, now_ms: i64) -> Re
                  ELSE owner
              END,
              handback_requested = 0,
+             pending_question_json = NULL,
              last_error = CASE
                  WHEN conv_id IS NOT NULL AND trim(conv_id) != '' THEN last_error
                  WHEN status = 'spawning' THEN COALESCE(last_error, 'daemon restarted while spawning')
                  ELSE COALESCE(last_error, 'daemon restarted before session became idle')
              END,
              updated_at = ?1
-         WHERE status IN ('spawning', 'running', 'handing_back')",
+         WHERE status IN ('spawning', 'running', 'handing_back', 'needs_attention')",
         params![now_ms],
     )?;
     Ok(n)
 }
 
 /// Transition any orphaned in-flight `coding_sessions` rows (`spawning`,
-/// `running`, `handing_back`) on daemon restart so sessions never remain stuck
-/// in `running`.
+/// `running`, `handing_back`, `needs_attention`) on daemon restart so sessions
+/// never remain stuck awaiting an unreachable process.
 pub fn reconcile_orphaned_coding_sessions(state_dir: &Path, now_ms: i64) -> Result<usize> {
     let conn = open_migrated_writer(state_dir)?;
     reconcile_orphaned_coding_sessions_conn(&conn, now_ms)
@@ -5210,7 +5227,44 @@ impl fmt::Display for CodingSessionStatus {
     }
 }
 
-/// One row from the `coding_sessions` table (schema v6).
+/// One selectable option in a pending coding-session question (`elicitation/create`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingQuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One structured question field extracted from an ACP `elicitation/create` form schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingQuestionItem {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<CodingQuestionOption>,
+}
+
+/// Active question awaiting user or orchestrator input on a `needs_attention` coding session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingPendingQuestion {
+    pub message: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<CodingQuestionItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_schema: Option<serde_json::Value>,
+}
+
+/// One row from the `coding_sessions` table (schema v9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingSessionRecord {
     pub id: String,
@@ -5242,6 +5296,8 @@ pub struct CodingSessionRecord {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<CodingPendingQuestion>,
 }
 
 /// Partial state update for an existing row in `coding_sessions`.
@@ -5260,12 +5316,13 @@ pub struct CodingSessionStateUpdate {
     pub last_summary: Option<String>,
     pub last_error: Option<Option<String>>,
     pub parent_turn_id: Option<Option<u64>>,
+    pub pending_question: Option<Option<CodingPendingQuestion>>,
     pub updated_at_ms: i64,
 }
 
 const CODING_SESSION_COLUMNS: &str = "id, cli, conv_id, project_slug, cwd, title, model, \
     owner, status, tmux_pane, tmux_window, handback_requested, created_at, updated_at, \
-    handed_off_at, last_summary, last_error, parent_turn_id";
+    handed_off_at, last_summary, last_error, parent_turn_id, pending_question_json";
 
 fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSessionRecord> {
     let id: String = row.get(0)?;
@@ -5286,6 +5343,10 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
     let last_summary: String = row.get(15)?;
     let last_error: Option<String> = row.get(16)?;
     let parent_turn_id: Option<i64> = row.get(17)?;
+    let pending_question_json: Option<String> = row.get(18)?;
+    let pending_question = pending_question_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<CodingPendingQuestion>(raw).ok());
 
     Ok(CodingSessionRecord {
         id,
@@ -5306,18 +5367,25 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
         last_summary,
         last_error,
         parent_turn_id: parent_turn_id.and_then(|v| u64::try_from(v).ok()),
+        pending_question,
     })
 }
 
 fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> Result<()> {
     let parent_turn_id_i64 = rec.parent_turn_id.and_then(|v| i64::try_from(v).ok());
+    let pending_question_json = rec
+        .pending_question
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serializing coding session pending_question")?;
     conn.execute(
         "INSERT INTO coding_sessions (
             id, cli, conv_id, project_slug, cwd, title, model,
             owner, status, tmux_pane, tmux_window, handback_requested,
             created_at, updated_at, handed_off_at, last_summary, last_error,
-            parent_turn_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            parent_turn_id, pending_question_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
             cli = excluded.cli,
             conv_id = excluded.conv_id,
@@ -5334,7 +5402,8 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             handed_off_at = excluded.handed_off_at,
             last_summary = excluded.last_summary,
             last_error = excluded.last_error,
-            parent_turn_id = excluded.parent_turn_id",
+            parent_turn_id = excluded.parent_turn_id,
+            pending_question_json = excluded.pending_question_json",
         params![
             rec.id,
             rec.cli,
@@ -5354,6 +5423,7 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             rec.last_summary,
             rec.last_error,
             parent_turn_id_i64,
+            pending_question_json,
         ],
     )
     .with_context(|| format!("upserting coding session `{}`", rec.id))?;
@@ -5418,12 +5488,21 @@ fn update_coding_session_state_conn(
     if let Some(parent_turn_id) = update.parent_turn_id {
         rec.parent_turn_id = parent_turn_id;
     }
+    if let Some(pending_question) = &update.pending_question {
+        rec.pending_question = pending_question.clone();
+    }
     rec.updated_at_ms = if update.updated_at_ms > 0 {
         update.updated_at_ms
     } else {
         unix_timestamp_ms()
     };
     let parent_turn_id_i64 = rec.parent_turn_id.and_then(|v| i64::try_from(v).ok());
+    let pending_question_json = rec
+        .pending_question
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serializing coding session pending_question")?;
     let changed = conn.execute(
         "UPDATE coding_sessions
          SET conv_id = ?2,
@@ -5439,7 +5518,8 @@ fn update_coding_session_state_conn(
              handed_off_at = ?12,
              last_summary = ?13,
              last_error = ?14,
-             parent_turn_id = ?15
+             parent_turn_id = ?15,
+             pending_question_json = ?16
          WHERE id = ?1",
         params![
             rec.id,
@@ -5457,6 +5537,7 @@ fn update_coding_session_state_conn(
             rec.last_summary,
             rec.last_error,
             parent_turn_id_i64,
+            pending_question_json,
         ],
     )?;
     Ok(changed > 0)
@@ -7985,6 +8066,7 @@ mod tests {
             last_summary: "Inspecting handlers".to_string(),
             last_error: None,
             parent_turn_id: Some(77),
+            pending_question: None,
         };
         store.upsert_coding_session(rec.clone()).await.unwrap();
 
@@ -8030,6 +8112,7 @@ mod tests {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: None,
+            pending_question: None,
         };
         let handing_back_orphan = CodingSessionRecord {
             id: "cs-handback".to_string(),
@@ -8039,17 +8122,47 @@ mod tests {
             handback_requested: true,
             ..spawning_orphan.clone()
         };
+        let needs_attention_orphan = CodingSessionRecord {
+            id: "cs-attention".to_string(),
+            conv_id: Some("uuid-attn".to_string()),
+            status: CodingSessionStatus::NeedsAttention,
+            pending_question: Some(CodingPendingQuestion {
+                message: "Which database?".to_string(),
+                mode: "form".to_string(),
+                tool_call_id: Some("tc-1".to_string()),
+                questions: vec![CodingQuestionItem {
+                    key: "question_0".to_string(),
+                    custom_key: Some("question_0_custom".to_string()),
+                    header: Some("DB".to_string()),
+                    question: "Which database?".to_string(),
+                    multi_select: false,
+                    options: vec![CodingQuestionOption {
+                        label: "PostgreSQL".to_string(),
+                        description: Some("Relational".to_string()),
+                    }],
+                }],
+                requested_schema: None,
+            }),
+            ..spawning_orphan.clone()
+        };
         store.upsert_coding_session(spawning_orphan).await.unwrap();
         store
             .upsert_coding_session(handing_back_orphan)
             .await
             .unwrap();
+        store
+            .upsert_coding_session(needs_attention_orphan)
+            .await
+            .unwrap();
 
         let reconciled_count = reconcile_orphaned_coding_sessions(&dir, now + 500).unwrap();
-        assert_eq!(reconciled_count, 3);
+        assert_eq!(reconciled_count, 4);
         let cs1 = get_coding_session(&dir, "cs-001").unwrap().unwrap();
         assert_eq!(cs1.status, CodingSessionStatus::Idle);
         assert_eq!(cs1.last_error, None);
+        let cs_attn = get_coding_session(&dir, "cs-attention").unwrap().unwrap();
+        assert_eq!(cs_attn.status, CodingSessionStatus::Idle);
+        assert_eq!(cs_attn.pending_question, None);
         let cs_spawn = get_coding_session(&dir, "cs-spawn").unwrap().unwrap();
         assert_eq!(cs_spawn.status, CodingSessionStatus::Failed);
         assert_eq!(
@@ -8101,8 +8214,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(list_coding_sessions(&dir, None, false).unwrap().is_empty());
-        assert_eq!(list_coding_sessions(&dir, None, true).unwrap().len(), 3);
+        assert_eq!(list_coding_sessions(&dir, None, false).unwrap().len(), 1);
+        assert_eq!(list_coding_sessions(&dir, None, true).unwrap().len(), 4);
 
         // Delete sessions cleanly.
         assert!(
@@ -8320,6 +8433,7 @@ mod tests {
             last_summary: String::new(),
             last_error: None,
             parent_turn_id: Some(10),
+            pending_question: None,
         };
         store.upsert_coding_session(child.clone()).await.unwrap();
         store.shutdown().await;
@@ -8332,6 +8446,122 @@ mod tests {
         let by_parent = list_coding_sessions_by_parent_turns(&dir, &[10]).unwrap();
         assert_eq!(by_parent.len(), 1);
         assert_eq!(by_parent[0].id, "cs-v8-child");
+
+        store2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v8_to_v9_additive_migration_preserves_rows_and_adds_pending_question_json() {
+        let dir = scratch("v8-to-v9-migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE);
+        let now = unix_timestamp_ms();
+
+        // Build a real schema v8 database WITHOUT `pending_question_json` on `coding_sessions`,
+        // populated with existing `turns` and `coding_sessions` rows.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_META).unwrap();
+            conn.execute_batch(SCHEMA_SCHEDULES).unwrap();
+            conn.execute_batch(SCHEMA_V7).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE coding_sessions (
+                    id                  TEXT PRIMARY KEY,
+                    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+                    conv_id             TEXT,
+                    project_slug        TEXT,
+                    cwd                 TEXT NOT NULL,
+                    title               TEXT NOT NULL DEFAULT '',
+                    model               TEXT NOT NULL DEFAULT '',
+                    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
+                    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
+                    tmux_pane           TEXT,
+                    tmux_window         TEXT,
+                    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
+                    created_at          INTEGER NOT NULL,
+                    updated_at          INTEGER NOT NULL,
+                    handed_off_at       INTEGER,
+                    last_summary        TEXT NOT NULL DEFAULT '',
+                    last_error          TEXT,
+                    parent_turn_id      INTEGER
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
+                 VALUES (20, 'thread', 'completed', 'fast', 20, ?1, 'preserve v8 turn', 'v8 answer')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO coding_sessions (id, cli, conv_id, cwd, owner, status, handback_requested, created_at, updated_at, parent_turn_id)
+                 VALUES ('cs-v8', 'claude', 'conv-v8', '/tmp', 'orchestrator', 'idle', 0, ?1, ?1, 20)",
+                params![now],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 8).unwrap();
+        }
+
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 20);
+
+        let preserved_turn = get_turn(&dir, 20).unwrap().expect("turn 20 preserved");
+        assert_eq!(preserved_turn.answer, "v8 answer");
+
+        let migrated_session = get_coding_session(&dir, "cs-v8")
+            .unwrap()
+            .expect("v8 coding session preserved");
+        assert_eq!(migrated_session.parent_turn_id, Some(20));
+        assert_eq!(migrated_session.pending_question, None);
+
+        // Persist a pending question via update_coding_session_state and verify round-trip.
+        let pq = CodingPendingQuestion {
+            message: "Choose target environment".to_string(),
+            mode: "form".to_string(),
+            tool_call_id: Some("tc-42".to_string()),
+            questions: vec![CodingQuestionItem {
+                key: "question_0".to_string(),
+                custom_key: Some("question_0_custom".to_string()),
+                header: Some("Environment".to_string()),
+                question: "Which environment?".to_string(),
+                multi_select: false,
+                options: vec![
+                    CodingQuestionOption {
+                        label: "Staging".to_string(),
+                        description: Some("Safe sandbox".to_string()),
+                    },
+                    CodingQuestionOption {
+                        label: "Production".to_string(),
+                        description: None,
+                    },
+                ],
+            }],
+            requested_schema: Some(serde_json::json!({"type": "object"})),
+        };
+        store
+            .update_coding_session_state(
+                "cs-v8".to_string(),
+                CodingSessionStateUpdate {
+                    status: Some(CodingSessionStatus::NeedsAttention),
+                    pending_question: Some(Some(pq.clone())),
+                    updated_at_ms: now + 100,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let with_q = get_coding_session(&dir, "cs-v8").unwrap().unwrap();
+        assert_eq!(with_q.status, CodingSessionStatus::NeedsAttention);
+        assert_eq!(with_q.pending_question, Some(pq));
+
+        // Reopening Store reconciles the orphaned NeedsAttention row and clears pending_question_json.
+        store.shutdown().await;
+        let (store2, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let after_restart = get_coding_session(&dir, "cs-v8").unwrap().unwrap();
+        assert_eq!(after_restart.status, CodingSessionStatus::Idle);
+        assert_eq!(after_restart.pending_question, None);
 
         store2.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

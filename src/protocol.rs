@@ -355,6 +355,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn default_coding_answer_action() -> String {
+    "accept".to_string()
+}
+
 fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
@@ -620,6 +624,16 @@ pub enum Request {
     CodingSend {
         id: String,
         prompt: String,
+    },
+    /// Answer, decline, or cancel a pending question on a coding session in `needs_attention`.
+    CodingAnswer {
+        id: String,
+        #[serde(default = "default_coding_answer_action")]
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Query status for one orchestrated coding session (or all when `id` is `None`).
     CodingStatus {
@@ -1238,6 +1252,30 @@ mod tests {
                 id: "cs-1".to_string(),
                 prompt: "Run clippy".to_string(),
             },
+            Request::CodingAnswer {
+                id: "cs-1".to_string(),
+                action: "accept".to_string(),
+                answers: Some(serde_json::json!({"question_0": "PostgreSQL"})),
+                text: None,
+            },
+            Request::CodingAnswer {
+                id: "cs-1".to_string(),
+                action: "accept".to_string(),
+                answers: None,
+                text: Some("PostgreSQL".to_string()),
+            },
+            Request::CodingAnswer {
+                id: "cs-1".to_string(),
+                action: "decline".to_string(),
+                answers: None,
+                text: None,
+            },
+            Request::CodingAnswer {
+                id: "cs-1".to_string(),
+                action: "cancel".to_string(),
+                answers: None,
+                text: None,
+            },
             Request::CodingStatus {
                 id: Some("cs-1".to_string()),
             },
@@ -1268,6 +1306,18 @@ mod tests {
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
         }
         assert_eq!(CallerKind::Claude.as_str(), "claude");
+        // Verify CodingAnswer defaults action to "accept" when omitted.
+        let defaulted: Request =
+            serde_json::from_str(r#"{"type":"coding_answer","id":"cs-1","text":"Yes"}"#).unwrap();
+        assert_eq!(
+            defaulted,
+            Request::CodingAnswer {
+                id: "cs-1".to_string(),
+                action: "accept".to_string(),
+                answers: None,
+                text: Some("Yes".to_string()),
+            }
+        );
         assert_eq!(CallerKind::Agy.to_string(), "agy");
         assert_eq!(CallerKind::parse("claude"), Some(CallerKind::Claude));
         assert_eq!(CallerKind::parse("agy"), Some(CallerKind::Agy));
