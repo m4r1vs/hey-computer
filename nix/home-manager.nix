@@ -980,9 +980,12 @@
     || cfg.coding.workCli != null
     || cfg.coding.maxConcurrent != null
     || cfg.coding.claudeBin != null
+    || cfg.coding.claudeAcpBin != null
     || cfg.coding.agyBin != null
     || cfg.coding.claudePermissionMode != null
+    || cfg.coding.claudeChrome != null
     || cfg.coding.claudeBgWaitCeilingMs != null
+    || cfg.coding.direnv != null
     || cfg.coding.agyModel != null
     || cfg.coding.maxTurnSecs != null
     || cfg.coding.maxToolCalls != null;
@@ -2113,6 +2116,12 @@ in {
         description = "Executable name or path for Claude Code (`[coding].claude_bin`, default `\"claude\"`).";
       };
 
+      claudeAcpBin = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Executable name or path for the Claude Code ACP adapter (`[coding].claude_acp_bin`, default `\"claude-agent-acp\"`).";
+      };
+
       agyBin = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -2125,10 +2134,22 @@ in {
         description = "Permission mode passed to orchestrated Claude Code sessions (`[coding].claude_permission_mode`, default `\"auto\"`).";
       };
 
+      claudeChrome = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Pass `--chrome` to orchestrated Claude Code sessions (`[coding].claude_chrome`, default `true`).";
+      };
+
       claudeBgWaitCeilingMs = mkOption {
         type = types.nullOr types.ints.positive;
         default = null;
-        description = "Ceiling in milliseconds for waiting on Claude Code background tasks (`[coding].claude_bg_wait_ceiling_ms`, default `5000`).";
+        description = "Deprecated/ignored by the ACP Claude driver (retained for backward compatibility; `[coding].claude_bg_wait_ceiling_ms`, default `5000`).";
+      };
+
+      direnv = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Load `direnv export json` from each coding session's `cwd` before spawning the driver (`[coding].direnv`, default `true`).";
       };
 
       agyModel = mkOption {
@@ -2300,9 +2321,12 @@ in {
         work_cli = mkIf (cfg.coding.workCli != null) (mkDefault cfg.coding.workCli);
         max_concurrent = mkIf (cfg.coding.maxConcurrent != null) (mkDefault cfg.coding.maxConcurrent);
         claude_bin = mkIf (cfg.coding.claudeBin != null) (mkDefault cfg.coding.claudeBin);
+        claude_acp_bin = mkIf (cfg.coding.claudeAcpBin != null) (mkDefault cfg.coding.claudeAcpBin);
         agy_bin = mkIf (cfg.coding.agyBin != null) (mkDefault cfg.coding.agyBin);
         claude_permission_mode = mkIf (cfg.coding.claudePermissionMode != null) (mkDefault cfg.coding.claudePermissionMode);
+        claude_chrome = mkIf (cfg.coding.claudeChrome != null) (mkDefault cfg.coding.claudeChrome);
         claude_bg_wait_ceiling_ms = mkIf (cfg.coding.claudeBgWaitCeilingMs != null) (mkDefault cfg.coding.claudeBgWaitCeilingMs);
+        direnv = mkIf (cfg.coding.direnv != null) (mkDefault cfg.coding.direnv);
         agy_model = mkIf (cfg.coding.agyModel != null) (mkDefault cfg.coding.agyModel);
         max_turn_secs = mkIf (cfg.coding.maxTurnSecs != null) (mkDefault cfg.coding.maxTurnSecs);
         max_tool_calls = mkIf (cfg.coding.maxToolCalls != null) (mkDefault cfg.coding.maxToolCalls);

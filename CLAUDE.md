@@ -188,10 +188,11 @@ subcommand is a client.
   visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
   source="voice">`, `<caller ...>`, project context/vault excerpts, and `<budget>` headers.
 - `store`: private `0600` SQLite WAL + FTS5 database at
-  `<state_dir>/history.db` (schema v7 with `turns`, `schedules`, `draft_checkpoints`, and
+  `<state_dir>/history.db` (schema v9 with `turns`, `schedules`, `draft_checkpoints`, and
   `coding_sessions`; `turns` stores `lane IN ('thread', 'automated', 'caller', 'restricted')`,
   `needs_attention` status, `status_notes_json`, `pending_question_json`, `tool_icons_json`,
-  `thread_hop`, `hidden`, `caller`, and `project_slug`; `PRAGMA secure_delete = ON`, automatic
+  `thread_hop`, `hidden`, `caller`, and `project_slug`; `coding_sessions` includes `parent_turn_id`
+  and `pending_question_json`; `PRAGMA secure_delete = ON`, automatic
   FTS5/SQLite `maintain_connection`, dedicated `hc-store` actor thread with
   `wal_checkpoint(TRUNCATE)` on shutdown, crash recovery, startup
   `reconcile_orphaned_coding_sessions_conn`, monotonic ID seeding from `sqlite_sequence`,
@@ -261,11 +262,13 @@ subcommand is a client.
   <remarkable_dir> --json -- <url>`, running safe validated `http(s)://` argv execution off
   the UI thread via `gio::spawn_blocking` with a `120 s` timeout).
 - `coding`: `src/coding/` (`[coding]`, `hey-computer coding`) discovers Claude Code and Antigravity
-  sessions and orchestrates managed sessions (`ClaudeDriver` + `AgyAcpDriver` over `agy acp
-  --process-per-session`), pairing an idle watchdog (`10 s` `AGY_WATCHDOG_INTERVAL`, 2
-  consecutive `is_agy_conversation_idle` confirmations past `30 s` `AGY_IDLE_SILENCE_THRESHOLD`
-  to synthesize completion when `agy` drops its RPC reply) with tmux `takeover`/`handback` and
-  startup orphan reconciliation in `store`.
+  sessions and orchestrates managed sessions via unified ACP v1 (`AcpCodingDriver` over `agy acp
+  --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent
+  `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via
+  `elicitation/create` → `NeedsAttention` / `CodingAnswer`), pairing an `agy`-scoped idle watchdog
+  (`10 s` `AGY_WATCHDOG_INTERVAL`, 2 consecutive `is_agy_conversation_idle` confirmations past `30 s`
+  `AGY_IDLE_SILENCE_THRESHOLD` to synthesize completion when `agy` drops its RPC reply) with tmux
+  `takeover`/`handback` and startup orphan reconciliation in `store`.
 - `mock`: a scripted ACP agent, run as the hidden `debug mock-agent SCRIPT`, so the package
   installs one binary. Script format and log lines are documented at the top of `mock.rs`.
 - `debug`: hidden commands that check one part at a time (`config`, `instructions`, `context`,
@@ -273,7 +276,7 @@ subcommand is a client.
 - `nix/home-manager.nix`: the module (agent PATH including `cfg.package` and `poppler-utils`
   when `browser.enable`, obsidian shim, `recall.enable`, `browser.enable`, `context.browser`,
   `present.allowSilentCompletion`, `present.remarkableCommand`, `present.remarkableDir`,
-  `threads.*`, `projects.*`, `caller.*`, `coding.*`, `mcp.servers` lowering `{ file = ...; }`
+  `threads.*`, `projects.*`, `caller.*`, `coding.*` including `claudeAcpBin`/`claudeChrome`/`direnv`, `mcp.servers` lowering `{ file = ...; }`
   to `env_files`/`header_files`, skills, viewer launched via `systemd-run --user --scope`,
   service with `NoNewPrivileges`). `nix/module-check.nix` evaluates it in a minimal Home
   Manager configuration (`checks.module`).

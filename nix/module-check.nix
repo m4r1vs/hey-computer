@@ -355,9 +355,12 @@
       workCli = "claude";
       maxConcurrent = 3;
       claudeBin = "claude";
+      claudeAcpBin = "claude-agent-acp";
       agyBin = "agy";
       claudePermissionMode = "auto";
+      claudeChrome = true;
       claudeBgWaitCeilingMs = 4000;
+      direnv = true;
       agyModel = "gemini-4-hydrogen";
       maxTurnSecs = 1800;
       maxToolCalls = 200;
@@ -688,9 +691,12 @@
       work_cli = "claude";
       max_concurrent = 3;
       claude_bin = "claude";
+      claude_acp_bin = "claude-agent-acp";
       agy_bin = "agy";
       claude_permission_mode = "auto";
+      claude_chrome = true;
       claude_bg_wait_ceiling_ms = 4000;
+      direnv = true;
       agy_model = "gemini-4-hydrogen";
       max_turn_secs = 1800;
       max_tool_calls = 200;
@@ -772,6 +778,9 @@ in
       $hc --config ${subagentsConfig} debug config > /dev/null
       $hc --config ${noTimeoutsConfig} debug config > /dev/null
       $hc --config ${projectsCallerCodingConfig} debug config > /dev/null
+      grep -qx 'claude_acp_bin = "claude-agent-acp"' ${projectsCallerCodingConfig}
+      grep -qx 'claude_chrome = true' ${projectsCallerCodingConfig}
+      grep -qx 'direnv = true' ${projectsCallerCodingConfig}
       $hc --config ${projectsCodingDisabledConfig} debug config > /dev/null
       $hc --config ${bareConfig} debug config > /dev/null
       $hc --config ${memoryConfig} debug config > /dev/null

@@ -5,7 +5,7 @@ description: Starts, steers, monitors, hands over (live tmux takeover), reclaims
 
 # Coding-CLI Orchestration & Session Jump-In (`hey-computer coding`)
 
-`hey-computer coding` orchestrates parallel headless `agy` (Antigravity CLI via `agy acp`) and `claude` (Claude Code via native `stream-json`) sessions in the daemon, supports unified fast discovery across live + historical sessions, and cleanly hands live sessions over to Ghostty/tmux and back without losing conversation state.
+`hey-computer coding` orchestrates parallel headless `agy` (Antigravity CLI via `agy acp`) and `claude` (Claude Code via ACP using `claude-agent-acp`) sessions in the daemon, supports unified fast discovery across live + historical sessions, and cleanly hands live sessions over to Ghostty/tmux and back without losing conversation state.
 
 ## Choosing the Right CLI & Workflow Rules
 
@@ -71,6 +71,12 @@ hey-computer coding status <session-id>
 # CLI fallback (for interactive terminals or scripts outside an assistant turn):
 hey-computer coding wait <id1> [id2 ...] [--poll-secs 2.0] [--json]
 
+# Answer a pending AskUserQuestion prompt on a coding session in `needs_attention`
+hey-computer coding answer <session-id> "Option label or free-text answer"
+hey-computer coding answer <session-id> --answers-json '{"question_0":"Option A","question_1_custom":"Details"}'
+hey-computer coding answer <session-id> --decline   # skip question
+hey-computer coding answer <session-id> --cancel    # cancel tool call
+
 # Hand live control to the user (flushes transcript, opens `claude/agy --resume` in tmux, focuses Ghostty)
 hey-computer coding takeover <session-id>
 
@@ -94,6 +100,7 @@ hey-computer coding jump <cli> <conv-id>
 
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
 - **Parallelize independent work & use async yield-and-wake waits:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait via `threads` `wait_coding_sessions(ids, caller_turn_id)` (never poll in a loop or background `hey-computer coding wait` via `run_command`). Omitting `timeout_secs` waits briefly inline for 30 s (explicit values clamp to `<= 120` s; `0` checks and yields immediately). If it returns `waiting_async: true`, reply with the exact token `WAIT_CODING` alone (no extra text or tool calls) to yield — the thread releases its compute slot with zero polling, works for arbitrarily long coding sessions, and the daemon automatically wakes the conversation with `<coding_sessions_completed>` once all watched sessions finish. Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
+- **Answering `needs_attention` questions (`AskUserQuestion`):** When `wait_coding_sessions` / `<coding_sessions_completed>` returns a session in `needs_attention` with `pending_question`, answer it via `hey-computer coding answer <id> ...` (either directly if known from context, or after asking the user with `ask_user`), then call `wait_coding_sessions` and yield with `WAIT_CODING` again.
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
   - When the user says *"take it back and finish tests"* (or presses the tmux handback keybind), `hey-computer coding handback` closes the TUI cleanly, captures a summary of what the user did interactively, and resumes the exact conversation ID under the orchestrator.

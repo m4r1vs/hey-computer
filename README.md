@@ -277,7 +277,7 @@ hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
 | `draft [list \| show TARGET \| copy TARGET \| edit TARGET \| dismiss TARGET \| hold --app APP --sender SENDER --body BODY]` | Inspect, copy, open in the restricted viewer composer, dismiss, or test-hold persisted notification reply drafts (`draft_checkpoints` in `history.db`). `list`, `show`, `copy`, `edit`, and `dismiss` fall back offline to `history.db` when the daemon is stopped; WhatsApp and Signal remain strictly read-only. |
 | `recall [--since SPEC] [--until SPEC] [--on DATE] [--user-only] [--project SLUG] [--id ID \| --thread ID] [-n\|--limit N] [--lane thread\|automated\|caller\|restricted\|all] [--sort relevance\|recent] [--any] [--full] [--max-chars N] [--raw-fts] [--json] [--plain] [QUERY...]` | Full-text search (SQLite FTS5) over past completed answers (`--lane all` by default), wrapped in `<untrusted_recall>` by default (for agent skill use; `--plain` or `--json` for direct terminal/script use). Supports single-day `--on` (`today`, `yesterday`, `YYYY-MM-DD`), `--user-only`, `--project SLUG`, and sanitized single-turn (`--id`) or full-thread (`--thread`) inspection. Time specs accept relative (`24h`, `7d`, `2w`) and calendar (`today`, `yesterday`, `YYYY-MM-DD`; `--until` dates are inclusive of that entire day) forms. Works even when the daemon is stopped. |
 | `projects [list \| show \| create \| set \| switch \| rename \| memory \| doctor]` | Manage dual-store Obsidian vault hubs and private agent project directories (`projects/` under `state_dir`), inspect or update per-project `memory.md`, atomically retag conversations (`switch`), rename slugs, or validate project consistency (`doctor`). |
-| `coding [list \| jump \| start \| send \| status \| wait \| takeover \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions (`AgyAcpDriver` / Claude CLI) with tmux takeover, handback, and event-driven `WAIT_CODING` thread waits. |
+| `coding [list \| jump \| start \| send \| status \| wait \| answer \| takeover \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions over unified ACP (`AcpCodingDriver` driving `agy acp --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via `elicitation/create` → `needs_attention`). Use `coding answer <id> [TEXT] [--answers-json JSON] [--decline \| --cancel]` to answer pending prompts, `takeover`/`handback` for live tmux handoff, and `wait_coding_sessions` / `WAIT_CODING` for event-driven thread waits. |
 | `browser [status \| tabs \| search \| read \| read-many \| read-url \| ...]` | Inspect open tabs, search history, read cleaned page Markdown or screenshots, and inspect localhost diagnostics from connected browser bridge instances. |
 
 - An empty or whitespace-only request (with no attachments) is reported on stderr and exits 2.
@@ -397,6 +397,12 @@ the clamped inline grace window (`<= 120 s`, default `30 s`) and, if any watched
 session is still active, arms a daemon-side watch barrier and returns
 `waiting_async: true` so the turn can yield cleanly with `WAIT_CODING` into
 `waiting_coding` and wake automatically with `<coding_sessions_completed>`.
+
+**coding_answer** (`CodingAnswer`) `{"type":"coding_answer","id":"cs-…","action":"accept","answers":{"question_0":"Option A"}}`
+(or `"text":"Option A"` for a single question, or `"action":"decline"` /
+`"action":"cancel"`) → `{"type":"coding_result","payload":{…}}`. Delivers a
+reply to a coding session paused in `needs_attention` on a pending
+`elicitation/create` (`AskUserQuestion`) prompt and resumes the ACP turn.
 
 **cancel** `{"type":"cancel"}` (stops active TTS speech only) or
 `{"type":"cancel","id":7}` (cancels a matching running, queued, `waiting_coding`,
@@ -600,10 +606,13 @@ max_queued = 32                     # queued `--caller` turns before rejecting
 default_cli = "agy"                 # default coding CLI for non-work projects ("agy" or "claude")
 work_cli = "claude"                 # default coding CLI for work projects ("agy" or "claude")
 max_concurrent = 4                  # concurrent daemon-orchestrated coding sessions
-claude_bin = "claude"               # executable name or path for Claude Code
+claude_bin = "claude"               # executable name or path for Claude Code (passed via CLAUDE_CODE_EXECUTABLE & interactive takeover/jump)
+claude_acp_bin = "claude-agent-acp" # executable name or path for the Claude Code ACP adapter
 agy_bin = "agy"                     # executable name or path for Antigravity CLI
 claude_permission_mode = "auto"     # permission mode passed to orchestrated Claude Code sessions
-claude_bg_wait_ceiling_ms = 5000    # ceiling in milliseconds for waiting on Claude Code background tasks
+claude_chrome = true                # pass --chrome to orchestrated Claude Code sessions
+claude_bg_wait_ceiling_ms = 5000    # deprecated/ignored by the ACP Claude driver (retained for backward compatibility)
+direnv = true                       # load `direnv export json` from each coding session's cwd before spawning the driver
 # agy_model = "gemini-4-hydrogen"   # optional default model override for orchestrated agy sessions
 max_turn_secs = 0                   # optional wall-clock turn timeout for orchestrated coding turns (0 = unlimited)
 max_tool_calls = 0                  # optional max tool calls per orchestrated coding turn (0 = unlimited)
@@ -756,7 +765,7 @@ told about Obsidian.
 | `threads.{maxConcurrent,maxQueued,warmSessions,warmTtlSecs,fastReturnSecs,questionTimeoutSecs,narrationMaxChars}` | `null` | lowers any non-null fields into `settings.threads` (`max_concurrent`, `max_queued`, `warm_sessions`, `warm_ttl_secs`, `fast_return_secs`, `question_timeout_secs`, `narration_max_chars`); omitted from `config.toml` when all are `null` |
 | `projects.{enable,vaultDir,memoryMaxChars,doneVisibleDays,indexMaxChars,hubExcerptMaxChars}` | `enable = true`, others `null` | installs the bundled `projects` skill (when enabled) and lowers non-null fields into `settings.projects` |
 | `caller.{maxConcurrent,maxQueued,profile}` | `null` | lowers non-null fields into `settings.caller` (`max_concurrent`, `max_queued`, `profile`) |
-| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,agyBin,claudePermissionMode,claudeBgWaitCeilingMs,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
+| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,claudeAcpBin,agyBin,claudePermissionMode,claudeChrome,claudeBgWaitCeilingMs,direnv,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
 | `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
 | `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui`, `subagents`, and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | `"${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"` | optional path to an existing `mcp_oauth_tokens.json` symlinked into both the interactive OAuth and automated API-key agents' private directories so authorizing an MCP server in terminal `agy` immediately works in `hey-computer`; set `null` for isolated daemon token stores (missing files are skipped quietly) |
@@ -997,7 +1006,7 @@ application for you also lets it start a command outside the service.
 - **Long answers** are files in `$XDG_RUNTIME_DIR/hey-computer/` (memory,
   gone at logout); the newest `present.keep_answers` are kept.
 - **History, threads, schedules, and coding sessions** are stored in
-  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v7, mode
+  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v9, mode
   `0600` including `-wal`/`-shm` sidecars, `PRAGMA secure_delete = ON`) for
   `hey-computer history`, `last`, `tasks`, `recall`, `schedule`, `draft`, and
   `coding`, pruned according to `[history]` (`retention_days`, `max_entries`,
