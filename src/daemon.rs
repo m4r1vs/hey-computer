@@ -1369,6 +1369,10 @@ fn resolve_coding_start_defaults(
 /// `"Follow <cwd>/CLAUDE.md (read it before making changes...)"` boilerplate
 /// pointing at `<cwd>/CLAUDE.md`, which Claude Code already loads automatically.
 fn is_legacy_claude_md_boilerplate(instructions: &str, cwd: &Path) -> bool {
+    const LEGACY_SUFFIX_DOT: &str =
+        "; do not create git worktrees unless instructed there or requested).";
+    const LEGACY_SUFFIX_NO_DOT: &str =
+        "; do not create git worktrees unless instructed there or requested)";
     let trimmed = instructions.trim();
     let Some(rest) = trimmed.strip_prefix("Follow ") else {
         return false;
@@ -1376,7 +1380,7 @@ fn is_legacy_claude_md_boilerplate(instructions: &str, cwd: &Path) -> bool {
     let Some((raw_path, suffix)) = rest.split_once(" (read it before making changes") else {
         return false;
     };
-    if !(suffix.ends_with(").") || suffix.ends_with(')')) {
+    if suffix != LEGACY_SUFFIX_DOT && suffix != LEGACY_SUFFIX_NO_DOT {
         return false;
     }
     let path_str = raw_path.trim();
@@ -2228,6 +2232,11 @@ done
         // Custom user-authored instructions -> keep.
         assert!(!is_legacy_claude_md_boilerplate(
             "Always run cargo nextest before finishing.",
+            cwd,
+        ));
+        // User-appended text after legacy boilerplate (even ending in parens) -> keep.
+        assert!(!is_legacy_claude_md_boilerplate(
+            "Follow /tmp/sample-repo/CLAUDE.md (read it before making changes; do not create git worktrees unless instructed there or requested). Always run cargo test (including integration tests).",
             cwd,
         ));
     }

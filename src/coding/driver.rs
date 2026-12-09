@@ -140,16 +140,13 @@ impl CodingElicitationReply {
     }
 }
 
-/// Future returned by [`ElicitationSink`] after persisting `NeedsAttention`
-/// state and registering the reply channel.
-pub type ElicitationFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Future returned by [`ElicitationSink`] that persists `NeedsAttention`,
+/// awaits the user/orchestrator reply, transitions back to `Running` before
+/// releasing the ACP driver, and resolves to the [`CodingElicitationReply`].
+pub type ElicitationFuture = Pin<Box<dyn Future<Output = CodingElicitationReply> + Send>>;
 
 /// Callback invoked when an ACP driver receives `elicitation/create` during a turn.
-pub type ElicitationSink = Arc<
-    dyn Fn(CodingPendingQuestion, oneshot::Sender<CodingElicitationReply>) -> ElicitationFuture
-        + Send
-        + Sync,
->;
+pub type ElicitationSink = Arc<dyn Fn(CodingPendingQuestion) -> ElicitationFuture + Send + Sync>;
 
 /// Unified driver handle over ACP v1 (`agy acp` and `claude-agent-acp`).
 pub struct CodingDriver(AcpCodingDriver);
@@ -515,6 +512,11 @@ fn extract_elicitation_questions(
 
         let (header, question) = match (title, description) {
             (Some(t), Some(d)) if t != d => (Some(t.to_string()), d.to_string()),
+            (Some(t), None)
+                if total == 1 && !fallback_message.is_empty() && t != fallback_message =>
+            {
+                (Some(t.to_string()), fallback_message.to_string())
+            }
             (Some(t), _) => (None, t.to_string()),
             (None, Some(d)) => (None, d.to_string()),
             (None, None) => {
@@ -767,7 +769,7 @@ impl AcpCodingDriver {
                     "claudeCode": {
                         "options": {
                             "extraArgs": {
-                                "chrome": ""
+                                "chrome": Value::Null
                             }
                         }
                     }
@@ -794,7 +796,7 @@ impl AcpCodingDriver {
                     "claudeCode": {
                         "options": {
                             "extraArgs": {
-                                "chrome": ""
+                                "chrome": Value::Null
                             }
                         }
                     }
@@ -877,9 +879,9 @@ impl AcpCodingDriver {
                         .await
                     {
                         Ok(_) => {}
-                        Err(CallError::Rpc(rpc_err)) => {
+                        Err(CallError::Rpc(rpc_err)) if rpc_err.code == -32601 => {
                             tracing::debug!(
-                                "claude session/set_config_option(model) rejected ({rpc_err}); falling back to session/set_model"
+                                "claude session/set_config_option(model) unsupported ({rpc_err}); falling back to session/set_model"
                             );
                             driver
                                 .call(
@@ -1121,6 +1123,17 @@ impl AcpCodingDriver {
                                 continue;
                             };
 
+                            let question = parse_elicitation_params(&params);
+                            if question.mode != "form" {
+                                tracing::warn!(
+                                    "{cli} coding session {} received unsupported elicitation/create mode `{}`; replying cancel",
+                                    self.conv_id,
+                                    question.mode
+                                );
+                                self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
+                                continue;
+                            }
+
                             // Pause max_turn_secs timer while awaiting the user/orchestrator answer.
                             if let Some(rem) = remaining_turn_budget {
                                 remaining_turn_budget =
@@ -1128,42 +1141,16 @@ impl AcpCodingDriver {
                                 turn_deadline = None;
                             }
 
-                            let question = parse_elicitation_params(&params);
-                            let (reply_tx, mut reply_rx) = oneshot::channel();
-                            let sink_fut = sink(question, reply_tx);
+                            let sink_fut = sink(question);
                             tokio::pin!(sink_fut);
 
-                            // Wait for the sink to persist `NeedsAttention` and arm the reply slot
-                            // (staying responsive to cancellation).
-                            let mut cancelled_during_sink = false;
-                            tokio::select! {
-                                () = &mut sink_fut => {}
-                                _ = async {
-                                    match cancel.as_mut() {
-                                        Some(rx) => {
-                                            let _ = rx.await;
-                                        }
-                                        None => std::future::pending::<()>().await,
-                                    }
-                                } => {
-                                    cancelled_during_sink = true;
-                                }
-                            }
-                            if cancelled_during_sink {
-                                self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
-                                cancelled = true;
-                                self.cancel_turn();
-                                cancel_deadline =
-                                    Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
-                                continue;
-                            }
-
-                            // Await the answer while keeping child-exit & cancel handling active.
+                            // Await the answer (persisting NeedsAttention -> awaiting reply ->
+                            // transitioning back to Running inside `sink_fut`) while keeping
+                            // child-exit & cancel handling active.
                             loop {
                                 tokio::select! {
-                                    reply = &mut reply_rx => {
-                                        let effective = reply.unwrap_or(CodingElicitationReply::Cancel);
-                                        self.respond(id, effective.to_acp_result());
+                                    reply = &mut sink_fut => {
+                                        self.respond(id, reply.to_acp_result());
                                         break;
                                     }
                                     res = &mut prompt_rx => {

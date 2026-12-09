@@ -1845,14 +1845,14 @@ done
         "initialize must advertise elicitation.form: {init}"
     );
 
-    // Verify session/new includes chrome extraArgs
+    // Verify session/new includes chrome extraArgs (boolean flag -> null)
     let new_req = msgs
         .iter()
         .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/new"))
         .unwrap();
     assert_eq!(
         new_req.pointer("/params/_meta/claudeCode/options/extraArgs/chrome"),
-        Some(&serde_json::json!(""))
+        Some(&serde_json::Value::Null)
     );
 
     // Verify session/resume (claude_chrome = false) omits _meta
@@ -2180,14 +2180,12 @@ done
     .unwrap();
     // 200ms turn budget, but we park in elicitation for 350ms -> must NOT time out!
     timer_driver.set_caps_for_test(Some(Duration::from_millis(200)), 0);
-    let sink: hey_computer::coding::ElicitationSink = Arc::new(|_q, tx| {
+    let sink: hey_computer::coding::ElicitationSink = Arc::new(|_q| {
         Box::pin(async move {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                let mut content = serde_json::Map::new();
-                content.insert("question_0".to_string(), serde_json::json!("ok"));
-                let _ = tx.send(CodingElicitationReply::Accept(content));
-            });
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let mut content = serde_json::Map::new();
+            content.insert("question_0".to_string(), serde_json::json!("ok"));
+            CodingElicitationReply::Accept(content)
         })
     });
     let out = tokio::time::timeout(
@@ -2356,6 +2354,175 @@ printf '{"FOO":"bar","REMOVED":null}\n'
         )
         .await,
         None
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_single_question_ask_user_question_preserves_header_and_message_text() {
+    // Matches real `claude-agent-acp` 0.114.0 shape when `questions.length === 1`:
+    // `message` holds the question text, `question_0.title` holds the short header chip,
+    // and `question_0.description` is intentionally omitted.
+    let params = serde_json::json!({
+        "mode": "form",
+        "sessionId": "11111111-2222-3333-4444-555555555555",
+        "toolCallId": "toolu_single",
+        "message": "Which database migration strategy should we use?",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "question_0": {
+                    "type": "string",
+                    "title": "Migration",
+                    "oneOf": [
+                        {"const": "Expand-Contract", "title": "Expand-Contract", "description": "Zero downtime"},
+                        {"const": "In-Place", "title": "In-Place"}
+                    ]
+                },
+                "question_0_custom": {
+                    "type": "string",
+                    "title": "Other"
+                }
+            }
+        }
+    });
+    let parsed = hey_computer::coding::parse_elicitation_params(&params);
+    assert_eq!(parsed.mode, "form");
+    assert_eq!(parsed.questions.len(), 1);
+    assert_eq!(parsed.questions[0].header.as_deref(), Some("Migration"));
+    assert_eq!(
+        parsed.questions[0].question,
+        "Which database migration strategy should we use?"
+    );
+    assert_eq!(parsed.questions[0].options.len(), 2);
+}
+
+#[tokio::test]
+async fn non_form_elicitation_and_invalid_model_config_option_fail_cleanly() {
+    let dir = temp_dir("claude-review-regressions");
+
+    // 1. Non-form (`mode: "url"`) elicitation must be cancelled immediately without calling sink.
+    let url_reply_log = dir.join("url-reply.jsonl");
+    let mock_url = dir.join("mock-claude-url.sh");
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"88881111-2222-3333-4444-555555555555","modes":{{"currentModeId":"auto"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":701,"method":"elicitation/create","params":{{"mode":"url","sessionId":"88881111-2222-3333-4444-555555555555","message":"Authenticate MCP","url":"https://example.invalid/auth","elicitationId":"e-1"}}}}\n'
+      IFS= read -r reply
+      printf '%s\n' "$reply" >> "$LOG"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"88881111-2222-3333-4444-555555555555","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Continued after url cancel."}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        log = url_reply_log.display()
+    );
+    write_executable(&mock_url, &script);
+
+    let mut driver = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-url-elicit".to_string(),
+            cwd: dir.clone(),
+            model: None,
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                claude_acp_bin: mock_url.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let sink_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink_flag = Arc::clone(&sink_called);
+    let sink: hey_computer::coding::ElicitationSink = Arc::new(move |_q| {
+        sink_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { CodingElicitationReply::Decline })
+    });
+    let out = driver
+        .send_turn("Test url elicitation", None, Some(sink))
+        .await
+        .unwrap();
+    assert_eq!(out.text, "Continued after url cancel.");
+    assert!(
+        !sink_called.load(std::sync::atomic::Ordering::SeqCst),
+        "url elicitation must be cancelled without invoking form sink"
+    );
+    let reply_text = fs::read_to_string(&url_reply_log).unwrap();
+    assert!(reply_text.contains(r#""action":"cancel""#), "{reply_text}");
+    driver.close().await;
+
+    // 2. session/set_config_option returning -32602 must NOT mask the error via session/set_model.
+    let mock_bad_model = dir.join("mock-claude-bad-model.sh");
+    write_executable(
+        &mock_bad_model,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"88882222-2222-3333-4444-555555555555","modes":{"currentModeId":"auto"}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Invalid value for config option model: bogus"}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+    let err = AcpCodingDriver::spawn(
+        CodingCli::Claude,
+        DriverSpawnConfig {
+            session_id: "cs-bad-model".to_string(),
+            cwd: dir.clone(),
+            model: Some("bogus".to_string()),
+            resume_conv_id: None,
+            coding_config: CodingConfig {
+                claude_acp_bin: mock_bad_model.to_string_lossy().into_owned(),
+                direnv: false,
+                ..CodingConfig::default()
+            },
+            deny_policy: Policy::default(),
+        },
+    )
+    .await
+    .err()
+    .expect("invalid model must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("Invalid value for config option model: bogus"),
+        "expected original -32602 error, got: {msg}"
     );
 
     let _ = fs::remove_dir_all(&dir);

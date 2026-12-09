@@ -85,10 +85,12 @@ pub struct HandbackOutcome {
     pub user_turn_summary: Option<String>,
 }
 
+type PendingElicitationReply = (CodingElicitationReply, oneshot::Sender<Result<()>>);
+
 type PendingElicitationSlot = std::sync::Mutex<
     Option<(
         CodingPendingQuestion,
-        oneshot::Sender<CodingElicitationReply>,
+        oneshot::Sender<PendingElicitationReply>,
     )>,
 >;
 
@@ -114,10 +116,10 @@ impl ManagedSession {
     }
 
     fn cancel_pending_elicitation(&self) {
-        if let Ok(mut slot) = self.pending_elicitation.lock()
-            && let Some((_, tx)) = slot.take()
-        {
-            let _ = tx.send(CodingElicitationReply::Cancel);
+        if let Ok(mut slot) = self.pending_elicitation.lock() {
+            // Dropping the sender wakes the awaiting elicitation future with
+            // `Cancel` without racing a DB transition back to `Running`.
+            let _ = slot.take();
         }
     }
 
@@ -543,7 +545,7 @@ impl CodingManager {
 
         // Validate and build reply BEFORE taking the oneshot sender so invalid
         // input leaves the pending question intact for retry.
-        let (reply, taken_question, reply_tx) = {
+        let (reply, reply_tx) = {
             let mut slot = handle
                 .pending_elicitation
                 .lock()
@@ -559,43 +561,27 @@ impl CodingManager {
                     CodingElicitationReply::Accept(content)
                 }
             };
-            let (q, tx) = slot
+            let (_, tx) = slot
                 .take()
                 .expect("pending elicitation present under same lock");
-            (reply, q, tx)
+            (reply, tx)
         };
 
-        if reply_tx.is_closed() {
+        // Hand the reply to `spawn_turn_task`'s elicitation future, which
+        // performs the `NeedsAttention -> Running` DB update strictly before
+        // releasing the ACP driver and only while `!handle.closed`. This makes
+        // both `Running`-after-`Idle` and `Running`-overwrites-terminal races
+        // impossible.
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if reply_tx.send((reply, ack_tx)).is_err() {
             bail!("coding session `{id}` turn ended before the answer could be delivered");
         }
-
-        // Update DB BEFORE releasing the ACP driver so the resumed turn cannot
-        // finish (`Idle`) before we write `Running`.
-        let now_ms = store::unix_timestamp_ms();
-        if let Err(err) = self
-            .store
-            .update_coding_session_state(
-                rec.id.clone(),
-                CodingSessionStateUpdate {
-                    status: Some(CodingSessionStatus::Running),
-                    pending_question: Some(None),
-                    updated_at_ms: now_ms,
-                    ..CodingSessionStateUpdate::default()
-                },
-            )
-            .await
-        {
-            if let Ok(mut slot) = handle.pending_elicitation.lock() {
-                *slot = Some((taken_question, reply_tx));
-            }
-            return Err(err);
+        match ack_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => bail!("coding session `{id}` turn ended while delivering answer"),
         }
 
-        if reply_tx.send(reply).is_err() {
-            bail!("coding session `{id}` turn ended while delivering answer");
-        }
-
-        self.notify_state_changed();
         Ok(store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec))
     }
 
@@ -1327,19 +1313,18 @@ impl CodingManager {
                 let mgr_for_sink = Arc::clone(&mgr);
                 let handle_for_sink = Arc::clone(&handle);
                 let id_for_sink = id.clone();
-                Arc::new(move |question, reply_tx| {
+                Arc::new(move |question| {
                     let mgr_inner = Arc::clone(&mgr_for_sink);
                     let handle_inner = Arc::clone(&handle_for_sink);
                     let id_inner = id_for_sink.clone();
                     Box::pin(async move {
                         if handle_inner.closed.load(Ordering::SeqCst) {
-                            let _ = reply_tx.send(CodingElicitationReply::Cancel);
-                            return;
+                            return CodingElicitationReply::Cancel;
                         }
                         let _ = mgr_inner
                             .store
                             .update_coding_session_state(
-                                id_inner,
+                                id_inner.clone(),
                                 CodingSessionStateUpdate {
                                     status: Some(CodingSessionStatus::NeedsAttention),
                                     pending_question: Some(Some(question.clone())),
@@ -1349,15 +1334,46 @@ impl CodingManager {
                             )
                             .await;
                         if handle_inner.closed.load(Ordering::SeqCst) {
-                            let _ = reply_tx.send(CodingElicitationReply::Cancel);
-                            return;
+                            return CodingElicitationReply::Cancel;
                         }
-                        if let Ok(mut slot) = handle_inner.pending_elicitation.lock()
-                            && let Some((_, prev_tx)) = slot.replace((question, reply_tx))
-                        {
-                            let _ = prev_tx.send(CodingElicitationReply::Cancel);
+                        let (user_tx, user_rx) = oneshot::channel::<PendingElicitationReply>();
+                        if let Ok(mut slot) = handle_inner.pending_elicitation.lock() {
+                            let _ = slot.replace((question, user_tx));
                         }
                         mgr_inner.notify_state_changed();
+
+                        let Ok((reply, ack_tx)) = user_rx.await else {
+                            return CodingElicitationReply::Cancel;
+                        };
+                        if handle_inner.closed.load(Ordering::SeqCst) {
+                            let _ = ack_tx.send(Err(anyhow!(
+                                "coding session `{id_inner}` closed while delivering answer"
+                            )));
+                            return CodingElicitationReply::Cancel;
+                        }
+                        match mgr_inner
+                            .store
+                            .update_coding_session_state(
+                                id_inner.clone(),
+                                CodingSessionStateUpdate {
+                                    status: Some(CodingSessionStatus::Running),
+                                    pending_question: Some(None),
+                                    updated_at_ms: store::unix_timestamp_ms(),
+                                    ..CodingSessionStateUpdate::default()
+                                },
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                mgr_inner.notify_state_changed();
+                                let _ = ack_tx.send(Ok(()));
+                                reply
+                            }
+                            Err(err) => {
+                                let _ = ack_tx.send(Err(err));
+                                CodingElicitationReply::Cancel
+                            }
+                        }
                     })
                 })
             };
