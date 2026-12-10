@@ -42,24 +42,30 @@
         libnotify # notify-send, the default notifier
       ];
 
-    mkPackage = pkgs:
-      pkgs.rustPlatform.buildRustPackage {
-        pname = "hey-computer";
-        version = "0.1.0";
-        # Only what the build reads, so editing the docs or the Nix files
-        # does not rebuild the program.
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
+    # Only what the build reads, so editing docs or Nix files does not rebuild
+    # the program, and editing tests does not rebuild the release packages.
+    srcFor = pkgs: withTests:
+      pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions (
+          [
             ./Cargo.toml
             ./Cargo.lock
             ./rustfmt.toml
             ./src
-            ./tests
             ./skills
             ./assets
-          ];
-        };
+          ]
+          ++ pkgs.lib.optional withTests ./tests
+        );
+      };
+
+    mkPackage = pkgs:
+      pkgs.rustPlatform.buildRustPackage {
+        pname = "hey-computer";
+        version = "0.1.0";
+        src = srcFor pkgs false;
+        outputs = ["out" "bridge"];
 
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [
@@ -67,7 +73,12 @@
           "hey-computer"
           "--bin"
           "hey-computer-viewer"
+          "--bin"
+          "hey-computer-bridge"
         ];
+        # Tests run in `checks.build` (debug profile) so system rebuilds stay
+        # fast and never fail on test-harness timing.
+        doCheck = false;
 
         nativeBuildInputs = [
           pkgs.makeWrapper
@@ -80,9 +91,6 @@
           pkgs.sqlite
           pkgs.webkitgtk_6_0
         ];
-        nativeCheckInputs = [
-          pkgs.sqlcipher
-        ];
 
         # Wrap `hey-computer-viewer` with GApps/WebKitGTK environment variables
         # while keeping `hey-computer` (the daemon & CLI) free of GUI wrapper
@@ -90,6 +98,8 @@
         dontWrapGApps = true;
 
         postInstall = ''
+          mkdir -p $bridge/bin
+          mv $out/bin/hey-computer-bridge $bridge/bin/hey-computer-bridge
           mkdir -p $out/share/hey-computer
           cp -r skills $out/share/hey-computer/skills
           cp -r assets $out/share/hey-computer/assets
@@ -142,44 +152,11 @@
       };
 
     mkBridgePackage = pkgs: let
+      base = mkPackage pkgs;
       baileysReader = mkBaileysReader pkgs;
     in
-      pkgs.rustPlatform.buildRustPackage {
-        pname = "hey-computer-messenger-bridge";
-        version = "0.1.0";
-        src = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./Cargo.toml
-            ./Cargo.lock
-            ./rustfmt.toml
-            ./src
-          ];
-        };
-
-        cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [
-          "--bin"
-          "hey-computer-bridge"
-        ];
-        doCheck = false;
-
-        nativeBuildInputs = [
-          pkgs.makeWrapper
-          pkgs.pkg-config
-        ];
-        buildInputs = [
-          pkgs.glib-networking
-          pkgs.gtk4
-          pkgs.sqlite
-          pkgs.webkitgtk_6_0
-        ];
-
-        postFixup = ''
-          wrapProgram $out/bin/hey-computer-bridge \
-            --prefix PATH : "${pkgs.lib.makeBinPath [baileysReader pkgs.signal-cli pkgs.qrencode pkgs.sqlcipher]}"
-        '';
-
+      pkgs.runCommand "hey-computer-messenger-bridge-0.1.0" {
+        nativeBuildInputs = [pkgs.makeWrapper];
         meta = with pkgs.lib; {
           description = "Strictly read-only WhatsApp and Signal messenger bridge for hey-computer";
           homepage = "https://github.com/m4r1vs/hey-computer";
@@ -187,7 +164,11 @@
           platforms = platforms.linux;
           mainProgram = "hey-computer-bridge";
         };
-      };
+      } ''
+        mkdir -p $out/bin
+        makeWrapper ${base.bridge}/bin/hey-computer-bridge $out/bin/hey-computer-bridge \
+          --prefix PATH : "${pkgs.lib.makeBinPath [baileysReader pkgs.signal-cli pkgs.qrencode pkgs.sqlcipher]}"
+      '';
 
     homeManagerModule = import ./nix/home-manager.nix {
       inherit self;
@@ -211,12 +192,25 @@
     checks = forAllSystems (system: let
       pkgs = pkgsFor system;
     in {
-      # Also runs `cargo test` (unit and integration tests, the mock agent
-      # included) through buildRustPackage's checkPhase.
-      build = mkPackage pkgs;
+      # Runs unit and integration tests (the mock agent included) in debug mode
+      # so check binaries don't pay release optimization costs; the release
+      # package itself is exercised by `checks.module`.
+      build = (mkPackage pkgs).overrideAttrs (old: {
+        pname = "${old.pname}-tests";
+        src = srcFor pkgs true;
+        outputs = ["out"];
+        cargoBuildType = "debug";
+        cargoCheckType = "debug";
+        doCheck = true;
+        nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.sqlcipher];
+        installPhase = "touch $out";
+        dontFixup = true;
+      });
 
       clippy = (mkPackage pkgs).overrideAttrs (old: {
         pname = "${old.pname}-clippy";
+        src = srcFor pkgs true;
+        outputs = ["out"];
         nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
         buildPhase = ''
           cargo clippy --all-targets --all-features -- -D warnings
