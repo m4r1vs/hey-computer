@@ -3081,6 +3081,13 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
         other => panic!("{other:?}"),
     }
     let state_dir = h.dir.join("state");
+    h.eventually("routed thread in db", || {
+        store::get_turn(&state_dir, promoted_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == store::TurnStatus::Completed)
+    })
+    .await;
     let rec = store::get_turn(&state_dir, promoted_id)
         .unwrap()
         .expect("routed thread in db");
@@ -6937,6 +6944,17 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
 
     // 5. Caller turn is persisted as hidden and invisible in history/recall/last.
     let state_dir = h.dir.join("state");
+    h.eventually("caller turn recorded in SQLite", || {
+        hey_computer::store::get_turn(&state_dir, caller_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+            && hey_computer::store::load_last_for_lane(&state_dir, None)
+                .ok()
+                .flatten()
+                .is_some()
+    })
+    .await;
     let turn = hey_computer::store::get_turn(&state_dir, caller_id)
         .unwrap()
         .expect("caller turn recorded in SQLite");
@@ -9265,6 +9283,25 @@ async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
     );
 
     let state_dir = h.dir.join("state");
+    h.eventually("restricted context turn in db", || {
+        hey_computer::store::list_turns(
+            &state_dir,
+            &hey_computer::store::ListFilter {
+                lane: Some(hey_computer::store::Lane::Restricted),
+                include_hidden: true,
+                include_suppressed: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .ok()
+        .is_some_and(|turns| {
+            turns
+                .iter()
+                .any(|t| t.request.contains("Restricted context check"))
+        })
+    })
+    .await;
     let restricted_turns = hey_computer::store::list_turns(
         &state_dir,
         &hey_computer::store::ListFilter {
@@ -10782,6 +10819,13 @@ async fn wait_coding_sessions_yields_releases_slot_and_wakes_on_completion() {
         "no completion notification should fire while WaitingCoding: {:?}",
         h.recorder.items()
     );
+    h.eventually("turn 1 row exists", || {
+        hey_computer::store::get_turn(&state_dir, turn1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Running)
+    })
+    .await;
     let mid_row = hey_computer::store::get_turn(&state_dir, turn1_id)
         .unwrap()
         .expect("turn 1 row exists");
