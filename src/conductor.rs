@@ -7282,6 +7282,7 @@ impl Conductor {
         timed_out: bool,
     ) {
         let mut cancel_token: Option<Arc<CancelToken>> = None;
+        let mut cleared_pending = false;
         if let Some(thread) = self.threads.get_mut(&conversation_id)
             && let Some(running) = thread.running.as_mut()
             && running.turn_id == turn_id
@@ -7292,6 +7293,7 @@ impl Conductor {
                 .ok()
                 .and_then(|mut g| g.take());
             if taken.is_some() {
+                cleared_pending = true;
                 running
                     .handles
                     .is_needs_attention
@@ -7299,7 +7301,7 @@ impl Conductor {
                 if let Ok(mut snap) = running.handles.snapshot.lock() {
                     snap.status = ThreadRunState::Running;
                     snap.pending_question = None;
-                    snap.broadcast_stream(|id_ov| Reply::QuestionCleared {
+                    snap.broadcast_all_streams(|id_ov| Reply::QuestionCleared {
                         id: id_ov.unwrap_or(turn_id),
                         conversation_id,
                         answer: if timed_out {
@@ -7317,6 +7319,9 @@ impl Conductor {
         }
         if let Ok(mut shared) = self.shared.lock() {
             shared.needs_attention.remove(&conversation_id);
+        }
+        if cleared_pending && let Some(store) = &self.store {
+            store.clear_pending_question(turn_id);
         }
         self.presenter
             .present(Presentation::DismissThreadQuestion { conversation_id });
@@ -13350,6 +13355,193 @@ done
             i,
             Presentation::DismissThreadQuestion { conversation_id } if *conversation_id == t1
         )));
+
+        let _ = std::fs::remove_file(&hold_t1);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), rx1).await,
+            Ok(Ok(Reply::Answer { .. }))
+        ));
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clearing_pending_question_resets_persisted_status_and_notifies_attached_viewer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-cond-clear-attention-{}",
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let agent_script = dir.join("fake-acp.sh");
+        let hold_t1 = dir.join("hold_t1");
+        let t1_up = dir.join("t1_up");
+
+        std::fs::write(
+            &agent_script,
+            r#"#!/bin/sh
+hold_t1="$1"
+t1_up="$2"
+seq=0
+while IFS= read -r line; do
+  mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$mid"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      sid="s${seq}"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","configOptions":[]}}\n' "$mid" "$sid"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s\n' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      touch "$t1_up"
+      (
+        while [ -f "$hold_t1" ]; do sleep 0.02; done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"proceeded cleanly"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$mid"
+      ) &
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&hold_t1, b"1").unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.warm_start = false;
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+            hold_t1.to_string_lossy().into_owned(),
+            t1_up.to_string_lossy().into_owned(),
+        ];
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let (tx1, rx1) = oneshot::channel();
+        let t1 = handle
+            .ask(
+                AskParams {
+                    text: "HOLD_ONE".to_string(),
+                    new: true,
+                    profile: None,
+                    restricted: false,
+                    suppress_token: None,
+                    attachments: Vec::new(),
+                    source: InputSource::Typed,
+                    reply_to: None,
+                    distill: false,
+                    schedule_id: None,
+                    schedule_has_script: false,
+                    initial_icons: Vec::new(),
+                    actor: Actor::Human,
+                    project: None,
+                    caller: None,
+                    caller_cwd: None,
+                    depth: 0,
+                    orchestrated_session_id: None,
+                    interrupt: false,
+                    thread_hop: 0,
+                },
+                Sink::Client(tx1),
+            )
+            .unwrap();
+        for _ in 0..100 {
+            if t1_up.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t1_up.exists());
+
+        // Attach a live viewer observer before the question enters and clears.
+        let (_snap, mut attach_rx) = handle.attach(t1).await.unwrap();
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let ask_fut = tokio::spawn({
+            let h = handle.clone();
+            async move {
+                h.thread_notify(
+                    NotifyKind::Question,
+                    "Proceed anyway?".to_string(),
+                    Some(QuestionKind::YesNo),
+                    Some(t1),
+                    cancel_rx,
+                )
+                .await
+            }
+        });
+
+        let mut saw_question = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(Reply::Question { .. })) =
+                tokio::time::timeout(Duration::from_millis(200), attach_rx.recv()).await
+            {
+                saw_question = true;
+                break;
+            }
+        }
+        assert!(saw_question, "attached viewer must see Question");
+        store.flush().await;
+        assert_eq!(
+            store::get_turn(&state_dir, t1).unwrap().unwrap().status,
+            store::TurnStatus::NeedsAttention
+        );
+
+        // Simulate MCP tool caller disconnect/timeout (ClientLeft -> ClearNeedsAttention).
+        drop(cancel_tx);
+        let _ = ask_fut.await;
+
+        let mut saw_cleared = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(Reply::QuestionCleared { .. })) =
+                tokio::time::timeout(Duration::from_millis(200), attach_rx.recv()).await
+            {
+                saw_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cleared,
+            "attached viewer must receive QuestionCleared when pending question is cleared"
+        );
+
+        store.flush().await;
+        assert_eq!(handle.status().needs_attention_count, 0);
+        let feed = store::history_feed(&state_dir, &store::HistoryFeedOptions::default()).unwrap();
+        let row = feed
+            .active_threads
+            .iter()
+            .find(|t| t.id == t1)
+            .expect("turn still active while running");
+        assert_eq!(row.status, store::TurnStatus::Running);
+        assert!(row.pending_question.is_none());
 
         let _ = std::fs::remove_file(&hold_t1);
         assert!(matches!(

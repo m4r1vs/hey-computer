@@ -347,6 +347,9 @@ enum StoreCmd {
         answer: String,
         answered_at_ms: i64,
     },
+    ClearPendingQuestion {
+        id: u64,
+    },
     FinishCompleted {
         id: u64,
         answer: String,
@@ -505,6 +508,7 @@ impl Store {
                                      session_id = ?3,
                                      conversation_id = ?4,
                                      profile = ?5,
+                                     pending_question_json = NULL,
                                      started_at = COALESCE(started_at, ?6)
                                  WHERE id = ?1",
                                 params![
@@ -581,6 +585,13 @@ impl Store {
                             ) {
                                 tracing::warn!(
                                     "cannot resolve pending question on turn {id}: {e:#}"
+                                );
+                            }
+                        }
+                        StoreCmd::ClearPendingQuestion { id } => {
+                            if let Err(e) = clear_pending_question_conn(&conn, id as i64) {
+                                tracing::warn!(
+                                    "cannot clear pending question on turn {id}: {e:#}"
                                 );
                             }
                         }
@@ -860,6 +871,13 @@ impl Store {
             answer,
             answered_at_ms,
         });
+    }
+
+    /// Clear an unanswered `needs_attention` runtime question on turn `id`
+    /// (for example after an MCP caller disconnect or timeout), archiving the
+    /// question note and returning any `needs_attention` row to `running`.
+    pub fn clear_pending_question(&self, id: u64) {
+        let _ = self.tx.send(StoreCmd::ClearPendingQuestion { id });
     }
 
     pub fn finish_completed(
@@ -1603,6 +1621,18 @@ fn clear_pending_question_to_note(conn: &Connection, id: i64) -> Result<()> {
             params![id],
         )?;
     }
+    Ok(())
+}
+
+fn clear_pending_question_conn(conn: &Connection, id: i64) -> Result<()> {
+    clear_pending_question_to_note(conn, id)?;
+    conn.execute(
+        "UPDATE turns
+         SET pending_question_json = NULL,
+             status = CASE WHEN status = 'needs_attention' THEN 'running' ELSE status END
+         WHERE id = ?1",
+        params![id],
+    )?;
     Ok(())
 }
 
@@ -6606,6 +6636,58 @@ mod tests {
 
         let today = local_today_ymd();
         assert_eq!(today.len(), 10);
+
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_pending_question_resets_needs_attention_to_running() {
+        let dir = scratch("clear-pending-question");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let now = unix_timestamp_ms();
+
+        store.create_turn(turn(
+            1,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            now - 5_000,
+            "Deploy check",
+        ));
+        store.set_pending_question(
+            1,
+            PendingQuestion {
+                question: "Continue deploy?".to_string(),
+                kind: QuestionKind::YesNo,
+                asked_at_ms: now - 4_000,
+            },
+        );
+        store.flush().await;
+
+        let paused = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(paused.status, TurnStatus::NeedsAttention);
+        assert!(paused.pending_question.is_some());
+
+        store.clear_pending_question(1);
+        store.flush().await;
+
+        let cleared = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(cleared.status, TurnStatus::Running);
+        assert!(cleared.pending_question.is_none());
+        assert_eq!(cleared.status_notes.len(), 1);
+        assert_eq!(cleared.status_notes[0].kind, StatusNoteKind::Question);
+        assert_eq!(cleared.status_notes[0].text, "Continue deploy?");
+        assert!(cleared.status_notes[0].answer.is_none());
+
+        let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+        let active = feed
+            .active_threads
+            .iter()
+            .find(|t| t.id == 1)
+            .expect("turn #1 remains active while running");
+        assert_eq!(active.status, TurnStatus::Running);
+        assert!(active.pending_question.is_none());
 
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
