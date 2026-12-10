@@ -348,6 +348,19 @@ fn render_math(latex: &str, display: bool) -> String {
     }
 }
 
+fn render_line_gutter(line_count: usize) -> String {
+    use std::fmt::Write as _;
+
+    let count = line_count.max(1);
+    let mut out = String::with_capacity(count * 16 + 48);
+    out.push_str("<div class=\"code-gutter\" aria-hidden=\"true\">");
+    for n in 1..=count {
+        let _ = write!(out, "<span>{n}</span>");
+    }
+    out.push_str("</div>");
+    out
+}
+
 fn render_code_block(
     index: usize,
     lang: String,
@@ -379,6 +392,8 @@ fn render_code_block(
             "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n  </div>\n  <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n</div>\n"
         );
     }
+    let line_count = highlighted.matches("<span class=\"line\">").count().max(1);
+    let gutter = render_line_gutter(line_count);
     let run_btn = if runnable {
         "\n    <button type=\"button\" class=\"code-btn code-btn-run\" data-action=\"run-code\" title=\"Run snippet\">▶ Run</button>"
     } else {
@@ -386,7 +401,7 @@ fn render_code_block(
     };
 
     format!(
-        "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\" data-runnable=\"{runnable}\" data-raw=\"{escaped_raw}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n    <button type=\"button\" class=\"code-btn\" data-action=\"copy-code\" title=\"Copy code\">Copy</button>{run_btn}\n  </div>\n  <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n  <div class=\"code-output\" hidden></div>\n</div>\n"
+        "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\" data-runnable=\"{runnable}\" data-raw=\"{escaped_raw}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n    <button type=\"button\" class=\"code-btn\" data-action=\"copy-code\" title=\"Copy code\">Copy</button>{run_btn}\n  </div>\n  <div class=\"code-body\">\n    {gutter}\n    <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n  </div>\n  <div class=\"code-output\" hidden></div>\n</div>\n"
     )
 }
 
@@ -1899,7 +1914,28 @@ mod tests {
         assert!(html.contains("data-code-index=\"1\" data-lang=\"rust\" data-runnable=\"false\""));
         assert!(html.contains("data-code-index=\"2\" data-lang=\"bash\" data-runnable=\"true\""));
         assert!(html.contains("data-action=\"run-code\""));
+        assert!(html.contains("<div class=\"code-body\">"));
+        assert!(
+            html.contains("<div class=\"code-gutter\" aria-hidden=\"true\"><span>1</span></div>")
+        );
         assert!(html.contains("<pre class=\"shiki-flexoki\"><code><span class=\"line\">"));
+    }
+
+    #[test]
+    fn renders_multiline_code_gutter_outside_selectable_code_element() {
+        let md = "```rust\nlet a = 1;\nlet b = 2;\nlet c = a + b;\n```\n";
+        let html = render_markdown(md);
+        assert!(
+            html.contains(
+                "<div class=\"code-gutter\" aria-hidden=\"true\"><span>1</span><span>2</span><span>3</span></div>"
+            ),
+            "{html}"
+        );
+        let code_start = html.find("<code>").expect("code open");
+        let code_end = html.find("</code>").expect("code close");
+        let code_inner = &html[code_start..code_end];
+        assert!(!code_inner.contains("code-gutter"), "{code_inner}");
+        assert_eq!(code_inner.matches("<span class=\"line\">").count(), 3);
     }
 
     #[test]

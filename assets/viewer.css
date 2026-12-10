@@ -1049,6 +1049,34 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
   display: none;
 }
 
+.code-body {
+  display: flex;
+  align-items: stretch;
+  background-color: rgb(var(--secondary-bg-color));
+}
+
+.code-gutter {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 1.1rem 1.35rem 1.1rem 1.2rem;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 1rem;
+  line-height: 1.65;
+  text-align: right;
+  color: rgba(var(--secondary-text-color), 0.65);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+
+.code-gutter span {
+  display: block;
+  min-width: 1.65rem;
+  min-height: 1.65em;
+}
+
 .markdown-content pre,
 pre.shiki-flexoki {
   background-color: rgb(var(--secondary-bg-color));
@@ -1061,6 +1089,13 @@ pre.shiki-flexoki {
   color: var(--tk-fg);
   counter-reset: step;
   counter-increment: step 0;
+}
+
+.code-body pre.shiki-flexoki {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 1.1rem 1.2rem 1.1rem 0;
+  background-color: transparent;
 }
 
 .markdown-content > pre {
@@ -1094,8 +1129,8 @@ pre.shiki-flexoki code {
   min-height: 1.65em;
 }
 
-.code-block .line::before,
-.markdown-content .line::before {
+/* Fallback line numbers only for bare <pre> blocks without a dedicated .code-gutter */
+.markdown-content > pre .line::before {
   content: counter(step);
   counter-increment: step;
   width: 1.65rem;
@@ -1104,6 +1139,7 @@ pre.shiki-flexoki code {
   text-align: right;
   color: rgba(var(--secondary-text-color), 0.65);
   user-select: none;
+  -webkit-user-select: none;
   font-variant-numeric: tabular-nums;
 }
 
@@ -5006,10 +5042,19 @@ math * {
     border-bottom: 1px solid #DAD8CE !important;
   }
 
+  .markdown-content .code-body {
+    background: transparent !important;
+  }
+
+  .markdown-content .code-gutter {
+    display: none !important;
+  }
+
   .markdown-content pre.shiki-flexoki {
     white-space: pre-wrap !important;
     word-break: break-word !important;
     overflow: visible !important;
+    padding: 0.9rem 1rem !important;
   }
 
   .markdown-content a {

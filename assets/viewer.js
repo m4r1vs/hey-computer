@@ -109,12 +109,19 @@
               return '<span class="line">' + escapeHtml(l) + "</span>";
             })
             .join("\n");
+          const gutterNums = (codeBuf.length > 0 ? codeBuf : [""])
+            .map(function (_l, idx) {
+              return "<span>" + (idx + 1) + "</span>";
+            })
+            .join("");
           out.push(
             '<div class="code-block" data-lang="' +
               escapeHtml(codeLang || "text") +
-              '" data-runnable="false"><pre class="shiki-flexoki"><code>' +
+              '" data-runnable="false"><div class="code-body"><div class="code-gutter" aria-hidden="true">' +
+              gutterNums +
+              '</div><pre class="shiki-flexoki"><code>' +
               highlighted +
-              "</code></pre></div>"
+              "</code></pre></div></div>"
           );
           inCode = false;
         }
