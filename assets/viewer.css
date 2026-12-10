@@ -324,6 +324,33 @@ select {
   flex-shrink: 0;
 }
 
+.topbar-id-btn {
+  appearance: none;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--secondary-bg-color), 0.72);
+  color: rgb(var(--secondary-text-color));
+  padding: 0.22rem 0.48rem;
+  border-radius: 6px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+}
+
+.topbar-id-btn[hidden] {
+  display: none;
+}
+
+.topbar-id-btn:hover {
+  background-color: rgb(var(--secondary-bg-color));
+  border-color: var(--card-border-strong);
+  color: rgb(var(--primary-text-color));
+}
+
 .topbar-title {
   font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
   font-size: 1.04rem;
@@ -497,6 +524,32 @@ select {
 .schedule-chip:hover {
   background-color: rgba(var(--primary-color), 0.2);
   border-color: rgba(var(--primary-color), 0.55);
+}
+
+.turn-id-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.turn-id-chip {
+  appearance: none;
+  border: 1px solid var(--hairline-border);
+  background-color: rgba(var(--secondary-bg-color), 0.65);
+  color: rgb(var(--secondary-text-color));
+  padding: 0.06rem 0.4rem;
+  border-radius: 999px;
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.turn-id-chip:hover {
+  background-color: rgb(var(--secondary-bg-color));
+  border-color: var(--card-border-strong);
+  color: rgb(var(--primary-text-color));
 }
 
 /* ==========================================================================
@@ -4982,6 +5035,7 @@ math * {
   .code-btn,
   .code-output,
   .turn-cancel-btn,
+  .turn-id-chip,
   .turn-activity-slot,
   .turn-question-slot,
   .turn-queued-slot,

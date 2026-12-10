@@ -1347,6 +1347,64 @@
     }
   });
 
+  function formatThreadRef(convId, turnId) {
+    const cid = parsePositiveTurnId(convId);
+    const tid = parsePositiveTurnId(turnId);
+    if (cid !== null && tid !== null && cid !== tid) {
+      return "#" + cid + " (turn #" + tid + ")";
+    }
+    if (cid !== null) return "#" + cid;
+    if (tid !== null) return "#" + tid;
+    return "";
+  }
+
+  function resolveCurrentThreadIds() {
+    if (state.viewMode !== "thread") {
+      return { conversationId: null, turnId: null };
+    }
+    const turns =
+      state.thread && Array.isArray(state.thread.turns) ? state.thread.turns : [];
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const turnId = parsePositiveTurnId(
+      (activeStreamRef && activeStreamRef.turn && (activeStreamRef.turn.turnId || activeStreamRef.turn.id)) ||
+        (lastTurn && (lastTurn.turnId || lastTurn.id)) ||
+        state.latestTurnId
+    );
+    const conversationId = parsePositiveTurnId(
+      (state.thread && state.thread.activeConversationId) ||
+        (activeStreamRef && (activeStreamRef.conversationId || (activeStreamRef.turn && activeStreamRef.turn.conversationId))) ||
+        (lastTurn && lastTurn.conversationId) ||
+        (turns[0] && (turns[0].conversationId || turns[0].turnId || turns[0].id)) ||
+        turnId
+    );
+    return { conversationId: conversationId, turnId: turnId };
+  }
+
+  function syncTopbarThreadId() {
+    if (!dom.topbarThreadId) return;
+    const ids = resolveCurrentThreadIds();
+    const ref = formatThreadRef(ids.conversationId, ids.turnId);
+    if (!ref) {
+      dom.topbarThreadId.hidden = true;
+      dom.topbarThreadId.textContent = "";
+      return;
+    }
+    const label = ids.conversationId !== null ? "#" + ids.conversationId : "#" + ids.turnId;
+    dom.topbarThreadId.hidden = false;
+    dom.topbarThreadId.textContent = label;
+    dom.topbarThreadId.title = ref + " — Click or press # to copy ID";
+  }
+
+  function copyActiveThreadId() {
+    const ids = resolveCurrentThreadIds();
+    const ref = formatThreadRef(ids.conversationId, ids.turnId);
+    if (!ref) {
+      showToast("No thread ID available", "info");
+      return;
+    }
+    hostCopy(ref, "Copied " + ref);
+  }
+
   function copySelectionOrMarkdown(forceFull) {
     const selected = forceFull ? "" : getSelectedText();
     if (selected) {
@@ -2887,6 +2945,30 @@
     const tsSpan = el("span", "", turn.createdAt || "Now");
     metaLeft.appendChild(tsSpan);
 
+    const turnIdSlot = el("span", "turn-id-slot");
+    function renderTurnIdChip(targetTurn) {
+      turnIdSlot.innerHTML = "";
+      const t = targetTurn || turn;
+      const tid = parsePositiveTurnId(t && (t.turnId || t.id));
+      const cid = parsePositiveTurnId(
+        (t && t.conversationId) ||
+          (state.thread && state.thread.activeConversationId) ||
+          tid
+      );
+      const ref = formatThreadRef(cid, tid);
+      if (!ref) return;
+      const label = tid !== null ? "#" + tid : "#" + cid;
+      const idChip = el("button", "turn-id-chip", label);
+      idChip.type = "button";
+      idChip.title = "Copy " + ref;
+      idChip.addEventListener("click", function () {
+        hostCopy(ref, "Copied " + ref);
+      });
+      turnIdSlot.appendChild(idChip);
+    }
+    renderTurnIdChip(turn);
+    metaLeft.appendChild(turnIdSlot);
+
     if (turn.scheduleName || (turn.scheduleId !== null && turn.scheduleId !== undefined)) {
       const schedTarget = turn.scheduleName || String(turn.scheduleId);
       const chip = el("button", "schedule-chip", "⟳ " + schedTarget);
@@ -3010,6 +3092,7 @@
       queuedWrap: queuedWrap,
       infoStrip: infoStrip,
       tsSpan: tsSpan,
+      renderTurnIdChip: renderTurnIdChip,
       renderProjectBadge: renderTurnProjectBadge,
       streamIndicator: streamIndicator,
       streamStatusSpan: streamStatusSpan,
@@ -3098,6 +3181,7 @@
           ? thread.title
           : "";
     }
+    syncTopbarThreadId();
 
     renderThreadProjectBreadcrumb();
 
@@ -3266,6 +3350,7 @@
     if (dom.topbarTitle) {
       dom.topbarTitle.textContent = "Scheduled Actions";
     }
+    syncTopbarThreadId();
 
     const wrap = el("section", "schedules-view");
     const list = Array.isArray(state.schedules) ? state.schedules : [];
@@ -3412,6 +3497,7 @@
     if (dom.topbarTitle) {
       dom.topbarTitle.textContent = s.title || s.name || "Schedule";
     }
+    syncTopbarThreadId();
 
     const wrap = el("section", "schedule-inspector");
 
@@ -3721,6 +3807,7 @@
     if (dom.topbarTitle) {
       dom.topbarTitle.textContent = "Projects";
     }
+    syncTopbarThreadId();
 
     const wrap = el("section", "projects-view");
     const allList = Array.isArray(state.projects) ? state.projects : [];
@@ -3962,6 +4049,7 @@
     if (dom.topbarTitle) {
       dom.topbarTitle.textContent = s.title || s.slug || "Project";
     }
+    syncTopbarThreadId();
 
     const wrap = el("section", "project-detail");
 
@@ -5160,6 +5248,10 @@
         activeStreamRef.turn.conversationId = parsedNum;
       }
       activeStreamRef.refs.article.dataset.turnId = String(incomingId);
+      if (activeStreamRef.refs.renderTurnIdChip) {
+        activeStreamRef.refs.renderTurnIdChip(activeStreamRef.turn);
+      }
+      syncTopbarThreadId();
       if (evHidePrompt) {
         hideActiveStreamPromptBox();
       }
@@ -5376,6 +5468,10 @@
     if (doneConvId !== null) {
       activeStreamRef.turn.conversationId = doneConvId;
     }
+    if (activeStreamRef.refs.renderTurnIdChip) {
+      activeStreamRef.refs.renderTurnIdChip(activeStreamRef.turn);
+    }
+    syncTopbarThreadId();
     if (ev.profile) {
       activeStreamRef.turn.profile = ev.profile;
       activeStreamRef.turn.badge = ev.profile;
@@ -7073,6 +7169,15 @@
     dom.schedulesBtn = schedulesBtn;
     topbarLeft.appendChild(schedulesBtn);
 
+    const topbarThreadId = el("button", "topbar-id-btn", "");
+    topbarThreadId.type = "button";
+    topbarThreadId.hidden = true;
+    topbarThreadId.addEventListener("click", function () {
+      copyActiveThreadId();
+    });
+    dom.topbarThreadId = topbarThreadId;
+    topbarLeft.appendChild(topbarThreadId);
+
     const topbarTitle = el("span", "topbar-title", "");
     dom.topbarTitle = topbarTitle;
     topbarLeft.appendChild(topbarTitle);
@@ -7762,6 +7867,7 @@
       ["h", "History, Projects & Schedules drawer"],
       ["M", "Memory Editor drawer"],
       ["y / Y", "Copy selection / full MD"],
+      ["#", "Copy thread & turn ID"],
       ["v", "Save to Vault daily note"],
       ["Ctrl+E", "Export answer (.md / .html / .txt / .pdf)"],
       ["I", "Toggle Turn Info & palette"],
@@ -8206,6 +8312,10 @@
       case "Y":
         ev.preventDefault();
         copySelectionOrMarkdown(true);
+        break;
+      case "#":
+        ev.preventDefault();
+        copyActiveThreadId();
         break;
       case "v":
         ev.preventDefault();
