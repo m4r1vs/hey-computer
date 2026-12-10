@@ -10,7 +10,7 @@ Antigravity CLI) warm and runs user requests concurrently as non-superseding thr
 with tools; short answers or runtime `ask_user` questions use per-thread notifications (plus
 optional DE/EN sentence-streamed TTS when asked via `--voice`), fast rich/widget answers
 auto-open in the native GTK4 + WebKitGTK 6.0 viewer (`hey-computer-viewer`), and slower rich
-answers show a focus-safe `#<id>` completion notification. README.md is the user-facing reference: command line, socket
+answers show a focus-safe completion notification. README.md is the user-facing reference: command line, socket
 protocol, configuration, Home Manager module, permission model. Keep it, `Config` in
 `src/config.rs`, and the module's options in `nix/home-manager.nix` in sync when adding a key.
 
@@ -234,7 +234,7 @@ subcommand is a client.
   toast—or no-op if none was shown), and `ThreadComplete` routing: short plain
   answers update the slot (`Reply`/`Copy`/`Open`), rich/long/widget turns within
   `threads.fast_return_secs` (or voice+widgets) auto-open `hey-computer-viewer` (`"Answer
-  opened"` toast), and delayed rich completions show a focus-safe `#<id> · <headline>` notice
+  opened"` toast), and delayed rich completions show a focus-safe `<headline>` notice
   (`THREAD_HEADLINE_MAX_CHARS = 90`, `Open`/`Reply`/`Copy`), while `Cancelled` quietly dismisses
   the slot. `Recorder` captures presentations in tests. `to_markup` cuts code spans out before
   pairing `**`, and `disarm_html` sanitizes HTML/images before rendering.

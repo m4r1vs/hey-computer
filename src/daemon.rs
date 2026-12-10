@@ -1589,7 +1589,7 @@ async fn handle_notify_hold(
                         "{} enrichment failed ({})",
                         prepared.app_name, prepared.sender
                     ),
-                    body: format!("#{turn_id} · {}: {message}", reason.headline()),
+                    body: format!("{}: {message}", reason.headline()),
                     replaces_id: None,
                 });
             }

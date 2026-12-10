@@ -1673,15 +1673,6 @@ fn format_thread_base_summary(
     }
 }
 
-fn format_thread_progress_summary(
-    conversation_id: u64,
-    project_slug: Option<&str>,
-    profile: Option<&str>,
-) -> String {
-    let base = format!("Ask Computer #{conversation_id}");
-    format_thread_base_summary(&base, project_slug, profile)
-}
-
 /// Append sequential Nerd Font tool icons to a notification summary (`"  "`
 /// separator + space-separated icons, capped at `max_icons` with `" …"`).
 pub fn format_summary_with_icons(base: &str, icons: &[String], max_icons: usize) -> String {
@@ -2065,11 +2056,8 @@ impl Worker {
             return;
         }
 
-        let base_summary = format_thread_progress_summary(
-            conversation_id,
-            project_slug.as_deref(),
-            profile.as_deref(),
-        );
+        let base_summary =
+            format_thread_base_summary("Ask Computer", project_slug.as_deref(), profile.as_deref());
         let candidate_summary = self.with_icons(&base_summary, &effective_icons);
         let progress_interval = self.progress_interval;
 
@@ -2171,7 +2159,7 @@ impl Worker {
         let effective_status = status.as_deref().or(slot.last_status.as_deref());
         let body = effective_status.map(to_markup).unwrap_or_default();
         let summary = self.with_icons(
-            &format_thread_progress_summary(conversation_id, project_slug, profile),
+            &format_thread_base_summary("Ask Computer", project_slug, profile),
             &icons,
         );
         let shown = self
@@ -2215,11 +2203,8 @@ impl Worker {
             return;
         }
 
-        let summary = format_thread_base_summary(
-            &format!("Ask Computer #{conversation_id} · Needs your reply"),
-            project_slug,
-            None,
-        );
+        let summary =
+            format_thread_base_summary("Ask Computer · Needs your reply", project_slug, None);
         let body = to_markup(question);
         let replaces = self.slots.get(&conversation_id).and_then(|s| s.notif_id);
 
@@ -2552,7 +2537,7 @@ impl Worker {
             icons,
         );
         let head = thread_complete_headline(text, widgets, request);
-        let mut body = escape_markup(&format!("#{conversation_id} · {head}"));
+        let mut body = escape_markup(&head);
         if !refused.is_empty() {
             body.push_str("\n\n");
             body.push_str(&escape_markup(&refused));
@@ -6437,14 +6422,14 @@ mod tests {
         assert!(recorded.contains("--urgency=low"), "{recorded}");
         assert!(recorded.contains("--expire-time=120000"), "{recorded}");
         assert!(recorded.contains("--replace-id=7"), "{recorded}");
-        assert!(recorded.contains("Ask Computer #1 · meetovo"), "{recorded}");
+        assert!(recorded.contains("Ask Computer · meetovo"), "{recorded}");
         assert!(recorded.contains("Check &lt;a&amp;b&gt;"), "{recorded}");
         assert!(
             recorded.contains("Ask Computer · meetovo Done."),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Ask Computer #2 · deep Inspecting…"),
+            recorded.contains("Ask Computer · deep Inspecting…"),
             "{recorded}"
         );
     }
@@ -7060,7 +7045,7 @@ mod tests {
             "{recorded}"
         );
         assert!(
-            recorded.contains("Ask Computer · deep #2 · Report"),
+            recorded.contains("Ask Computer · deep Report"),
             "{recorded}"
         );
         assert!(
@@ -7570,12 +7555,15 @@ mod tests {
         assert!(!notified.contains("Answer opened"), "{notified}");
         assert!(
             notified.contains(
-                "--action=open=Open --action=reply=Reply --action=copy=Copy -- Ask Computer · work #10 · Weekly Review"
+                "--action=open=Open --action=reply=Reply --action=copy=Copy -- Ask Computer · work Weekly Review"
             ),
             "{notified}"
         );
-        assert!(notified.contains("#12 · word "), "{notified}");
-        assert!(notified.contains("#13 · Disabled Gate"), "{notified}");
+        assert!(notified.contains("word "), "{notified}");
+        assert!(notified.contains("Disabled Gate"), "{notified}");
+        assert!(!notified.contains("#10"), "{notified}");
+        assert!(!notified.contains("#12"), "{notified}");
+        assert!(!notified.contains("#13"), "{notified}");
 
         // Also verify headline fallbacks: widget title and compact request title.
         assert_eq!(
@@ -8334,7 +8322,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
-            recorded.contains("Ask Computer #1 · alpha  \u{e8a4} \u{f145} linear: issues"),
+            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} linear: issues"),
             "{recorded}"
         );
         assert!(
@@ -8970,7 +8958,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             "{recorded}"
         );
         assert!(
-            lines[3].contains("--replace-id=102 -- Ask Computer #20 · beta B2"),
+            lines[3].contains("--replace-id=102 -- Ask Computer · beta B2"),
             "{recorded}"
         );
         let last = lines.last().unwrap();
@@ -9093,35 +9081,35 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
                 line.contains("--hint=boolean:x-hey-computer:true"),
                 "{line}"
             );
+            assert!(!line.contains("#10"), "must not expose thread id: {line}");
+            assert!(!line.contains("#20"), "must not expose thread id: {line}");
+            assert!(!line.contains("#30"), "must not expose thread id: {line}");
         }
         assert!(
-            lines[0].contains("Ask Computer #10 · fast Step A1")
-                && !lines[0].contains("--replace-id="),
+            lines[0].contains("Ask Computer · fast Step A1") && !lines[0].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
-            lines[1].contains("Ask Computer #20 · fast Step B1")
-                && !lines[1].contains("--replace-id="),
+            lines[1].contains("Ask Computer · fast Step B1") && !lines[1].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
-            lines[2].contains("Ask Computer #30 · fast Step C1")
-                && !lines[2].contains("--replace-id="),
+            lines[2].contains("Ask Computer · fast Step C1") && !lines[2].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
             lines[3].contains("--replace-id=202")
-                && lines[3].contains("Ask Computer #20 · fast Step B2"),
+                && lines[3].contains("Ask Computer · fast Step B2"),
             "{recorded}"
         );
         assert!(
             lines[4].contains("--replace-id=201")
-                && lines[4].contains("Ask Computer #10 · fast Step A2"),
+                && lines[4].contains("Ask Computer · fast Step A2"),
             "{recorded}"
         );
         assert!(
             lines[5].contains("--replace-id=203")
-                && lines[5].contains("Ask Computer #30 · fast Step C2"),
+                && lines[5].contains("Ask Computer · fast Step C2"),
             "{recorded}"
         );
 

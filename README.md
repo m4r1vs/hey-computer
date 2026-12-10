@@ -69,7 +69,7 @@ request from the agent is answered by the daemon at once (see
 - **delayed rich/long/widget** (completing after `threads.fast_return_secs`, or
   when `fast_return_secs = 0` or `present.viewer` is empty): avoids stealing
   focus while you are doing something else and instead updates the thread's
-  slot with a focus-safe `#<id> · <headline>` completion notification offering
+  slot with a focus-safe `<headline>` completion notification offering
   **Open**, **Reply**, and **Copy**. Failures (agent down, timeout, refused
   privileged command, empty answer) show an error notification for that thread,
   while `cancelled` dismisses any slot popup silently.

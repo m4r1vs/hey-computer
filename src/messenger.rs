@@ -728,7 +728,7 @@ async fn handle_event(
                         ) {
                             presenter.present(Presentation::Error {
                                 summary: format!("{app_name} enrichment failed ({display_sender})"),
-                                body: format!("#{turn_id} · {}: {message}", reason.headline()),
+                                body: format!("{}: {message}", reason.headline()),
                                 replaces_id: None,
                             });
                         }
