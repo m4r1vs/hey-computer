@@ -1673,6 +1673,15 @@ fn format_thread_base_summary(
     }
 }
 
+fn format_thread_progress_summary(
+    conversation_id: u64,
+    project_slug: Option<&str>,
+    profile: Option<&str>,
+) -> String {
+    let base = format!("Ask Computer #{conversation_id}");
+    format_thread_base_summary(&base, project_slug, profile)
+}
+
 /// Append sequential Nerd Font tool icons to a notification summary (`"  "`
 /// separator + space-separated icons, capped at `max_icons` with `" …"`).
 pub fn format_summary_with_icons(base: &str, icons: &[String], max_icons: usize) -> String {
@@ -2056,8 +2065,11 @@ impl Worker {
             return;
         }
 
-        let base_summary =
-            format_thread_base_summary("Ask Computer", project_slug.as_deref(), profile.as_deref());
+        let base_summary = format_thread_progress_summary(
+            conversation_id,
+            project_slug.as_deref(),
+            profile.as_deref(),
+        );
         let candidate_summary = self.with_icons(&base_summary, &effective_icons);
         let progress_interval = self.progress_interval;
 
@@ -2159,7 +2171,7 @@ impl Worker {
         let effective_status = status.as_deref().or(slot.last_status.as_deref());
         let body = effective_status.map(to_markup).unwrap_or_default();
         let summary = self.with_icons(
-            &format_thread_base_summary("Ask Computer", project_slug, profile),
+            &format_thread_progress_summary(conversation_id, project_slug, profile),
             &icons,
         );
         let shown = self
@@ -2203,8 +2215,11 @@ impl Worker {
             return;
         }
 
-        let summary =
-            format_thread_base_summary("Ask Computer · Needs your reply", project_slug, None);
+        let summary = format_thread_base_summary(
+            &format!("Ask Computer #{conversation_id} · Needs your reply"),
+            project_slug,
+            None,
+        );
         let body = to_markup(question);
         let replaces = self.slots.get(&conversation_id).and_then(|s| s.notif_id);
 
@@ -6422,14 +6437,14 @@ mod tests {
         assert!(recorded.contains("--urgency=low"), "{recorded}");
         assert!(recorded.contains("--expire-time=120000"), "{recorded}");
         assert!(recorded.contains("--replace-id=7"), "{recorded}");
-        assert!(recorded.contains("Ask Computer · meetovo"), "{recorded}");
+        assert!(recorded.contains("Ask Computer #1 · meetovo"), "{recorded}");
         assert!(recorded.contains("Check &lt;a&amp;b&gt;"), "{recorded}");
         assert!(
             recorded.contains("Ask Computer · meetovo Done."),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Ask Computer · deep Inspecting…"),
+            recorded.contains("Ask Computer #2 · deep Inspecting…"),
             "{recorded}"
         );
     }
@@ -8319,7 +8334,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
-            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} linear: issues"),
+            recorded.contains("Ask Computer #1 · alpha  \u{e8a4} \u{f145} linear: issues"),
             "{recorded}"
         );
         assert!(
@@ -8955,12 +8970,160 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             "{recorded}"
         );
         assert!(
-            lines[3].contains("--replace-id=102 -- Ask Computer · beta B2"),
+            lines[3].contains("--replace-id=102 -- Ask Computer #20 · beta B2"),
             "{recorded}"
         );
         let last = lines.last().unwrap();
         assert!(last.contains("Evicted check"), "{recorded}");
         assert!(!last.contains("--replace-id="), "{recorded}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_threads_show_distinct_transient_notifications_simultaneously() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("hc-parallel-transient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = dir.join("notify.log");
+        let counter = dir.join("counter");
+        let fake_notify_send = dir.join("notify-send");
+        std::fs::write(&counter, "200").unwrap();
+        std::fs::write(
+            &fake_notify_send,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> {}\n\
+                 for a in \"$@\"; do\n\
+                   case \"$a\" in\n\
+                     --replace-id=*) printf '%s\\n' \"${{a#--replace-id=}}\"; exit 0 ;;\n\
+                   esac\n\
+                 done\n\
+                 n=$(cat {})\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > {}\n\
+                 printf '%s\\n' \"$n\"\n",
+                calls.display(),
+                counter.display(),
+                counter.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_notify_send, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let config = PresentConfig {
+            notifier: vec![fake_notify_send.to_string_lossy().into_owned()],
+            transient: true,
+            clipboard: Vec::new(),
+            viewer: Vec::new(),
+            ..PresentConfig::default()
+        };
+
+        let desktop = Desktop::spawn_with_options(
+            &config,
+            dir.join("answers"),
+            VIEWER_GRACE,
+            Duration::from_millis(5),
+        );
+
+        // Launch 3 parallel threads on the same profile: each must allocate its own
+        // transient notification ID (201, 202, 203) with distinct `#<cid>` headers.
+        for (cid, tid, status) in [
+            (10u64, 100u64, "Step A1"),
+            (20, 200, "Step B1"),
+            (30, 300, "Step C1"),
+        ] {
+            desktop.present(Presentation::ThreadStatus {
+                conversation_id: cid,
+                turn_id: tid,
+                profile: Some("fast".to_string()),
+                project_slug: None,
+                status: status.to_string(),
+                icons: vec![],
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("Step C1")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Interleaved updates must replace only their own slot ID.
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 20,
+            turn_id: 200,
+            profile: Some("fast".to_string()),
+            project_slug: None,
+            status: "Step B2".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 10,
+            turn_id: 100,
+            profile: Some("fast".to_string()),
+            project_slug: None,
+            status: "Step A2".to_string(),
+            icons: vec![],
+        });
+        desktop.present(Presentation::ThreadStatus {
+            conversation_id: 30,
+            turn_id: 300,
+            profile: Some("fast".to_string()),
+            project_slug: None,
+            status: "Step C2".to_string(),
+            icons: vec![],
+        });
+        desktop.finish().await;
+
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 6, "{recorded}");
+
+        for line in &lines {
+            assert!(line.contains("--hint=boolean:transient:true"), "{line}");
+            assert!(
+                line.contains("--hint=boolean:x-hey-computer:true"),
+                "{line}"
+            );
+        }
+        assert!(
+            lines[0].contains("Ask Computer #10 · fast Step A1")
+                && !lines[0].contains("--replace-id="),
+            "{recorded}"
+        );
+        assert!(
+            lines[1].contains("Ask Computer #20 · fast Step B1")
+                && !lines[1].contains("--replace-id="),
+            "{recorded}"
+        );
+        assert!(
+            lines[2].contains("Ask Computer #30 · fast Step C1")
+                && !lines[2].contains("--replace-id="),
+            "{recorded}"
+        );
+        assert!(
+            lines[3].contains("--replace-id=202")
+                && lines[3].contains("Ask Computer #20 · fast Step B2"),
+            "{recorded}"
+        );
+        assert!(
+            lines[4].contains("--replace-id=201")
+                && lines[4].contains("Ask Computer #10 · fast Step A2"),
+            "{recorded}"
+        );
+        assert!(
+            lines[5].contains("--replace-id=203")
+                && lines[5].contains("Ask Computer #30 · fast Step C2"),
+            "{recorded}"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
