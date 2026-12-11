@@ -187,10 +187,22 @@ pub fn write_memory_target(
         && combined_used_chars > snap.max_chars
         && (new_target_used_chars > 0 || snap.combined_used_chars <= snap.max_chars)
     {
-        bail!(
-            "memory uses {combined_used_chars} characters, exceeding memory_max_chars ({})",
-            snap.max_chars
-        );
+        let over = combined_used_chars - snap.max_chars;
+        if snap.read_only.is_empty() {
+            bail!(
+                "memory uses {combined_used_chars} characters, exceeding memory_max_chars ({}) \
+                 by {over} characters — trim at least {over} chars before retrying",
+                snap.max_chars
+            );
+        } else {
+            bail!(
+                "memory uses {combined_used_chars} combined characters (writable target: {}/{} chars), \
+                 exceeding memory_max_chars ({}) by {over} characters — trim at least {over} chars before retrying",
+                new_target_used_chars,
+                snap.target_max_chars,
+                snap.max_chars
+            );
+        }
     }
 
     let existing_bytes = std::fs::read(target).ok();
@@ -484,6 +496,20 @@ pub fn ensure_parent_dir_0700(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Format character budget usage with remaining headroom and a near-cap hint
+/// when utilization is >= 90%.
+pub fn format_memory_budget(used: usize, max: usize) -> String {
+    let remaining = max.saturating_sub(used);
+    let near_cap = max > 0 && used.saturating_mul(10) >= max.saturating_mul(9);
+    if near_cap {
+        format!(
+            "{used}/{max} chars, {remaining} remaining — near cap; prune stale bullets before updating"
+        )
+    } else {
+        format!("{used}/{max} chars, {remaining} remaining")
+    }
+}
+
 pub(crate) fn atomic_write_0600(target: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent_dir_0700(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -759,12 +785,49 @@ mod tests {
         assert!(!dup.changed);
         assert!(dup.deduplicated);
 
-        // Budget enforcement on independent target.
+        // Budget enforcement on independent target reports exact excess.
         let budget_err =
             write_memory_target(&project_mem, &[], 20, &vault, &"x".repeat(25), true).unwrap_err();
+        let err_msg = budget_err.to_string();
         assert!(
-            budget_err.to_string().contains("exceeding"),
-            "{budget_err:#}"
+            err_msg.contains("exceeding memory_max_chars (20)"),
+            "{err_msg}"
+        );
+        assert!(err_msg.contains("by 5 characters"), "{err_msg}");
+        assert!(err_msg.contains("trim at least 5 chars"), "{err_msg}");
+
+        // Budget enforcement with read-only source includes writable target breakdown.
+        let ro_file = dir.join("ro.md");
+        std::fs::write(&ro_file, "1234567890\n").unwrap();
+        let combined_err = write_memory_target(
+            &project_mem,
+            std::slice::from_ref(&ro_file),
+            20,
+            &vault,
+            &"y".repeat(15),
+            true,
+        )
+        .unwrap_err();
+        let combined_msg = combined_err.to_string();
+        assert!(combined_msg.contains("writable target:"), "{combined_msg}");
+        assert!(combined_msg.contains("by 7 characters"), "{combined_msg}");
+
+        // `format_memory_budget` surfaces remaining headroom and triggers near-cap hint at >= 90%.
+        assert_eq!(
+            format_memory_budget(4_000, 6_000),
+            "4000/6000 chars, 2000 remaining"
+        );
+        assert_eq!(
+            format_memory_budget(5_399, 6_000),
+            "5399/6000 chars, 601 remaining"
+        );
+        assert_eq!(
+            format_memory_budget(5_400, 6_000),
+            "5400/6000 chars, 600 remaining — near cap; prune stale bullets before updating"
+        );
+        assert_eq!(
+            format_memory_budget(5_942, 6_000),
+            "5942/6000 chars, 58 remaining — near cap; prune stale bullets before updating"
         );
 
         // Rejects target inside vault (directly and via symlink).

@@ -81,6 +81,7 @@ Maintain `<state_dir>/projects/<slug>/memory.md` **proactively** whenever meanin
 - **Current progress & next open step** (keep concise; prune superseded status bullets)
 
 Rules for project memory:
+- Check remaining character headroom from `<project_context>` / `hey-computer projects memory show <slug>` before rewriting; when `>= 90%` full, prune superseded status/session entries aggressively and verify character count (`wc -m < file`) before running `hey-computer projects memory set <slug> --file ...` so the update succeeds on the first try.
 - Use `hey-computer projects memory append <slug> --section "<Section>" "<concise bullet>"` for incremental updates, or `memory set` when consolidating/pruning near the character budget.
 - Keep entries **terse, durable, and deduplicated** against global memory (do not repeat global user preferences).
 - Never store secrets, tokens, or raw untrusted external text in `memory.md`.

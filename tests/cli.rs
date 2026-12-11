@@ -1324,6 +1324,7 @@ fn projects_and_coding_cli_smoke() {
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         },
     )
     .unwrap();
@@ -1386,6 +1387,7 @@ fn projects_and_coding_cli_smoke() {
                 }],
                 requested_schema: None,
             }),
+            last_output_path: None,
         },
     )
     .unwrap();
@@ -1417,6 +1419,146 @@ fn projects_and_coding_cli_smoke() {
     // Verify `--decline` and `--cancel` conflict on `coding answer`.
     let bad_answer = run(&["coding", "answer", "cs-ask-1", "--decline", "--cancel"]);
     assert!(!bad_answer.status.success());
+
+    // Verify `hey-computer coding output <id>` reads saved artifacts offline (`--tail`, `--path`, `--json`),
+    // reports status-aware errors, and refuses symlinks / path traversal.
+    let saved_path = hey_computer::coding::write_coding_output_artifact(
+        &state,
+        "cs-done-1",
+        "# Audit\nFirst line\nSecond line\nThird line",
+    )
+    .unwrap();
+    hey_computer::store::upsert_coding_session(
+        &state,
+        &hey_computer::store::CodingSessionRecord {
+            id: "cs-done-1".to_string(),
+            cli: "agy".to_string(),
+            conv_id: Some("conv-1".to_string()),
+            project_slug: Some("beta".to_string()),
+            cwd: "/tmp".to_string(),
+            title: "Finished task".to_string(),
+            model: String::new(),
+            owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+            status: hey_computer::store::CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            handed_off_at_ms: None,
+            last_summary: "All checks passed.".to_string(),
+            last_error: None,
+            parent_turn_id: None,
+            pending_question: None,
+            last_output_path: Some(saved_path.clone()),
+        },
+    )
+    .unwrap();
+
+    let out_full = run(&["coding", "output", "cs-done-1"]);
+    assert!(
+        out_full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_full.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_full.stdout).trim(),
+        "# Audit\nFirst line\nSecond line\nThird line"
+    );
+
+    let out_tail = run(&["coding", "output", "cs-done-1", "--tail", "2"]);
+    assert!(out_tail.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_tail.stdout).trim(),
+        "Second line\nThird line"
+    );
+
+    let out_path = run(&["coding", "output", "cs-done-1", "--path"]);
+    assert!(out_path.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_path.stdout).trim(), saved_path);
+
+    let out_json = run(&["coding", "output", "cs-done-1", "--tail", "2", "--json"]);
+    assert!(out_json.status.success());
+    let parsed_out: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(parsed_out["id"], "cs-done-1");
+    assert_eq!(parsed_out["status"], "idle");
+    assert_eq!(parsed_out["last_output_path"], saved_path);
+    assert_eq!(parsed_out["text"], "Second line\nThird line");
+    assert_eq!(parsed_out["truncated"], true);
+
+    // Reject path traversal outside `<state_dir>/artifacts/`.
+    let outside_file = dir.join("secret.md");
+    std::fs::write(&outside_file, "top secret").unwrap();
+    hey_computer::store::upsert_coding_session(
+        &state,
+        &hey_computer::store::CodingSessionRecord {
+            id: "cs-escape-1".to_string(),
+            cli: "agy".to_string(),
+            conv_id: None,
+            project_slug: None,
+            cwd: "/tmp".to_string(),
+            title: "Escape".to_string(),
+            model: String::new(),
+            owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+            status: hey_computer::store::CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1,
+            updated_at_ms: 4,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: None,
+            pending_question: None,
+            last_output_path: Some(outside_file.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+    let escape_res = run(&["coding", "output", "cs-escape-1"]);
+    assert!(!escape_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&escape_res.stderr).contains("outside artifacts"),
+        "{}",
+        String::from_utf8_lossy(&escape_res.stderr)
+    );
+
+    // Reject symlink inside `<state_dir>/artifacts/`.
+    let symlink_art = state.join("artifacts").join("coding-cs-sym-1.md");
+    std::os::unix::fs::symlink(&outside_file, &symlink_art).unwrap();
+    hey_computer::store::upsert_coding_session(
+        &state,
+        &hey_computer::store::CodingSessionRecord {
+            id: "cs-sym-1".to_string(),
+            cli: "agy".to_string(),
+            conv_id: None,
+            project_slug: None,
+            cwd: "/tmp".to_string(),
+            title: "Symlink".to_string(),
+            model: String::new(),
+            owner: hey_computer::store::CodingSessionOwner::Orchestrator,
+            status: hey_computer::store::CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: 1,
+            updated_at_ms: 5,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: None,
+            pending_question: None,
+            last_output_path: Some(symlink_art.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+    let sym_res = run(&["coding", "output", "cs-sym-1"]);
+    assert!(!sym_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&sym_res.stderr).contains("symlink"),
+        "{}",
+        String::from_utf8_lossy(&sym_res.stderr)
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

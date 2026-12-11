@@ -637,9 +637,10 @@ async fn handle_event(
                     {
                         Ok(Ok(val)) => val,
                         Ok(Err((reason, message))) => {
-                            if reason == FailReason::Timeout {
+                            if matches!(reason, FailReason::Timeout | FailReason::NetworkError) {
                                 tracing::warn!(
-                                    "Stage 1 {platform} bridge triage timed out: {message}"
+                                    "Stage 1 {platform} bridge triage skipped ({}): {message}",
+                                    reason.headline()
                                 );
                             } else if !matches!(
                                 reason,
@@ -720,7 +721,11 @@ async fn handle_event(
                     Ok(Reply::Failed {
                         reason, message, ..
                     }) => {
-                        if !matches!(
+                        if reason == FailReason::NetworkError {
+                            tracing::warn!(
+                                "{platform} bridge enrichment skipped (network error): {message}"
+                            );
+                        } else if !matches!(
                             reason,
                             FailReason::Cancelled
                                 | FailReason::KeyringLocked

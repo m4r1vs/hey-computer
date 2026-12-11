@@ -107,6 +107,29 @@ pub async fn serve_with_deps(
     keyring: Arc<dyn KeyringWatcher>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    serve_with_full_deps(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        Arc::new(conductor::SystemConnectivityProbe),
+        shutdown,
+    )
+    .await
+}
+
+/// Serve on `socket` with injectable ambient context provider, keyring watcher,
+/// and connectivity probe (for integration tests).
+pub async fn serve_with_full_deps(
+    config: Config,
+    socket: &Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     // `Config::load` validates too, but a config built in code (the tests,
     // another front end) comes here directly.
     config.validate()?;
@@ -152,13 +175,14 @@ pub async fn serve_with_deps(
     tracing::info!("listening on {}", socket.display());
 
     let config = Arc::new(config);
-    let (handle, mut conductor) = conductor::spawn_with_deps_and_socket(
+    let (handle, mut conductor) = conductor::spawn_with_full_deps(
         Arc::clone(&config),
         Arc::clone(&presenter),
         context,
         Some((store.clone(), initial_last_id)),
         keyring,
         Some(socket.to_path_buf()),
+        connectivity,
     );
     let (sched_handle, sched_task) = scheduler::spawn(
         Arc::clone(&config),
@@ -1483,10 +1507,11 @@ async fn handle_notify_hold(
                 return send(write, &show_raw_reply("triage_skip")).await;
             }
             Ok(Err((reason, message))) => {
-                if reason == FailReason::Timeout {
+                if matches!(reason, FailReason::Timeout | FailReason::NetworkError) {
                     tracing::warn!(
-                        "Stage 1 {} notification triage timed out: {message}",
-                        prepared.channel
+                        "Stage 1 {} notification triage skipped ({}): {message}",
+                        prepared.channel,
+                        reason.headline()
                     );
                 } else if !matches!(
                     reason,
@@ -1580,7 +1605,12 @@ async fn handle_notify_hold(
         Ok(Reply::Failed {
             reason, message, ..
         }) => {
-            if !matches!(
+            if reason == FailReason::NetworkError {
+                tracing::warn!(
+                    "{} notification enrichment skipped (network error): {message}",
+                    prepared.channel
+                );
+            } else if !matches!(
                 reason,
                 FailReason::Cancelled | FailReason::KeyringLocked | FailReason::Unconfigured
             ) {

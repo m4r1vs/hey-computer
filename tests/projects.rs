@@ -890,3 +890,47 @@ fn create_project_explicit_workflow_overrides_auto_discovery() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn project_context_renders_remaining_headroom_and_near_cap_hint() {
+    let dir = scratch_dir("memory-headroom");
+    let vault = dir.join("vault");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let mut cfg = test_config(&vault, &state_dir);
+    cfg.projects.memory_max_chars = 100;
+    create_project(
+        &cfg,
+        &state_dir,
+        CreateProjectOpts {
+            title: "Headroom Demo".to_string(),
+            slug: Some("headroom".to_string()),
+            status: ProjectStatus::Active,
+            ..CreateProjectOpts::default()
+        },
+    )
+    .unwrap();
+
+    // Below 90%: shows remaining headroom without near-cap warning.
+    write_project_memory(&cfg, &state_dir, "headroom", &"a".repeat(50), true).unwrap();
+    let (trusted_low, _) = render_project_turn_context(&cfg, &state_dir, "headroom").unwrap();
+    assert!(
+        trusted_low.contains("## Project Memory (50/100 chars, 50 remaining)"),
+        "{trusted_low}"
+    );
+    assert!(!trusted_low.contains("near cap"), "{trusted_low}");
+
+    // At >= 90%: appends near-cap pruning hint.
+    write_project_memory(&cfg, &state_dir, "headroom", &"b".repeat(92), true).unwrap();
+    let (trusted_high, _) = render_project_turn_context(&cfg, &state_dir, "headroom").unwrap();
+    assert!(
+        trusted_high.contains(
+            "## Project Memory (92/100 chars, 8 remaining — near cap; prune stale bullets before updating)"
+        ),
+        "{trusted_high}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

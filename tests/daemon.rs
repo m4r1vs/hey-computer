@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use hey_computer::conductor::ConnectivityProbe;
 use hey_computer::config::{AutomationAuth, Config, Context as ContextConfig};
-use hey_computer::context::ContextProvider;
+use hey_computer::context::{ContextProvider, SystemContext};
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
+use hey_computer::keyring::DbusKeyringWatcher;
 use hey_computer::present::{Presentation, Presenter, Recorder};
 use hey_computer::protocol::{
     AgentState, CallerKind, FailReason, InputSource, QuestionKind, Reply, Request, StatusNoteKind,
@@ -54,6 +56,19 @@ struct Harness {
 
 impl Harness {
     async fn start(script: &str, tweak: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with_probe(
+            script,
+            Arc::new(hey_computer::conductor::SystemConnectivityProbe),
+            tweak,
+        )
+        .await
+    }
+
+    async fn start_with_probe(
+        script: &str,
+        probe: Arc<dyn ConnectivityProbe>,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         // Short: a socket path must fit in 108 bytes.
         let dir = std::env::temp_dir().join(format!("hc-t{}-{n}", std::process::id()));
@@ -91,9 +106,17 @@ impl Harness {
         let task = tokio::spawn({
             let socket = socket.clone();
             async move {
-                daemon::serve(config, &socket, presenter, async {
-                    let _ = stopped.await;
-                })
+                daemon::serve_with_full_deps(
+                    config,
+                    &socket,
+                    presenter,
+                    Arc::new(SystemContext),
+                    Arc::new(DbusKeyringWatcher),
+                    probe,
+                    async {
+                        let _ = stopped.await;
+                    },
+                )
                 .await
             }
         });
@@ -7656,6 +7679,7 @@ async fn coding_wait_online_polls_until_session_finishes() {
         last_error: None,
         parent_turn_id: None,
         pending_question: None,
+        last_output_path: None,
     };
     hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
 
@@ -11724,4 +11748,969 @@ async fn daemon_shutdown_while_waiting_coding_exits_within_grace() {
     );
 
     h.stop().await;
+}
+
+struct MockConnectivityProbe {
+    online: std::sync::atomic::AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl MockConnectivityProbe {
+    fn new(online: bool) -> Arc<Self> {
+        Arc::new(Self {
+            online: std::sync::atomic::AtomicBool::new(online),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_online(&self, online: bool) {
+        self.online.store(online, Ordering::SeqCst);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl ConnectivityProbe for MockConnectivityProbe {
+    fn is_online<'a>(
+        &'a self,
+        _hosts: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let state = self.online.load(Ordering::SeqCst);
+        Box::pin(async move { state })
+    }
+
+    fn poll_backoff(&self, _attempt: u32) -> Duration {
+        Duration::from_millis(20)
+    }
+}
+
+/// Write a mock `agy` coding binary that waits on a `GATE:<path>` file and then
+/// either completes cleanly or emits a transient `EAI_AGAIN` error when the
+/// prompt contains `FAIL_EAI_AGAIN`.
+fn write_outage_mock_agy(state_dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(state_dir).unwrap();
+    let mock_agy = state_dir.join("mock-agy-outage.sh");
+    std::fs::write(
+        &mock_agy,
+        r#"#!/bin/sh
+conv_id="dddd0000-1111-2222-3333-444455556666"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$conv_id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      gate=$(printf '%s' "$line" | sed -n 's/.*GATE:\([^" ]*\).*/\1/p')
+      if [ -n "$gate" ]; then
+        while [ ! -f "$gate" ]; do
+          sleep 0.02
+        done
+      fi
+      case "$line" in
+        *FAIL_EAI_AGAIN*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"getaddrinfo EAI_AGAIN api.anthropic.com"}}\n' "$pid"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Coding child completed cleanly."}}}}\n' "$conv_id"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+          ;;
+      esac
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mock_agy
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_and_live_coding_children()
+ {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "banner_zero_tools",
+          "steps": [{"chunk": "⚠ There was a network issue connecting to the server, please try again."}]
+        },
+        {
+          "match": "banner_after_read",
+          "steps": [
+            {"tool_call": {"kind": "read", "title": "read_file"}},
+            {"chunk": "⚠ There was a network issue connecting to the server, please try again."}
+          ]
+        },
+        {
+          "match": "quoted_banner_answer",
+          "steps": [{"chunk": "The log showed `⚠ There was a network issue connecting to the server, please try again.` during the outage."}]
+        },
+        {
+          "match": "continue_after_drop",
+          "steps": ["turn_info"]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let h = Harness::start(script, |cfg| {
+        cfg.present.speak.enabled = true;
+        cfg.routing.enabled = true;
+        cfg.routing.escalate_on_failure = true;
+        cfg.routing.fast_profile = "fast".to_string();
+        cfg.routing.deep_profile = "deep".to_string();
+        cfg.profiles.insert(
+            "fast".to_string(),
+            hey_computer::config::Profile {
+                model: Some("gemini-3.8-flash".to_string()),
+                thought_level: Some("low".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "deep".to_string(),
+            hey_computer::config::Profile {
+                model: Some("gemini-4-neon".to_string()),
+                thought_level: Some("high".to_string()),
+                ..Default::default()
+            },
+        );
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+
+    // 1. 0-tool soft network banner on streaming voice turn -> FailReason::NetworkError,
+    //    NO Reply::Chunk, NO TTS speech, NO Tier-2 escalation!
+    let (turn1_id, mut stream1) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "banner_zero_tools".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Voice,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut saw_chunk = false;
+    let terminal1 = loop {
+        let ev = stream1.next(Some(Duration::from_secs(5))).await.unwrap();
+        match ev {
+            Reply::Chunk { .. } => saw_chunk = true,
+            Reply::Progress { .. } | Reply::StatusNote { .. } => {}
+            other => break other,
+        }
+    };
+    assert!(
+        !saw_chunk,
+        "soft network banner must never stream Reply::Chunk"
+    );
+    assert_eq!(failure(&terminal1).0, FailReason::NetworkError);
+    assert_eq!(
+        h.log_count("prompt "),
+        1,
+        "NetworkError must skip Tier-2 escalation (only 1 prompt sent)"
+    );
+    assert!(
+        !h.recorder.items().iter().any(|p| matches!(
+            p,
+            Presentation::SpeechStart { .. } | Presentation::SpeechChunk { .. }
+        )),
+        "soft network banner must never trigger TTS speech"
+    );
+    h.eventually("turn 1 persisted as failed(network_error)", || {
+        hey_computer::store::get_turn(&state_dir, turn1_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Failed
+                    && t.fail_reason.as_deref() == Some("network_error")
+            })
+    })
+    .await;
+
+    // 2. Mid-turn soft network banner after a local `read_file` tool call on a fresh thread
+    //    (thread.turns == 0) -> classifies as FailReason::NetworkError, preserves the warm
+    //    session for `--reply-to`, and does NOT cascade-stop live child coding sessions!
+    let gate = h.dir.join("gate_net_err_survive");
+    let (turn2_id, mut stream2) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "banner_after_read".to_string(),
+            wait: true,
+            new: true,
+            profile: Some("deep".to_string()),
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Attach a live Orchestrator-owned child coding session to `turn2_id`.
+    let child_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("long coding child GATE:{}", gate.display()),
+        turn2_id,
+    )
+    .await;
+    let mut saw_chunk2 = false;
+    let terminal2 = loop {
+        let ev = stream2.next(Some(Duration::from_secs(5))).await.unwrap();
+        match ev {
+            Reply::Chunk { .. } => saw_chunk2 = true,
+            Reply::Progress { .. } | Reply::StatusNote { .. } => {}
+            other => break other,
+        }
+    };
+    assert!(!saw_chunk2);
+    assert_eq!(failure(&terminal2).0, FailReason::NetworkError);
+
+    // Give any async cascade-stop task a moment to run (it must NOT stop `child_id`).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let child_after = hey_computer::store::get_coding_session(&state_dir, &child_id)
+        .unwrap()
+        .expect("child exists");
+    assert_eq!(
+        child_after.status,
+        hey_computer::store::CodingSessionStatus::Running,
+        "FailReason::NetworkError must NOT cascade-stop live child coding sessions"
+    );
+    std::fs::write(&gate, "done").unwrap();
+
+    // Replying to `turn2_id` must reuse the preserved warm ACP session (turn 2 in the same session)!
+    let (_, mut reply2_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "continue_after_drop".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: Some(turn2_id),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reply2 = reply2_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    match reply2 {
+        Reply::Answer { text, .. } => {
+            assert!(
+                text.contains("turn 2 in "),
+                "expected warm session reuse (turn 2) after NetworkError with tool work, got: {text}"
+            );
+        }
+        other => panic!("expected Answer on warm follow-up, got {other:?}"),
+    }
+
+    // 3. Real prose quoting the warning text inside backticks is NOT misclassified as NetworkError.
+    let quoted = h.ask("quoted_banner_answer", true).await;
+    match quoted {
+        Reply::Answer { text, .. } => {
+            assert!(text.contains("during the outage"), "{text}");
+        }
+        other => panic!("expected Answer for prose quoting banner, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_coding_defers_wakeup_when_child_fails_with_eai_again_and_resumes_when_online() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": ["turn_info", {"chunk": " | "}, "echo"]
+        },
+        {
+          "match": "start_outage_wait",
+          "steps": [{"wait_for": "armed_outage"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_outage",
+          "steps": [{"signal": "armed_outage"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "concurrent_ping",
+          "steps": [{"chunk": "pong"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let probe = MockConnectivityProbe::new(false);
+    let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.network_recovery_timeout_secs = 30.0;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_eai_again");
+
+    let (turn_id, mut ask_client) = ipc::ask(&h.socket, "start_outage_wait", true, true)
+        .await
+        .unwrap();
+    h.wait_log("start_outage_wait").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("FAIL_EAI_AGAIN GATE:{}", gate.display()),
+        turn_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_outage").await;
+    wait_for_thread_state(&h, turn_id, ThreadRunState::WaitingCoding).await;
+
+    // Release coding child so it fails with `EAI_AGAIN` while probe is offline.
+    std::fs::write(&gate, "fail").unwrap();
+
+    // Wait until the offline status note is persisted while the turn stays in WaitingCoding.
+    h.eventually("offline status note persisted", || {
+        hey_computer::store::get_turn(&state_dir, turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status_notes
+                    .iter()
+                    .any(|n| n.text.contains("Network offline"))
+            })
+    })
+    .await;
+    assert!(
+        probe.calls() >= 1,
+        "connectivity probe must have been called"
+    );
+
+    // Verify the conductor event loop is NOT blocked: concurrent Status and Ask succeed immediately!
+    let status = h.status().await;
+    assert!(
+        status
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == turn_id && t.status == ThreadRunState::WaitingCoding),
+        "turn must remain in WaitingCoding while offline: {:?}",
+        status.active_threads
+    );
+    let ping = h.ask("concurrent_ping", true).await;
+    assert!(
+        matches!(ping, Reply::Answer { ref text, .. } if text == "pong"),
+        "concurrent ask while offline wait must succeed immediately, got {ping:?}"
+    );
+    assert_eq!(
+        h.log_count("<coding_sessions_completed>"),
+        0,
+        "parent must NOT wake while connectivity is still offline"
+    );
+
+    // Flip connectivity back online -> parent wakes automatically with fresh views!
+    probe.set_online(true);
+    let reply = ask_client.next(Some(Duration::from_secs(5))).await.unwrap();
+    match reply {
+        Reply::Answer { id, text, .. } => {
+            assert_eq!(id, turn_id);
+            assert!(
+                text.contains("turn 2 in mock-1"),
+                "expected warm wake: {text}"
+            );
+            assert!(text.contains("<coding_sessions_completed>"), "{text}");
+            assert!(text.contains("EAI_AGAIN"), "{text}");
+        }
+        other => panic!("expected Answer after connectivity recovery, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_coding_warm_network_recovery_resuspends_and_dedupes_continuation() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "Network connectivity has been restored",
+          "match_raw": true,
+          "steps": ["turn_info", {"chunk": " | "}, "echo"]
+        },
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": [{"chunk": "⚠ There was a network issue connecting to the server, please try again."}]
+        },
+        {
+          "match": "start_warm_recovery",
+          "steps": [{"wait_for": "armed_warm_rec"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_warm_rec",
+          "steps": [{"signal": "armed_warm_rec"}, {"chunk": "ok"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let probe = MockConnectivityProbe::new(false);
+    let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.network_recovery_timeout_secs = 30.0;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_warm_rec");
+
+    let (turn_id, mut ask_client) = ipc::ask(&h.socket, "start_warm_recovery", true, true)
+        .await
+        .unwrap();
+    h.wait_log("start_warm_recovery").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("clean work GATE:{}", gate.display()),
+        turn_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_warm_rec").await;
+    wait_for_thread_state(&h, turn_id, ThreadRunState::WaitingCoding).await;
+
+    // Child succeeds -> parent wakes with `<coding_sessions_completed>`, then returns soft banner!
+    std::fs::write(&gate, "ok").unwrap();
+
+    // Parent must re-suspend in WaitingCoding with the offline status note (history.db stays Running).
+    h.eventually("re-suspended with offline status note", || {
+        hey_computer::store::get_turn(&state_dir, turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status == hey_computer::store::TurnStatus::Running
+                    && t.status_notes
+                        .iter()
+                        .any(|n| n.text.contains("Network offline"))
+            })
+    })
+    .await;
+    wait_for_thread_state(&h, turn_id, ThreadRunState::WaitingCoding).await;
+
+    // Flip probe online -> resumes on SAME warm session `mock-1` with concise nudge (NO duplicate JSON)!
+    probe.set_online(true);
+    let reply = ask_client.next(Some(Duration::from_secs(5))).await.unwrap();
+    match reply {
+        Reply::Answer { id, text, .. } => {
+            assert_eq!(id, turn_id);
+            assert!(
+                text.contains("turn 3 in mock-1"),
+                "expected turn 3 on same warm session mock-1: {text}"
+            );
+            assert!(
+                text.contains("Network connectivity has been restored"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("Coding child completed cleanly."),
+                "warm recovery must NOT duplicate the full <coding_sessions_completed> JSON: {text}"
+            );
+        }
+        other => panic!("expected Answer on warm network recovery, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_coding_cold_restart_network_recovery_replays_full_continuation() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "<in_progress_user_request>",
+          "match_raw": true,
+          "steps": ["turn_info", {"chunk": " | "}, "echo"]
+        },
+        {
+          "match": "<coding_sessions_completed>",
+          "match_raw": true,
+          "steps": [{"chunk": "⚠ There was a network issue connecting to the server, please try again."}]
+        },
+        {
+          "match": "start_cold_recovery",
+          "steps": [{"wait_for": "armed_cold_rec"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_cold_rec",
+          "steps": [{"signal": "armed_cold_rec"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "crash_agent_now",
+          "steps": [{"exit": 3}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    let probe = MockConnectivityProbe::new(false);
+    let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.network_recovery_timeout_secs = 30.0;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let gate = h.dir.join("gate_cold_rec");
+
+    let (turn_id, mut ask_client) = ipc::ask(&h.socket, "start_cold_recovery", true, true)
+        .await
+        .unwrap();
+    h.wait_log("start_cold_recovery").await;
+
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("cold replay work GATE:{}", gate.display()),
+        turn_id,
+    )
+    .await;
+    match ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_id.clone()],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_id),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, "unblock_cold_rec").await;
+    wait_for_thread_state(&h, turn_id, ThreadRunState::WaitingCoding).await;
+
+    // Child finishes -> first wake returns soft network banner -> re-suspends in WaitingCoding.
+    std::fs::write(&gate, "ok").unwrap();
+    h.eventually("re-suspended offline before crash", || {
+        hey_computer::store::get_turn(&state_dir, turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status_notes
+                    .iter()
+                    .any(|n| n.text.contains("Network offline"))
+            })
+    })
+    .await;
+
+    // Crash the mock agent while the turn is parked offline -> warm session is wiped!
+    let crash_reply = h.ask("crash_agent_now", true).await;
+    assert_eq!(failure(&crash_reply).0, FailReason::AgentDown);
+    h.eventually("mock agent restarted", || h.log_count("new mock-1") >= 2)
+        .await;
+
+    // Flip probe online -> cold replay MUST include full `<coding_sessions_completed>` payload
+    // and `<in_progress_user_request>` (never the dangling "results above" nudge)!
+    probe.set_online(true);
+    let reply = ask_client.next(Some(Duration::from_secs(5))).await.unwrap();
+    match reply {
+        Reply::Answer { id, text, .. } => {
+            assert_eq!(id, turn_id);
+            assert!(text.contains("<in_progress_user_request>"), "{text}");
+            assert!(text.contains("<coding_sessions_completed>"), "{text}");
+            assert!(text.contains("Coding child completed cleanly."), "{text}");
+            assert!(
+                !text.contains("results already above"),
+                "cold restart must replay full results, not warm nudge: {text}"
+            );
+        }
+        other => panic!("expected Answer after cold restart recovery, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
+    let script = r##"{
+      "turns": [
+        {
+          "match": "case_cancel",
+          "steps": [{"wait_for": "arm_c"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_c",
+          "steps": [{"signal": "arm_c"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "case_steer",
+          "steps": [{"wait_for": "arm_s"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_s",
+          "steps": [{"signal": "arm_s"}, {"chunk": "ok"}]
+        },
+        {
+          "match": "steer_now_override",
+          "steps": ["turn_info", {"chunk": " steered"}]
+        },
+        {
+          "match": "case_timeout",
+          "steps": [{"wait_for": "arm_t"}, {"chunk": "WAIT_CODING"}]
+        },
+        {
+          "match": "unblock_t",
+          "steps": [{"signal": "arm_t"}, {"chunk": "ok"}]
+        }
+      ],
+      "default": ["echo"]
+    }"##;
+
+    // Part A + B: Cancel and Steer while parked in offline network-recovery wait.
+    let probe = MockConnectivityProbe::new(false);
+    let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.network_recovery_timeout_secs = 30.0;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+
+    // (a) Cancel while parked in offline network-recovery wait.
+    let gate_c = h.dir.join("gate_net_cancel");
+    let (turn_c, mut client_c) = ipc::ask(&h.socket, "case_cancel", true, true)
+        .await
+        .unwrap();
+    h.wait_log("case_cancel").await;
+    let coding_c = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("FAIL_EAI_AGAIN GATE:{}", gate_c.display()),
+        turn_c,
+    )
+    .await;
+    let _ = ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_c],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_c),
+        },
+    )
+    .await
+    .unwrap();
+    delegate_signal(&h.socket, "unblock_c").await;
+    wait_for_thread_state(&h, turn_c, ThreadRunState::WaitingCoding).await;
+    std::fs::write(&gate_c, "fail").unwrap();
+    h.eventually("cancel case entered offline wait", || {
+        hey_computer::store::get_turn(&state_dir, turn_c)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status_notes
+                    .iter()
+                    .any(|n| n.text.contains("Network offline"))
+            })
+    })
+    .await;
+
+    let cancel_res = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(turn_c),
+            keep_coding: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_res, Reply::Cancelled { id: Some(turn_c) });
+    let reply_c = client_c.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&reply_c).0, FailReason::Cancelled);
+
+    // (b) Steer (--interrupt) while parked in offline network-recovery wait.
+    let gate_s = h.dir.join("gate_net_steer");
+    let (turn_s, mut client_s) = ipc::ask(&h.socket, "case_steer", true, true).await.unwrap();
+    h.wait_log("case_steer").await;
+    let coding_s = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("FAIL_EAI_AGAIN GATE:{}", gate_s.display()),
+        turn_s,
+    )
+    .await;
+    let _ = ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_s],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_s),
+        },
+    )
+    .await
+    .unwrap();
+    delegate_signal(&h.socket, "unblock_s").await;
+    wait_for_thread_state(&h, turn_s, ThreadRunState::WaitingCoding).await;
+    std::fs::write(&gate_s, "fail").unwrap();
+    h.eventually("steer case entered offline wait", || {
+        hey_computer::store::get_turn(&state_dir, turn_s)
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                t.status_notes
+                    .iter()
+                    .any(|n| n.text.contains("Network offline"))
+            })
+    })
+    .await;
+
+    let (_, mut steer_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "steer_now_override".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: Some(turn_s),
+            interrupt: true,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let old_s = client_s.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&old_s).0, FailReason::Cancelled);
+    let steered_reply = steer_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    match steered_reply {
+        Reply::Answer { text, .. } => {
+            assert!(
+                text.contains("turn 2 in ") && text.contains("steered"),
+                "{text}"
+            );
+        }
+        other => panic!("expected steered Answer, got {other:?}"),
+    }
+    h.stop().await;
+
+    // Part C: `network_recovery_timeout_secs` expiry fails cleanly with FailReason::NetworkError,
+    // preserves warm session, and does NOT cascade-stop live sibling coding children!
+    let probe_to = MockConnectivityProbe::new(false);
+    let h_to = Harness::start_with_probe(script, probe_to, |cfg| {
+        cfg.agent.inactivity_timeout_secs = 0.0;
+        cfg.agent.max_turn_secs = 0.0;
+        cfg.threads.network_recovery_timeout_secs = 0.12;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h_to.wait_log("new mock-1").await;
+    let state_dir_to = h_to.dir.join("state");
+    let gate_t_fail = h_to.dir.join("gate_t_fail");
+    let gate_t_live = h_to.dir.join("gate_t_live");
+
+    let (turn_t, mut client_t) = ipc::ask(&h_to.socket, "case_timeout", true, true)
+        .await
+        .unwrap();
+    h_to.wait_log("case_timeout").await;
+    let coding_t_fail = start_mock_coding_session(
+        &h_to.socket,
+        &h_to.dir,
+        &format!("FAIL_EAI_AGAIN GATE:{}", gate_t_fail.display()),
+        turn_t,
+    )
+    .await;
+    // Start a second live coding session under the same parent_turn_id (not watched)
+    // to prove network-recovery timeout does NOT cascade-stop live coding children.
+    let coding_t_live = start_mock_coding_session(
+        &h_to.socket,
+        &h_to.dir,
+        &format!("still working GATE:{}", gate_t_live.display()),
+        turn_t,
+    )
+    .await;
+    let _ = ipc::request(
+        &h_to.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding_t_fail],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(turn_t),
+        },
+    )
+    .await
+    .unwrap();
+    delegate_signal(&h_to.socket, "unblock_t").await;
+    wait_for_thread_state(&h_to, turn_t, ThreadRunState::WaitingCoding).await;
+    std::fs::write(&gate_t_fail, "fail").unwrap();
+
+    let reply_t = client_t.next(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(failure(&reply_t).0, FailReason::NetworkError);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let live_after = hey_computer::store::get_coding_session(&state_dir_to, &coding_t_live)
+        .unwrap()
+        .expect("live sibling coding child exists");
+    assert_eq!(
+        live_after.status,
+        hey_computer::store::CodingSessionStatus::Running,
+        "network recovery timeout must NOT cascade-stop live coding children"
+    );
+    std::fs::write(&gate_t_live, "done").unwrap();
+
+    // Replying to `turn_t` must still reuse the preserved warm session (`mock-1`)!
+    let (_, mut after_to_client) = ipc::ask_request(
+        &h_to.socket,
+        &Request::Ask {
+            text: "steer_now_override".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: Some(turn_t),
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_to_reply = after_to_client
+        .next(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    match after_to_reply {
+        Reply::Answer { text, .. } => {
+            assert!(
+                text.contains("turn 2 in mock-1"),
+                "expected warm session reuse after network recovery timeout: {text}"
+            );
+        }
+        other => panic!("expected Answer on warm follow-up after timeout, got {other:?}"),
+    }
+
+    h_to.stop().await;
 }

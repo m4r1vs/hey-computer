@@ -840,8 +840,11 @@ pub fn render_project_turn_context(
     }
 
     trusted.push_str(&format!(
-        "\n## Project Memory ({}/{} chars)\n",
-        detail.memory.target_used_chars, detail.memory.target_max_chars
+        "\n## Project Memory ({})\n",
+        crate::memory::format_memory_budget(
+            detail.memory.target_used_chars,
+            detail.memory.target_max_chars,
+        )
     ));
     if detail.memory.target_content.is_empty() {
         trusted.push_str("(empty)\n");

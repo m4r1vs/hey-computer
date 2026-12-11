@@ -305,6 +305,7 @@
       warmTtlSecs = 900;
       fastReturnSecs = 5;
       questionTimeoutSecs = 1800;
+      networkRecoveryTimeoutSecs = 1200;
       narrationMaxChars = 200;
     };
   };
@@ -640,6 +641,7 @@
       warm_ttl_secs = 900;
       fast_return_secs = 5;
       question_timeout_secs = 1800;
+      network_recovery_timeout_secs = 1200;
       narration_max_chars = 200;
     }
   )

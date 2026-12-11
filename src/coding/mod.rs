@@ -6,7 +6,9 @@ pub mod driver;
 pub mod jump;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -49,6 +51,9 @@ static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SUMMARY_CHARS: usize = 600;
 const MAX_MEMORY_NOTE_CHARS: usize = 220;
+/// Maximum size in bytes of a persisted coding session final-report artifact.
+pub const MAX_CODING_OUTPUT_BYTES: usize = 512 * 1024;
+const CODING_OUTPUT_TRUNCATION_FOOTER: &str = "\n\n[truncated at 512 KiB]";
 
 /// Parameters for [`CodingManager::start_session`].
 #[derive(Debug, Clone)]
@@ -325,6 +330,7 @@ impl CodingManager {
             last_error: None,
             parent_turn_id: params.parent_turn_id,
             pending_question: None,
+            last_output_path: None,
         };
         self.store.upsert_coding_session(rec.clone()).await?;
 
@@ -996,6 +1002,7 @@ impl CodingManager {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
+        let clear_output_path = followup.is_none() && user_turn_summary.is_some();
         let next_status = if followup.is_some() {
             CodingSessionStatus::Running
         } else {
@@ -1015,6 +1022,7 @@ impl CodingManager {
                     last_summary: user_turn_summary.clone(),
                     last_error: Some(None),
                     pending_question: Some(None),
+                    last_output_path: clear_output_path.then_some(None),
                     updated_at_ms: now_ms,
                     ..CodingSessionStateUpdate::default()
                 },
@@ -1442,17 +1450,55 @@ impl CodingManager {
             }
 
             match turn_result {
-                Ok(output) => {
-                    let summary = discovery::collapse_single_line(&output.text, MAX_SUMMARY_CHARS);
-                    let status = if output.is_error {
-                        CodingSessionStatus::Failed
+                Ok(output) if output.is_error => {
+                    let error_source = if output.final_text.is_empty() {
+                        output.text.as_str()
                     } else {
-                        CodingSessionStatus::Idle
+                        output.final_text.as_str()
                     };
-                    let last_error = if output.is_error {
-                        Some(Some(summary.clone()))
+                    let error_summary =
+                        discovery::collapse_single_line(error_source, MAX_SUMMARY_CHARS);
+                    let error_msg = if error_summary.is_empty() {
+                        "coding session reported an error".to_string()
                     } else {
-                        Some(None)
+                        error_summary
+                    };
+                    tracing::warn!("coding session `{id}` reported error: {error_msg}");
+                    let _ = mgr
+                        .store
+                        .update_coding_session_state(
+                            id.clone(),
+                            CodingSessionStateUpdate {
+                                conv_id: output.conv_id.clone().map(Some),
+                                title: output.title.clone(),
+                                status: Some(CodingSessionStatus::Failed),
+                                last_error: Some(Some(error_msg)),
+                                pending_question: Some(None),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    mgr.notify_state_changed();
+                }
+                Ok(output) => {
+                    let summary =
+                        discovery::collapse_single_line(&output.final_text, MAX_SUMMARY_CHARS);
+                    let last_output_path = if !output.final_text.is_empty()
+                        && validate_managed_session_id(&id).is_ok()
+                    {
+                        match write_coding_output_artifact(&mgr.state_dir, &id, &output.final_text)
+                        {
+                            Ok(path) => Some(Some(path)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "coding session `{id}`: failed to write output artifact: {err:#}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     };
                     let _ = mgr
                         .store
@@ -1461,18 +1507,18 @@ impl CodingManager {
                             CodingSessionStateUpdate {
                                 conv_id: output.conv_id.clone().map(Some),
                                 title: output.title.clone(),
-                                status: Some(status),
+                                status: Some(CodingSessionStatus::Idle),
                                 last_summary: (!summary.is_empty()).then_some(summary.clone()),
-                                last_error,
+                                last_error: Some(None),
                                 pending_question: Some(None),
+                                last_output_path,
                                 updated_at_ms: store::unix_timestamp_ms(),
                                 ..CodingSessionStateUpdate::default()
                             },
                         )
                         .await;
 
-                    if !output.is_error
-                        && !summary.is_empty()
+                    if !summary.is_empty()
                         && let Some(slug) = project_slug
                     {
                         mgr.append_project_progress_note(&slug, &id, &summary);
@@ -1529,6 +1575,300 @@ impl CodingManager {
         ) {
             tracing::debug!("skipped coding progress note for project `{slug}`: {e:#}");
         }
+    }
+}
+
+/// Offline read result for `hey-computer coding output <id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingOutputRead {
+    pub id: String,
+    pub status: String,
+    pub last_output_path: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Validate a managed coding session ID before using it in artifact filenames
+/// or lookups (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, no path separators or leading `-`/`.`).
+pub fn validate_managed_session_id(id: &str) -> Result<()> {
+    let len = id.len();
+    if !(1..=64).contains(&len) {
+        bail!("invalid managed coding session id `{id}`: length must be between 1 and 64");
+    }
+    if !id.as_bytes()[0].is_ascii_alphanumeric()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("invalid managed coding session id `{id}`: must match ^[A-Za-z0-9][A-Za-z0-9_-]*$");
+    }
+    Ok(())
+}
+
+/// Atomically persist a coding session's clean final Markdown report (`0600`,
+/// capped at `MAX_CODING_OUTPUT_BYTES`, refusing symlinks) under
+/// `<state_dir>/artifacts/coding-<id>.md`.
+pub fn write_coding_output_artifact(
+    state_dir: &Path,
+    id: &str,
+    final_text: &str,
+) -> Result<String> {
+    validate_managed_session_id(id)?;
+    let artifacts_dir = state_dir.join("artifacts");
+    if let Ok(meta) = std::fs::symlink_metadata(&artifacts_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write coding output into symlinked artifacts directory {}",
+                artifacts_dir.display()
+            );
+        }
+        if !meta.file_type().is_dir() {
+            bail!(
+                "artifacts path {} exists and is not a directory",
+                artifacts_dir.display()
+            );
+        }
+    } else {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&artifacts_dir)
+            .with_context(|| format!("creating {}", artifacts_dir.display()))?;
+    }
+    std::fs::set_permissions(&artifacts_dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting permissions on {}", artifacts_dir.display()))?;
+
+    let canonical_artifacts = std::fs::canonicalize(&artifacts_dir)
+        .with_context(|| format!("canonicalizing {}", artifacts_dir.display()))?;
+    let target = canonical_artifacts.join(format!("coding-{id}.md"));
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write coding output through symlink {}",
+            target.display()
+        );
+    }
+
+    let content = if final_text.len() > MAX_CODING_OUTPUT_BYTES {
+        let mut cut = MAX_CODING_OUTPUT_BYTES.saturating_sub(CODING_OUTPUT_TRUNCATION_FOOTER.len());
+        while cut > 0 && !final_text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut out = String::with_capacity(cut + CODING_OUTPUT_TRUNCATION_FOOTER.len());
+        out.push_str(&final_text[..cut]);
+        out.push_str(CODING_OUTPUT_TRUNCATION_FOOTER);
+        out
+    } else {
+        final_text.to_string()
+    };
+
+    memory::atomic_write_0600(&target, content.as_bytes())?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+/// Offline reader for `hey-computer coding output <id>`, validating containment
+/// inside `<state_dir>/artifacts/` and refusing symlinks or non-regular files.
+pub fn read_coding_output_artifact(
+    state_dir: &Path,
+    id: &str,
+    tail_lines: Option<usize>,
+) -> Result<CodingOutputRead> {
+    validate_managed_session_id(id)?;
+    let rec = store::get_coding_session(state_dir, id)?
+        .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
+
+    let Some(raw_path) = rec.last_output_path.as_deref() else {
+        match rec.status {
+            CodingSessionStatus::Spawning
+            | CodingSessionStatus::Running
+            | CodingSessionStatus::HandingBack => {
+                bail!(
+                    "coding session `{id}` is still {} and has not produced a final output artifact yet",
+                    rec.status.as_str()
+                );
+            }
+            CodingSessionStatus::Failed => {
+                if let Some(err) = rec.last_error.as_deref().filter(|s| !s.is_empty()) {
+                    bail!("coding session `{id}` failed before producing output: {err}");
+                }
+                bail!("coding session `{id}` failed before producing output");
+            }
+            _ => {
+                if !rec.last_summary.is_empty() {
+                    bail!(
+                        "coding session `{id}` ({}) has no saved output artifact (last_summary: {})",
+                        rec.status.as_str(),
+                        rec.last_summary
+                    );
+                }
+                bail!(
+                    "coding session `{id}` ({}) has no saved output artifact",
+                    rec.status.as_str()
+                );
+            }
+        }
+    };
+
+    let raw = Path::new(raw_path);
+    if !raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!(
+            "refusing to read coding output outside artifacts directory: {}",
+            raw.display()
+        );
+    }
+
+    let artifacts_dir = state_dir.join("artifacts");
+    let artifacts_meta = match std::fs::symlink_metadata(&artifacts_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_artifact_error(&rec));
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", artifacts_dir.display()));
+        }
+    };
+    if artifacts_meta.file_type().is_symlink() || !artifacts_meta.file_type().is_dir() {
+        bail!(
+            "refusing to read coding output from invalid artifacts directory {}",
+            artifacts_dir.display()
+        );
+    }
+    let canonical_artifacts = std::fs::canonicalize(&artifacts_dir)
+        .with_context(|| format!("canonicalizing {}", artifacts_dir.display()))?;
+
+    let parent = raw.parent().ok_or_else(|| {
+        anyhow!(
+            "refusing to read coding output outside artifacts directory: {}",
+            raw.display()
+        )
+    })?;
+    let file_name = raw.file_name().ok_or_else(|| {
+        anyhow!(
+            "refusing to read coding output with missing filename: {}",
+            raw.display()
+        )
+    })?;
+    let canonical_parent = match std::fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "refusing to read coding output outside artifacts directory: {}",
+                raw.display()
+            );
+        }
+        Err(e) => return Err(e).with_context(|| format!("canonicalizing {}", parent.display())),
+    };
+    if canonical_parent != canonical_artifacts {
+        bail!(
+            "refusing to read coding output outside artifacts directory: {}",
+            raw.display()
+        );
+    }
+
+    let expected_path = canonical_artifacts.join(file_name);
+    let meta = match std::fs::symlink_metadata(&expected_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_artifact_error(&rec));
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", expected_path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to read coding output through symlink {}",
+            expected_path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!(
+            "coding output path {} is not a regular file",
+            expected_path.display()
+        );
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&expected_path)
+        .with_context(|| format!("opening {}", expected_path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", expected_path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        bail!(
+            "coding output path {} is not a regular file",
+            expected_path.display()
+        );
+    }
+
+    let canonical_target = std::fs::canonicalize(&expected_path)
+        .with_context(|| format!("canonicalizing {}", expected_path.display()))?;
+    if !canonical_target.starts_with(&canonical_artifacts) {
+        bail!(
+            "refusing to read coding output outside artifacts directory: {}",
+            canonical_target.display()
+        );
+    }
+
+    let max_read = (MAX_CODING_OUTPUT_BYTES + 1024) as u64;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(max_read + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", canonical_target.display()))?;
+    let mut truncated = bytes.len() as u64 > max_read;
+    if truncated {
+        bytes.truncate(max_read as usize);
+    }
+    let full_text = String::from_utf8(bytes)
+        .with_context(|| format!("{} is not valid UTF-8", canonical_target.display()))?;
+    if full_text.ends_with(CODING_OUTPUT_TRUNCATION_FOOTER) {
+        truncated = true;
+    }
+
+    let text = match tail_lines {
+        None => full_text,
+        Some(0) => {
+            if !full_text.is_empty() {
+                truncated = true;
+            }
+            String::new()
+        }
+        Some(n) => {
+            let lines: Vec<&str> = full_text.lines().collect();
+            if lines.len() > n {
+                truncated = true;
+                lines[lines.len() - n..].join("\n")
+            } else {
+                full_text
+            }
+        }
+    };
+
+    Ok(CodingOutputRead {
+        id: rec.id,
+        status: rec.status.as_str().to_string(),
+        last_output_path: canonical_target.to_string_lossy().into_owned(),
+        text,
+        truncated,
+    })
+}
+
+fn missing_artifact_error(rec: &CodingSessionRecord) -> anyhow::Error {
+    if !rec.last_summary.is_empty() {
+        anyhow!(
+            "coding output artifact for `{}` is missing (likely age-pruned). Last summary preview: {}",
+            rec.id,
+            rec.last_summary
+        )
+    } else {
+        anyhow!(
+            "coding output artifact for `{}` is missing (likely age-pruned)",
+            rec.id
+        )
     }
 }
 
@@ -1858,6 +2198,7 @@ mod tests {
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(rec).await.unwrap();
 
@@ -1955,6 +2296,7 @@ mod tests {
                 last_error: None,
                 parent_turn_id,
                 pending_question: None,
+                last_output_path: None,
             }
         };
 
@@ -2241,6 +2583,7 @@ done
             last_error: None,
             parent_turn_id: Some(12),
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(rec_no_conv).await.unwrap();
         assert!(mgr.takeover("cs-takeover-noconv").await.is_err());
@@ -2273,6 +2616,7 @@ done
             last_error: None,
             parent_turn_id: Some(12),
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(rec_bad_launch).await.unwrap();
         assert!(mgr.takeover("cs-takeover-badlaunch").await.is_err());
@@ -2305,6 +2649,7 @@ done
             last_error: None,
             parent_turn_id: Some(12),
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(rec_hb).await.unwrap();
         assert!(mgr.handback("cs-handback-fail", None).await.is_err());
@@ -2328,6 +2673,154 @@ done
         assert!(!timed_out);
         assert_eq!(views[0].record.status, CodingSessionStatus::Failed);
 
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn coding_turn_persists_clean_artifact_and_agy_soft_banner_preserves_prior_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-artifact-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+
+        // Mock agy:
+        // - Turn 1 emits pre-tool narration, a tool_call, then a multi-line Markdown report.
+        // - Turn 2 emits agy's synthetic soft network banner with stopReason=end_turn.
+        let mock_agy = dir.join("mock-agy-artifact.sh");
+        std::fs::write(
+            &mock_agy,
+            r###"#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"bbbb0000-1111-2222-3333-444455556666"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      turn=$((turn + 1))
+      if [ "$turn" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bbbb0000-1111-2222-3333-444455556666","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking frontend files."}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bbbb0000-1111-2222-3333-444455556666","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","name":"read_file"}}}\n'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bbbb0000-1111-2222-3333-444455556666","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"## Final Report\\nLine one.\\nLine two."}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bbbb0000-1111-2222-3333-444455556666","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ There was a network issue connecting to the server, please try again."}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"###,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = Arc::new(CodingManager::new(
+            store.clone(),
+            CodingConfig {
+                agy_bin: mock_agy.to_string_lossy().into_owned(),
+                max_concurrent: 2,
+                ..CodingConfig::default()
+            },
+            dir.clone(),
+            dir.clone(),
+            6000,
+            Policy::default(),
+        ));
+
+        let started = mgr
+            .start_session(StartCodingSessionParams {
+                cli: Some(CodingCli::Agy),
+                cwd: dir.clone(),
+                prompt: "Inspect repo".to_string(),
+                project_slug: None,
+                title: Some("Artifact test".to_string()),
+                model: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let sid = started.id.clone();
+
+        let (views, timed_out) = mgr
+            .wait_sessions(std::slice::from_ref(&sid), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(!timed_out);
+        assert_eq!(views[0].record.status, CodingSessionStatus::Idle);
+        // Narration is stripped from last_summary and the artifact holds the clean final report.
+        assert!(
+            views[0].record.last_summary.starts_with("## Final Report"),
+            "{}",
+            views[0].record.last_summary
+        );
+        assert!(
+            !views[0].record.last_summary.contains("Checking frontend"),
+            "{}",
+            views[0].record.last_summary
+        );
+        let artifact_path = views[0]
+            .record
+            .last_output_path
+            .clone()
+            .expect("artifact path populated");
+        let mode = std::fs::metadata(&artifact_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let read_full = read_coding_output_artifact(&dir, &sid, None).unwrap();
+        assert_eq!(read_full.text, "## Final Report\nLine one.\nLine two.");
+        assert!(!read_full.truncated);
+        let read_tail = read_coding_output_artifact(&dir, &sid, Some(2)).unwrap();
+        assert_eq!(read_tail.text, "Line one.\nLine two.");
+        assert!(read_tail.truncated);
+
+        // Turn 2 emits agy's soft network banner -> status becomes Failed with last_error set,
+        // while preserving Turn 1's clean last_summary and last_output_path!
+        mgr.send_turn(&sid, "Follow-up during outage".to_string())
+            .await
+            .unwrap();
+        let (views2, timed_out2) = mgr
+            .wait_sessions(std::slice::from_ref(&sid), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(!timed_out2);
+        assert_eq!(views2[0].record.status, CodingSessionStatus::Failed);
+        assert!(
+            views2[0]
+                .record
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("network issue connecting to the server")),
+            "{:?}",
+            views2[0].record.last_error
+        );
+        assert_eq!(views2[0].record.last_summary, views[0].record.last_summary);
+        assert_eq!(
+            views2[0].record.last_output_path.as_deref(),
+            Some(artifact_path.as_str())
+        );
+
+        mgr.shutdown_all().await;
         store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

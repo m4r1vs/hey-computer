@@ -8578,6 +8578,7 @@ mod tests {
                 last_error: None,
                 parent_turn_id: None,
                 pending_question: None,
+                last_output_path: None,
             },
         )
         .unwrap();

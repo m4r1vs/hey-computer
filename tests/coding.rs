@@ -563,6 +563,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         },
         CodingSessionRecord {
             id: "cs-orphan02".to_string(),
@@ -584,6 +585,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         },
     ];
 
@@ -934,6 +936,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         },
         CodingSessionRecord {
             id: "cs-stale-unmatched".to_string(),
@@ -955,6 +958,7 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         },
     ];
 

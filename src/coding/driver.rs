@@ -112,6 +112,9 @@ pub struct DriverSpawnConfig {
 pub struct DriverTurnOutput {
     pub conv_id: Option<String>,
     pub text: String,
+    /// Clean final report segment (pre-tool narration stripped; substantive
+    /// reports preserved even across a trailing verification tool call).
+    pub final_text: String,
     pub title: Option<String>,
     pub stop_reason: Option<String>,
     pub is_error: bool,
@@ -973,7 +976,8 @@ impl AcpCodingDriver {
             }),
         );
 
-        let mut text = String::new();
+        let mut segments: Vec<String> = Vec::new();
+        let mut current_segment = String::new();
         let mut title: Option<String> = None;
         let mut cancelled = false;
         let mut abort_reason: Option<String> = None;
@@ -1029,38 +1033,41 @@ impl AcpCodingDriver {
                                 continue;
                             }
                             if let Some(delta) = acp::chunk_text(&update) {
-                                text.push_str(delta);
+                                current_segment.push_str(delta);
                             }
                             if let Some(t) = Self::extract_session_info_title(&update) {
                                 title = Some(t);
                             }
-                            if !cancelled
-                                && update.get("sessionUpdate").and_then(Value::as_str)
-                                    == Some("tool_call")
+                            if update.get("sessionUpdate").and_then(Value::as_str)
+                                == Some("tool_call")
                             {
-                                count_tool_call(
-                                    &mut seen_tool_calls,
-                                    &mut tool_call_count,
-                                    &update,
-                                );
-                                if let Some(limit) = max_tool_calls
-                                    && tool_call_count > limit
-                                {
-                                    tracing::warn!(
-                                        "{cli} coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
-                                        self.conv_id
+                                flush_segment(&mut segments, &mut current_segment);
+                                if !cancelled {
+                                    count_tool_call(
+                                        &mut seen_tool_calls,
+                                        &mut tool_call_count,
+                                        &update,
                                     );
-                                    abort_reason = Some(format!(
-                                        "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
-                                    ));
-                                    cancelled = true;
-                                    self.cancel_turn();
-                                    cancel_deadline =
-                                        Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
+                                    if let Some(limit) = max_tool_calls
+                                        && tool_call_count > limit
+                                    {
+                                        tracing::warn!(
+                                            "{cli} coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
+                                            self.conv_id
+                                        );
+                                        abort_reason = Some(format!(
+                                            "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
+                                        ));
+                                        cancelled = true;
+                                        self.cancel_turn();
+                                        cancel_deadline =
+                                            Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
+                                    }
                                 }
                             }
                         }
                         Some(CodingSessionEvent::Permission { id, params }) => {
+                            flush_segment(&mut segments, &mut current_segment);
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
                             if cancelled {
@@ -1108,6 +1115,7 @@ impl AcpCodingDriver {
                             self.handle_permission_request(id, &params);
                         }
                         Some(CodingSessionEvent::Elicitation { id, params }) => {
+                            flush_segment(&mut segments, &mut current_segment);
                             last_activity = tokio::time::Instant::now();
                             idle_confirmations = 0;
                             if cancelled {
@@ -1163,16 +1171,23 @@ impl AcpCodingDriver {
                                         match ev {
                                             Some(CodingSessionEvent::Update(update)) => {
                                                 if let Some(delta) = acp::chunk_text(&update) {
-                                                    text.push_str(delta);
+                                                    current_segment.push_str(delta);
                                                 }
                                                 if let Some(t) = Self::extract_session_info_title(&update) {
                                                     title = Some(t);
                                                 }
+                                                if update.get("sessionUpdate").and_then(Value::as_str)
+                                                    == Some("tool_call")
+                                                {
+                                                    flush_segment(&mut segments, &mut current_segment);
+                                                }
                                             }
                                             Some(CodingSessionEvent::Permission { id: pid, params: pparams }) => {
+                                                flush_segment(&mut segments, &mut current_segment);
                                                 self.handle_permission_request(pid, &pparams);
                                             }
                                             Some(CodingSessionEvent::Elicitation { id: nested_id, .. }) => {
+                                                flush_segment(&mut segments, &mut current_segment);
                                                 self.respond(nested_id, CodingElicitationReply::Cancel.to_acp_result());
                                             }
                                             None => {
@@ -1335,15 +1350,24 @@ impl AcpCodingDriver {
 
         // Drain any trailing buffered updates already in the channel.
         while let Ok(ev) = sub.rx.try_recv() {
-            if let CodingSessionEvent::Update(update) = ev {
-                if let Some(delta) = acp::chunk_text(&update) {
-                    text.push_str(delta);
+            match ev {
+                CodingSessionEvent::Update(update) => {
+                    if let Some(delta) = acp::chunk_text(&update) {
+                        current_segment.push_str(delta);
+                    }
+                    if let Some(t) = Self::extract_session_info_title(&update) {
+                        title = Some(t);
+                    }
+                    if update.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call") {
+                        flush_segment(&mut segments, &mut current_segment);
+                    }
                 }
-                if let Some(t) = Self::extract_session_info_title(&update) {
-                    title = Some(t);
+                CodingSessionEvent::Permission { .. } | CodingSessionEvent::Elicitation { .. } => {
+                    flush_segment(&mut segments, &mut current_segment);
                 }
             }
         }
+        flush_segment(&mut segments, &mut current_segment);
 
         if let Some(reason) = abort_reason {
             return Err(anyhow!(reason));
@@ -1355,12 +1379,19 @@ impl AcpCodingDriver {
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let (text, final_text) = assemble_turn_segments(&segments);
+                let is_error = is_agy_coding_soft_network_error(
+                    cli,
+                    segments.last().map(String::as_str),
+                    tool_call_count,
+                );
                 Ok(DriverTurnOutput {
                     conv_id: Some(self.conv_id.clone()),
-                    text: text.trim().to_string(),
+                    text,
+                    final_text,
                     title,
                     stop_reason,
-                    is_error: false,
+                    is_error,
                     total_cost_usd: None,
                 })
             }
@@ -1782,5 +1813,127 @@ fn push_stderr_line(stderr_tail: &Arc<Mutex<String>>, text: &str, tag: &'static 
                 .unwrap_or(tail.len());
             tail.drain(..cut);
         }
+    }
+}
+
+const BRIEF_SIGNOFF_MAX_CHARS: usize = 240;
+const SUBSTANTIVE_REPORT_MIN_CHARS: usize = 1_000;
+
+fn flush_segment(segments: &mut Vec<String>, current: &mut String) {
+    if !current.trim().is_empty() {
+        segments.push(std::mem::take(current));
+    } else {
+        current.clear();
+    }
+}
+
+/// Join non-empty segments with `\n\n` for `text`, and compute `final_text`
+/// (stripping pre-tool narration while preserving substantive reports followed
+/// by a brief trailing verification sign-off).
+pub(crate) fn assemble_turn_segments(segments: &[String]) -> (String, String) {
+    let trimmed: Vec<&str> = segments
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let text = trimmed.join("\n\n");
+    let final_text = match trimmed.last() {
+        None => String::new(),
+        Some(&last) => {
+            if last.chars().count() < BRIEF_SIGNOFF_MAX_CHARS
+                && let Some(report_idx) = trimmed[..trimmed.len() - 1]
+                    .iter()
+                    .rposition(|seg| seg.chars().count() >= SUBSTANTIVE_REPORT_MIN_CHARS)
+            {
+                trimmed[report_idx..].join("\n\n")
+            } else {
+                last.to_string()
+            }
+        }
+    };
+    (text, final_text)
+}
+
+/// Detect `agy`'s synthetic soft network banner on an orchestrated `agy` coding child.
+pub(crate) fn is_agy_coding_soft_network_error(
+    cli: CodingCli,
+    last_segment: Option<&str>,
+    tool_call_count: usize,
+) -> bool {
+    cli == CodingCli::Agy
+        && last_segment.is_some_and(|seg| {
+            acp::is_agy_synthetic_network_banner(seg)
+                || (tool_call_count == 0 && acp::is_plain_soft_network_banner(seg))
+        })
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+
+    #[test]
+    fn assemble_turn_segments_separates_tool_boundaries_and_strips_narration() {
+        let segs = vec![
+            "Checking the frontend.".to_string(),
+            "Now looking at the backend.".to_string(),
+            "## Summary\nAll three checks passed.".to_string(),
+        ];
+        let (text, final_text) = assemble_turn_segments(&segs);
+        assert_eq!(
+            text,
+            "Checking the frontend.\n\nNow looking at the backend.\n\n## Summary\nAll three checks passed."
+        );
+        assert_eq!(final_text, "## Summary\nAll three checks passed.");
+    }
+
+    #[test]
+    fn assemble_turn_segments_preserves_substantive_report_before_trailing_signoff() {
+        let report = format!("## Full Review\n{}", "Finding details. ".repeat(80));
+        assert!(report.chars().count() >= SUBSTANTIVE_REPORT_MIN_CHARS);
+        let segs = vec![
+            "Reading the diff now.".to_string(),
+            report.clone(),
+            "Verified git status is clean.".to_string(),
+        ];
+        let (_, final_text) = assemble_turn_segments(&segs);
+        assert_eq!(
+            final_text,
+            format!("{}\n\nVerified git status is clean.", report.trim())
+        );
+    }
+
+    #[test]
+    fn agy_soft_network_banner_sets_error_only_for_agy_and_real_banners() {
+        let banner = "⚠ There was a network issue connecting to the server, please try again.";
+        assert!(is_agy_coding_soft_network_error(
+            CodingCli::Agy,
+            Some(banner),
+            0
+        ));
+        assert!(is_agy_coding_soft_network_error(
+            CodingCli::Agy,
+            Some(banner),
+            3
+        ));
+        assert!(!is_agy_coding_soft_network_error(
+            CodingCli::Claude,
+            Some(banner),
+            0
+        ));
+        assert!(is_agy_coding_soft_network_error(
+            CodingCli::Agy,
+            Some("Can't reach the API server right now."),
+            0
+        ));
+        assert!(!is_agy_coding_soft_network_error(
+            CodingCli::Agy,
+            Some("Can't reach the API server right now."),
+            2
+        ));
+        assert!(!is_agy_coding_soft_network_error(
+            CodingCli::Agy,
+            Some("Report quoting `⚠ There was a network issue connecting to the server`."),
+            0
+        ));
     }
 }

@@ -743,6 +743,20 @@ enum CodingCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read the full final Markdown output saved for an orchestrated coding session (works offline).
+    Output {
+        /// Managed coding session ID.
+        id: String,
+        /// Print only the last N lines of the output.
+        #[arg(long, value_name = "LINES")]
+        tail: Option<usize>,
+        /// Print only the validated artifact file path.
+        #[arg(long, conflicts_with = "tail")]
+        path: bool,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -2746,8 +2760,8 @@ async fn memory_cmd(
                 println!("{}", serde_json::to_string(&payload)?);
             } else {
                 println!(
-                    "Memory: {}/{} chars",
-                    snapshot.combined_used_chars, snapshot.max_chars
+                    "Memory: {}",
+                    memory::format_memory_budget(snapshot.combined_used_chars, snapshot.max_chars)
                 );
                 println!(
                     "AGENTS.md: {}",
@@ -2762,10 +2776,12 @@ async fn memory_cmd(
                     }
                 }
                 println!(
-                    "\n[writable] {} ({}/{} chars)",
+                    "\n[writable] {} ({})",
                     snapshot.target_file.display(),
-                    snapshot.target_used_chars,
-                    snapshot.target_max_chars
+                    memory::format_memory_budget(
+                        snapshot.target_used_chars,
+                        snapshot.target_max_chars
+                    )
                 );
                 if snapshot.target_content.is_empty() {
                     println!("(empty)");
@@ -3616,9 +3632,11 @@ async fn projects_cmd(
                 println!("Workflow:   {}", detail.agent.workflow_instructions.trim());
             }
             println!(
-                "Memory:     {}/{} chars ({})",
-                detail.memory.target_used_chars,
-                detail.memory.max_chars,
+                "Memory:     {} ({})",
+                memory::format_memory_budget(
+                    detail.memory.target_used_chars,
+                    detail.memory.max_chars
+                ),
                 detail.memory.target_file.display()
             );
             if !detail.subpages.is_empty() {
@@ -3841,9 +3859,11 @@ async fn projects_cmd(
                     println!("{}", serde_json::to_string(&snapshot)?);
                 } else {
                     println!(
-                        "Project `{slug}` memory: {}/{} chars ({})",
-                        snapshot.target_used_chars,
-                        snapshot.max_chars,
+                        "Project `{slug}` memory: {} ({})",
+                        memory::format_memory_budget(
+                            snapshot.target_used_chars,
+                            snapshot.max_chars
+                        ),
                         snapshot.target_file.display()
                     );
                     if snapshot.target_content.is_empty() {
@@ -4492,6 +4512,22 @@ async fn coding_cmd(
                 }
                 other => unexpected(other),
             }
+        }
+        CodingCommand::Output {
+            id,
+            tail,
+            path,
+            json,
+        } => {
+            let output = coding::read_coding_output_artifact(&state_dir, &id, tail)?;
+            if json {
+                println!("{}", serde_json::to_string(&output)?);
+            } else if path {
+                println!("{}", output.last_output_path);
+            } else if !output.text.is_empty() {
+                println!("{}", output.text);
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

@@ -97,7 +97,13 @@ subcommand is a client.
   (`ThreadRunState::WaitingCoding`), releasing its compute slot while pinning its warm ACP
   session and watching `CodingManager::wait_sessions` in a background task; once all watched
   sessions leave active states, `Message::CodingWaitReady` re-queues the turn on the warm
-  session (or replays from SQLite if `agy` restarted) with `<coding_sessions_completed>`. Supports
+  session (or replays from SQLite if `agy` restarted) with `<coding_sessions_completed>` (and if a
+  watched child failed with a transient network error or the woken turn hits a soft `agy` network
+  banner / transient RPC error, `ConnectivityProbe` defers wakeup in `waiting_coding` with capped
+  backoff up to `threads.network_recovery_timeout_secs`, deduping `<coding_sessions_completed>` on
+  warm sessions while replaying it verbatim on cold restarts). Soft `agy` network banners and
+  transient RPC outages classify as `FailReason::NetworkError` without flushing streamed chunks/TTS,
+  preserve warm sessions, skip Tier-2 escalation, and never cascade-stop child coding sessions. Supports
   silent `attach_to_thread` session merging (rejected on `--new`, `reply_to`, `thread_hop > 0`,
   or once side-effect tools run) and cross-thread `send_thread_message` (`thread_hop <= 1` on
   `wake_if_idle`). Automated work (`Actor::Automated`: scheduler, notification/messenger
@@ -188,11 +194,12 @@ subcommand is a client.
   visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
   source="voice">`, `<caller ...>`, project context/vault excerpts, and `<budget>` headers.
 - `store`: private `0600` SQLite WAL + FTS5 database at
-  `<state_dir>/history.db` (schema v9 with `turns`, `schedules`, `draft_checkpoints`, and
+  `<state_dir>/history.db` (schema v10 with `turns`, `schedules`, `draft_checkpoints`, and
   `coding_sessions`; `turns` stores `lane IN ('thread', 'automated', 'caller', 'restricted')`,
   `needs_attention` status, `status_notes_json`, `pending_question_json`, `tool_icons_json`,
-  `thread_hop`, `hidden`, `caller`, and `project_slug`; `coding_sessions` includes `parent_turn_id`
-  and `pending_question_json`; `PRAGMA secure_delete = ON`, automatic
+  `thread_hop`, `hidden`, `caller`, and `project_slug`; `coding_sessions` includes `parent_turn_id`,
+  `pending_question_json`, and `last_output_path` pointing to `<state_dir>/artifacts/coding-<id>.md`
+  readable offline via `hey-computer coding output <id>`; `PRAGMA secure_delete = ON`, automatic
   FTS5/SQLite `maintain_connection`, dedicated `hc-store` actor thread with
   `wal_checkpoint(TRUNCATE)` on shutdown, crash recovery, startup
   `reconcile_orphaned_coding_sessions_conn`, monotonic ID seeding from `sqlite_sequence`,

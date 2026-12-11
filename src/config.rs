@@ -516,6 +516,10 @@ pub struct Threads {
     /// Timeout in seconds for an unanswered `needs_attention` runtime
     /// question (`0.0..=MAX_SECS`; `0` = unlimited).
     pub question_timeout_secs: f64,
+    /// Maximum seconds a suspended `waiting_coding` turn waits for WAN
+    /// connectivity to recover after a transient network outage
+    /// (`0.0..=MAX_SECS`; `0` disables network-recovery deferral).
+    pub network_recovery_timeout_secs: f64,
     /// Max plain-text characters before a non-UI tool call promoted as live
     /// status narration (`0..=1000`; `0` disables safety net).
     pub narration_max_chars: usize,
@@ -530,6 +534,7 @@ impl Default for Threads {
             warm_ttl_secs: 1800.0,
             fast_return_secs: 8.0,
             question_timeout_secs: 3600.0,
+            network_recovery_timeout_secs: 1800.0,
             narration_max_chars: 240,
         }
     }
@@ -1042,6 +1047,10 @@ impl Config {
             (
                 "threads.question_timeout_secs",
                 self.threads.question_timeout_secs,
+            ),
+            (
+                "threads.network_recovery_timeout_secs",
+                self.threads.network_recovery_timeout_secs,
             ),
         ] {
             if !value.is_finite() || value < 0.0 {
@@ -1713,6 +1722,7 @@ impl Config {
         config.agent.idle_stop_secs = self.automation.idle_stop_secs;
         config.agent.wait_for_keyring = false;
         config.threads.warm_sessions = 0;
+        config.threads.network_recovery_timeout_secs = 0.0;
         config.present.allow_silent_completion = false;
         for (key, value) in &self.automation.settings {
             config.agent.settings.insert(key.clone(), value.clone());
@@ -1959,6 +1969,7 @@ mod tests {
         assert_eq!(parsed.threads.warm_ttl_secs, 1800.0);
         assert_eq!(parsed.threads.fast_return_secs, 8.0);
         assert_eq!(parsed.threads.question_timeout_secs, 3600.0);
+        assert_eq!(parsed.threads.network_recovery_timeout_secs, 1800.0);
         assert_eq!(parsed.threads.narration_max_chars, 240);
         assert_eq!(parsed.permissions.deny[0], "sudo");
         assert!(parsed.instructions.memory_file.as_os_str().is_empty());
@@ -2043,6 +2054,10 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
+        config.threads.network_recovery_timeout_secs = 1e19;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
         config.agent.inactivity_timeout_secs = MAX_SECS + 1.0;
         assert!(config.validate().is_err());
 
@@ -2054,6 +2069,7 @@ mod tests {
         config.agent.idle_stop_secs = MAX_SECS;
         config.threads.warm_ttl_secs = MAX_SECS;
         config.threads.question_timeout_secs = MAX_SECS;
+        config.threads.network_recovery_timeout_secs = MAX_SECS;
         config.agent.restart_delay_secs = 60.0;
         config.validate().unwrap();
     }
@@ -2806,6 +2822,11 @@ mod tests {
         assert_eq!(cfg.threads.warm_ttl_secs, 1800.0);
         assert_eq!(cfg.threads.fast_return_secs, 8.0);
         assert_eq!(cfg.threads.question_timeout_secs, 3600.0);
+        assert_eq!(cfg.threads.network_recovery_timeout_secs, 1800.0);
+        assert_eq!(
+            cfg.automated_config().threads.network_recovery_timeout_secs,
+            0.0
+        );
         assert_eq!(cfg.threads.narration_max_chars, 240);
         cfg.validate().unwrap();
 
@@ -2818,6 +2839,7 @@ mod tests {
             warm_ttl_secs = 0
             fast_return_secs = 60
             question_timeout_secs = 0
+            network_recovery_timeout_secs = 0
             narration_max_chars = 1000
             "#,
         )
@@ -2826,6 +2848,7 @@ mod tests {
         assert_eq!(parsed.threads.max_concurrent, 8);
         assert_eq!(parsed.threads.warm_sessions, 0);
         assert_eq!(parsed.threads.fast_return_secs, 60.0);
+        assert_eq!(parsed.threads.network_recovery_timeout_secs, 0.0);
         assert_eq!(parsed.threads.narration_max_chars, 1000);
 
         for bad in [
@@ -2840,6 +2863,7 @@ mod tests {
             "[threads]\nfast_return_secs = -0.1\n",
             "[threads]\nfast_return_secs = 60.1\n",
             "[threads]\nquestion_timeout_secs = -1\n",
+            "[threads]\nnetwork_recovery_timeout_secs = -1\n",
             "[threads]\nnarration_max_chars = 1001\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();

@@ -27,7 +27,7 @@ use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 9;
+pub const DB_SCHEMA_VERSION: i32 = 10;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -1137,6 +1137,7 @@ fn fail_reason_str(reason: FailReason) -> &'static str {
         FailReason::Denied => "denied",
         FailReason::Empty => "empty",
         FailReason::Unconfigured => "unconfigured",
+        FailReason::NetworkError => "network_error",
     }
 }
 
@@ -1314,7 +1315,8 @@ CREATE TABLE IF NOT EXISTS coding_sessions (
     last_summary        TEXT NOT NULL DEFAULT '',
     last_error          TEXT,
     parent_turn_id      INTEGER,
-    pending_question_json TEXT
+    pending_question_json TEXT,
+    last_output_path    TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_coding_sessions_project ON coding_sessions(project_slug, updated_at DESC)
@@ -1540,6 +1542,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if !has_pending_question {
             tx.execute_batch("ALTER TABLE coding_sessions ADD COLUMN pending_question_json TEXT;")
                 .context("adding pending_question_json column to coding_sessions for schema v9")?;
+        }
+    }
+    if version < 10 {
+        // Safe additive v9 -> v10 migration: persist `last_output_path` on
+        // `coding_sessions` pointing to `<state_dir>/artifacts/coding-<id>.md`.
+        tx.execute_batch(SCHEMA_CODING_SESSIONS)
+            .context("ensuring coding_sessions table for schema v10")?;
+        let has_last_output_path: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('coding_sessions') WHERE name = 'last_output_path')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_last_output_path {
+            tx.execute_batch("ALTER TABLE coding_sessions ADD COLUMN last_output_path TEXT;")
+                .context("adding last_output_path column to coding_sessions for schema v10")?;
         }
     }
     tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
@@ -5294,7 +5311,7 @@ pub struct CodingPendingQuestion {
     pub requested_schema: Option<serde_json::Value>,
 }
 
-/// One row from the `coding_sessions` table (schema v9).
+/// One row from the `coding_sessions` table (schema v10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingSessionRecord {
     pub id: String,
@@ -5328,6 +5345,8 @@ pub struct CodingSessionRecord {
     pub parent_turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<CodingPendingQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_path: Option<String>,
 }
 
 /// Partial state update for an existing row in `coding_sessions`.
@@ -5347,12 +5366,13 @@ pub struct CodingSessionStateUpdate {
     pub last_error: Option<Option<String>>,
     pub parent_turn_id: Option<Option<u64>>,
     pub pending_question: Option<Option<CodingPendingQuestion>>,
+    pub last_output_path: Option<Option<String>>,
     pub updated_at_ms: i64,
 }
 
 const CODING_SESSION_COLUMNS: &str = "id, cli, conv_id, project_slug, cwd, title, model, \
     owner, status, tmux_pane, tmux_window, handback_requested, created_at, updated_at, \
-    handed_off_at, last_summary, last_error, parent_turn_id, pending_question_json";
+    handed_off_at, last_summary, last_error, parent_turn_id, pending_question_json, last_output_path";
 
 fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSessionRecord> {
     let id: String = row.get(0)?;
@@ -5374,6 +5394,7 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
     let last_error: Option<String> = row.get(16)?;
     let parent_turn_id: Option<i64> = row.get(17)?;
     let pending_question_json: Option<String> = row.get(18)?;
+    let last_output_path: Option<String> = row.get(19)?;
     let pending_question = pending_question_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<CodingPendingQuestion>(raw).ok());
@@ -5398,6 +5419,7 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
         last_error,
         parent_turn_id: parent_turn_id.and_then(|v| u64::try_from(v).ok()),
         pending_question,
+        last_output_path,
     })
 }
 
@@ -5414,8 +5436,8 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             id, cli, conv_id, project_slug, cwd, title, model,
             owner, status, tmux_pane, tmux_window, handback_requested,
             created_at, updated_at, handed_off_at, last_summary, last_error,
-            parent_turn_id, pending_question_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            parent_turn_id, pending_question_json, last_output_path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
             cli = excluded.cli,
             conv_id = excluded.conv_id,
@@ -5433,7 +5455,8 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             last_summary = excluded.last_summary,
             last_error = excluded.last_error,
             parent_turn_id = excluded.parent_turn_id,
-            pending_question_json = excluded.pending_question_json",
+            pending_question_json = excluded.pending_question_json,
+            last_output_path = excluded.last_output_path",
         params![
             rec.id,
             rec.cli,
@@ -5454,6 +5477,7 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             rec.last_error,
             parent_turn_id_i64,
             pending_question_json,
+            rec.last_output_path,
         ],
     )
     .with_context(|| format!("upserting coding session `{}`", rec.id))?;
@@ -5521,6 +5545,9 @@ fn update_coding_session_state_conn(
     if let Some(pending_question) = &update.pending_question {
         rec.pending_question = pending_question.clone();
     }
+    if let Some(last_output_path) = &update.last_output_path {
+        rec.last_output_path = last_output_path.clone();
+    }
     rec.updated_at_ms = if update.updated_at_ms > 0 {
         update.updated_at_ms
     } else {
@@ -5549,7 +5576,8 @@ fn update_coding_session_state_conn(
              last_summary = ?13,
              last_error = ?14,
              parent_turn_id = ?15,
-             pending_question_json = ?16
+             pending_question_json = ?16,
+             last_output_path = ?17
          WHERE id = ?1",
         params![
             rec.id,
@@ -5568,6 +5596,7 @@ fn update_coding_session_state_conn(
             rec.last_error,
             parent_turn_id_i64,
             pending_question_json,
+            rec.last_output_path,
         ],
     )?;
     Ok(changed > 0)
@@ -8149,6 +8178,7 @@ mod tests {
             last_error: None,
             parent_turn_id: Some(77),
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(rec.clone()).await.unwrap();
 
@@ -8195,6 +8225,7 @@ mod tests {
             last_error: None,
             parent_turn_id: None,
             pending_question: None,
+            last_output_path: None,
         };
         let handing_back_orphan = CodingSessionRecord {
             id: "cs-handback".to_string(),
@@ -8516,6 +8547,7 @@ mod tests {
             last_error: None,
             parent_turn_id: Some(10),
             pending_question: None,
+            last_output_path: None,
         };
         store.upsert_coding_session(child.clone()).await.unwrap();
         store.shutdown().await;
@@ -8646,6 +8678,97 @@ mod tests {
         assert_eq!(after_restart.pending_question, None);
 
         store2.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v9_to_v10_additive_migration_preserves_rows_and_adds_last_output_path() {
+        let dir = scratch("v9-to-v10-migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join(DB_FILE);
+        let now = unix_timestamp_ms();
+
+        // Build a real schema v9 database WITHOUT `last_output_path` on `coding_sessions`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_META).unwrap();
+            conn.execute_batch(SCHEMA_SCHEDULES).unwrap();
+            conn.execute_batch(SCHEMA_V7).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE coding_sessions (
+                    id                  TEXT PRIMARY KEY,
+                    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+                    conv_id             TEXT,
+                    project_slug        TEXT,
+                    cwd                 TEXT NOT NULL,
+                    title               TEXT NOT NULL DEFAULT '',
+                    model               TEXT NOT NULL DEFAULT '',
+                    owner               TEXT NOT NULL DEFAULT 'orchestrator' CHECK (owner IN ('orchestrator', 'transitioning', 'user')),
+                    status              TEXT NOT NULL DEFAULT 'spawning' CHECK (status IN ('spawning', 'idle', 'running', 'needs_attention', 'handed_off', 'handing_back', 'exited', 'failed')),
+                    tmux_pane           TEXT,
+                    tmux_window         TEXT,
+                    handback_requested  INTEGER NOT NULL DEFAULT 0 CHECK (handback_requested IN (0, 1)),
+                    created_at          INTEGER NOT NULL,
+                    updated_at          INTEGER NOT NULL,
+                    handed_off_at       INTEGER,
+                    last_summary        TEXT NOT NULL DEFAULT '',
+                    last_error          TEXT,
+                    parent_turn_id      INTEGER,
+                    pending_question_json TEXT
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
+                 VALUES (30, 'thread', 'completed', 'fast', 30, ?1, 'preserve v9 turn', 'v9 answer')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO coding_sessions (id, cli, conv_id, cwd, owner, status, handback_requested, created_at, updated_at, last_summary, parent_turn_id)
+                 VALUES ('cs-v9', 'claude', 'conv-v9', '/tmp', 'orchestrator', 'idle', 0, ?1, ?1, 'v9 summary', 30)",
+                params![now],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 9).unwrap();
+        }
+
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 30);
+
+        let preserved_turn = get_turn(&dir, 30).unwrap().expect("turn 30 preserved");
+        assert_eq!(preserved_turn.answer, "v9 answer");
+
+        let migrated = get_coding_session(&dir, "cs-v9")
+            .unwrap()
+            .expect("v9 coding session preserved");
+        assert_eq!(migrated.last_summary, "v9 summary");
+        assert_eq!(migrated.last_output_path, None);
+
+        let artifact_path = dir.join("artifacts").join("coding-cs-v9.md");
+        let artifact_str = artifact_path.to_string_lossy().into_owned();
+        store
+            .update_coding_session_state(
+                "cs-v9".to_string(),
+                CodingSessionStateUpdate {
+                    last_output_path: Some(Some(artifact_str.clone())),
+                    updated_at_ms: now + 100,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let with_path = get_coding_session(&dir, "cs-v9").unwrap().unwrap();
+        assert_eq!(
+            with_path.last_output_path.as_deref(),
+            Some(artifact_str.as_str())
+        );
+
+        // Verify `FailReason::NetworkError` maps to `"network_error"`.
+        assert_eq!(fail_reason_str(FailReason::NetworkError), "network_error");
+
+        store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

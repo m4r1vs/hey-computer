@@ -879,6 +879,9 @@ pub enum FailReason {
     /// Automated work with no API-key agent configured (`[automation]`); it is
     /// refused rather than run on the OAuth login.
     Unconfigured,
+    /// Transient upstream network or DNS failure (offline outage or `agy` soft
+    /// network banner).
+    NetworkError,
 }
 
 impl FailReason {
@@ -894,6 +897,7 @@ impl FailReason {
             Self::Denied => "Command refused",
             Self::Empty => "No answer",
             Self::Unconfigured => "Automation is not set up",
+            Self::NetworkError => "Network error",
         }
     }
 }
@@ -1618,6 +1622,19 @@ mod tests {
             r#"{"type":"failed","id":12,"reason":"keyring_locked","message":"locked"}"#
         );
         assert_eq!(FailReason::KeyringLocked.headline(), "Keyring is locked");
+        assert_eq!(
+            encode(&Reply::Failed {
+                id: 13,
+                reason: FailReason::NetworkError,
+                message: "offline".to_string(),
+            }),
+            r#"{"type":"failed","id":13,"reason":"network_error","message":"offline"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FailReason>(r#""network_error""#).unwrap(),
+            FailReason::NetworkError
+        );
+        assert_eq!(FailReason::NetworkError.headline(), "Network error");
         assert_eq!(AgentState::Locked.to_string(), "locked");
         assert_eq!(encode(&AgentState::Locked), r#""locked""#);
         assert_eq!(

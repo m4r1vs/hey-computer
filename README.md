@@ -121,7 +121,9 @@ suspends the same logical turn in `waiting_coding` (`ThreadRunState::WaitingCodi
 keeping its `history.db` row `running`), frees its `threads.max_concurrent`
 compute slot while pinning its warm ACP session, and automatically wakes the
 conversation with `<coding_sessions_completed>` once all watched sessions
-finish. Scheduled checks, `--suppress-token`
+finish (deferring wakeup up to `threads.network_recovery_timeout_secs = 1800`
+if a transient network outage is detected, and auto-resuming once connectivity
+returns). Scheduled checks, `--suppress-token`
 heartbeats (`HEARTBEAT_OK`), and past threads can be inspected anytime with
 `hey-computer tasks`, `history`, or `recall`.
 
@@ -277,7 +279,7 @@ hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
 | `draft [list \| show TARGET \| copy TARGET \| edit TARGET \| dismiss TARGET \| hold --app APP --sender SENDER --body BODY]` | Inspect, copy, open in the restricted viewer composer, dismiss, or test-hold persisted notification reply drafts (`draft_checkpoints` in `history.db`). `list`, `show`, `copy`, `edit`, and `dismiss` fall back offline to `history.db` when the daemon is stopped; WhatsApp and Signal remain strictly read-only. |
 | `recall [--since SPEC] [--until SPEC] [--on DATE] [--user-only] [--project SLUG] [--id ID \| --thread ID] [-n\|--limit N] [--lane thread\|automated\|caller\|restricted\|all] [--sort relevance\|recent] [--any] [--full] [--max-chars N] [--raw-fts] [--json] [--plain] [QUERY...]` | Full-text search (SQLite FTS5) over past completed answers (`--lane all` by default), wrapped in `<untrusted_recall>` by default (for agent skill use; `--plain` or `--json` for direct terminal/script use). Supports single-day `--on` (`today`, `yesterday`, `YYYY-MM-DD`), `--user-only`, `--project SLUG`, and sanitized single-turn (`--id`) or full-thread (`--thread`) inspection. Time specs accept relative (`24h`, `7d`, `2w`) and calendar (`today`, `yesterday`, `YYYY-MM-DD`; `--until` dates are inclusive of that entire day) forms. Works even when the daemon is stopped. |
 | `projects [list \| show \| create \| set \| switch \| rename \| memory \| doctor]` | Manage dual-store Obsidian vault hubs and private agent project directories (`projects/` under `state_dir`), inspect or update per-project `memory.md`, atomically retag conversations (`switch`), rename slugs, or validate project consistency (`doctor`). |
-| `coding [list \| jump \| start \| send \| status \| wait \| answer \| takeover \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions over unified ACP (`AcpCodingDriver` driving `agy acp --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via `elicitation/create` → `needs_attention`). Use `coding answer <id> [TEXT] [--answers-json JSON] [--decline \| --cancel]` to answer pending prompts, `takeover`/`handback` for live tmux handoff, and `wait_coding_sessions` / `WAIT_CODING` for event-driven thread waits. |
+| `coding [list \| jump \| start \| send \| status \| output \| wait \| answer \| takeover \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions over unified ACP (`AcpCodingDriver` driving `agy acp --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via `elicitation/create` → `needs_attention`). Completed turns persist their clean final report to `<state_dir>/artifacts/coding-<id>.md` (`last_output_path`, readable offline via `coding output <id> [--tail N] [--path] [--json]`). Use `coding answer <id> [TEXT] [--answers-json JSON] [--decline \| --cancel]` to answer pending prompts, `takeover`/`handback` for live tmux handoff, and `wait_coding_sessions` / `WAIT_CODING` for event-driven thread waits. |
 | `browser [status \| tabs \| search \| read \| read-many \| read-url \| ...]` | Inspect open tabs, search history, read cleaned page Markdown or screenshots, and inspect localhost diagnostics from connected browser bridge instances. |
 
 - An empty or whitespace-only request (with no attachments) is reported on stderr and exits 2.
@@ -357,6 +359,7 @@ until the turn completes and emits `answer` or `failed`:
 | `denied` | the only thing the agent tried was refused by the deny list |
 | `empty` | the agent finished without saying anything |
 | `unconfigured` | automated work with no API-key agent configured (`[automation]`); it is not run with the OAuth login |
+| `network_error` | transient upstream network or DNS outage (including `agy`'s synthetic network error banner); preserves warm ACP sessions and does not cascade-stop live child coding sessions |
 
 A blocking waiting client (`"wait": true` without `"stream": true`, or any
 `"caller"` request) that closes the connection, or shuts down only its writing
@@ -516,6 +519,7 @@ warm_sessions = 8                   # idle ACP sessions kept in the LRU warm poo
 warm_ttl_secs = 1800                # idle TTL in seconds for warm sessions (0 closes immediately)
 fast_return_secs = 8                # auto-open viewer when rich/widget answers finish within this window (0..=60; 0 disables)
 question_timeout_secs = 3600        # timeout in seconds for an unanswered needs_attention question (0 = unlimited)
+network_recovery_timeout_secs = 1800 # max seconds a suspended waiting_coding turn waits for connectivity recovery after an outage (0 disables)
 narration_max_chars = 240           # promote pre-tool plain text <= N chars to live status (0..=1000; 0 disables)
 
 [permissions]
@@ -762,7 +766,7 @@ told about Obsidian.
 | `tmux.package` | `pkgs.tmux` | the tmux package |
 | `schedule.enable` | true | links the bundled `schedule` skill (uses `hey-computer schedule` from the agent's PATH) |
 | `dayPlan.enable` | true | links the bundled `day-plan` skill (interactive 4-phase daily planning workflow and `day_plan` widget) |
-| `threads.{maxConcurrent,maxQueued,warmSessions,warmTtlSecs,fastReturnSecs,questionTimeoutSecs,narrationMaxChars}` | `null` | lowers any non-null fields into `settings.threads` (`max_concurrent`, `max_queued`, `warm_sessions`, `warm_ttl_secs`, `fast_return_secs`, `question_timeout_secs`, `narration_max_chars`); omitted from `config.toml` when all are `null` |
+| `threads.{maxConcurrent,maxQueued,warmSessions,warmTtlSecs,fastReturnSecs,questionTimeoutSecs,networkRecoveryTimeoutSecs,narrationMaxChars}` | `null` | lowers any non-null fields into `settings.threads` (`max_concurrent`, `max_queued`, `warm_sessions`, `warm_ttl_secs`, `fast_return_secs`, `question_timeout_secs`, `network_recovery_timeout_secs`, `narration_max_chars`); omitted from `config.toml` when all are `null` |
 | `projects.{enable,vaultDir,memoryMaxChars,doneVisibleDays,indexMaxChars,hubExcerptMaxChars}` | `enable = true`, others `null` | installs the bundled `projects` skill (when enabled) and lowers non-null fields into `settings.projects` |
 | `caller.{maxConcurrent,maxQueued,profile}` | `null` | lowers non-null fields into `settings.caller` (`max_concurrent`, `max_queued`, `profile`) |
 | `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,claudeAcpBin,agyBin,claudePermissionMode,claudeChrome,claudeBgWaitCeilingMs,direnv,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
@@ -1006,7 +1010,7 @@ application for you also lets it start a command outside the service.
 - **Long answers** are files in `$XDG_RUNTIME_DIR/hey-computer/` (memory,
   gone at logout); the newest `present.keep_answers` are kept.
 - **History, threads, schedules, and coding sessions** are stored in
-  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v9, mode
+  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v10, mode
   `0600` including `-wal`/`-shm` sidecars, `PRAGMA secure_delete = ON`) for
   `hey-computer history`, `last`, `tasks`, `recall`, `schedule`, `draft`, and
   `coding`, pruned according to `[history]` (`retention_days`, `max_entries`,

@@ -948,6 +948,7 @@
     || cfg.threads.warmTtlSecs != null
     || cfg.threads.fastReturnSecs != null
     || cfg.threads.questionTimeoutSecs != null
+    || cfg.threads.networkRecoveryTimeoutSecs != null
     || cfg.threads.narrationMaxChars != null;
 
   subagentsConfigured =
@@ -1371,6 +1372,12 @@ in {
         type = types.nullOr types.number;
         default = null;
         description = "Timeout in seconds for an unanswered `needs_attention` runtime question (`settings.threads.question_timeout_secs`, `0` disables timeout, default `3600`).";
+      };
+
+      networkRecoveryTimeoutSecs = mkOption {
+        type = types.nullOr types.number;
+        default = null;
+        description = "Maximum seconds a suspended `waiting_coding` turn waits for connectivity recovery after a transient network outage (`settings.threads.network_recovery_timeout_secs`, `0` disables deferral, default `1800`).";
       };
 
       narrationMaxChars = mkOption {
@@ -2293,6 +2300,7 @@ in {
         warm_ttl_secs = mkIf (cfg.threads.warmTtlSecs != null) (mkDefault cfg.threads.warmTtlSecs);
         fast_return_secs = mkIf (cfg.threads.fastReturnSecs != null) (mkDefault cfg.threads.fastReturnSecs);
         question_timeout_secs = mkIf (cfg.threads.questionTimeoutSecs != null) (mkDefault cfg.threads.questionTimeoutSecs);
+        network_recovery_timeout_secs = mkIf (cfg.threads.networkRecoveryTimeoutSecs != null) (mkDefault cfg.threads.networkRecoveryTimeoutSecs);
         narration_max_chars = mkIf (cfg.threads.narrationMaxChars != null) (mkDefault cfg.threads.narrationMaxChars);
       };
       subagents = mkIf subagentsConfigured {

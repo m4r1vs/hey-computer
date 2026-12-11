@@ -1384,6 +1384,65 @@ pub fn permission_outcome(params: &Value, kinds: &[&str]) -> Value {
     json!({"outcome": {"outcome": "cancelled"}})
 }
 
+/// Match transient upstream network/DNS failure text from coding children or ACP RPCs.
+///
+/// Intentionally omits overly broad needles like bare `"dns"` (which collides with
+/// filenames/identifiers/stderr) or `"econnrefused"` (which usually means a dead
+/// localhost port/proxy rather than a WAN outage).
+pub(crate) fn is_transient_network_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "eai_again",
+        "eai_noname",
+        "eai_fail",
+        "enotfound",
+        "temporary failure in name resolution",
+        "failed to lookup address",
+        "no such host",
+        "check your internet or dns",
+        "can't reach the api server",
+        "network issue connecting to the server",
+        "enetunreach",
+        "ehostunreach",
+        "network is unreachable",
+        "etimedout",
+        "econnreset",
+        "connection reset by peer",
+        "connection timed out",
+        "tls handshake timeout",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// True when `segment` is `agy`'s standalone synthetic `⚠ ...` executor network
+/// error banner (safe to classify even after earlier local tool calls in the
+/// same turn, because real prose quoting the error carries surrounding text or
+/// formatting).
+pub(crate) fn is_agy_synthetic_network_banner(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    if !trimmed.starts_with('⚠') || trimmed.len() > 512 || trimmed.contains('\n') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("network issue connecting to the server")
+        || (lower.contains("agent executor error:") && is_transient_network_error(&lower))
+}
+
+/// Fallback detector for non-`⚠` single-line soft network banners; callers gate
+/// this strictly on 0 tools, 0 widgets, 0 denials, and no prior prose/narration.
+pub(crate) fn is_plain_soft_network_banner(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 || trimmed.contains('\n') || trimmed.contains('`')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("network issue connecting to the server")
+        || lower.contains("can't reach the api server")
+        || lower.contains("temporary failure in name resolution")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2064,6 +2123,82 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn transient_network_and_soft_banner_classifiers_are_precise() {
+        // Positive transient network error cases.
+        for msg in [
+            "getaddrinfo EAI_AGAIN api.anthropic.com",
+            "ENOTFOUND generativelanguage.googleapis.com",
+            "Temporary failure in name resolution",
+            "failed to lookup address information",
+            "dial tcp: lookup example.invalid: no such host",
+            "Cannot reach host — check your internet or DNS settings",
+            "Can't reach the API server right now",
+            "There was a network issue connecting to the server, please try again.",
+            "connect ENETUNREACH 203.0.113.1:443",
+            "Network is unreachable",
+            "read ECONNRESET",
+            "Connection reset by peer",
+            "TLS handshake timeout",
+        ] {
+            assert!(
+                is_transient_network_error(msg),
+                "expected transient network error: {msg:?}"
+            );
+        }
+
+        // Negative cases: bare "dns" or localhost "ECONNREFUSED" must not trigger.
+        for msg in [
+            "Updated src/dns_resolver.rs and all tests pass",
+            "connect ECONNREFUSED 127.0.0.1:8080",
+            "401 Unauthorized: invalid API key",
+            "HTTP 400 Bad Request",
+            "Permission denied",
+        ] {
+            assert!(
+                !is_transient_network_error(msg),
+                "must NOT classify as transient network error: {msg:?}"
+            );
+        }
+
+        // Positive agy synthetic network banners.
+        assert!(is_agy_synthetic_network_banner(
+            "⚠ There was a network issue connecting to the server, please try again."
+        ));
+        assert!(is_agy_synthetic_network_banner(
+            "  ⚠ agent executor error: dial tcp: temporary failure in name resolution  "
+        ));
+
+        // Negative agy synthetic banner cases (real prose, multiline, non-network executor errors).
+        assert!(!is_agy_synthetic_network_banner(
+            "⚠ agent executor error: 401 Unauthorized"
+        ));
+        assert!(!is_agy_synthetic_network_banner(
+            "The log contained `⚠ There was a network issue connecting to the server, please try again.`"
+        ));
+        assert!(!is_agy_synthetic_network_banner(
+            "⚠ There was a network issue connecting to the server, please try again.\nHere is why it happened."
+        ));
+        assert!(!is_agy_synthetic_network_banner(&format!(
+            "⚠ There was a network issue connecting to the server {}",
+            "x".repeat(500)
+        )));
+
+        // Plain soft network banner fallback.
+        assert!(is_plain_soft_network_banner(
+            "There was a network issue connecting to the server, please try again."
+        ));
+        assert!(is_plain_soft_network_banner(
+            "Can't reach the API server right now."
+        ));
+        assert!(!is_plain_soft_network_banner(
+            "The agent printed `There was a network issue connecting to the server`."
+        ));
+        assert!(!is_plain_soft_network_banner(
+            "There was a network issue connecting to the server.\nDetails below."
+        ));
     }
 
     #[tokio::test]

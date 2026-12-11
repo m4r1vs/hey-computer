@@ -13,8 +13,8 @@ description: Starts, steers, monitors, hands over (live tmux takeover), reclaims
    - Default to **`agy`** for personal/general projects.
    - Use **`claude`** for work projects (e.g. Meetovo) or whenever the project's `agent.toml` sets `preferred_cli = "claude"` or the user explicitly asks for Claude Code.
 2. **Respect each project's `workflow_instructions` (NO forced worktrees!):**
-   - Never assume or create `git worktree add` or Claude built-in worktrees (`isolation: "worktree"`) unless the project explicitly asks for it.
-   - For Meetovo (`~/Projects/meetovo/meetovo`), always start at the repo root so `.claude/settings.json` loads, keep MR reviews / pipeline investigations read-only by default, and only create worktrees via `dev worktree add` when explicitly requested.
+   - Never assume or create `git worktree add` or Claude built-in worktrees (`isolation: "worktree"`) unless the project explicitly asks for it, and keep MR/PR reviews and pipeline investigations read-only by default.
+   - If `git worktree list` already shows a clean checkout/worktree on the target branch where repo config (such as `.claude/settings.json`) is present, prefer passing that existing worktree as `--cwd` so `HEAD` matches the MR/PR branch; otherwise start at the repo root so project config loads cleanly.
 3. **Never touch a session owned by the user:**
    - Each managed session enforces a single-writer owner (`orchestrator` | `transitioning` | `user`).
    - While `owner == "user"` (`handed_off`), do **not** send follow-up turns or interfere until the user hands it back.
@@ -54,6 +54,9 @@ hey-computer coding send <session-id> "Also add a regression test for empty inpu
 # Inspect status of all orchestrated sessions or one specific session
 hey-computer coding status
 hey-computer coding status <session-id>
+
+# Read the full final Markdown report saved for a completed coding session (works offline)
+hey-computer coding output <session-id> [--tail 80] [--path] [--json]
 
 # Wait for coding sessions from inside an assistant turn:
 # ALWAYS use the `threads` MCP tool `wait_coding_sessions` (never poll in a loop
@@ -98,8 +101,11 @@ hey-computer coding jump <cli> <conv-id>
 
 ## Orchestration Best Practices
 
+- **Think briefly to scope; don't pre-solve:** A short sanity-check before spawning coding children is encouraged — verify the right `cwd`/existing worktree/branch (`git worktree list`), decide read-only vs. mutating boundaries, partition independent tasks cleanly, and give each child exact anchors (MR/PR/issue IDs, thread quotes, constraints, output format). However, **do not** perform deep architectural or code-level problem-solving in your own thinking trace before spawning the children — let the coding sessions inspect the repository and do the deep reasoning, then review their returned reports.
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
 - **Parallelize independent work & use async yield-and-wake waits:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait via `threads` `wait_coding_sessions(ids, caller_turn_id)` (never poll in a loop or background `hey-computer coding wait` via `run_command`). Omitting `timeout_secs` waits briefly inline for 30 s (explicit values clamp to `<= 120` s; `0` checks and yields immediately). If it returns `waiting_async: true`, reply with the exact token `WAIT_CODING` alone (no extra text or tool calls) to yield — the thread releases its compute slot with zero polling, works for arbitrarily long coding sessions, and the daemon automatically wakes the conversation with `<coding_sessions_completed>` once all watched sessions finish. Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
+- **Full output retrieval (`last_output_path` / `coding output`):** `last_summary` is only a 600-char preview; read full child reports directly via `read_file` on `last_output_path` from `wait_coding_sessions` / `<coding_sessions_completed>` (or `hey-computer coding output <id>`), and never scrape `~/.claude/projects/.../*.jsonl` by hand.
+- **Transient network failure recovery:** If a session returns `status: "failed"` with a transient DNS/API error (`EAI_AGAIN`, network banner, timeout) and `conv_id` is present, verify `git status` (for mutating tasks) and resume it **in place** with `hey-computer coding send <id> "..."` rather than starting a brand-new session (preserving its prior context and prompt cache).
 - **Answering `needs_attention` questions (`AskUserQuestion`):** When `wait_coding_sessions` / `<coding_sessions_completed>` returns a session in `needs_attention` with `pending_question`, answer it via `hey-computer coding answer <id> ...` (either directly if known from context, or after asking the user with `ask_user`), then call `wait_coding_sessions` and yield with `WAIT_CODING` again.
 - **Smooth takeover & handback:**
   - When the user says *"let me take over"* or *"open that in my terminal"*, call `hey-computer coding takeover <id>` — the daemon closes the headless driver cleanly first so SQLite/JSONL flushes, then opens `<cli> --resume <conv_id>` in the user's tmux + Ghostty.
