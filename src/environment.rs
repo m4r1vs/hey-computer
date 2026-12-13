@@ -1238,6 +1238,17 @@ fn restricted_enrich_instructions(config: &Config, memory: &LoadedMemory) -> Str
                schema JSON files): {listed}. Never call any other MCP tool or server, and never \
                create, edit, delete, or send anything.\n"
         ));
+        if config
+            .notifications
+            .allowed_mcp_tools
+            .iter()
+            .any(|t| t.ends_with("/get_events"))
+        {
+            text.push_str(
+                "- When calling `get_events`, pass `detailed: true` (so location, description, and \
+                   attendees are included) unless querying a large number of events.\n",
+            );
+        }
     }
 
     let vault = &config.instructions.vault;
@@ -1292,7 +1303,9 @@ fn subagent_instructions(config: &Config, memory: &LoadedMemory) -> String {
            inspect selectively rather than dumping everything to stdout.\n\
          - Baseline daemon shell tools are `bash`, `jq`, `rg`, `grep`, `sed`, `awk`, `find`, \
            `diff`, `curl`, and coreutils (not `python3`/`node`; check `command -v` before using \
-           them, prefer `jq`, and check JSON top-level shape before indexing).\n",
+           them, prefer `jq`, and check JSON top-level shape before indexing).\n\
+         - When calling Calendar `get_events`, pass `detailed: true` (so location, description, \
+           and attendees/RSVP are included) unless querying a large number of events.\n",
     );
 
     let vault = &config.instructions.vault;
@@ -1544,6 +1557,8 @@ const BUILT_IN_CORE: &str = "\
   over a saved MCP/API JSON file, inspect its top-level shape first \
   (`jq 'type, (if type == \"object\" then keys else length end)'`) rather than assuming a bare \
   array (many MCP list tools return `{items, pagination}`).
+- When calling Calendar `get_events`, pass `detailed: true` (so location, description, and \
+  attendees/RSVP are included) unless querying a large number of events.
 - Change, move, or delete notes and files only when requested.
 
 ## Subagents & Scheduling
@@ -2696,11 +2711,20 @@ mod tests {
         assert!(enrich_md.contains("hey-computer-bridge"));
         assert!(enrich_md.contains("`google-workspace/get_events`"));
         assert!(enrich_md.contains("`google-workspace/list_tasks`"));
+        assert!(enrich_md.contains("pass `detailed: true`"));
         assert!(enrich_md.contains("Personal account is `user@example.com`."));
         assert!(enrich_md.contains("Lives in Example City."));
         // Must NOT leak full-workspace assistant prompt or instructions.extra.
         assert!(!enrich_md.contains("# Personal desktop assistant"));
         assert!(!enrich_md.contains("Use `hey-computer-bridge` via the `messenger` skill"));
+
+        // Without a `*/get_events` entry in `allowed_mcp_tools`, omit the `get_events` note.
+        config.notifications.allowed_mcp_tools = vec!["google-workspace/list_tasks".to_string()];
+        let paths_no_cal = prepare(&config).unwrap();
+        let enrich_no_cal =
+            std::fs::read_to_string(paths_no_cal.restricted_enrich_workspace.join("AGENTS.md"))
+                .unwrap();
+        assert!(!enrich_no_cal.contains("pass `detailed: true`"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2943,6 +2967,9 @@ mod tests {
             oauth_md.contains("hey-computer coding output <id>"),
             "{oauth_md}"
         );
+        assert!(oauth_md.contains("`get_events`"), "{oauth_md}");
+        assert!(oauth_md.contains("`detailed: true`"), "{oauth_md}");
+        assert!(auto_md.contains("`detailed: true`"), "{auto_md}");
         assert!(
             oauth_md.len() < AGENTS_MD_WARN_BYTES,
             "default AGENTS.md ({} bytes) must stay below AGENTS_MD_WARN_BYTES ({AGENTS_MD_WARN_BYTES})",
@@ -2950,6 +2977,7 @@ mod tests {
         );
         let sub_md = subagent_instructions(&cfg, &load_memory(&cfg));
         assert!(sub_md.contains("not `python3`/`node`"), "{sub_md}");
+        assert!(sub_md.contains("`detailed: true`"), "{sub_md}");
     }
 
     #[test]
