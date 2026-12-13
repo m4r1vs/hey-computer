@@ -787,6 +787,9 @@ pub struct Speak {
     pub earcon_cancel: Vec<String>,
     /// Optional media ducking (`"none"`, `"pause"`, or `"lower"`) while speaking.
     pub media_duck: MediaDuck,
+    /// Optional custom pronunciation replacements applied before sending text to TTS.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pronunciations: BTreeMap<String, String>,
 }
 
 impl Default for Speak {
@@ -801,6 +804,7 @@ impl Default for Speak {
             earcon_done: Vec::new(),
             earcon_cancel: Vec::new(),
             media_duck: MediaDuck::None,
+            pronunciations: BTreeMap::new(),
         }
     }
 }

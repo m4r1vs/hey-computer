@@ -461,6 +461,111 @@
     "--"
   ];
 
+  supertonicVoiceSid = {
+    F1 = 0;
+    F2 = 1;
+    F3 = 2;
+    F4 = 3;
+    F5 = 4;
+    M1 = 5;
+    M2 = 6;
+    M3 = 7;
+    M4 = 8;
+    M5 = 9;
+  };
+
+  supertonic3Model = let
+    tarball = pkgs.fetchurl {
+      url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2";
+      hash = "sha256-gvqW+RxO+Kuq46FKP0FT+s+Ivtgh0fczHOwnAPQyxCc=";
+    };
+  in
+    pkgs.runCommand "sherpa-onnx-supertonic-3-tts-int8-2026-05-11" {} ''
+      mkdir -p "$out"
+      tar -xjf ${tarball} --strip-components=1 -C "$out"
+    '';
+
+  # HAL 2 (2001: A Space Odyssey Discovery One console baritone):
+  # -1.5 semitones with formants preserved, smooth 120-5400 Hz analog console band,
+  # warm 220 Hz body, de-essed 4.2 kHz, silky 3.5:1 leveling, whisper-subtle 18 ms console halo.
+  hal2DspFilter = lib.concatStringsSep "," [
+    "rubberband=pitch=0.917:formant=preserved:transients=smooth:smoothing=on"
+    "highpass=f=120"
+    "lowpass=f=5400"
+    "equalizer=f=220:width_type=o:width=1.3:g=2.0"
+    "equalizer=f=4200:width_type=o:width=1.2:g=-2.5"
+    "acompressor=threshold=-22dB:ratio=3.5:attack=10:release=110:makeup=2"
+    "aecho=0.92:0.88:18:0.11"
+    "alimiter=limit=0.92"
+  ];
+
+  effectiveSupertonicModelDir =
+    if cfg.speak.supertonic.modelDir != null
+    then cfg.speak.supertonic.modelDir
+    else if cfg.speak.defaultVoices
+    then supertonic3Model
+    else null;
+
+  effectiveSupertonicSid = supertonicVoiceSid.${cfg.speak.supertonic.voice};
+
+  effectiveSupertonicDspFilter =
+    if cfg.speak.supertonic.dspFilter != null
+    then cfg.speak.supertonic.dspFilter
+    else if cfg.speak.supertonic.dspPreset == "hal2"
+    then hal2DspFilter
+    else "";
+
+  useSupertonicSpeak =
+    cfg.speak.enable
+    && cfg.speak.engine == "supertonic"
+    && cfg.speak.command == []
+    && cfg.speak.commandEn == []
+    && cfg.speak.commandDe == []
+    && cfg.speak.supertonic.package != null
+    && effectiveSupertonicModelDir != null;
+
+  supertonicSpeakScript = let
+    synthCmd = lib.concatStringsSep " " [
+      "${lib.getExe' cfg.speak.supertonic.package "hey-computer-tts"}"
+      "synth"
+      "--lang"
+      ''"$lang"''
+      "--model-dir"
+      (lib.escapeShellArg (toString effectiveSupertonicModelDir))
+      "--sid"
+      (toString effectiveSupertonicSid)
+      "--speed"
+      (toString cfg.speak.supertonic.speed)
+      "--steps"
+      (toString cfg.speak.supertonic.steps)
+      "--threads"
+      (toString cfg.speak.supertonic.threads)
+    ];
+    playbackPipeline =
+      if effectiveSupertonicDspFilter != ""
+      then ''
+        ${synthCmd} \
+          | ${lib.getExe' cfg.speak.supertonic.ffmpegPackage "ffmpeg"} -v error \
+              -f f32le -ar 44100 -ac 1 -i pipe:0 \
+              -af ${lib.escapeShellArg effectiveSupertonicDspFilter} \
+              -f s16le -ar 44100 -ac 1 pipe:1 \
+          | ${lib.getExe' pkgs.pipewire "pw-play"} --raw --rate 44100 --channels 1 --format s16 -
+      ''
+      else ''
+        ${synthCmd} \
+          | ${lib.getExe' pkgs.pipewire "pw-play"} --raw --rate 44100 --channels 1 --format f32 -
+      '';
+  in
+    pkgs.writeShellScript "hey-computer-speak-supertonic" ''
+      set -euo pipefail
+      lang="''${1:-en}"
+      ${playbackPipeline}
+    '';
+
+  supertonicSpeakBin = pkgs.writeShellScriptBin "hey-computer-speak" ''
+    exec ${supertonicSpeakScript} "$@"
+  '';
+
   mkPiperVoice = {
     name,
     onnxUrl,
@@ -525,11 +630,20 @@
     then "${piperVoiceDe}/de_DE-thorsten-high.onnx"
     else null;
 
+  speakCommand =
+    if cfg.speak.command != []
+    then cfg.speak.command
+    else
+      lib.optionals useSupertonicSpeak [
+        "${supertonicSpeakScript}"
+        "{lang}"
+      ];
+
   speakCommandEn =
     if cfg.speak.commandEn != []
     then cfg.speak.commandEn
     else
-      lib.optionals (cfg.speak.package != null && effectiveVoiceEn != null) [
+      lib.optionals (cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceEn != null) [
         "${mkPiperScript "en" effectiveVoiceEn cfg.speak.sampleRateEn}"
       ];
 
@@ -537,7 +651,7 @@
     if cfg.speak.commandDe != []
     then cfg.speak.commandDe
     else
-      lib.optionals (cfg.speak.package != null && effectiveVoiceDe != null) [
+      lib.optionals (cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceDe != null) [
         "${mkPiperScript "de" effectiveVoiceDe cfg.speak.sampleRateDe}"
       ];
 
@@ -1719,6 +1833,97 @@ in {
         '';
       };
 
+      engine = mkOption {
+        type = types.enum ["supertonic" "piper"];
+        default = "supertonic";
+        description = ''
+          Built-in local TTS engine when no explicit `command` / `commandEn` /
+          `commandDe` override is set: `"supertonic"` runs a warm idle-reaping
+          Supertonic 3 int8 daemon via `sherpa-onnx` (unified EN/DE voice with
+          HAL 2 console DSP by default), while `"piper"` spawns legacy per-language
+          Piper voices.
+        '';
+      };
+
+      supertonic = {
+        package = mkOption {
+          type = types.nullOr types.package;
+          default = self.packages.${system}.tts;
+          defaultText = literalExpression "inputs.hey-computer.packages.\${system}.tts";
+          description = "Package providing `hey-computer-tts` (warm idle-reaping `sherpa-onnx` Supertonic 3 server/client).";
+        };
+
+        modelDir = mkOption {
+          type = types.nullOr (types.either types.path types.str);
+          default = null;
+          description = "Optional path to an unpacked `sherpa-onnx-supertonic-3-tts-int8` model directory (defaults to the fetched built-in model when `defaultVoices = true`).";
+        };
+
+        voice = mkOption {
+          type = types.enum ["F1" "F2" "F3" "F4" "F5" "M1" "M2" "M3" "M4" "M5"];
+          default = "M1";
+          description = "Supertonic 3 speaker preset shared across German and English (`F1`–`F5`, `M1`–`M5`).";
+        };
+
+        speed = mkOption {
+          type = types.number;
+          default = 1.12;
+          description = "Supertonic 3 speaking rate multiplier (larger is faster).";
+        };
+
+        steps = mkOption {
+          type = types.ints.between 1 20;
+          default = 8;
+          description = "Supertonic 3 flow-matching denoising steps (5–8 balances speed and smoothness).";
+        };
+
+        threads = mkOption {
+          type = types.ints.positive;
+          default = 4;
+          description = "CPU thread count passed to ONNX Runtime for Supertonic 3 synthesis.";
+        };
+
+        idleTimeoutSecs = mkOption {
+          type = types.ints.unsigned;
+          default = 300;
+          description = "Seconds of inactivity after which `hey-computer-tts` unloads the ONNX model to reclaim RAM (`0` disables unloading).";
+        };
+
+        dspPreset = mkOption {
+          type = types.enum ["hal2" "none"];
+          default = "hal2";
+          description = "Built-in post-processing DSP preset (`hal2` applies the Discovery One console baritone chain; `none` plays raw Supertonic 3 audio).";
+        };
+
+        dspFilter = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Optional custom `ffmpeg -af` filtergraph string overriding `dspPreset`.";
+        };
+
+        ffmpegPackage = mkOption {
+          type = types.package;
+          default = pkgs.ffmpeg;
+          defaultText = literalExpression "pkgs.ffmpeg";
+          description = "FFmpeg package (with `rubberband` support) used for the HAL 2 DSP pipeline.";
+        };
+
+        service.enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Install and run the warm idle-reaping `hey-computer-tts.service` systemd user unit.";
+        };
+      };
+
+      pronunciations = mkOption {
+        type = types.attrsOf types.str;
+        default = {};
+        example = {
+          NixOS = "Nicks Oh Ess";
+        };
+        description = "Optional word-boundary pronunciation overrides (`present.speak.pronunciations`) applied before TTS synthesis.";
+      };
+
       package = mkOption {
         type = types.nullOr types.package;
         default = pkgs.piper-tts;
@@ -2197,7 +2402,8 @@ in {
       [cfg.package]
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
       ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
-      ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth;
+      ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth
+      ++ lib.optional useSupertonicSpeak supertonicSpeakBin;
 
     programs.hey-computer.mcp.servers.google-workspace = mkIf (cfg.googleWorkspace.enable && cfg.googleWorkspace.package != null) {
       command = mkDefault (lib.getExe cfg.googleWorkspace.package);
@@ -2254,12 +2460,13 @@ in {
           enabled = mkDefault cfg.speak.defaultOn;
           voice_only = mkDefault cfg.speak.voiceOnly;
           media_duck = mkDefault cfg.speak.mediaDuck;
-          command = mkIf (cfg.speak.command != []) (mkDefault cfg.speak.command);
+          command = mkIf (speakCommand != []) (mkDefault speakCommand);
           command_en = mkIf (speakCommandEn != []) (mkDefault speakCommandEn);
           command_de = mkIf (speakCommandDe != []) (mkDefault speakCommandDe);
           earcon_start = mkIf (cfg.speak.earcons.start != []) (mkDefault cfg.speak.earcons.start);
           earcon_done = mkIf (cfg.speak.earcons.done != []) (mkDefault cfg.speak.earcons.done);
           earcon_cancel = mkIf (cfg.speak.earcons.cancel != []) (mkDefault cfg.speak.earcons.cancel);
+          pronunciations = mkIf (cfg.speak.pronunciations != {}) (mkDefault cfg.speak.pronunciations);
         };
       };
       notifications = mkIf cfg.notifications.enable {
@@ -2382,6 +2589,42 @@ in {
         Environment =
           ["PATH=${agentPath}"]
           ++ lib.optional (cfg.tmux.enable && cfg.tmux.tmpDir != null) "TMUX_TMPDIR=${cfg.tmux.tmpDir}";
+      };
+      Install.WantedBy = ["graphical-session.target"];
+    };
+
+    systemd.user.services.hey-computer-tts = mkIf (useSupertonicSpeak && cfg.speak.supertonic.service.enable) {
+      Unit = {
+        Description = "hey-computer warm idle-reaping Supertonic 3 TTS server";
+        After = ["graphical-session.target"];
+        PartOf = ["graphical-session.target"];
+      };
+      Service = {
+        ExecStart = lib.concatStringsSep " " [
+          "${lib.getExe' cfg.speak.supertonic.package "hey-computer-tts"}"
+          "serve"
+          "--model-dir"
+          (lib.escapeShellArg (toString effectiveSupertonicModelDir))
+          "--sid"
+          (toString effectiveSupertonicSid)
+          "--speed"
+          (toString cfg.speak.supertonic.speed)
+          "--steps"
+          (toString cfg.speak.supertonic.steps)
+          "--threads"
+          (toString cfg.speak.supertonic.threads)
+          "--idle-timeout-secs"
+          (toString cfg.speak.supertonic.idleTimeoutSecs)
+        ];
+        Restart = "on-failure";
+        RestartSec = 2;
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = "tmpfs";
+        BindPaths = ["%t"];
+        BindReadOnlyPaths = lib.optional (cfg.speak.supertonic.modelDir != null) "-${toString cfg.speak.supertonic.modelDir}";
       };
       Install.WantedBy = ["graphical-session.target"];
     };

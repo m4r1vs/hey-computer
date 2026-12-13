@@ -13,6 +13,8 @@
   stubObsidian = pkgs.writeShellScriptBin "obsidian-cli" ''echo "obsidian-cli stub: $*"'';
   stubOpenhue = pkgs.writeShellScriptBin "openhue" ''echo "openhue stub: $*"'';
   stubPiper = pkgs.writeShellScriptBin "piper" ''cat >/dev/null'';
+  stubTts = pkgs.writeShellScriptBin "hey-computer-tts" ''cat >/dev/null'';
+  stubFfmpeg = pkgs.writeShellScriptBin "ffmpeg" ''cat'';
   stubBridge = pkgs.writeShellScriptBin "hey-computer-bridge" ''echo "bridge stub: $*"'';
   stubGoogleWorkspace = pkgs.writeShellScriptBin "workspace-mcp" ''echo "workspace-mcp stub: $*"'';
 
@@ -240,6 +242,7 @@
   withDefaultVoices = evaluate {
     speak = {
       enable = true;
+      engine = "piper";
       package = stubPiper;
     };
   };
@@ -247,8 +250,23 @@
   withNoDefaultVoices = evaluate {
     speak = {
       enable = true;
+      engine = "piper";
       defaultVoices = false;
       package = stubPiper;
+    };
+  };
+
+  withSupertonic = evaluate {
+    speak = {
+      enable = true;
+      supertonic = {
+        package = stubTts;
+        modelDir = "/var/lib/supertonic-3";
+        ffmpegPackage = stubFfmpeg;
+      };
+      pronunciations = {
+        NixOS = "Nicks Oh Ess";
+      };
     };
   };
 
@@ -426,6 +444,7 @@
     };
     speak = {
       enable = true;
+      engine = "piper";
       defaultOn = false;
       voiceOnly = true;
       package = stubPiper;
@@ -583,6 +602,27 @@
     && !((settingsOf withNoDefaultVoices).present.speak ? command_de)
   )
   "speak.defaultVoices = false omits EN/DE Piper commands when voiceEn/voiceDe are null";
+  assert lib.assertMsg (
+    let
+      ttsSvc = withSupertonic.systemd.user.services.hey-computer-tts.Service;
+      ttsExec = lib.concatStringsSep " " (lib.toList ttsSvc.ExecStart);
+      cmd = (settingsOf withSupertonic).present.speak.command;
+    in
+      lib.length cmd
+      == 2
+      && lib.hasInfix "hey-computer-speak-supertonic" (lib.head cmd)
+      && lib.elem "{lang}" cmd
+      && (settingsOf withSupertonic).present.speak.pronunciations.NixOS == "Nicks Oh Ess"
+      && ttsSvc.UMask == "0077"
+      && ttsSvc.NoNewPrivileges
+      && ttsSvc.PrivateTmp
+      && ttsSvc.ProtectSystem == "strict"
+      && ttsSvc.ProtectHome == "tmpfs"
+      && lib.hasInfix "--sid 5" ttsExec
+      && lib.hasInfix "--speed 1.12" ttsExec
+      && lib.hasInfix "--steps 8" ttsExec
+  )
+  "speak.engine = supertonic (default) generates HAL 2 command, pronunciations, and hardened hey-computer-tts.service";
   assert lib.assertMsg (
     let
       fullEntries = pathEntriesOf full;

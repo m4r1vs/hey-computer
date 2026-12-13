@@ -7,7 +7,7 @@
 //! D-Bus itself: an argument vector can be swapped for a script, which is how
 //! the daemon is tested by hand without popping anything up.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4077,30 +4077,41 @@ async fn report_viewer_failure(
     .await;
 }
 
-/// Detect whether sentence 1 of a spoken answer is German (`"de"`) or English
-/// (`"en"`). Latched on sentence 1 for the remainder of the turn.
+/// Detect whether a spoken sentence is German (`"de"`) or English (`"en"`).
+///
+/// Uses weighted stopword counts plus German orthographic cues (`ß` strongly
+/// favors German; umlauts add bounded weight so an English sentence mentioning
+/// a German proper noun like `"Kaffeerösterei"` or `"München"` stays English).
 pub fn detect_speech_lang(text: &str) -> &'static str {
     const DE_STOPWORDS: &[&str] = &[
-        "der", "die", "das", "und", "ist", "nicht", "ich", "ein", "eine", "mit", "auf", "für",
-        "sie", "es", "wir", "sind", "wird", "im", "am", "dem", "den", "von", "zu", "heute", "uhr",
-        "grad",
+        "der", "die", "das", "und", "ist", "nicht", "ich", "ein", "eine", "einen", "einem",
+        "einer", "mit", "auf", "für", "sie", "es", "wir", "sind", "wird", "im", "am", "dem", "den",
+        "von", "zu", "heute", "uhr", "grad", "du", "hast", "habe", "dir", "dein", "deine",
+        "deinem", "deiner", "bei", "schon", "hier", "oder", "aber", "auch", "noch", "jetzt", "aus",
+        "nach", "über", "unter", "kann", "wieder", "bitte",
     ];
     const EN_STOPWORDS: &[&str] = &[
         "the", "is", "are", "and", "with", "for", "you", "your", "this", "that", "have", "from",
+        "to", "in", "of", "on", "at", "it", "i", "my", "we", "can", "will", "today", "tomorrow",
+        "added", "moved", "deleted", "enjoy", "sorry", "could", "what", "which",
     ];
-
-    if text
-        .chars()
-        .any(|c| matches!(c, 'ä' | 'ö' | 'ü' | 'ß' | 'Ä' | 'Ö' | 'Ü'))
-    {
-        return "de";
-    }
 
     let mut de_seen: HashSet<&str> = HashSet::new();
     let mut en_seen: HashSet<&str> = HashSet::new();
+    let mut eszett_words: usize = 0;
+    let mut umlaut_words: usize = 0;
+
     for raw in text.split(|c: char| !c.is_alphabetic()) {
         if raw.is_empty() {
             continue;
+        }
+        if raw.contains('ß') {
+            eszett_words += 1;
+        } else if raw
+            .chars()
+            .any(|c| matches!(c, 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü'))
+        {
+            umlaut_words += 1;
         }
         let lower = raw.to_lowercase();
         if let Some(&w) = DE_STOPWORDS.iter().find(|&&w| w == lower) {
@@ -4111,11 +4122,413 @@ pub fn detect_speech_lang(text: &str) -> &'static str {
         }
     }
 
-    if !de_seen.is_empty() && de_seen.len() > en_seen.len() {
-        "de"
-    } else {
-        "en"
+    let de_score = de_seen.len() * 2 + eszett_words.min(2) * 3 + umlaut_words.min(3);
+    let en_score = en_seen.len() * 2;
+
+    if de_score > en_score { "de" } else { "en" }
+}
+
+/// Normalize spoken text for TTS: expand common German/English abbreviations
+/// (`usw.` -> `und so weiter`, `z. B.` -> `zum Beispiel`, `e.g.` -> `for example`),
+/// format 24-hour times/ranges and metric units cleanly, and apply optional user
+/// pronunciation overrides.
+pub fn normalize_for_speech(
+    text: &str,
+    lang: &str,
+    pronunciations: &BTreeMap<String, String>,
+) -> String {
+    let mut s = text.replace(['„', '“', '”'], "\"").replace('’', "'");
+
+    if !pronunciations.is_empty() {
+        let mut entries: Vec<(&String, &String)> = pronunciations.iter().collect();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        for (term, replacement) in entries {
+            if !term.is_empty() {
+                s = replace_word_phrase(&s, term, replacement, false);
+            }
+        }
     }
+
+    if lang == "de" {
+        s = normalize_times_de(&s);
+        const DE_MULTI: &[(&str, &str)] = &[
+            ("z. B.", "zum Beispiel"),
+            ("d. h.", "das heißt"),
+            ("u. a.", "unter anderem"),
+            ("o. ä.", "oder ähnlich"),
+            ("o. Ä.", "oder ähnlich"),
+            ("v. a.", "vor allem"),
+            ("i. d. R.", "in der Regel"),
+            ("u. s. w.", "und so weiter"),
+            ("s. o.", "siehe oben"),
+            ("u. U.", "unter Umständen"),
+        ];
+        for &(pat, rep) in DE_MULTI {
+            s = replace_word_phrase(&s, pat, rep, true);
+        }
+        const DE_ABBREV: &[(&str, &str)] = &[
+            ("usw.", "und so weiter"),
+            ("z.B.", "zum Beispiel"),
+            ("d.h.", "das heißt"),
+            ("u.a.", "unter anderem"),
+            ("o.ä.", "oder ähnlich"),
+            ("o.Ä.", "oder ähnlich"),
+            ("v.a.", "vor allem"),
+            ("i.d.R.", "in der Regel"),
+            ("s.o.", "siehe oben"),
+            ("u.U.", "unter Umständen"),
+            ("bzw.", "beziehungsweise"),
+            ("ca.", "circa"),
+            ("inkl.", "inklusive"),
+            ("exkl.", "exklusive"),
+            ("ggf.", "gegebenenfalls"),
+            ("evtl.", "eventuell"),
+            ("vgl.", "vergleiche"),
+            ("bzgl.", "bezüglich"),
+            ("Mio.", "Millionen"),
+            ("Mrd.", "Milliarden"),
+            ("Min.", "Minuten"),
+            ("Std.", "Stunden"),
+            ("Sek.", "Sekunden"),
+            ("Nr.", "Nummer"),
+            ("Dr.", "Doktor"),
+            ("Prof.", "Professor"),
+            ("Str.", "Straße"),
+        ];
+        for &(pat, rep) in DE_ABBREV {
+            s = replace_word_phrase(&s, pat, rep, true);
+        }
+        s = normalize_units_and_symbols(&s, true);
+    } else {
+        s = normalize_time_ranges_en(&s);
+        const EN_MULTI: &[(&str, &str)] = &[("e. g.", "for example"), ("i. e.", "that is")];
+        for &(pat, rep) in EN_MULTI {
+            s = replace_word_phrase(&s, pat, rep, true);
+        }
+        const EN_ABBREV: &[(&str, &str)] = &[
+            ("e.g.", "for example"),
+            ("i.e.", "that is"),
+            ("etc.", "et cetera"),
+            ("vs.", "versus"),
+            ("approx.", "approximately"),
+            ("Dr.", "Doctor"),
+            ("Prof.", "Professor"),
+            ("hrs.", "hours"),
+            ("min.", "minutes"),
+            ("w/o", "without"),
+            ("w/", "with"),
+        ];
+        for &(pat, rep) in EN_ABBREV {
+            s = replace_word_phrase(&s, pat, rep, true);
+        }
+        s = normalize_units_and_symbols(&s, false);
+    }
+
+    collapse_speech_whitespace(&s)
+}
+
+fn is_word_boundary_before(s: &str, byte_idx: usize) -> bool {
+    s[..byte_idx]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric())
+}
+
+fn is_word_boundary_after(s: &str, byte_idx: usize) -> bool {
+    s[byte_idx..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// Replace occurrences of `needle` bounded by non-alphanumeric characters.
+/// When `needle` ends with `.`, a trailing period at end-of-sentence is kept
+/// if the replacement is followed by end-of-string or a newline so sentence
+/// cadence remains natural.
+fn replace_word_phrase(s: &str, needle: &str, replacement: &str, case_insensitive: bool) -> String {
+    if needle.is_empty() {
+        return s.to_string();
+    }
+    let needle_chars: Vec<char> = if case_insensitive {
+        needle.to_lowercase().chars().collect()
+    } else {
+        needle.chars().collect()
+    };
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut idx = 0usize;
+    let bytes_len = s.len();
+    let needle_ends_dot = needle.ends_with('.');
+
+    while idx < bytes_len {
+        if is_word_boundary_before(s, idx)
+            && let Some(match_end) = match_prefix_chars(&s[idx..], &needle_chars, case_insensitive)
+        {
+            let abs_end = idx + match_end;
+            if is_word_boundary_after(s, abs_end) {
+                out.push_str(replacement);
+                if needle_ends_dot && s[abs_end..].trim().is_empty() {
+                    out.push('.');
+                }
+                idx = abs_end;
+                continue;
+            }
+        }
+        let ch = s[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn match_prefix_chars(
+    haystack: &str,
+    needle_chars: &[char],
+    case_insensitive: bool,
+) -> Option<usize> {
+    let mut byte_pos = 0usize;
+    let mut hay_chars = haystack.chars();
+    for &nc in needle_chars {
+        let hc = hay_chars.next()?;
+        let eq = if case_insensitive {
+            let mut lc = hc.to_lowercase();
+            lc.next() == Some(nc) && lc.next().is_none()
+        } else {
+            hc == nc
+        };
+        if !eq {
+            return None;
+        }
+        byte_pos += hc.len_utf8();
+    }
+    Some(byte_pos)
+}
+
+fn parse_hh_mm(s: &str) -> Option<(u32, u32, usize)> {
+    let bytes = s.as_bytes();
+    let h_digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=2).contains(&h_digits) || bytes.get(h_digits) != Some(&b':') {
+        return None;
+    }
+    let m_start = h_digits + 1;
+    let m_digits = bytes[m_start..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if m_digits != 2 {
+        return None;
+    }
+    let end = m_start + 2;
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_digit() || *b == b':')
+    {
+        return None;
+    }
+    let h: u32 = s[..h_digits].parse().ok()?;
+    let m: u32 = s[m_start..end].parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m, end))
+}
+
+fn fmt_time_de(h: u32, m: u32) -> String {
+    if m == 0 {
+        format!("{h} Uhr")
+    } else {
+        format!("{h} Uhr {m}")
+    }
+}
+
+fn strip_optional_uhr(s: &str) -> usize {
+    let ws = s.len() - s.trim_start_matches(' ').len();
+    let rest = &s[ws..];
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("uhr") && is_word_boundary_after(rest, 3) {
+        ws + 3
+    } else {
+        0
+    }
+}
+
+fn normalize_times_de(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    while i < s.len() {
+        if is_word_boundary_before(s, i)
+            && let Some((h1, m1, len1)) = parse_hh_mm(&s[i..])
+        {
+            let after1 = i + len1;
+            let rest1 = &s[after1..];
+            let ws1 = rest1.len() - rest1.trim_start_matches(' ').len();
+            let after_ws1 = &rest1[ws1..];
+            let dash_len = if after_ws1.starts_with('–') {
+                '–'.len_utf8()
+            } else if after_ws1.starts_with('—') {
+                '—'.len_utf8()
+            } else if after_ws1.starts_with('-') {
+                1
+            } else {
+                0
+            };
+            if dash_len > 0 {
+                let after_dash = &after_ws1[dash_len..];
+                let ws2 = after_dash.len() - after_dash.trim_start_matches(' ').len();
+                let candidate2 = &after_dash[ws2..];
+                if let Some((h2, m2, len2)) = parse_hh_mm(candidate2) {
+                    let end2 = after1 + ws1 + dash_len + ws2 + len2;
+                    let uhr_extra = strip_optional_uhr(&s[end2..]);
+                    out.push_str(&fmt_time_de(h1, m1));
+                    out.push_str(" bis ");
+                    out.push_str(&fmt_time_de(h2, m2));
+                    i = end2 + uhr_extra;
+                    continue;
+                }
+            }
+            let uhr_extra = strip_optional_uhr(rest1);
+            out.push_str(&fmt_time_de(h1, m1));
+            i = after1 + uhr_extra;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_time_ranges_en(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0usize;
+    while i < s.len() {
+        if is_word_boundary_before(s, i)
+            && let Some((_, _, len1)) = parse_hh_mm(&s[i..])
+        {
+            let after1 = i + len1;
+            let rest1 = &s[after1..];
+            let ws1 = rest1.len() - rest1.trim_start_matches(' ').len();
+            let after_ws1 = &rest1[ws1..];
+            let dash_len = if after_ws1.starts_with('–') {
+                '–'.len_utf8()
+            } else if after_ws1.starts_with('—') {
+                '—'.len_utf8()
+            } else if after_ws1.starts_with('-') {
+                1
+            } else {
+                0
+            };
+            if dash_len > 0 {
+                let after_dash = &after_ws1[dash_len..];
+                let ws2 = after_dash.len() - after_dash.trim_start_matches(' ').len();
+                let candidate2 = &after_dash[ws2..];
+                if let Some((_, _, len2)) = parse_hh_mm(candidate2) {
+                    out.push_str(&s[i..after1]);
+                    out.push_str(" to ");
+                    out.push_str(&candidate2[..len2]);
+                    i = after1 + ws1 + dash_len + ws2 + len2;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalize_units_and_symbols(s: &str, is_de: bool) -> String {
+    let deg = if is_de {
+        " Grad Celsius"
+    } else {
+        " degrees Celsius"
+    };
+    let kmh = if is_de {
+        "Kilometer pro Stunde"
+    } else {
+        "kilometers per hour"
+    };
+    let mm = if is_de { "Millimeter" } else { "millimeters" };
+    let km = if is_de { "Kilometer" } else { "kilometers" };
+    let ms = if is_de {
+        "Millisekunden"
+    } else {
+        "milliseconds"
+    };
+    let pct = if is_de { " Prozent" } else { " percent" };
+    let eur = if is_de { " Euro" } else { " euros" };
+    let amp = if is_de { " und " } else { " and " };
+    let arrow = if is_de { " zu " } else { " to " };
+    let approx = if is_de { "etwa " } else { "about " };
+
+    let mut out = s.replace("°C", deg);
+    out = replace_word_phrase(&out, "km/h", kmh, true);
+    out = out.replace(" & ", amp);
+    out = out.replace(" → ", arrow);
+    out = out.replace(" -> ", arrow);
+
+    // Expand `~<digit>`, `<digit><optional space>%`, `<digit><optional space>€`,
+    // and `<digit> <mm|km|ms>` without touching unrelated words.
+    let mut final_out = String::with_capacity(out.len() + 16);
+    let mut i = 0usize;
+    while i < out.len() {
+        let rest = &out[i..];
+        if rest.starts_with('~')
+            && rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            && is_word_boundary_before(&out, i)
+        {
+            final_out.push_str(approx);
+            i += 1;
+            continue;
+        }
+        if rest.starts_with('%')
+            && out[..i]
+                .trim_end_matches(' ')
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            final_out.push_str(pct);
+            i += 1;
+            continue;
+        }
+        if rest.starts_with('€')
+            && out[..i]
+                .trim_end_matches(' ')
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            final_out.push_str(eur);
+            i += '€'.len_utf8();
+            continue;
+        }
+        let prev_is_digit = out[..i]
+            .trim_end_matches(' ')
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        if prev_is_digit && is_word_boundary_before(&out, i) {
+            let mut matched_unit = None;
+            for (u, exp) in [("mm", mm), ("km", km), ("ms", ms)] {
+                if rest.starts_with(u) && is_word_boundary_after(&out, i + u.len()) {
+                    matched_unit = Some((u.len(), exp));
+                    break;
+                }
+            }
+            if let Some((ulen, exp)) = matched_unit {
+                if !final_out.ends_with(' ') {
+                    final_out.push(' ');
+                }
+                final_out.push_str(exp);
+                i += ulen;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        final_out.push(ch);
+        i += ch.len_utf8();
+    }
+    final_out
 }
 
 /// Strip inline Markdown formatting (`**`, `__`, `~~`, `*`, `` ` ``,
@@ -4717,7 +5130,7 @@ fn next_sentence_split(s: &str) -> Option<(usize, usize)> {
         if !after_ch.is_whitespace() {
             continue;
         }
-        if ch == '.' && is_non_terminal_period(&s[..idx]) {
+        if ch == '.' && is_non_terminal_period(&s[..idx], &s[close_end..]) {
             continue;
         }
         let ws_len: usize = s[close_end..]
@@ -4730,7 +5143,7 @@ fn next_sentence_split(s: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn is_non_terminal_period(before_dot: &str) -> bool {
+fn is_non_terminal_period(before_dot: &str, after_dot: &str) -> bool {
     let seg = before_dot.rsplit('\n').next().unwrap_or(before_dot);
     let raw_token = seg.rsplit(char::is_whitespace).next().unwrap_or(seg);
     let prefix_before_token = &seg[..seg.len() - raw_token.len()];
@@ -4758,6 +5171,37 @@ fn is_non_terminal_period(before_dot: &str) -> bool {
     }
 
     let lower = token.to_lowercase();
+
+    // Spaced multi-part German/English abbreviations like `z. B.`, `d. h.`, `u. a.`, `o. Ä.`, `i. d. R.`.
+    if lower.chars().count() == 1 && lower.chars().all(char::is_alphabetic) {
+        let next_tok = after_dot.split_whitespace().next().unwrap_or("");
+        if next_tok.ends_with('.') && next_tok.chars().count() == 2 {
+            return true;
+        }
+        let prev_tok = prefix_before_token
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .trim_start_matches(['(', '[', '"', '\'', '*', '_'])
+            .to_lowercase();
+        if matches!(
+            (prev_tok.as_str(), lower.as_str()),
+            ("z.", "b")
+                | ("d.", "h")
+                | ("u.", "a")
+                | ("o.", "ä")
+                | ("v.", "a")
+                | ("s.", "o")
+                | ("u.", "u")
+                | ("d.", "r")
+                | ("s.", "w")
+                | ("e.", "g")
+                | ("i.", "e")
+        ) {
+            return true;
+        }
+    }
+
     if matches!(
         lower.as_str(),
         "e.g"
@@ -4768,22 +5212,44 @@ fn is_non_terminal_period(before_dot: &str) -> bool {
             | "o.ä"
             | "s.o"
             | "u.u"
+            | "v.a"
+            | "i.d.r"
+            | "usw"
             | "bzw"
             | "ca"
             | "dr"
             | "prof"
             | "nr"
+            | "no"
             | "mr"
             | "mrs"
             | "ms"
             | "vs"
             | "etc"
             | "st"
+            | "str"
             | "inkl"
+            | "exkl"
             | "ggf"
             | "evtl"
+            | "vgl"
+            | "bzgl"
+            | "abs"
+            | "tel"
+            | "mio"
+            | "mrd"
+            | "min"
+            | "sek"
+            | "std"
+            | "hrs"
             | "approx"
             | "fig"
+            | "vol"
+            | "dept"
+            | "est"
+            | "misc"
+            | "jr"
+            | "sr"
     ) {
         return true;
     }
@@ -4937,11 +5403,12 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                     } else {
                         strip_speech_markdown(&raw_sentence)
                     };
+                    let spoken = normalize_for_speech(&clean, lang, &shared.config.pronunciations);
                     let argv = select_tts_command(&shared.config, lang);
-                    if !clean.trim().is_empty() && !argv.is_empty() {
+                    if !spoken.trim().is_empty() && !argv.is_empty() {
                         duck_media(shared.config.media_duck, &mut duck_state).await;
                         shared.speaking.store(true, Ordering::SeqCst);
-                        if let Some(tts) = spawn_tts_sentence(&shared, argv, lang, &clean, t.epoch)
+                        if let Some(tts) = spawn_tts_sentence(&shared, argv, lang, &spoken, t.epoch)
                         {
                             t.spoke_any = true;
                             running_tts = Some(tts);
@@ -5232,6 +5699,10 @@ pub async fn speak_text_local(
             completed = false;
             break;
         }
+        let spoken = normalize_for_speech(&sentence, lang, &config.pronunciations);
+        if spoken.trim().is_empty() {
+            continue;
+        }
         let mut child = match Command::new(&program)
             .args(&args)
             .stdin(Stdio::piped())
@@ -5249,7 +5720,7 @@ pub async fn speak_text_local(
         };
         let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
         if let Some(mut stdin) = child.stdin.take() {
-            let mut payload = sentence.into_bytes();
+            let mut payload = spoken.into_bytes();
             payload.push(b'\n');
             tokio::spawn(async move {
                 let _ = stdin.write_all(&payload).await;
@@ -7616,6 +8087,13 @@ mod tests {
             "en"
         );
         assert_eq!(detect_speech_lang("Done."), "en");
+        // English sentence containing a German umlaut proper noun stays English.
+        assert_eq!(
+            detect_speech_lang(
+                "I've added Kiawamururu from Elbgold to your Obsidian vault and linked it in your Elbgold Kaffeerösterei note."
+            ),
+            "en"
+        );
 
         assert_eq!(
             strip_speech_markdown(
@@ -7630,10 +8108,44 @@ mod tests {
             s1,
             vec!["Pi is ca. 3.14, e.g. for Dr. Smith in Nr. 5 bzw. z.B. here!"]
         );
+        // Spaced German abbreviations (`z. B.`) and `usw.` must not split the sentence.
+        let s_de = acc.push_delta(
+            "Ich steuere Lichter (z. B. Desk), Spotify inkl. Queue, Kalender usw. direkt für dich. ",
+        );
+        assert_eq!(
+            s_de,
+            vec![
+                "Ich steuere Lichter (z. B. Desk), Spotify inkl. Queue, Kalender usw. direkt für dich."
+            ]
+        );
         assert!(acc.push_delta("1. First item").is_empty());
         let s2 = acc.push_delta(" works. Second fragment");
         assert_eq!(s2, vec!["1. First item works."]);
         assert_eq!(acc.flush_remaining(), vec!["Second fragment"]);
+
+        // Speech normalization: abbreviations, times, units, and custom pronunciations.
+        let mut custom_pron = BTreeMap::new();
+        custom_pron.insert("NixOS".to_string(), "Nicks Oh Ess".to_string());
+        assert_eq!(
+            normalize_for_speech(
+                "Wir steuern z. B. Lichter, Kalender inkl. Fokusblöcke usw. (15:00–16:00) bei 7.5 °C auf NixOS.",
+                "de",
+                &custom_pron,
+            ),
+            "Wir steuern zum Beispiel Lichter, Kalender inklusive Fokusblöcke und so weiter (15 Uhr bis 16 Uhr) bei 7.5 Grad Celsius auf Nicks Oh Ess."
+        );
+        assert_eq!(
+            normalize_for_speech("Das Wetter ist gut, usw.", "de", &BTreeMap::new()),
+            "Das Wetter ist gut, und so weiter."
+        );
+        assert_eq!(
+            normalize_for_speech(
+                "Moved Schwimmen to 17:30–19:00, ~10.4 mm rain, 33 km/h & 7.5 °C (e.g. w/ umbrella, etc.).",
+                "en",
+                &BTreeMap::new(),
+            ),
+            "Moved Schwimmen to 17:30 to 19:00, about 10.4 millimeters rain, 33 kilometers per hour and 7.5 degrees Celsius (for example with umbrella, et cetera)."
+        );
     }
 
     #[tokio::test]
@@ -7692,6 +8204,7 @@ mod tests {
                 "sh".to_string(),
             ],
             media_duck: MediaDuck::None,
+            pronunciations: BTreeMap::new(),
         };
 
         let desktop = Desktop::spawn(&config, dir.join("answers"));
@@ -7718,7 +8231,7 @@ mod tests {
 
         let log = std::fs::read_to_string(&tts_log).unwrap();
         assert!(log.contains("earcon:start"), "{log}");
-        assert!(log.contains("de:Es ist 14:32 Uhr."), "{log}");
+        assert!(log.contains("de:Es ist 14 Uhr 32."), "{log}");
         assert!(log.contains("de:OK, done via link."), "{log}");
         assert!(log.ends_with("earcon:done\n"), "{log}");
 

@@ -170,6 +170,36 @@
           --prefix PATH : "${pkgs.lib.makeBinPath [baileysReader pkgs.signal-cli pkgs.qrencode pkgs.sqlcipher]}"
       '';
 
+    mkTtsPackage = pkgs:
+      pkgs.stdenv.mkDerivation {
+        pname = "hey-computer-tts";
+        version = "0.1.0";
+        src = ./tts;
+        buildInputs = [pkgs.sherpa-onnx];
+        buildPhase = ''
+          runHook preBuild
+          $CXX -O2 -std=c++17 -Wall -Wextra \
+            -I${pkgs.sherpa-onnx}/include \
+            hey-computer-tts.cpp \
+            -L${pkgs.sherpa-onnx}/lib -lsherpa-onnx-c-api \
+            -Wl,-rpath,${pkgs.sherpa-onnx}/lib \
+            -o hey-computer-tts
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 hey-computer-tts "$out/bin/hey-computer-tts"
+          runHook postInstall
+        '';
+        meta = with pkgs.lib; {
+          description = "Warm idle-reaping Supertonic 3 TTS server and client for hey-computer";
+          homepage = "https://github.com/m4r1vs/hey-computer";
+          license = licenses.mit;
+          platforms = platforms.linux;
+          mainProgram = "hey-computer-tts";
+        };
+      };
+
     homeManagerModule = import ./nix/home-manager.nix {
       inherit self;
       obsidianSkills = obsidian-skills;
@@ -178,6 +208,7 @@
     overlays.default = final: _prev: {
       hey-computer = mkPackage final;
       hey-computer-messenger-bridge = mkBridgePackage final;
+      hey-computer-tts = mkTtsPackage final;
     };
 
     packages = forAllSystems (system: let
@@ -185,6 +216,7 @@
     in {
       default = mkPackage pkgs;
       messenger-bridge = mkBridgePackage pkgs;
+      tts = mkTtsPackage pkgs;
     });
 
     homeManagerModules.default = homeManagerModule;

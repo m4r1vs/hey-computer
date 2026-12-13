@@ -32,7 +32,7 @@ use crate::store::{self, TurnRecord};
 /// opening visual widgets or rich Markdown when helpful.
 pub const VOICE_MODALITY_BLOCK: &str = "\
 <modality source=\"voice\">
-This request was spoken via voice. Always lead with 1–2 concise, natural spoken-friendly plain-text sentences suitable for TTS. When a visual representation helps (charts, tables, schedules, day plans, comparisons, code), proactively call `show_widget` or emit rich Markdown after the spoken lead — the viewer opens automatically alongside the spoken summary.
+This request was spoken via voice. Always lead with 1–2 concise, natural spoken-friendly plain-text sentences suitable for TTS (write out abbreviations and units naturally in the spoken lead, e.g. \"und so weiter\" instead of \"usw.\", \"zum Beispiel\" instead of \"z.B.\"). When a visual representation helps (charts, tables, schedules, day plans, comparisons, code), proactively call `show_widget` or emit rich Markdown after the spoken lead — the viewer opens automatically alongside the spoken summary.
 </modality>";
 
 /// Compact trusted metadata header giving the agent the current root
