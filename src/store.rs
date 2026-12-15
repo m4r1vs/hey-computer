@@ -3353,6 +3353,8 @@ pub struct HistoryActiveThread {
     pub request: String,
     pub origin: TurnOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_origin: Option<TurnOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_name: Option<String>,
@@ -3371,6 +3373,8 @@ pub struct HistoryItem {
     pub lane: Lane,
     pub status: TurnStatus,
     pub origin: TurnOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_origin: Option<TurnOrigin>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3568,7 +3572,11 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                     (SELECT root.request FROM turns root
                      WHERE root.conversation_id = t.conversation_id
                        AND root.hidden = t.hidden
-                     ORDER BY root.id ASC LIMIT 1) AS root_request
+                     ORDER BY root.id ASC LIMIT 1) AS root_request,
+                    (SELECT root.origin FROM turns root
+                     WHERE root.conversation_id = t.conversation_id
+                       AND root.hidden = t.hidden
+                     ORDER BY root.id ASC LIMIT 1) AS root_origin
              FROM turns t
              LEFT JOIN schedules s ON s.id = t.schedule_id
              WHERE t.status IN ('queued', 'running', 'needs_attention')
@@ -3598,8 +3606,10 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
             let status_notes_json: String = row.get(12)?;
             let pending_question_json: Option<String> = row.get(13)?;
             let root_request: Option<String> = row.get(14)?;
+            let root_origin_str: Option<String> = row.get(15)?;
 
             let origin = TurnOrigin::parse(&origin_str);
+            let root_origin = root_origin_str.as_deref().map(TurnOrigin::parse);
             let ref_ms = started_at_ms.unwrap_or(created_at_ms);
             let elapsed_secs = ((now_ms - ref_ms).max(0) / 1000) as u64;
             let title_source = root_request.as_deref().unwrap_or(&request);
@@ -3641,6 +3651,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                 title,
                 request: req_clean,
                 origin,
+                root_origin,
                 schedule_id: schedule_id.map(|v| v.max(0) as u64),
                 schedule_name,
                 latest_status,
@@ -3659,12 +3670,19 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     let mut items = Vec::new();
     if let Some(ref q) = raw_query {
         if let Some(fts_query) = build_fts_query(q, false) {
-            let mut stmt = conn.prepare(
+            let sql = if opts.no_threads {
                 "SELECT t.id, t.conversation_id AS conv_id, 1 AS turn_count,
                         t.lane, t.status, t.origin, t.profile, t.schedule_id, s.name,
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
                         t.project_slug,
+                        COALESCE(
+                            (SELECT root.origin FROM turns root
+                             WHERE root.conversation_id = t.conversation_id
+                               AND root.hidden = 0
+                             ORDER BY root.id ASC LIMIT 1),
+                            t.origin
+                        ) AS root_origin,
                         bm25(turns_fts, 1.5, 1.0)
                           / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
                  FROM turns_fts
@@ -3678,8 +3696,69 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                    AND t.hidden = 0
                    AND (?5 IS NULL OR t.project_slug = ?5)
                  ORDER BY score ASC, t.created_at DESC, t.id DESC
-                 LIMIT ?6",
-            )?;
+                 LIMIT ?6"
+            } else {
+                "WITH scored AS (
+                     SELECT t.id, t.conversation_id AS conv_id,
+                            t.lane, t.status, t.origin, t.profile, t.schedule_id,
+                            s.name AS schedule_name,
+                            t.created_at, t.request, t.answer,
+                            t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
+                            t.project_slug,
+                            bm25(turns_fts, 1.5, 1.0)
+                              / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
+                     FROM turns_fts
+                     JOIN turns t ON t.id = turns_fts.rowid
+                     LEFT JOIN schedules s ON s.id = t.schedule_id
+                     WHERE turns_fts MATCH ?2
+                       AND t.status = 'completed'
+                       AND length(trim(t.answer)) > 0
+                       AND (?3 IS NULL OR t.lane = ?3)
+                       AND (?4 IS NULL OR t.created_at >= ?4)
+                       AND t.hidden = 0
+                       AND (?5 IS NULL OR t.project_slug = ?5)
+                 ),
+                 ranked AS (
+                     SELECT *,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY conv_id
+                                ORDER BY score ASC, created_at DESC, id DESC
+                            ) AS rn
+                     FROM scored
+                 )
+                 SELECT r.id, r.conv_id,
+                        COALESCE(
+                            (SELECT COUNT(*) FROM turns ct
+                             WHERE ct.conversation_id = r.conv_id
+                               AND ct.hidden = 0
+                               AND ct.status = 'completed'
+                               AND (length(trim(ct.answer)) > 0 OR ct.widgets_json != '[]')),
+                            1
+                        ) AS turn_count,
+                        r.lane, r.status, r.origin, r.profile, r.schedule_id, r.schedule_name,
+                        r.created_at, r.request,
+                        COALESCE(
+                            (SELECT root.request FROM turns root
+                             WHERE root.conversation_id = r.conv_id
+                               AND root.hidden = 0
+                             ORDER BY root.id ASC LIMIT 1),
+                            r.request
+                        ) AS root_request,
+                        r.answer, r.widgets_json, r.error_message, r.fail_reason,
+                        r.suppressed_token, r.project_slug,
+                        COALESCE(
+                            (SELECT root.origin FROM turns root
+                             WHERE root.conversation_id = r.conv_id
+                               AND root.hidden = 0
+                             ORDER BY root.id ASC LIMIT 1),
+                            r.origin
+                        ) AS root_origin
+                 FROM ranked r
+                 WHERE r.rn = 1
+                 ORDER BY r.score ASC, r.created_at DESC, r.id DESC
+                 LIMIT ?6"
+            };
+            let mut stmt = conn.prepare(sql)?;
             let rows = stmt
                 .query_map(
                     params![
@@ -3714,7 +3793,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                         t.lane, t.status, t.origin, t.profile, t.schedule_id, s.name,
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
-                        t.project_slug
+                        t.project_slug, t.origin AS root_origin
                  FROM turns t
                  LEFT JOIN schedules s ON s.id = t.schedule_id
                  WHERE {status_clause}
@@ -3749,7 +3828,11 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                             FIRST_VALUE(t.request) OVER (
                                 PARTITION BY t.conversation_id
                                 ORDER BY t.id ASC
-                            ) AS root_request
+                            ) AS root_request,
+                            FIRST_VALUE(t.origin) OVER (
+                                PARTITION BY t.conversation_id
+                                ORDER BY t.id ASC
+                            ) AS root_origin
                      FROM turns t
                      LEFT JOIN schedules s ON s.id = t.schedule_id
                      WHERE {status_clause}
@@ -3766,7 +3849,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                  SELECT id, conv_id, turn_count, lane, status, origin, profile,
                         schedule_id, schedule_name, created_at, request, root_request,
                         answer, widgets_json, error_message, fail_reason, suppressed_token,
-                        project_slug
+                        project_slug, root_origin
                  FROM filtered
                  WHERE rn = 1
                  ORDER BY created_at DESC, id DESC
@@ -3901,9 +3984,11 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
     let fail_reason: Option<String> = row.get(15)?;
     let suppressed_token: Option<String> = row.get(16)?;
     let project_slug: Option<String> = row.get(17)?;
+    let root_origin_str: Option<String> = row.get(18)?;
 
     let status = TurnStatus::parse(&status_str).unwrap_or(TurnStatus::Failed);
     let origin = TurnOrigin::parse(&origin_str);
+    let root_origin = root_origin_str.as_deref().map(TurnOrigin::parse);
     let widgets: Vec<WidgetSpec> = serde_json::from_str(&widgets_json).unwrap_or_default();
     let widget_count = widgets.len();
     let created_local = format_local_timestamp(created_at_ms);
@@ -3956,6 +4041,7 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
         lane: Lane::parse(&lane_str).unwrap_or(Lane::Thread),
         status,
         origin,
+        root_origin,
         profile,
         schedule_id: schedule_id.map(|v| v.max(0) as u64),
         schedule_name,
@@ -7030,6 +7116,8 @@ mod tests {
         let conv_item = feed.items.iter().find(|i| i.id == 2).unwrap();
         assert_eq!(conv_item.conversation_id, 1);
         assert_eq!(conv_item.turn_count, 2);
+        assert_eq!(conv_item.origin, TurnOrigin::Typed);
+        assert_eq!(conv_item.root_origin, Some(TurnOrigin::Voice));
         assert_eq!(conv_item.title, "How does NixOS flake locking work?");
         let brief_item = feed.items.iter().find(|i| i.id == 3).unwrap();
         assert_eq!(brief_item.schedule_name.as_deref(), Some("morning-digest"));
@@ -7046,7 +7134,9 @@ mod tests {
         assert_eq!(recent[2].turn_count, 2);
         assert!(!recent[2].warm);
 
-        // 7. `history_feed` with query uses FTS5.
+        // 7. `history_feed` with query uses FTS5 and collapses multi-turn hits per conversation
+        //    by default (preserving root title + thread turn count), while `no_threads: true`
+        //    returns every matching turn individually.
         let search_feed = history_feed(
             &dir,
             &HistoryFeedOptions {
@@ -7057,6 +7147,33 @@ mod tests {
         .unwrap();
         assert_eq!(search_feed.items.len(), 1);
         assert_eq!(search_feed.items[0].id, 1);
+
+        let collapsed_search = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                query: Some("flake".to_string()),
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(collapsed_search.items.len(), 1);
+        assert_eq!(collapsed_search.items[0].conversation_id, 1);
+        assert_eq!(collapsed_search.items[0].turn_count, 2);
+        assert_eq!(
+            collapsed_search.items[0].title,
+            "How does NixOS flake locking work?"
+        );
+
+        let flat_search = history_feed(
+            &dir,
+            &HistoryFeedOptions {
+                query: Some("flake".to_string()),
+                no_threads: true,
+                ..HistoryFeedOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(flat_search.items.len(), 2);
 
         // 8. `parse_day_range` accepts calendar dates and rejects relative specs.
         let (s, e) = parse_day_range("2026-11-24", now).unwrap();

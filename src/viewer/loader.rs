@@ -119,6 +119,8 @@ pub struct ViewerActiveThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<PendingQuestion>,
     pub created_at: String,
+    #[serde(default)]
+    pub is_stt: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,11 +130,19 @@ pub struct ViewerHistoryFeed {
     pub items: Vec<HistoryEntry>,
 }
 
+fn default_turn_count() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
     pub id: String,
     pub turn_id: u64,
+    #[serde(default)]
+    pub conversation_id: u64,
+    #[serde(default = "default_turn_count")]
+    pub turn_count: usize,
     pub title: String,
     pub request: String,
     pub prompt: String,
@@ -141,6 +151,16 @@ pub struct HistoryEntry {
     pub badge: String,
     pub profile: String,
     pub lane: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub is_automated: bool,
+    #[serde(default)]
+    pub is_stt: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub created_date: String,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
@@ -980,6 +1000,7 @@ fn active_thread_matches_query(t: &HistoryActiveThread, lower_q: &str) -> bool {
 
 fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
     let created_at = store::format_local_timestamp(t.created_at_ms);
+    let is_stt = t.root_origin.unwrap_or(t.origin) == TurnOrigin::Voice;
     ViewerActiveThread {
         id: format!("turn-{}", t.id),
         turn_id: t.id,
@@ -994,6 +1015,7 @@ fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
         latest_status: t.latest_status,
         pending_question: t.pending_question,
         created_at,
+        is_stt,
     }
 }
 
@@ -1108,9 +1130,16 @@ fn recall_hit_to_entry(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let created_date = hit
+        .created_local
+        .get(..10)
+        .unwrap_or(&hit.created_local)
+        .to_string();
     HistoryEntry {
         id: format!("turn-{}", hit.id),
         turn_id: hit.id,
+        conversation_id: hit.conversation_id.unwrap_or(hit.id),
+        turn_count: 1,
         title,
         prompt: clean_prompt.clone(),
         request: clean_prompt,
@@ -1119,6 +1148,11 @@ fn recall_hit_to_entry(
         badge,
         profile: hit.profile,
         lane: hit.lane.as_str().to_string(),
+        origin: hit.origin.as_str().to_string(),
+        is_automated: hit.lane == store::Lane::Automated || is_system,
+        is_stt: hit.origin == TurnOrigin::Voice,
+        created_at_ms: hit.created_at_ms,
+        created_date,
         created_at: hit.created_local,
         project_slug: hit.project_slug,
     }
@@ -1135,9 +1169,18 @@ fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
     } else {
         item.error_preview.unwrap_or_default()
     };
+    let is_automated = item.lane == store::Lane::Automated
+        || item.schedule_id.is_some()
+        || matches!(
+            item.origin,
+            TurnOrigin::Schedule | TurnOrigin::ScheduleScript | TurnOrigin::Distill
+        );
+    let is_stt = item.root_origin.unwrap_or(item.origin) == TurnOrigin::Voice;
     HistoryEntry {
         id: format!("turn-{}", item.id),
         turn_id: item.id,
+        conversation_id: item.conversation_id,
+        turn_count: item.turn_count.max(1),
         title: item.title,
         prompt: item.request_preview.clone(),
         request: item.request_preview,
@@ -1146,6 +1189,11 @@ fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
         badge,
         profile: item.profile,
         lane: item.lane.as_str().to_string(),
+        origin: item.origin.as_str().to_string(),
+        is_automated,
+        is_stt,
+        created_at_ms: item.created_at_ms,
+        created_date: item.created_date,
         created_at: item.created_local,
         project_slug: item.project_slug,
     }

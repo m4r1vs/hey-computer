@@ -1278,7 +1278,7 @@
   let findOriginScrollY = null;
 
   // Drawer keyboard list selection state
-  let drawerSelectedIdx = 0;
+  let drawerSelectedIdx = -1;
   let drawerItemNodes = [];
   let selectedDrawerNode = null;
 
@@ -2731,24 +2731,68 @@
     return "status";
   }
 
-  function renderTurnActivityLog(wrapEl, notes) {
+  function formatActivityTimestamp(note) {
+    const rawMs = Number((note && (note.at_ms || note.atMs)) || 0);
+    if (Number.isFinite(rawMs) && rawMs > 0) {
+      const d = new Date(rawMs);
+      if (!Number.isNaN(d.getTime())) {
+        return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+      }
+    }
+    return formatActivityKindLabel(note && note.kind);
+  }
+
+  function isTurnActivelyThinking(turn) {
+    if (!turn) return false;
+    const st = String(turn.status || "").toLowerCase();
+    const isActive =
+      st === "running" ||
+      st === "queued" ||
+      st === "needs_attention" ||
+      st === "waiting_coding";
+    const hasAnswer = Boolean(String(turn.markdown || "").trim());
+    return isActive && !hasAnswer;
+  }
+
+  function renderTurnActivityLog(wrapEl, notes, opts) {
     if (!wrapEl) return;
     const list = Array.isArray(notes) ? notes : [];
     if (list.length === 0) {
       wrapEl.innerHTML = "";
       wrapEl.hidden = true;
+      delete wrapEl.dataset.activityPhase;
+      delete wrapEl.dataset.userToggled;
       return;
     }
+    const options = opts || {};
+    const nextPhase = options.thinking ? "thinking" : "answered";
+    const prevPhase = wrapEl.dataset.activityPhase || "";
     const existingDetails = wrapEl.querySelector("details.turn-activity-log");
     const wasOpen = Boolean(existingDetails && existingDetails.open);
+
+    let shouldOpen;
+    if (prevPhase !== nextPhase) {
+      // Phase changed (initial render, or thinking -> final answer): apply automatic state
+      delete wrapEl.dataset.userToggled;
+      shouldOpen = nextPhase === "thinking";
+    } else if (wrapEl.dataset.userToggled === "1") {
+      shouldOpen = wasOpen;
+    } else {
+      shouldOpen = nextPhase === "thinking";
+    }
+    wrapEl.dataset.activityPhase = nextPhase;
+
     wrapEl.hidden = false;
     wrapEl.innerHTML = "";
 
     const details = el("details", "turn-activity-log");
-    if (wasOpen) {
+    if (shouldOpen) {
       details.open = true;
     }
     const summary = el("summary", "turn-activity-summary", formatActivitySummary(list));
+    summary.addEventListener("click", function () {
+      wrapEl.dataset.userToggled = "1";
+    });
     details.appendChild(summary);
 
     const ul = el("ul", "turn-activity-list");
@@ -2756,7 +2800,7 @@
       if (!note || !note.text) return;
       const li = el("li", "turn-activity-item");
       const kind = String(note.kind || "status").toLowerCase();
-      const badge = el("span", "turn-activity-badge", formatActivityKindLabel(kind));
+      const badge = el("span", "turn-activity-badge", formatActivityTimestamp(note));
       badge.dataset.kind = kind;
       li.appendChild(badge);
 
@@ -3110,7 +3154,9 @@
     article.appendChild(header);
 
     const activityWrap = el("div", "turn-activity-slot");
-    renderTurnActivityLog(activityWrap, turn.statusNotes);
+    renderTurnActivityLog(activityWrap, turn.statusNotes, {
+      thinking: isTurnActivelyThinking(turn)
+    });
     article.appendChild(activityWrap);
 
     const questionWrap = el("div", "turn-question-slot");
@@ -4984,7 +5030,9 @@
           activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
         });
       }
-      renderTurnActivityLog(activeStreamRef.refs.activityWrap, t.statusNotes);
+      renderTurnActivityLog(activeStreamRef.refs.activityWrap, t.statusNotes, {
+        thinking: isTurnActivelyThinking(t)
+      });
       renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, t);
       renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, t.queuedMessages);
       populateTurnInfoStrip(activeStreamRef.refs.infoStrip, t);
@@ -5060,7 +5108,8 @@
     }
     renderTurnActivityLog(
       activeStreamRef.refs.activityWrap,
-      activeStreamRef.turn.statusNotes
+      activeStreamRef.turn.statusNotes,
+      { thinking: isTurnActivelyThinking(activeStreamRef.turn) }
     );
     if (note.text && isWaitingCodingStatusText(note.text) && activeStreamRef.turn.status !== "waiting_coding") {
       activeStreamRef.turn.status = "waiting_coding";
@@ -5141,7 +5190,8 @@
         });
         renderTurnActivityLog(
           activeStreamRef.refs.activityWrap,
-          activeStreamRef.turn.statusNotes
+          activeStreamRef.turn.statusNotes,
+          { thinking: isTurnActivelyThinking(activeStreamRef.turn) }
         );
       }
     }
@@ -5452,8 +5502,16 @@
       syncActiveThreadDrawerStatus(activeStreamRef.turn, "Streaming…");
     }
 
-    if (!hadText && activeStreamRef.rawBuffer && activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
+    if (!hadText && activeStreamRef.rawBuffer) {
+      if (activeStreamRef.refs.streamStatusSpan) {
+        activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
+      }
+      activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
+      renderTurnActivityLog(
+        activeStreamRef.refs.activityWrap,
+        activeStreamRef.turn.statusNotes,
+        { thinking: false }
+      );
     }
 
     activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
@@ -5564,7 +5622,8 @@
     }
     renderTurnActivityLog(
       activeStreamRef.refs.activityWrap,
-      activeStreamRef.turn.statusNotes
+      activeStreamRef.turn.statusNotes,
+      { thinking: false }
     );
     activeStreamRef.turn.pendingQuestion = null;
     activeStreamRef.turn.queuedMessages = [];
@@ -5743,9 +5802,13 @@
     }
     if (dom.memorySaveBtn) {
       dom.memorySaveBtn.disabled = Boolean(state.memory.saving || !state.memory.loaded);
-      dom.memorySaveBtn.textContent = state.memory.saving
-        ? "Saving…"
-        : "Save (Ctrl+S)";
+      dom.memorySaveBtn.innerHTML = "";
+      if (state.memory.saving) {
+        dom.memorySaveBtn.textContent = "Saving…";
+      } else {
+        dom.memorySaveBtn.appendChild(el("span", "", "Save"));
+        dom.memorySaveBtn.appendChild(el("kbd", "drawer-row-kbd", "^S"));
+      }
     }
   }
 
@@ -5824,21 +5887,25 @@
     } else {
       state.drawerTab = "history";
     }
-    drawerSelectedIdx = 0;
+    drawerSelectedIdx = -1;
     if (dom.historyDrawer) {
       dom.historyDrawer.classList.toggle("is-memory-tab", state.drawerTab === "memory");
     }
     if (dom.drawerTabHistory) {
       dom.drawerTabHistory.classList.toggle("is-active", state.drawerTab === "history");
+      dom.drawerTabHistory.setAttribute("aria-selected", state.drawerTab === "history" ? "true" : "false");
     }
     if (dom.drawerTabProjects) {
       dom.drawerTabProjects.classList.toggle("is-active", state.drawerTab === "projects");
+      dom.drawerTabProjects.setAttribute("aria-selected", state.drawerTab === "projects" ? "true" : "false");
     }
     if (dom.drawerTabSchedules) {
       dom.drawerTabSchedules.classList.toggle("is-active", state.drawerTab === "schedules");
+      dom.drawerTabSchedules.setAttribute("aria-selected", state.drawerTab === "schedules" ? "true" : "false");
     }
     if (dom.drawerTabMemory) {
       dom.drawerTabMemory.classList.toggle("is-active", state.drawerTab === "memory");
+      dom.drawerTabMemory.setAttribute("aria-selected", state.drawerTab === "memory" ? "true" : "false");
     }
     if (dom.drawerSearchWrap) {
       dom.drawerSearchWrap.hidden = state.drawerTab === "memory";
@@ -5853,18 +5920,20 @@
       dom.memoryPanel.hidden = state.drawerTab !== "memory";
     }
     if (dom.drawerSectionTitle) {
+      dom.drawerSectionTitle.hidden = state.drawerTab === "history";
       dom.drawerSectionTitle.textContent =
         state.drawerTab === "projects"
           ? (state.projectsIncludeAll ? "All Projects" : "Active & Planning Projects")
-          : (state.drawerTab === "schedules" ? "Scheduled Actions" : "Recent Chats");
+          : (state.drawerTab === "schedules" ? "Scheduled Actions" : "");
     }
     if (dom.drawerSearch) {
       dom.drawerSearch.placeholder =
         state.drawerTab === "projects"
-          ? "Filter projects… (/ to filter)"
+          ? "Filter projects…"
           : (state.drawerTab === "schedules"
-              ? "Filter schedules… (/ to filter)"
-              : "Search recall… (/ to filter)");
+              ? "Filter schedules…"
+              : "Search history…");
+      syncDrawerSearchUi();
     }
     if (state.drawerTab === "memory") {
       state.memory.loading = true;
@@ -5893,14 +5962,14 @@
   function syncDrawerProjectsToggleUi() {
     if (dom.drawerProjectsToggleBtn) {
       dom.drawerProjectsToggleBtn.textContent = state.projectsIncludeAll
-        ? "All statuses"
-        : "Active & Planning";
-      dom.drawerProjectsToggleBtn.classList.toggle("w-btn-primary", state.projectsIncludeAll);
+        ? "Showing all"
+        : "Active & planning";
+      dom.drawerProjectsToggleBtn.classList.toggle("is-all", state.projectsIncludeAll);
     }
     if (dom.drawerSectionTitle && state.drawerTab === "projects") {
       dom.drawerSectionTitle.textContent = state.projectsIncludeAll
         ? "All Projects"
-        : "Active & Planning Projects";
+        : "Active & Planning";
     }
   }
 
@@ -5923,7 +5992,7 @@
     dom.historyBtn.classList.toggle("is-active", shouldOpen);
 
     if (shouldOpen) {
-      drawerSelectedIdx = 0;
+      drawerSelectedIdx = -1;
       if (options.tab) {
         setDrawerTab(options.tab);
       } else if (state.drawerTab === "memory") {
@@ -5942,6 +6011,7 @@
             : (dom.drawerSearch ? dom.drawerSearch.value.trim() : "");
         if (typeof options.query === "string" && dom.drawerSearch) {
           dom.drawerSearch.value = options.query;
+          syncDrawerSearchUi();
         }
         if (!hostSearchHistory(q)) {
           renderHistoryResults(state.history);
@@ -5970,17 +6040,20 @@
     return drawerItemNodes;
   }
 
+  function clearDrawerSelection() {
+    drawerSelectedIdx = -1;
+    if (selectedDrawerNode) {
+      selectedDrawerNode.classList.remove("is-selected");
+      selectedDrawerNode = null;
+    }
+  }
+
   function syncDrawerSelection(shouldScroll) {
     const items = getDrawerItemNodes();
-    if (items.length === 0) {
-      drawerSelectedIdx = 0;
-      if (selectedDrawerNode) {
-        selectedDrawerNode.classList.remove("is-selected");
-        selectedDrawerNode = null;
-      }
+    if (items.length === 0 || drawerSelectedIdx < 0) {
+      clearDrawerSelection();
       return;
     }
-    if (drawerSelectedIdx < 0) drawerSelectedIdx = 0;
     if (drawerSelectedIdx >= items.length) drawerSelectedIdx = items.length - 1;
     const nextNode = items[drawerSelectedIdx];
     if (selectedDrawerNode && selectedDrawerNode !== nextNode) {
@@ -5996,45 +6069,319 @@
   function moveDrawerSelection(delta) {
     const items = getDrawerItemNodes();
     if (items.length === 0) return;
-    drawerSelectedIdx = (drawerSelectedIdx + delta + items.length) % items.length;
+    if (drawerSelectedIdx < 0) {
+      const activeIdx = items.findIndex(function (node) {
+        return node.classList.contains("is-active");
+      });
+      if (activeIdx !== -1) {
+        drawerSelectedIdx = (activeIdx + delta + items.length) % items.length;
+      } else {
+        drawerSelectedIdx = delta >= 0 ? 0 : items.length - 1;
+      }
+    } else {
+      drawerSelectedIdx = (drawerSelectedIdx + delta + items.length) % items.length;
+    }
     syncDrawerSelection();
   }
 
   function activateSelectedDrawerItem() {
     const items = getDrawerItemNodes();
     if (items.length === 0) return;
-    const node = items[drawerSelectedIdx] || items[0];
+    const node = (drawerSelectedIdx >= 0 ? items[drawerSelectedIdx] : null) || items[0];
     if (node && typeof node.click === "function") {
       node.click();
     }
   }
 
+  function syncDrawerSearchUi() {
+    if (!dom.drawerSearch) return;
+    const hasText = dom.drawerSearch.value.trim().length > 0;
+    const isFocused = document.activeElement === dom.drawerSearch;
+    if (dom.drawerSearchKbd) {
+      dom.drawerSearchKbd.hidden = hasText || isFocused;
+    }
+    if (dom.drawerSearchClear) {
+      dom.drawerSearchClear.hidden = !hasText;
+    }
+  }
+
+  function updateDrawerHistoryCount(count) {
+    if (!dom.drawerHistoryCount) return;
+    const n = Number(count || 0);
+    if (n > 0) {
+      dom.drawerHistoryCount.textContent = String(n);
+      dom.drawerHistoryCount.hidden = false;
+    } else {
+      dom.drawerHistoryCount.textContent = "";
+      dom.drawerHistoryCount.hidden = true;
+    }
+  }
+
+  const DRAWER_SHORT_MONTHS = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+  ];
+  const DRAWER_TITLE_MONTHS = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  const DRAWER_SHORT_DAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function localDayKey(d) {
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+  }
+
+  function parseHistoryDateMeta(entry) {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    let parsedDate = null;
+    let timeLabel = "";
+
+    const rawMs = Number(entry.createdAtMs || entry.created_at_ms || 0);
+    if (Number.isFinite(rawMs) && rawMs > 0) {
+      const d = new Date(rawMs);
+      if (!Number.isNaN(d.getTime())) {
+        parsedDate = d;
+        timeLabel = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+      }
+    }
+
+    const rawStr = String(entry.createdAt || entry.created_at || "").trim();
+    if (!parsedDate && rawStr) {
+      const isoMatch = rawStr.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+      if (isoMatch) {
+        const y = Number(isoMatch[1]);
+        const mo = Number(isoMatch[2]) - 1;
+        const da = Number(isoMatch[3]);
+        const hh = isoMatch[4] !== undefined ? Number(isoMatch[4]) : 0;
+        const mm = isoMatch[5] !== undefined ? Number(isoMatch[5]) : 0;
+        parsedDate = new Date(y, mo, da, hh, mm);
+        if (isoMatch[4] !== undefined) {
+          timeLabel = pad2(hh) + ":" + pad2(mm);
+        }
+      } else {
+        const relMatch = rawStr.match(/^(today|yesterday)(?:\s+(\d{1,2}):(\d{2}))?$/i);
+        if (relMatch) {
+          const offsetDays = relMatch[1].toLowerCase() === "yesterday" ? -1 : 0;
+          const hh = relMatch[2] !== undefined ? Number(relMatch[2]) : now.getHours();
+          const mm = relMatch[3] !== undefined ? Number(relMatch[3]) : now.getMinutes();
+          parsedDate = new Date(
+            now.getFullYear(),
+            now.getMonth(),
+            now.getDate() + offsetDays,
+            hh,
+            mm
+          );
+          if (relMatch[2] !== undefined) {
+            timeLabel = pad2(hh) + ":" + pad2(mm);
+          }
+        }
+      }
+    }
+
+    if (!parsedDate && entry.createdDate) {
+      const dm = String(entry.createdDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (dm) {
+        parsedDate = new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]));
+      }
+    }
+
+    if (!parsedDate) {
+      return {
+        dateKey: "other",
+        groupLabel: "EARLIER",
+        timeLabel: rawStr,
+        searchTimeLabel: rawStr,
+      };
+    }
+
+    const itemDayStart = new Date(
+      parsedDate.getFullYear(),
+      parsedDate.getMonth(),
+      parsedDate.getDate()
+    );
+    const diffDays = Math.round((todayStart.getTime() - itemDayStart.getTime()) / 86400000);
+    const monthUp = DRAWER_SHORT_MONTHS[parsedDate.getMonth()];
+    const monthTitle = DRAWER_TITLE_MONTHS[parsedDate.getMonth()];
+    const dayNum = parsedDate.getDate();
+
+    let groupLabel;
+    if (diffDays === 0) {
+      groupLabel = "TODAY · " + monthUp + " " + dayNum;
+    } else if (diffDays === 1) {
+      groupLabel = "YESTERDAY · " + monthUp + " " + dayNum;
+    } else if (diffDays > 1 && diffDays < 7) {
+      groupLabel = DRAWER_SHORT_DAYS[parsedDate.getDay()] + " · " + monthUp + " " + dayNum;
+    } else if (parsedDate.getFullYear() === now.getFullYear()) {
+      groupLabel = monthUp + " " + dayNum;
+    } else {
+      groupLabel = monthUp + " " + dayNum + ", " + parsedDate.getFullYear();
+    }
+
+    const searchTimeLabel =
+      diffDays === 0
+        ? (timeLabel || "Today")
+        : (monthTitle + " " + dayNum + (parsedDate.getFullYear() !== now.getFullYear() ? " " + parsedDate.getFullYear() : ""));
+
+    return {
+      dateKey: localDayKey(parsedDate),
+      groupLabel: groupLabel,
+      timeLabel: timeLabel || searchTimeLabel,
+      searchTimeLabel: searchTimeLabel,
+    };
+  }
+
+  function isHistoryEntryAutomated(entry) {
+    if (!entry) return false;
+    if (entry.isAutomated === true || entry.is_automated === true) return true;
+    const lane = String(entry.lane || "").toLowerCase();
+    if (lane === "automated") return true;
+    const origin = String(entry.origin || "").toLowerCase();
+    return origin === "schedule" || origin === "schedule_script" || origin === "distill";
+  }
+
+  function isHistoryEntryStt(entry) {
+    if (!entry) return false;
+    if (entry.isStt === true || entry.is_stt === true) return true;
+    const rootOrigin = String(entry.rootOrigin || entry.root_origin || "").toLowerCase();
+    if (rootOrigin === "voice") return true;
+    return String(entry.origin || "").toLowerCase() === "voice";
+  }
+
+  function cleanHistorySnippet(rawSnippet, title) {
+    let text = String(rawSnippet || "").replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    // Strip light inline markdown markers so history previews scan cleanly as prose.
+    text = text
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/(\*\*|__)(.*?)\1/g, "$2")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/^\s*#+\s+/, "")
+      .trim();
+
+    const cleanTitle = String(title || "").replace(/\s+/g, " ").trim();
+    if (cleanTitle) {
+      const lowerText = text.toLowerCase();
+      const lowerTitle = cleanTitle.toLowerCase();
+      if (lowerText === lowerTitle) {
+        return "";
+      }
+      if (lowerText.startsWith(lowerTitle)) {
+        const rest = text.slice(cleanTitle.length).replace(/^[\s:—–\-·|.,]+/, "").trim();
+        if (rest) {
+          text = rest;
+        }
+      }
+    }
+    return text;
+  }
+
+  function appendHighlightedText(container, text, query) {
+    const str = String(text || "");
+    const rawQ = String(query || "").trim();
+    if (!rawQ) {
+      container.textContent = str;
+      return;
+    }
+    const tokens = rawQ
+      .split(/\s+/)
+      .map(function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); })
+      .filter(function (t) { return t.length >= 2; });
+    if (tokens.length === 0) {
+      container.textContent = str;
+      return;
+    }
+    const re = new RegExp("(" + tokens.join("|") + ")", "gi");
+    const parts = str.split(re);
+    parts.forEach(function (part, idx) {
+      if (!part) return;
+      if (idx % 2 === 1) {
+        container.appendChild(el("mark", "drawer-search-hit", part));
+      } else {
+        container.appendChild(document.createTextNode(part));
+      }
+    });
+  }
+
+  function formatCompactElapsed(secs) {
+    const n = Math.max(0, Math.floor(Number(secs || 0)));
+    if (n >= 3600) {
+      const h = Math.floor(n / 3600);
+      const m = Math.floor((n % 3600) / 60);
+      return m > 0 ? h + "h " + m + "m" : h + "h";
+    }
+    if (n >= 60) {
+      const m = Math.floor(n / 60);
+      const s = n % 60;
+      return s > 0 ? m + "m " + s + "s" : m + "m";
+    }
+    return n + "s";
+  }
+
   function renderHistoryResults(items, activeThreads) {
-    const list = Array.isArray(items) ? items : [];
-    state.history = list;
+    const rawList = Array.isArray(items) ? items : [];
+    state.history = rawList;
     if (Array.isArray(activeThreads)) {
       state.activeThreads = activeThreads;
     }
-    const activeList = Array.isArray(state.activeThreads) ? state.activeThreads : [];
+    const rawActive = Array.isArray(state.activeThreads) ? state.activeThreads : [];
+
+    // Deduplicate by conversationId so a multi-turn thread never appears twice.
+    const seenConvIds = new Set();
+    const activeList = [];
+    rawActive.forEach(function (entry) {
+      if (!entry) return;
+      const cid = parsePositiveTurnId(
+        entry.conversationId || entry.conversation_id || entry.turnId || entry.turn_id || entry.id
+      );
+      if (cid !== null) {
+        if (seenConvIds.has(cid)) return;
+        seenConvIds.add(cid);
+      }
+      activeList.push(entry);
+    });
+
+    const list = [];
+    rawList.forEach(function (entry) {
+      if (!entry) return;
+      const cid = parsePositiveTurnId(entry.conversationId || entry.conversation_id);
+      if (cid !== null) {
+        if (seenConvIds.has(cid)) return;
+        seenConvIds.add(cid);
+      }
+      list.push(entry);
+    });
+
+    updateDrawerHistoryCount(activeList.length + list.length);
+
     if (!dom.drawerHistoryList || state.drawerTab !== "history") return;
     dom.drawerHistoryList.innerHTML = "";
+    dom.drawerHistoryList.classList.add("is-history-list");
     drawerItemNodes = [];
     selectedDrawerNode = null;
-    drawerSelectedIdx = 0;
+    drawerSelectedIdx = -1;
+
+    const searchQuery = dom.drawerSearch ? dom.drawerSearch.value.trim() : "";
+    const isSearching = searchQuery.length > 0;
 
     if (activeList.length === 0 && list.length === 0) {
       dom.drawerHistoryList.appendChild(
-        el("div", "w-muted", "No matching turns in history.db.")
+        el(
+          "div",
+          "drawer-empty-state",
+          isSearching ? "No matching threads found." : "No conversations yet."
+        )
       );
       return;
     }
 
-    let navIdx = 0;
-
     if (activeList.length > 0) {
-      dom.drawerHistoryList.appendChild(
-        el("div", "drawer-section-subtitle", "Active Threads")
-      );
+      const activeGroup = el("div", "drawer-date-group");
+      activeGroup.appendChild(el("div", "drawer-date-header", "ACTIVE"));
       activeList.forEach(function (entry) {
         const entryTurnId = parsePositiveTurnId(
           entry.turnId || entry.turn_id || entry.id || entry.conversation_id || entry.conversationId
@@ -6055,83 +6402,65 @@
                 );
               })));
 
-        const btn = el(
-          "button",
-          "drawer-item drawer-active-thread" + (isCurrent ? " is-active" : "")
-        );
-        btn.type = "button";
-        const top = el("div", "drawer-item-top");
-        top.appendChild(
-          el(
-            "span",
-            "",
-            entry.title || entry.request || ("Thread #" + (entryConvId || entryTurnId))
-          )
-        );
-        const badgeGroup = el("span", "drawer-item-badges");
-        const entryProject = entry.project_slug || entry.projectSlug || null;
-        if (entryProject) {
-          const pBadge = el(
-            "span",
-            "project-badge-chip is-compact",
-            "[" + entryProject + "]"
-          );
-          pBadge.title = 'Open project "' + entryProject + '"';
-          pBadge.addEventListener("click", function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openProjectDetailView(entryProject);
-            toggleHistoryDrawer(false);
-          });
-          badgeGroup.appendChild(pBadge);
-        }
-
         const rawStatus = String(entry.status || "running").toLowerCase();
         const statusLabel =
           rawStatus === "needs_attention"
-            ? "Needs Reply"
+            ? "needs reply"
             : rawStatus === "waiting_coding"
-            ? "Waiting (coding)"
+            ? "coding"
             : rawStatus === "queued"
-            ? "Queued"
-            : "Running";
-        const statusBadge = el("span", "thread-status-badge", statusLabel);
-        statusBadge.dataset.status = rawStatus;
-        badgeGroup.appendChild(statusBadge);
+            ? "queued"
+            : "running";
 
-        if (entry.profile) {
-          const pPill = el("span", "profile-badge", entry.profile);
-          pPill.dataset.badge = String(entry.profile).toLowerCase();
-          badgeGroup.appendChild(pPill);
+        const btn = el(
+          "button",
+          "drawer-item drawer-row-item drawer-history-item drawer-active-thread" + (isCurrent ? " is-active" : "")
+        );
+        btn.type = "button";
+        btn.dataset.status = rawStatus;
+
+        const head = el("div", "drawer-history-head");
+        const titleEl = el("span", "drawer-history-title");
+        const dot = el("span", "drawer-active-dot");
+        dot.dataset.status = rawStatus;
+        dot.setAttribute("aria-hidden", "true");
+        titleEl.appendChild(dot);
+        const titleSpan = el("span", "");
+        const titleText = entry.title || entry.request || ("Thread #" + (entryConvId || entryTurnId));
+        appendHighlightedText(titleSpan, titleText, searchQuery);
+        titleEl.appendChild(titleSpan);
+        head.appendChild(titleEl);
+
+        const meta = el("span", "drawer-history-meta");
+        const elapsedSecs = Number(entry.elapsed_secs || entry.elapsedSecs || 0);
+        if (elapsedSecs > 0) {
+          meta.appendChild(el("span", "drawer-history-time", formatCompactElapsed(elapsedSecs)));
+          meta.appendChild(el("span", "drawer-history-sep", "·"));
         }
-        top.appendChild(badgeGroup);
-        btn.appendChild(top);
+        if (isHistoryEntryStt(entry)) {
+          meta.appendChild(el("span", "drawer-history-stt", "STT"));
+          meta.appendChild(el("span", "drawer-history-sep", "·"));
+        }
+        const statusEl = el("span", "drawer-history-status", statusLabel);
+        statusEl.dataset.status = rawStatus;
+        meta.appendChild(statusEl);
+        head.appendChild(meta);
+        btn.appendChild(head);
 
         const pq = entry.pending_question || entry.pendingQuestion || null;
         const statusText = entry.latest_status || entry.latestStatus || "";
-        const preview =
+        const rawPreview =
           pq && pq.question
-            ? "Question: " + pq.question
+            ? pq.question
             : statusText ||
               (entry.request && entry.request !== entry.title ? entry.request : "");
+        const preview = cleanHistorySnippet(rawPreview, titleText);
         if (preview) {
-          btn.appendChild(el("div", "drawer-item-snippet", preview));
+          const snipEl = el("div", "drawer-history-snippet");
+          appendHighlightedText(snipEl, preview, searchQuery);
+          btn.appendChild(snipEl);
         }
-        const elapsedSecs = Number(entry.elapsed_secs || entry.elapsedSecs || 0);
-        const elapsedText =
-          elapsedSecs >= 60
-            ? Math.floor(elapsedSecs / 60) + "m " + (elapsedSecs % 60) + "s active"
-            : elapsedSecs + "s active";
-        btn.appendChild(
-          el("div", "w-muted", elapsedText + " · #" + (entryTurnId || entryConvId))
-        );
 
-        const myIdx = navIdx;
-        navIdx += 1;
-        btn.addEventListener("mouseenter", function () {
-          drawerSelectedIdx = myIdx;
-          syncDrawerSelection(false);
-        });
         btn.addEventListener("click", function () {
           if (entryTurnId !== null) {
             pushJumpPoint();
@@ -6141,67 +6470,61 @@
           toggleHistoryDrawer(false);
         });
 
-        dom.drawerHistoryList.appendChild(btn);
+        activeGroup.appendChild(btn);
       });
+      dom.drawerHistoryList.appendChild(activeGroup);
     }
 
-    if (activeList.length > 0 && list.length > 0) {
-      dom.drawerHistoryList.appendChild(
-        el("div", "drawer-section-subtitle", "Recent History")
-      );
-    }
-
-    list.forEach(function (entry) {
+    function appendHistoryRow(container, entry, dateMeta) {
       const entryTurnId = parsePositiveTurnId(entry.turnId || entry.turn_id || entry.id);
+      const entryConvId = parsePositiveTurnId(entry.conversationId || entry.conversation_id);
       const isCurrent =
         state.viewMode === "thread" &&
-        entryTurnId !== null &&
         state.thread &&
-        state.thread.turns.some(function (t) {
-          return t.turnId === entryTurnId;
-        });
+        ((entryConvId !== null && state.thread.activeConversationId === entryConvId) ||
+          (Array.isArray(state.thread.turns) &&
+            state.thread.turns.some(function (t) {
+              return (
+                (entryTurnId !== null && t.turnId === entryTurnId) ||
+                (entryConvId !== null && t.conversationId === entryConvId)
+              );
+            })));
 
-      const btn = el("button", "drawer-item" + (isCurrent ? " is-active" : ""));
+      const btn = el("button", "drawer-item drawer-row-item drawer-history-item" + (isCurrent ? " is-active" : ""));
       btn.type = "button";
-      const top = el("div", "drawer-item-top");
-      top.appendChild(
-        el("span", "", entry.title || entry.prompt || ("Turn #" + (entryTurnId || entry.id)))
-      );
-      const badgeGroup = el("span", "drawer-item-badges");
-      const entryProject = entry.projectSlug || entry.project_slug || null;
-      if (entryProject) {
-        const pBadge = el("span", "project-badge-chip is-compact", "[" + entryProject + "]");
-        pBadge.title = "Open project \"" + entryProject + "\"";
-        pBadge.addEventListener("click", function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          openProjectDetailView(entryProject);
-          toggleHistoryDrawer(false);
-        });
-        badgeGroup.appendChild(pBadge);
-      }
-      const badgeText = entry.profile || entry.badge || entry.lane || "default";
-      const badge = el("span", "profile-badge", badgeText);
-      badge.dataset.badge = String(badgeText).toLowerCase();
-      badgeGroup.appendChild(badge);
-      top.appendChild(badgeGroup);
-      btn.appendChild(top);
 
-      const snippet =
-        entry.snippet || entry.answerSnippet || entry.createdAt || "";
+      const titleText = entry.title || entry.prompt || ("Turn #" + (entryTurnId || entry.id));
+      const head = el("div", "drawer-history-head");
+      const titleEl = el("span", "drawer-history-title");
+      appendHighlightedText(titleEl, titleText, searchQuery);
+      head.appendChild(titleEl);
+
+      const meta = el("span", "drawer-history-meta");
+      const displayTime = isSearching ? dateMeta.searchTimeLabel : dateMeta.timeLabel;
+      if (displayTime) {
+        meta.appendChild(el("span", "drawer-history-time", displayTime));
+      }
+      if (isHistoryEntryAutomated(entry)) {
+        if (displayTime) {
+          meta.appendChild(el("span", "drawer-history-sep", "·"));
+        }
+        meta.appendChild(el("span", "drawer-history-origin", "automated"));
+      } else if (isHistoryEntryStt(entry)) {
+        if (displayTime) {
+          meta.appendChild(el("span", "drawer-history-sep", "·"));
+        }
+        meta.appendChild(el("span", "drawer-history-stt", "STT"));
+      }
+      head.appendChild(meta);
+      btn.appendChild(head);
+
+      const rawSnippet = entry.snippet || entry.answerSnippet || "";
+      const snippet = cleanHistorySnippet(rawSnippet, titleText);
       if (snippet) {
-        btn.appendChild(el("div", "drawer-item-snippet", snippet));
+        const snipEl = el("div", "drawer-history-snippet");
+        appendHighlightedText(snipEl, snippet, searchQuery);
+        btn.appendChild(snipEl);
       }
-      if (entry.createdAt) {
-        btn.appendChild(el("div", "w-muted", entry.createdAt));
-      }
-
-      const myIdx = navIdx;
-      navIdx += 1;
-      btn.addEventListener("mouseenter", function () {
-        drawerSelectedIdx = myIdx;
-        syncDrawerSelection(false);
-      });
 
       btn.addEventListener("click", function () {
         if (entryTurnId !== null) {
@@ -6212,17 +6535,54 @@
         toggleHistoryDrawer(false);
       });
 
-      dom.drawerHistoryList.appendChild(btn);
-    });
-    syncDrawerSelection();
+      container.appendChild(btn);
+    }
+
+    if (list.length > 0) {
+      if (isSearching) {
+        const groupEl = el("div", "drawer-date-group");
+        groupEl.appendChild(
+          el(
+            "div",
+            "drawer-date-header",
+            list.length === 1 ? "1 MATCH" : list.length + " MATCHES"
+          )
+        );
+        list.forEach(function (entry) {
+          appendHistoryRow(groupEl, entry, parseHistoryDateMeta(entry));
+        });
+        dom.drawerHistoryList.appendChild(groupEl);
+      } else {
+        let currentKey = null;
+        let currentGroupEl = null;
+        list.forEach(function (entry) {
+          const dateMeta = parseHistoryDateMeta(entry);
+          if (dateMeta.dateKey !== currentKey) {
+            currentKey = dateMeta.dateKey;
+            currentGroupEl = el("div", "drawer-date-group");
+            currentGroupEl.appendChild(el("div", "drawer-date-header", dateMeta.groupLabel));
+            dom.drawerHistoryList.appendChild(currentGroupEl);
+          }
+          appendHistoryRow(currentGroupEl, entry, dateMeta);
+        });
+      }
+    }
+
+    if (isSearching) {
+      drawerSelectedIdx = 0;
+      syncDrawerSelection(false);
+    } else {
+      clearDrawerSelection();
+    }
   }
 
   function renderDrawerSchedules(filterQuery) {
     if (!dom.drawerHistoryList || state.drawerTab !== "schedules") return;
     dom.drawerHistoryList.innerHTML = "";
+    dom.drawerHistoryList.classList.add("is-history-list");
     drawerItemNodes = [];
     selectedDrawerNode = null;
-    drawerSelectedIdx = 0;
+    drawerSelectedIdx = -1;
 
     const q = String(filterQuery || "").trim().toLowerCase();
     const list = (Array.isArray(state.schedules) ? state.schedules : []).filter(function (s) {
@@ -6235,75 +6595,83 @@
 
     if (list.length === 0) {
       dom.drawerHistoryList.appendChild(
-        el("div", "w-muted", q ? "No matching schedules." : "No scheduled actions configured.")
+        el("div", "drawer-empty-state", q ? "No matching schedules." : "No scheduled actions configured.")
       );
-      return;
+    } else {
+      const group = el("div", "drawer-date-group");
+      list.forEach(function (s) {
+        const target = s.name || String(s.id);
+        const isCurrent =
+          state.viewMode === "schedule_inspector" &&
+          state.activeScheduleTarget === target;
+
+        const btn = el("button", "drawer-item drawer-row-item drawer-history-item" + (isCurrent ? " is-active" : ""));
+        btn.type = "button";
+
+        const head = el("div", "drawer-history-head");
+        const titleEl = el("span", "drawer-history-title");
+        appendHighlightedText(titleEl, s.title || s.name, q);
+        head.appendChild(titleEl);
+
+        const rawStatus = String(s.status || (s.enabled ? "active" : "paused")).toLowerCase();
+        const meta = el("span", "drawer-history-meta");
+        const statusEl = el("span", "drawer-schedule-status", rawStatus);
+        statusEl.dataset.status = rawStatus;
+        meta.appendChild(statusEl);
+        head.appendChild(meta);
+        btn.appendChild(head);
+
+        const subParts = [];
+        const cadence = s.humanSchedule || s.scheduleSpec || "";
+        if (cadence) subParts.push(cadence);
+        if (s.enabled && s.nextRunLocal) {
+          subParts.push("Next: " + s.nextRunLocal);
+        }
+        if (subParts.length > 0) {
+          const snipEl = el("div", "drawer-history-snippet");
+          appendHighlightedText(snipEl, subParts.join(" · "), q);
+          btn.appendChild(snipEl);
+        }
+
+        btn.addEventListener("click", function () {
+          openScheduleInspectorView(target);
+          toggleHistoryDrawer(false);
+        });
+
+        group.appendChild(btn);
+      });
+      dom.drawerHistoryList.appendChild(group);
     }
 
-    list.forEach(function (s, idx) {
-      const target = s.name || String(s.id);
-      const isCurrent =
-        state.viewMode === "schedule_inspector" &&
-        state.activeScheduleTarget === target;
-
-      const btn = el("button", "drawer-item" + (isCurrent ? " is-active" : ""));
-      btn.type = "button";
-      const top = el("div", "drawer-item-top");
-      top.appendChild(el("span", "", s.title || s.name));
-
-      const pill = el("span", "schedule-status-pill", s.status || (s.enabled ? "active" : "paused"));
-      pill.dataset.status = String(s.status || (s.enabled ? "active" : "paused")).toLowerCase();
-      top.appendChild(pill);
-      btn.appendChild(top);
-
-      btn.appendChild(
-        el("div", "drawer-item-snippet", (s.humanSchedule || s.scheduleSpec || "") + " · " + (s.mode || "agent"))
-      );
-      btn.appendChild(
-        el(
-          "div",
-          "w-muted",
-          s.enabled
-            ? ("Next: " + (s.nextRunLocal || "—"))
-            : "Paused"
-        )
-      );
-
-      btn.addEventListener("mouseenter", function () {
-        drawerSelectedIdx = idx;
-        syncDrawerSelection(false);
-      });
-
-      btn.addEventListener("click", function () {
-        openScheduleInspectorView(target);
-        toggleHistoryDrawer(false);
-      });
-
-      dom.drawerHistoryList.appendChild(btn);
-    });
-
-    // Bottom shortcut row to open the full overview
-    const allRow = el("button", "drawer-item");
+    const footerGroup = el("div", "drawer-footer-group");
+    const allRow = el("button", "drawer-item drawer-row-item drawer-overview-row");
     allRow.type = "button";
-    const allTop = el("div", "drawer-item-top");
-    allTop.appendChild(el("span", "", "⟳ Open All Schedules Overview"));
-    allTop.appendChild(el("span", "kbd-hint", "S"));
-    allRow.appendChild(allTop);
+    const allHead = el("div", "drawer-history-head");
+    allHead.appendChild(el("span", "drawer-overview-label", "All Schedules Overview"));
+    allHead.appendChild(el("kbd", "drawer-row-kbd", "s"));
+    allRow.appendChild(allHead);
     allRow.addEventListener("click", function () {
       openSchedulesOverviewView();
       toggleHistoryDrawer(false);
     });
-    dom.drawerHistoryList.appendChild(allRow);
+    footerGroup.appendChild(allRow);
+    dom.drawerHistoryList.appendChild(footerGroup);
 
-    syncDrawerSelection();
+    if (q) {
+      drawerSelectedIdx = 0;
+      syncDrawerSelection(false);
+    } else {
+      clearDrawerSelection();
+    }
   }
 
   function renderDrawerProjects(filterQuery) {
     if (!dom.drawerHistoryList || state.drawerTab !== "projects") return;
     dom.drawerHistoryList.innerHTML = "";
+    dom.drawerHistoryList.classList.add("is-history-list");
     drawerItemNodes = [];
     selectedDrawerNode = null;
-    drawerSelectedIdx = 0;
+    drawerSelectedIdx = -1;
 
     const q = String(filterQuery || "").trim();
     const list = filterProjectsList(state.projects, state.projectsIncludeAll, q);
@@ -6312,86 +6680,91 @@
       dom.drawerHistoryList.appendChild(
         el(
           "div",
-          "w-muted",
+          "drawer-empty-state",
           q
             ? "No matching projects."
             : (state.projectsIncludeAll
                 ? "No projects found in Obsidian vault."
-                : "No active or planning projects. Switch toggle to All statuses.")
+                : "No active or planning projects.")
         )
       );
     } else {
-      list.forEach(function (item, idx) {
+      const group = el("div", "drawer-date-group");
+      list.forEach(function (item) {
         const s = unwrapProjectSummary(item);
         const statusStr = String(s.status || "active").toLowerCase();
         const isCurrent =
           state.viewMode === "project_detail" && state.activeProjectSlug === s.slug;
 
-        const btn = el("button", "drawer-item" + (isCurrent ? " is-active" : ""));
+        const btn = el("button", "drawer-item drawer-row-item drawer-history-item" + (isCurrent ? " is-active" : ""));
         btn.type = "button";
-        const top = el("div", "drawer-item-top");
-        const titleSpan = el("span", "drawer-project-title");
+
+        const head = el("div", "drawer-history-head");
+        const titleEl = el("span", "drawer-history-title");
         if (s.pinned) {
-          titleSpan.appendChild(el("span", "project-pin-icon", "★ "));
+          titleEl.appendChild(el("span", "drawer-pin-mark", "★ "));
         }
-        titleSpan.appendChild(document.createTextNode(s.title || s.slug));
-        top.appendChild(titleSpan);
+        const titleSpan = el("span", "");
+        appendHighlightedText(titleSpan, s.title || s.slug, q);
+        titleEl.appendChild(titleSpan);
+        head.appendChild(titleEl);
 
-        const pill = el("span", "project-status-pill", statusStr);
-        pill.dataset.projectStatus = statusStr;
-        top.appendChild(pill);
-        btn.appendChild(top);
+        const meta = el("span", "drawer-history-meta");
+        const statusEl = el("span", "drawer-project-status", statusStr);
+        statusEl.dataset.projectStatus = statusStr;
+        meta.appendChild(statusEl);
+        head.appendChild(meta);
+        btn.appendChild(head);
 
-        const hintParts = [];
+        const subParts = [];
         if (Array.isArray(s.repos) && s.repos.length > 0) {
-          hintParts.push(s.repos[0]);
+          subParts.push(s.repos[0]);
+        } else if (s.slug) {
+          subParts.push(s.slug);
         }
-        if (Array.isArray(s.tags) && s.tags.length > 0) {
-          hintParts.push(s.tags.slice(0, 3).map(function (t) { return "#" + t; }).join(" "));
-        }
-        if (hintParts.length === 0 && s.slug) {
-          hintParts.push(s.slug);
-        }
-        btn.appendChild(el("div", "drawer-item-snippet", hintParts.join(" · ")));
-
         const threadCount = Number(item.threadCount || item.thread_count || 0);
         const codingCount = Number(item.activeCodingCount || item.active_coding_count || 0);
-        if (threadCount > 0 || codingCount > 0) {
-          const metaParts = [];
-          if (threadCount > 0) {
-            metaParts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
-          }
-          if (codingCount > 0) {
-            metaParts.push(codingCount + " coding");
-          }
-          btn.appendChild(el("div", "w-muted", metaParts.join(" · ")));
+        if (threadCount > 0) {
+          subParts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
+        }
+        if (codingCount > 0) {
+          subParts.push(codingCount + " coding");
+        }
+        if (subParts.length > 0) {
+          const snipEl = el("div", "drawer-history-snippet");
+          appendHighlightedText(snipEl, subParts.join(" · "), q);
+          btn.appendChild(snipEl);
         }
 
-        btn.addEventListener("mouseenter", function () {
-          drawerSelectedIdx = idx;
-          syncDrawerSelection(false);
-        });
         btn.addEventListener("click", function () {
           openProjectDetailView(s.slug);
           toggleHistoryDrawer(false);
         });
-        dom.drawerHistoryList.appendChild(btn);
+        group.appendChild(btn);
       });
+      dom.drawerHistoryList.appendChild(group);
     }
 
-    const allRow = el("button", "drawer-item");
+    const footerGroup = el("div", "drawer-footer-group");
+    const allRow = el("button", "drawer-item drawer-row-item drawer-overview-row");
     allRow.type = "button";
-    const allTop = el("div", "drawer-item-top");
-    allTop.appendChild(el("span", "", "◈ Open All Projects Overview"));
-    allTop.appendChild(el("span", "kbd-hint", "P"));
-    allRow.appendChild(allTop);
+    const allHead = el("div", "drawer-history-head");
+    allHead.appendChild(el("span", "drawer-overview-label", "All Projects Overview"));
+    allHead.appendChild(el("kbd", "drawer-row-kbd", "p"));
+    allRow.appendChild(allHead);
     allRow.addEventListener("click", function () {
       openProjectsOverviewView();
       toggleHistoryDrawer(false);
     });
-    dom.drawerHistoryList.appendChild(allRow);
+    footerGroup.appendChild(allRow);
+    dom.drawerHistoryList.appendChild(footerGroup);
 
-    syncDrawerSelection();
+    if (q) {
+      drawerSelectedIdx = 0;
+      syncDrawerSelection(false);
+    } else {
+      clearDrawerSelection();
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -6522,11 +6895,18 @@
   }
 
   function positionExportPopover() {
-    if (!dom.exportPopover || !dom.exportBtn) return;
-    const rect = dom.exportBtn.getBoundingClientRect();
-    const rightOffset = Math.max(12, window.innerWidth - rect.right);
-    dom.exportPopover.style.top = Math.round(rect.bottom + 8) + "px";
-    dom.exportPopover.style.right = Math.round(rightOffset) + "px";
+    if (!dom.exportPopover) return;
+    if (dom.exportBtn && dom.exportBtn.isConnected) {
+      const rect = dom.exportBtn.getBoundingClientRect();
+      const rightOffset = Math.max(12, window.innerWidth - rect.right);
+      dom.exportPopover.style.top = Math.round(rect.bottom + 8) + "px";
+      dom.exportPopover.style.right = Math.round(rightOffset) + "px";
+      return;
+    }
+    const topbar = document.querySelector(".topbar");
+    const topbarBottom = topbar ? topbar.getBoundingClientRect().bottom : 48;
+    dom.exportPopover.style.top = Math.round(topbarBottom + 8) + "px";
+    dom.exportPopover.style.right = "16px";
   }
 
   function toggleExportPopover(forceOpen) {
@@ -7181,6 +7561,25 @@
         handleSkillTemplateSaved(ev);
         break;
 
+      case "viewer_focus": {
+        if (ev.openMemory) {
+          toggleHistoryDrawer(true, { tab: "memory", focusMemory: true });
+        } else if (ev.openHistory) {
+          toggleHistoryDrawer(true, {
+            tab: "history",
+            focusSearch: Boolean(ev.recallQuery),
+            query: typeof ev.recallQuery === "string" ? ev.recallQuery : undefined,
+          });
+        } else if (ev.initialFind) {
+          openFindBar(String(ev.initialFind));
+        } else if (ev.focusComposer && dom.composerInput) {
+          requestAnimationFrame(function () {
+            dom.composerInput.focus();
+          });
+        }
+        break;
+      }
+
       case "widget_error":
         window.dispatchEvent(new CustomEvent("hc:widget-error", { detail: ev }));
         showToast("Widget JS error caught by viewer boundary", "error");
@@ -7219,7 +7618,7 @@
 
     const historyBtn = el("button", "nav-btn");
     historyBtn.type = "button";
-    historyBtn.title = "History & FTS5 Recall (h)";
+    historyBtn.title = "Sidebar: History, Projects, Schedules & Memory (h)";
     historyBtn.appendChild(el("span", "", "☰ History"));
     historyBtn.appendChild(el("span", "kbd-hint", "h"));
     historyBtn.addEventListener("click", function () {
@@ -7227,37 +7626,6 @@
     });
     dom.historyBtn = historyBtn;
     topbarLeft.appendChild(historyBtn);
-
-    const projectsBtn = el("button", "nav-btn");
-    projectsBtn.type = "button";
-    projectsBtn.title = "Projects overview (Shift+P)";
-    projectsBtn.appendChild(el("span", "", "◈ Projects"));
-    projectsBtn.appendChild(el("span", "kbd-hint", "P"));
-    projectsBtn.addEventListener("click", function () {
-      toggleProjectsView();
-    });
-    dom.projectsBtn = projectsBtn;
-    topbarLeft.appendChild(projectsBtn);
-
-    const schedulesBtn = el("button", "nav-btn");
-    schedulesBtn.type = "button";
-    schedulesBtn.title = "Scheduled Actions overview (Shift+S)";
-    schedulesBtn.appendChild(el("span", "", "⟳ Schedules"));
-    schedulesBtn.appendChild(el("span", "kbd-hint", "S"));
-    schedulesBtn.addEventListener("click", function () {
-      toggleSchedulesView();
-    });
-    dom.schedulesBtn = schedulesBtn;
-    topbarLeft.appendChild(schedulesBtn);
-
-    const topbarThreadId = el("button", "topbar-id-btn", "");
-    topbarThreadId.type = "button";
-    topbarThreadId.hidden = true;
-    topbarThreadId.addEventListener("click", function () {
-      copyActiveThreadId();
-    });
-    dom.topbarThreadId = topbarThreadId;
-    topbarLeft.appendChild(topbarThreadId);
 
     const topbarTitle = el("span", "topbar-title", "");
     dom.topbarTitle = topbarTitle;
@@ -7292,28 +7660,6 @@
       }
     );
 
-    const vaultBtn = makeActionBtn(
-      "Vault",
-      "v",
-      "Append answer to daily Vault note (v)",
-      function () {
-        saveCurrentToVault();
-      }
-    );
-
-    const exportBtn = makeActionBtn(
-      "Export",
-      "^E",
-      "Export answer as .md, .html, .txt, or .pdf (Ctrl+E)",
-      function (ev) {
-        ev.stopPropagation();
-        toggleExportPopover();
-      }
-    );
-    exportBtn.setAttribute("aria-haspopup", "menu");
-    exportBtn.setAttribute("aria-expanded", "false");
-    dom.exportBtn = exportBtn;
-
     const infoBtn = makeActionBtn(
       "Info",
       "I",
@@ -7330,8 +7676,6 @@
 
     topbarRight.appendChild(speakBtn);
     topbarRight.appendChild(copyBtn);
-    topbarRight.appendChild(vaultBtn);
-    topbarRight.appendChild(exportBtn);
     topbarRight.appendChild(infoBtn);
     topbarRight.appendChild(keysBtn);
 
@@ -7775,34 +8119,43 @@
     historyDrawer.setAttribute("aria-label", "History, Projects, Schedules, and Memory");
 
     const drawerHeader = el("div", "drawer-header");
-    drawerHeader.appendChild(
-      el("h2", "drawer-title", "History · Projects · Schedules · Memory")
-    );
-    const drawerClose = el("button", "w-btn", "Esc ×");
+    const drawerClose = el("button", "drawer-close-btn");
     drawerClose.type = "button";
+    drawerClose.setAttribute("aria-label", "Close drawer");
+    drawerClose.appendChild(el("span", "drawer-close-key", "esc"));
+    drawerClose.appendChild(el("span", "drawer-close-x", "×"));
     drawerClose.addEventListener("click", function () {
       toggleHistoryDrawer(false);
     });
     drawerHeader.appendChild(drawerClose);
 
     const drawerTabs = el("div", "drawer-tabs");
-    const tabHistory = el("button", "drawer-tab is-active", "History");
+    drawerTabs.setAttribute("role", "tablist");
+    const tabHistory = el("button", "drawer-tab is-active");
     tabHistory.type = "button";
+    tabHistory.setAttribute("role", "tab");
+    tabHistory.appendChild(el("span", "drawer-tab-label", "History"));
+    const tabHistoryCount = el("span", "drawer-tab-count", "");
+    tabHistoryCount.hidden = true;
+    tabHistory.appendChild(tabHistoryCount);
     tabHistory.addEventListener("click", function () {
       setDrawerTab("history");
     });
-    const tabProjects = el("button", "drawer-tab", "◈ Projects");
+    const tabProjects = el("button", "drawer-tab", "Projects");
     tabProjects.type = "button";
+    tabProjects.setAttribute("role", "tab");
     tabProjects.addEventListener("click", function () {
       setDrawerTab("projects");
     });
-    const tabSchedules = el("button", "drawer-tab", "⟳ Schedules");
+    const tabSchedules = el("button", "drawer-tab", "Schedules");
     tabSchedules.type = "button";
+    tabSchedules.setAttribute("role", "tab");
     tabSchedules.addEventListener("click", function () {
       setDrawerTab("schedules");
     });
     const tabMemory = el("button", "drawer-tab", "Memory");
     tabMemory.type = "button";
+    tabMemory.setAttribute("role", "tab");
     tabMemory.addEventListener("click", function () {
       setDrawerTab("memory");
     });
@@ -7811,18 +8164,44 @@
     drawerTabs.appendChild(tabSchedules);
     drawerTabs.appendChild(tabMemory);
     dom.drawerTabHistory = tabHistory;
+    dom.drawerHistoryCount = tabHistoryCount;
     dom.drawerTabProjects = tabProjects;
     dom.drawerTabSchedules = tabSchedules;
     dom.drawerTabMemory = tabMemory;
 
     const searchWrap = el("div", "drawer-search-wrap");
     dom.drawerSearchWrap = searchWrap;
+    const searchBox = el("div", "drawer-search-box");
+    const searchIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    searchIcon.setAttribute("class", "drawer-search-icon");
+    searchIcon.setAttribute("viewBox", "0 0 16 16");
+    searchIcon.setAttribute("width", "14");
+    searchIcon.setAttribute("height", "14");
+    searchIcon.setAttribute("fill", "none");
+    searchIcon.setAttribute("aria-hidden", "true");
+    const searchCircle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    searchCircle.setAttribute("cx", "7");
+    searchCircle.setAttribute("cy", "7");
+    searchCircle.setAttribute("r", "4.75");
+    searchCircle.setAttribute("stroke", "currentColor");
+    searchCircle.setAttribute("stroke-width", "1.45");
+    const searchHandle = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    searchHandle.setAttribute("d", "M10.75 10.75L13.75 13.75");
+    searchHandle.setAttribute("stroke", "currentColor");
+    searchHandle.setAttribute("stroke-width", "1.45");
+    searchHandle.setAttribute("stroke-linecap", "round");
+    searchIcon.appendChild(searchCircle);
+    searchIcon.appendChild(searchHandle);
+    searchBox.appendChild(searchIcon);
+
     const searchInput = el("input", "drawer-search-input");
     searchInput.type = "search";
-    searchInput.placeholder = "Search recall… (/ to filter)";
+    searchInput.placeholder = "Search history…";
+    searchInput.setAttribute("aria-label", "Search history");
     let searchTimer = null;
     searchInput.addEventListener("input", function () {
       clearTimeout(searchTimer);
+      syncDrawerSearchUi();
       const q = searchInput.value.trim();
       if (state.drawerTab === "projects") {
         renderDrawerProjects(q);
@@ -7833,15 +8212,18 @@
         return;
       }
       searchTimer = setTimeout(function () {
-        hostSearchHistory(q);
+        if (!hostSearchHistory(q)) {
+          renderHistoryResults(state.history);
+        }
       }, 130);
     });
+    searchInput.addEventListener("focus", syncDrawerSearchUi);
+    searchInput.addEventListener("blur", syncDrawerSearchUi);
     searchInput.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
         searchInput.blur();
-        toggleHistoryDrawer(false);
       } else if (ev.key === "ArrowDown" || (ev.ctrlKey && ev.key.toLowerCase() === "n")) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -7856,15 +8238,41 @@
         activateSelectedDrawerItem();
       }
     });
-    searchWrap.appendChild(searchInput);
+    searchBox.appendChild(searchInput);
+
+    const searchKbd = el("kbd", "drawer-search-kbd", "/");
+    searchKbd.setAttribute("aria-hidden", "true");
+    searchBox.appendChild(searchKbd);
+
+    const searchClear = el("button", "drawer-search-clear", "×");
+    searchClear.type = "button";
+    searchClear.hidden = true;
+    searchClear.setAttribute("aria-label", "Clear search");
+    searchClear.addEventListener("click", function () {
+      searchInput.value = "";
+      syncDrawerSearchUi();
+      searchInput.focus();
+      if (state.drawerTab === "projects") {
+        renderDrawerProjects("");
+      } else if (state.drawerTab === "schedules") {
+        renderDrawerSchedules("");
+      } else if (!hostSearchHistory("")) {
+        renderHistoryResults(state.history);
+      }
+    });
+    searchBox.appendChild(searchClear);
+
+    searchWrap.appendChild(searchBox);
     dom.drawerSearch = searchInput;
+    dom.drawerSearchKbd = searchKbd;
+    dom.drawerSearchClear = searchClear;
 
     const drawerProjectsToggleRow = el("div", "drawer-projects-toggle-row");
     drawerProjectsToggleRow.hidden = true;
-    drawerProjectsToggleRow.appendChild(el("span", "w-muted", "Filter:"));
-    const drawerProjectsToggleBtn = el("button", "w-btn", "Active & Planning");
+    drawerProjectsToggleRow.appendChild(el("span", "drawer-filter-label", "SCOPE"));
+    const drawerProjectsToggleBtn = el("button", "drawer-filter-toggle", "Active & planning");
     drawerProjectsToggleBtn.type = "button";
-    drawerProjectsToggleBtn.title = "Toggle between Active & Planning and All statuses";
+    drawerProjectsToggleBtn.title = "Toggle between Active & planning and All projects";
     drawerProjectsToggleBtn.addEventListener("click", function () {
       state.projectsIncludeAll = !state.projectsIncludeAll;
       syncDrawerProjectsToggleUi();
@@ -7881,10 +8289,16 @@
     const drawerContent = el("div", "drawer-content");
     const recSec = el("div", "");
     dom.drawerListWrap = recSec;
-    const secTitle = el("div", "drawer-section-title", "Recent Chats");
+    const secTitle = el("div", "drawer-section-title", "");
+    secTitle.hidden = true;
     dom.drawerSectionTitle = secTitle;
     recSec.appendChild(secTitle);
     const recList = el("div", "drawer-list");
+    recList.addEventListener("pointermove", function () {
+      if (drawerSelectedIdx >= 0 && !(dom.drawerSearch && dom.drawerSearch.value.trim())) {
+        clearDrawerSelection();
+      }
+    });
     recSec.appendChild(recList);
     dom.drawerHistoryList = recList;
 
@@ -7925,7 +8339,7 @@
     });
 
     const memoryActionsRow = el("div", "memory-actions-row");
-    const memoryReloadBtn = el("button", "w-btn", "Reload");
+    const memoryReloadBtn = el("button", "drawer-action-btn", "Reload");
     memoryReloadBtn.type = "button";
     memoryReloadBtn.addEventListener("click", function () {
       state.memory.loading = true;
@@ -7933,8 +8347,10 @@
       renderMemoryPanel(false);
       hostLoadMemory();
     });
-    const memorySaveBtn = el("button", "w-btn w-btn-primary", "Save (Ctrl+S)");
+    const memorySaveBtn = el("button", "drawer-action-btn is-primary");
     memorySaveBtn.type = "button";
+    memorySaveBtn.appendChild(el("span", "", "Save"));
+    memorySaveBtn.appendChild(el("kbd", "drawer-row-kbd", "^S"));
     memorySaveBtn.addEventListener("click", function () {
       saveMemoryFromEditor();
     });
@@ -8036,10 +8452,8 @@
       ["Ctrl+W", "Delete previous word (in input)"],
       ["Ctrl+G", "Edit prompt in Neovim"],
       ["s", "Speak / stop TTS"],
-      ["P", "Projects view"],
-      ["S", "Scheduled Actions view"],
-      ["h", "History, Projects & Schedules drawer"],
-      ["M", "Memory Editor drawer"],
+      ["h", "Open sidebar (h / p / s / m switch tabs)"],
+      ["M", "Open Memory Editor tab"],
       ["y / Y", "Copy selection / full MD"],
       ["#", "Copy thread & turn ID"],
       ["v", "Save to Vault daily note"],
@@ -8208,9 +8622,6 @@
         ev.stopPropagation();
         if (activeEditable === dom.findInput) {
           closeFindBar(true);
-        } else if (activeEditable === dom.drawerSearch) {
-          activeEditable.blur();
-          toggleHistoryDrawer(false);
         } else {
           if (typeof activeEditable.blur === "function") activeEditable.blur();
         }
@@ -8375,39 +8786,79 @@
 
     /* Drawer-open keyboard navigation */
     if (isHistoryDrawerOpen()) {
-      if (state.drawerTab === "memory") {
-        if (ev.key === "h" || ev.key === "q") {
+      switch (ev.key) {
+        case "h":
+          ev.preventDefault();
+          if (state.drawerTab !== "history") {
+            setDrawerTab("history");
+          } else {
+            toggleHistoryDrawer(false);
+          }
+          return;
+        case "p":
+          ev.preventDefault();
+          if (state.drawerTab !== "projects") {
+            setDrawerTab("projects");
+          } else {
+            openProjectsOverviewView();
+            toggleHistoryDrawer(false);
+          }
+          return;
+        case "s":
+          ev.preventDefault();
+          if (state.drawerTab !== "schedules") {
+            setDrawerTab("schedules");
+          } else {
+            openSchedulesOverviewView();
+            toggleHistoryDrawer(false);
+          }
+          return;
+        case "m":
+          ev.preventDefault();
+          if (state.drawerTab !== "memory") {
+            setDrawerTab("memory");
+          } else if (dom.memoryTextarea) {
+            dom.memoryTextarea.focus();
+          }
+          return;
+        case "i":
+          if (state.drawerTab === "memory" && dom.memoryTextarea) {
+            ev.preventDefault();
+            dom.memoryTextarea.focus();
+          }
+          return;
+        case "q":
           ev.preventDefault();
           toggleHistoryDrawer(false);
-        }
-        return;
-      }
-      switch (ev.key) {
+          return;
         case "/":
-          ev.preventDefault();
-          if (dom.drawerSearch) {
-            dom.drawerSearch.focus();
-            dom.drawerSearch.select();
+          if (state.drawerTab !== "memory") {
+            ev.preventDefault();
+            if (dom.drawerSearch) {
+              dom.drawerSearch.focus();
+              dom.drawerSearch.select();
+            }
           }
           return;
         case "ArrowDown":
         case "j":
-          ev.preventDefault();
-          moveDrawerSelection(1);
+          if (state.drawerTab !== "memory") {
+            ev.preventDefault();
+            moveDrawerSelection(1);
+          }
           return;
         case "ArrowUp":
         case "k":
-          ev.preventDefault();
-          moveDrawerSelection(-1);
+          if (state.drawerTab !== "memory") {
+            ev.preventDefault();
+            moveDrawerSelection(-1);
+          }
           return;
         case "Enter":
-          ev.preventDefault();
-          activateSelectedDrawerItem();
-          return;
-        case "h":
-        case "q":
-          ev.preventDefault();
-          toggleHistoryDrawer(false);
+          if (state.drawerTab !== "memory") {
+            ev.preventDefault();
+            activateSelectedDrawerItem();
+          }
           return;
         default:
           return;
@@ -8477,14 +8928,6 @@
       case "s":
         ev.preventDefault();
         toggleSpeakCurrent();
-        break;
-      case "S":
-        ev.preventDefault();
-        toggleSchedulesView();
-        break;
-      case "P":
-        ev.preventDefault();
-        toggleProjectsView();
         break;
       case "h":
         ev.preventDefault();

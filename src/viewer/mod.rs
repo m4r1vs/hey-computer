@@ -11,6 +11,7 @@
 //! `hey-computer.sock`, and executes host actions.
 
 pub mod actions;
+pub mod instance;
 pub mod loader;
 pub mod palette;
 pub mod stream;
@@ -55,6 +56,10 @@ use self::actions::{
     resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
     save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
     validate_remarkable_url,
+};
+use self::instance::{
+    FocusRequest, ViewerInstanceHandle, ViewerTarget, focus_hyprland_window_by_pid,
+    normalize_state_dir, resolve_initial_target, resolve_thread_target, try_focus_existing,
 };
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
@@ -330,6 +335,8 @@ struct AppState {
     exported_text_cache: RefCell<HashMap<PathBuf, String>>,
     app_id: String,
     external_editor_active: Cell<bool>,
+    instance_handle: Option<ViewerInstanceHandle>,
+    focus_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<FocusRequest>>>,
 }
 
 const START_BRIDGE_JS: &str = r#"
@@ -1295,9 +1302,43 @@ fn persist_view_state(state: &AppState) {
     }
 }
 
+fn sync_instance_target(state: &AppState) {
+    let Some(ref handle) = state.instance_handle else {
+        return;
+    };
+    let last = state.last_view_state.borrow();
+    let thread = state.active_thread.borrow();
+    let project_slug = state.active_project_slug.borrow();
+    let schedule_target = state.active_schedule_target.borrow();
+    let file_path = last.file.as_deref().map(Path::new);
+    let mut target = resolve_initial_target(
+        &last.view_mode,
+        &thread,
+        file_path,
+        project_slug.as_deref().or(last.project_slug.as_deref()),
+        schedule_target
+            .as_deref()
+            .or(last.schedule_target.as_deref()),
+    );
+    if matches!(target, ViewerTarget::Empty)
+        && last.view_mode == "thread"
+        && let Some(cid) = state
+            .active_conversation_id
+            .get()
+            .or_else(|| state.latest_turn_id.get())
+            .filter(|&id| id > 0)
+    {
+        target = ViewerTarget::Thread {
+            conversation_id: cid,
+        };
+    }
+    handle.set_target(target);
+}
+
 /// Single-flight, latest-wins background persistence for scroll and view-mode
 /// updates so the GTK4 main thread never touches SQLite or disk while reading.
 fn persist_view_state_async(state: &Rc<AppState>) {
+    sync_instance_target(state);
     if state.cli.snapshot.is_some() || state.state_dir.is_none() {
         return;
     }
@@ -1489,6 +1530,40 @@ pub fn run() -> Result<()> {
     };
     glib::set_prgname(Some(&app_id));
 
+    let initial_target = resolve_initial_target(
+        initial_view,
+        &initial_thread,
+        cli.file.as_deref(),
+        initial_project_slug.as_deref(),
+        initial_schedule_target.as_deref(),
+    );
+
+    let (instance_handle, focus_rx) = if cli.snapshot.is_none() {
+        let focus_req = FocusRequest {
+            state_dir: normalize_state_dir(state_dir.as_deref()),
+            target: initial_target.clone(),
+            turn_id: latest_turn_id,
+            focus_composer: cli.focus_composer,
+            open_history: cli.history || cli.recall.is_some(),
+            open_memory: cli.memory,
+            recall_query: cli.recall.clone(),
+            initial_find: cli.initial_find.clone(),
+        };
+        if let Some(existing_pid) = try_focus_existing(&focus_req) {
+            focus_hyprland_window_by_pid(existing_pid);
+            return Ok(());
+        }
+        match ViewerInstanceHandle::start(state_dir.as_deref(), initial_target) {
+            Ok((handle, rx)) => (Some(handle), Some(rx)),
+            Err(err) => {
+                tracing::debug!("cannot bind viewer instance socket: {err:#}");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let initial_active_conv = initial_thread.active_conversation_id;
     let state = Rc::new(AppState {
         cli,
@@ -1528,6 +1603,8 @@ pub fn run() -> Result<()> {
         exported_text_cache: RefCell::new(HashMap::new()),
         app_id: app_id.clone(),
         external_editor_active: Cell::new(false),
+        instance_handle,
+        focus_rx: RefCell::new(focus_rx),
     });
     seed_hidden_cache_from_thread(&state, &state.active_thread.borrow());
     persist_view_state(&state);
@@ -1838,6 +1915,75 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             glib::timeout_add_local_once(Duration::from_millis(350), move || {
                 capture_snapshot_and_quit(&wv, &out, &app_inner);
             });
+        });
+    }
+
+    if let Some(mut focus_rx) = state.focus_rx.borrow_mut().take() {
+        let state_focus = Rc::clone(state);
+        let wv_focus = webview.clone();
+        let win_focus = window.clone();
+        glib::spawn_future_local(async move {
+            while let Some(req) = focus_rx.recv().await {
+                if let ViewerTarget::Thread { conversation_id } = req.target
+                    && state_focus.active_stream_abort.borrow().is_none()
+                    && let Some(dir) = state_focus.state_dir.clone()
+                {
+                    let target_tid = req.turn_id.unwrap_or(conversation_id);
+                    let cur_tid = state_focus.latest_turn_id.get();
+                    if cur_tid != Some(target_tid) {
+                        let drop_cap = state_focus.cli.drop_cap;
+                        let st = Rc::clone(&state_focus);
+                        let wv = wv_focus.clone();
+                        let win = win_focus.clone();
+                        let load_gen = st.thread_load_gen.get().wrapping_add(1);
+                        st.thread_load_gen.set(load_gen);
+                        glib::spawn_future_local(async move {
+                            let outcome = gio::spawn_blocking(move || {
+                                let loaded = load_thread_for_turn(&dir, target_tid, drop_cap)?;
+                                let dates = load_activated_day_plan_dates(Some(&dir));
+                                Ok::<_, anyhow::Error>((loaded, dates))
+                            })
+                            .await;
+                            if st.thread_load_gen.get() != load_gen {
+                                return;
+                            }
+                            if let Ok(Ok((Some((thread, latest_id)), dates))) = outcome {
+                                seed_hidden_cache_from_thread(&st, &thread);
+                                st.latest_turn_id.set(Some(latest_id));
+                                st.active_conversation_id.set(thread.active_conversation_id);
+                                win.set_title(Some(&format_window_title(&thread.title)));
+                                let target = resolve_thread_target(&thread, None);
+                                if let Some(ref handle) = st.instance_handle {
+                                    handle.set_target(target);
+                                }
+                                dispatch_to_js(
+                                    &wv,
+                                    &json!({
+                                        "type": "thread_loaded",
+                                        "turnId": target_tid,
+                                        "latestTurnId": latest_id,
+                                        "thread": &thread,
+                                        "activatedDayPlanDates": dates,
+                                    }),
+                                );
+                                *st.active_thread.borrow_mut() = thread;
+                            }
+                        });
+                    }
+                }
+                dispatch_to_js(
+                    &wv_focus,
+                    &json!({
+                        "type": "viewer_focus",
+                        "focusComposer": req.focus_composer,
+                        "openHistory": req.open_history,
+                        "openMemory": req.open_memory,
+                        "recallQuery": req.recall_query,
+                        "initialFind": req.initial_find,
+                    }),
+                );
+                win_focus.present();
+            }
         });
     }
 
@@ -6934,6 +7080,7 @@ fn handle_stream_ui_event(
             }
             state.active_conversation_id.set(Some(conversation_id));
             state.latest_turn_id.set(Some(turn_id));
+            sync_instance_target(state);
             let status_str = thread_run_state_as_str(status);
             dispatch_to_js(
                 webview,
@@ -7008,6 +7155,7 @@ fn handle_stream_ui_event(
             question,
         } => {
             state.active_conversation_id.set(Some(conversation_id));
+            sync_instance_target(state);
             dispatch_to_js(
                 webview,
                 &json!({
@@ -7338,6 +7486,7 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
 
     state.active_stream_seq.set(seq);
     state.active_conversation_id.set(Some(conversation_id));
+    sync_instance_target(state);
 
     let abort_handle = spawn_attach_stream(
         AttachStreamParams {
@@ -9575,6 +9724,8 @@ mod tests {
             exported_text_cache: RefCell::new(HashMap::new()),
             app_id: super::DEFAULT_APP_ID.to_string(),
             external_editor_active: Cell::new(false),
+            instance_handle: None,
+            focus_rx: RefCell::new(None),
         };
 
         let next_data = json!({"artist": "New Artist", "album": "New Album"});
@@ -9870,6 +10021,8 @@ mod tests {
             exported_text_cache: RefCell::new(HashMap::new()),
             app_id: super::DEFAULT_APP_ID.to_string(),
             external_editor_active: Cell::new(false),
+            instance_handle: None,
+            focus_rx: RefCell::new(None),
         };
         super::persist_view_state(&app_state);
         let after_hidden = super::actions::load_viewer_resume_state(Some(&state_dir)).unwrap();
@@ -10088,6 +10241,8 @@ mod tests {
             exported_text_cache: RefCell::new(HashMap::new()),
             app_id: super::DEFAULT_APP_ID.to_string(),
             external_editor_active: Cell::new(false),
+            instance_handle: None,
+            focus_rx: RefCell::new(None),
         };
 
         let cur_doc =
@@ -10154,6 +10309,8 @@ mod tests {
             exported_text_cache: RefCell::new(HashMap::new()),
             app_id: super::DEFAULT_APP_ID.to_string(),
             external_editor_active: Cell::new(false),
+            instance_handle: None,
+            focus_rx: RefCell::new(None),
         };
 
         super::detach_active_stream(&app_state);
@@ -10921,6 +11078,7 @@ date: 2026-12-07
             latest_status: None,
             pending_question: None,
             created_at: "2026-12-07 15:00".to_string(),
+            is_stt: false,
         };
 
         let mut feed = ViewerHistoryFeed {
