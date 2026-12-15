@@ -28,6 +28,7 @@
   --primary-color: 115, 132, 50;         /* #738432 Flexoki olive (overridden live by wallpaper palette) */
   --secondary-color: 74, 105, 158;       /* #4A699E Flexoki steel blue (links) */
   --on-primary-color: #FFFCF0;
+  --on-accent-color: #FFFCF0;
 
   /* Flexoki Light semantic accents */
   --fx-red: #AF3029;
@@ -97,6 +98,7 @@
   --primary-color: 156, 206, 153;        /* #9CCE99 sage green */
   --secondary-color: 97, 194, 121;       /* #61C279 leaf green (links) */
   --on-primary-color: #100F0F;
+  --on-accent-color: #100F0F;
 
   /* Flexoki Dark semantic accents */
   --fx-red: #D14D41;
@@ -156,6 +158,7 @@
     --primary-color: 156, 206, 153;
     --secondary-color: 97, 194, 121;
     --on-primary-color: #100F0F;
+    --on-accent-color: #100F0F;
 
     --fx-red: #D14D41;
     --fx-red-rgb: 209, 77, 65;
@@ -567,7 +570,7 @@ select {
 .reading-shell {
   flex: 1;
   width: 100%;
-  padding: 2.3rem 1.8rem 9rem 1.8rem;
+  padding: 2.3rem 1.8rem calc(var(--composer-dock-height, 5.5rem) + 2.5rem) 1.8rem;
 }
 
 .reading-column {
@@ -3131,87 +3134,62 @@ math * {
 
 .composer-textarea::placeholder {
   color: rgba(var(--secondary-text-color), 0.76);
-}
-
-.composer-send-btn {
-  appearance: none;
-  border: none;
-  background-color: rgb(var(--primary-color));
-  color: var(--on-primary-color, #FFFCF0);
-  padding: 0.42rem 0.82rem;
-  border-radius: 8px;
-  font-size: 0.82rem;
-  font-weight: 700;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: filter 120ms ease, transform 90ms ease, background-color 150ms ease;
-}
-
-.composer-send-btn:hover {
-  filter: brightness(1.06);
-}
-
-.composer-send-btn:active {
-  transform: translateY(1px);
-}
-
-.composer-send-btn:disabled {
-  opacity: 0.52;
-  cursor: default;
-  filter: none;
+  font-style: italic;
 }
 
 .composer-profile-pill {
   appearance: none;
-  border: 1px solid var(--hairline-border);
-  background-color: rgba(var(--bg-color), 0.72);
-  color: rgb(var(--secondary-text-color));
-  padding: 0.34rem 0.62rem;
-  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  height: calc(0.9rem * 1.45 + 0.76rem);
+  padding: 0 0.82rem;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 0.75rem;
-  font-weight: 600;
-  line-height: 1.2;
-  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
-  align-self: center;
-  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  align-self: flex-end;
+  cursor: pointer;
+  background-color: rgb(var(--primary-color));
+  color: var(--on-primary-color, #FFFCF0);
+  transition: filter 120ms ease, transform 90ms ease, background-color 150ms ease, color 150ms ease;
 }
 
 .composer-profile-pill:hover:not(:disabled) {
-  border-color: var(--card-border-strong);
-  color: rgb(var(--primary-text-color));
+  filter: brightness(1.06);
+}
+
+.composer-profile-pill:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .composer-profile-pill:disabled {
-  opacity: 0.75;
   cursor: default;
+  filter: none;
 }
 
 .composer-profile-pill[data-badge="auto"] {
-  color: rgb(var(--primary-color));
-  border-color: rgba(var(--primary-color), 0.32);
-  background-color: rgba(var(--primary-color), 0.09);
+  background-color: rgb(var(--primary-color));
+  color: var(--on-primary-color, #FFFCF0);
 }
 
 .composer-profile-pill[data-badge="fast"] {
-  color: var(--fx-cyan);
-  border-color: rgba(var(--fx-cyan-rgb), 0.34);
-  background-color: rgba(var(--fx-cyan-rgb), 0.09);
+  background-color: var(--fx-cyan);
+  color: var(--on-accent-color, #FFFCF0);
 }
 
 .composer-profile-pill[data-badge="deep"] {
-  color: var(--fx-purple);
-  border-color: rgba(var(--fx-purple-rgb), 0.34);
-  background-color: rgba(var(--fx-purple-rgb), 0.09);
+  background-color: var(--fx-purple);
+  color: var(--on-accent-color, #FFFCF0);
 }
 
 .composer-profile-pill[data-badge="carbon"] {
-  color: var(--fx-magenta);
-  border-color: rgba(var(--fx-magenta-rgb), 0.36);
-  background-color: rgba(var(--fx-magenta-rgb), 0.11);
+  background-color: var(--fx-magenta);
+  color: var(--on-accent-color, #FFFCF0);
 }
 
 /* ==========================================================================
@@ -4699,14 +4677,20 @@ math * {
 
 .composer-steer-btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 1px solid rgba(var(--fx-orange-rgb), 0.45);
   background-color: rgba(var(--fx-orange-rgb), 0.11);
   color: var(--fx-orange);
-  padding: 0.42rem 0.72rem;
+  height: calc(0.9rem * 1.45 + 0.76rem);
+  padding: 0 0.72rem;
   border-radius: 8px;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 0.76rem;
   font-weight: 700;
+  line-height: 1;
+  align-self: flex-end;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -4783,7 +4767,7 @@ math * {
   }
 
   .reading-shell {
-    padding: 1.75rem 1.15rem 8.8rem 1.15rem;
+    padding: 1.75rem 1.15rem calc(var(--composer-dock-height, 5.5rem) + 2.5rem) 1.15rem;
   }
 
   .tasks-grid,

@@ -1116,8 +1116,7 @@
   let dropCapEnabled = state.dropCap;
   let showTurnInfo = false;
 
-  const DEFAULT_COMPOSER_PLACEHOLDER =
-    "Ask Computer a follow-up… (i to focus, Ctrl+Enter to send, Esc for Normal)";
+  const DEFAULT_COMPOSER_PLACEHOLDER = "i to focus";
 
   function isTurnActiveStatus(status) {
     const st = String(status || "").toLowerCase();
@@ -1160,22 +1159,9 @@
   function getComposerPlaceholder() {
     if (activeStreamRef) {
       if (hasActivePendingQuestion()) {
-        return "Reply to question… (Enter to answer, Shift+Enter for newline)";
+        return "Reply to question…";
       }
-      return "Queue a follow-up… (Enter to queue, Ctrl+Shift+Enter to steer now)";
-    }
-    if (state.viewMode === "project_detail" && state.projectDetail && state.projectDetail.summary) {
-      const slug = state.projectDetail.summary.slug || state.activeProjectSlug;
-      if (slug) {
-        return "Ask Computer in " + slug + "… (i to focus, Ctrl+Enter to send, Esc for Normal)";
-      }
-    }
-    if (state.viewMode === "thread" && state.thread && state.thread.projectSlug) {
-      return (
-        "Ask Computer in " +
-        state.thread.projectSlug +
-        "… (i to focus, Ctrl+Enter to send, Esc for Normal)"
-      );
+      return "Queue a follow-up…";
     }
     return DEFAULT_COMPOSER_PLACEHOLDER;
   }
@@ -1550,16 +1536,6 @@
   function syncComposerState() {
     const isRunning = Boolean(activeStreamRef);
     const awaitingReply = hasActivePendingQuestion();
-    if (dom.sendBtn) {
-      dom.sendBtn.disabled = false;
-      if (!isRunning) {
-        dom.sendBtn.textContent = "Send ↵";
-      } else if (awaitingReply) {
-        dom.sendBtn.textContent = "Reply ↵";
-      } else {
-        dom.sendBtn.textContent = "Queue ↵";
-      }
-    }
     if (dom.steerBtn) {
       dom.steerBtn.hidden = !isRunning || awaitingReply;
     }
@@ -1568,6 +1544,81 @@
       dom.composerCard.classList.toggle("is-awaiting-reply", awaitingReply);
     }
     syncComposerPlaceholder();
+  }
+
+  function insertTextAtCursor(inputEl, text) {
+    if (!inputEl || inputEl.readOnly || inputEl.disabled) return;
+    const val = String(inputEl.value || "");
+    const start = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : val.length;
+    const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : start;
+    if (typeof inputEl.setRangeText === "function") {
+      inputEl.setRangeText(text, start, end, "end");
+    } else {
+      inputEl.value = val.slice(0, start) + text + val.slice(end);
+      const nextPos = start + text.length;
+      if (typeof inputEl.setSelectionRange === "function") {
+        inputEl.setSelectionRange(nextPos, nextPos);
+      }
+    }
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function deleteWordBackward(inputEl) {
+    if (!inputEl || inputEl.readOnly || inputEl.disabled) return;
+    if (typeof inputEl.value !== "string" || typeof inputEl.selectionStart !== "number") return;
+    const start = inputEl.selectionStart;
+    const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : start;
+    if (start !== end) {
+      if (typeof inputEl.setRangeText === "function") {
+        inputEl.setRangeText("", start, end, "end");
+      } else {
+        inputEl.value = inputEl.value.slice(0, start) + inputEl.value.slice(end);
+        inputEl.setSelectionRange(start, start);
+      }
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    if (start === 0) return;
+
+    const before = inputEl.value.slice(0, start);
+    let idx = start;
+    let skippedSpaces = false;
+    while (idx > 0 && (before[idx - 1] === " " || before[idx - 1] === "\t")) {
+      idx -= 1;
+      skippedSpaces = true;
+    }
+
+    if (idx > 0 && before[idx - 1] === "\n") {
+      if (!skippedSpaces) {
+        idx -= 1;
+        if (idx > 0 && before[idx - 1] === "\r") {
+          idx -= 1;
+        }
+      }
+    } else if (idx > 0) {
+      const isWordChar = function (ch) {
+        return /[\p{L}\p{N}_]/u.test(ch);
+      };
+      if (isWordChar(before[idx - 1])) {
+        while (idx > 0 && isWordChar(before[idx - 1])) {
+          idx -= 1;
+        }
+      } else {
+        while (idx > 0 && !/\s/.test(before[idx - 1]) && !isWordChar(before[idx - 1])) {
+          idx -= 1;
+        }
+      }
+    }
+
+    if (idx < start) {
+      if (typeof inputEl.setRangeText === "function") {
+        inputEl.setRangeText("", idx, start, "end");
+      } else {
+        inputEl.value = inputEl.value.slice(0, idx) + inputEl.value.slice(start);
+        inputEl.setSelectionRange(idx, idx);
+      }
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    }
   }
 
   function syncComposerBusy() {
@@ -7432,7 +7483,50 @@
     /* 3. Clean Sticky Bottom Follow-Up Composer */
     const composerDock = el("footer", "composer-dock");
     const composerCard = el("form", "composer-card");
+    dom.composerDock = composerDock;
     dom.composerCard = composerCard;
+
+    let lastComposerDockHeight = 0;
+
+    function syncComposerDockClearance(adjustScroll) {
+      if (!dom.composerDock) return;
+      const dockRect = dom.composerDock.getBoundingClientRect();
+      const newHeight = Math.ceil(dockRect.height);
+      if (newHeight <= 0) return;
+
+      const prevHeight = lastComposerDockHeight;
+      const delta = prevHeight > 0 ? newHeight - prevHeight : 0;
+
+      let shouldPushScroll = false;
+      let targetY = null;
+      if (adjustScroll && delta !== 0 && prevHeight > 0) {
+        const nearBottom =
+          window.scrollY + window.innerHeight >=
+          document.documentElement.scrollHeight - Math.max(0, delta) - 200;
+        let wouldOverlap = false;
+        if (delta > 0 && dom.readingColumn) {
+          const colRect = dom.readingColumn.getBoundingClientRect();
+          wouldOverlap = colRect.bottom > dockRect.top - 16;
+        }
+        shouldPushScroll = nearBottom || wouldOverlap;
+        if (shouldPushScroll) {
+          targetY = Math.max(0, window.scrollY + delta);
+        }
+      }
+
+      if (newHeight !== prevHeight) {
+        document.documentElement.style.setProperty(
+          "--composer-dock-height",
+          newHeight + "px"
+        );
+        lastComposerDockHeight = newHeight;
+      }
+
+      if (shouldPushScroll && targetY !== null) {
+        cancelScrollAnim();
+        window.scrollTo({ top: targetY, behavior: "instant" });
+      }
+    }
 
     const textarea = el("textarea", "composer-textarea");
     textarea.rows = 1;
@@ -7446,8 +7540,8 @@
     function autoResizeComposer() {
       textarea.style.height = "auto";
       textarea.style.height = Math.min(150, textarea.scrollHeight) + "px";
+      syncComposerDockClearance(true);
     }
-
     function submitComposer(steerMode) {
       const val = textarea.value.trim();
       if (!val) return;
@@ -7510,19 +7604,38 @@
 
     textarea.addEventListener("input", autoResizeComposer);
     textarea.addEventListener("keydown", function (ev) {
+      if (ev.isComposing) return;
+
+      if (
+        ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.metaKey &&
+        !ev.shiftKey &&
+        (ev.key === "w" || ev.key === "W")
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        deleteWordBackward(textarea);
+        return;
+      }
+
       if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key === "Enter") {
         ev.preventDefault();
         submitComposer(Boolean(activeStreamRef) && !hasActivePendingQuestion());
-      } else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      } else if (
+        (ev.metaKey || ev.ctrlKey) &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        ev.key === "Enter"
+      ) {
         ev.preventDefault();
-        submitComposer(false);
+        insertTextAtCursor(textarea, "\n");
       } else if (
         ev.key === "Enter" &&
         !ev.shiftKey &&
         !ev.altKey &&
         !ev.ctrlKey &&
-        !ev.metaKey &&
-        activeStreamRef
+        !ev.metaKey
       ) {
         ev.preventDefault();
         submitComposer(false);
@@ -7571,10 +7684,6 @@
     });
     dom.steerBtn = steerBtn;
 
-    const sendBtn = el("button", "composer-send-btn", "Send ↵");
-    sendBtn.type = "submit";
-    dom.sendBtn = sendBtn;
-
     composerCard.addEventListener("submit", function (ev) {
       ev.preventDefault();
       submitComposer(false);
@@ -7583,11 +7692,20 @@
     composerCard.appendChild(textarea);
     composerCard.appendChild(profilePill);
     composerCard.appendChild(steerBtn);
-    composerCard.appendChild(sendBtn);
     composerDock.appendChild(composerCard);
     document.body.appendChild(composerDock);
     dom.composerInput = textarea;
     syncComposerState();
+
+    if (typeof ResizeObserver === "function") {
+      const dockObserver = new ResizeObserver(function () {
+        syncComposerDockClearance(true);
+      });
+      dockObserver.observe(composerDock);
+    }
+    requestAnimationFrame(function () {
+      syncComposerDockClearance(false);
+    });
 
     /* 4. Slide-Over History & Schedules Drawer (inert when closed) */
     const drawerBackdrop = el("div", "drawer-backdrop");
@@ -7858,9 +7976,10 @@
       ["/  or  Ctrl+f", "In-page search (smartcase)"],
       ["n / N", "Next / previous match"],
       ["i / c", "Focus follow-up composer"],
-      ["Ctrl+Enter", "Send follow-up prompt"],
-      ["Enter (running)", "Reply to question or queue follow-up"],
+      ["Enter", "Send follow-up prompt"],
+      ["Shift+Enter / Ctrl+Enter", "New line in prompt"],
       ["Ctrl+Shift+Enter", "Steer active thread immediately"],
+      ["Ctrl+W", "Delete previous word (in input)"],
       ["s", "Speak / stop TTS"],
       ["P", "Projects view"],
       ["S", "Scheduled Actions view"],
@@ -8085,10 +8204,25 @@
 
     /* Ctrl-* bindings MUST run BEFORE the modifier early-return */
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-      if (lowerKey === "q" || lowerKey === "w") {
+      if (lowerKey === "q" && !ev.shiftKey) {
         ev.preventDefault();
         hostCloseWindow();
         return;
+      }
+      if (lowerKey === "w" && !ev.shiftKey) {
+        if (isTextEditable(ev)) {
+          const target = resolveEventTarget(ev);
+          if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            deleteWordBackward(target);
+            return;
+          }
+        } else {
+          ev.preventDefault();
+          hostCloseWindow();
+          return;
+        }
       }
       if (lowerKey === "s" && isHistoryDrawerOpen() && state.drawerTab === "memory") {
         ev.preventDefault();

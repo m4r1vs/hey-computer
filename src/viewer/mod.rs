@@ -1632,7 +1632,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     });
 
     // GTK4 defense-in-depth keyboard controllers:
-    // 1. Capture: handles `Escape` before `page_ready` and `Ctrl+q`/`Ctrl+w` always.
+    // 1. Capture: handles `Escape` before `page_ready` and `Ctrl+q` always
+    //    (`Ctrl+w` is handled in JS so it deletes a word in inputs and closes in Normal mode).
     // 2. Bubble: fallback on unhandled `Escape` so the window always closes cleanly.
     let page_ready = Rc::new(Cell::new(false));
     {
@@ -1644,7 +1645,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             let ctrl_only = mods.contains(gdk::ModifierType::CONTROL_MASK)
                 && !mods.contains(gdk::ModifierType::ALT_MASK)
                 && !mods.contains(gdk::ModifierType::SUPER_MASK);
-            if ctrl_only && matches!(key, gdk::Key::q | gdk::Key::Q | gdk::Key::w | gdk::Key::W) {
+            if ctrl_only && matches!(key, gdk::Key::q | gdk::Key::Q) {
                 win_cap.close();
                 return glib::Propagation::Stop;
             }
