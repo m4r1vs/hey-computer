@@ -300,6 +300,10 @@
           RUST_LOG = "hey_computer=debug,info";
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
+
+        shellHook = ''
+          export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+        '';
       };
     });
   };

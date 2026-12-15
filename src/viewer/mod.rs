@@ -1544,6 +1544,7 @@ pub fn run() -> Result<()> {
 fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let web_context = WebContext::new();
     let assets_dir = state.assets_dir.clone();
+    let vault_dir = state.vault.clone();
     let boot_json = state.boot_json.clone();
     let force_theme = state.cli.force_theme;
     let fallback_palette = state.initial_palette.clone();
@@ -1555,6 +1556,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         serve_hc_scheme_request(
             request,
             &assets_dir,
+            vault_dir.as_deref(),
             &boot_json,
             force_theme,
             fallback_palette.as_ref(),
@@ -1716,7 +1718,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             && let Some(uri) = req.uri()
         {
             let uri_str = uri.as_str();
-            if uri_str.starts_with("hc://")
+            if uri_str.starts_with("hc://app/")
                 || uri_str.starts_with("about:blank")
                 || uri_str == "about:srcdoc"
             {
@@ -6500,10 +6502,13 @@ fn start_live_stream(
     *state.active_stream_abort.borrow_mut() = abort_handle;
 }
 
+const MAX_LOCAL_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn serve_hc_scheme_request(
     request: &URISchemeRequest,
     assets_dir: &Path,
+    vault_dir: Option<&Path>,
     boot_json: &str,
     force_theme: Option<ForceTheme>,
     fallback_palette: Option<&WallpaperPalette>,
@@ -6511,6 +6516,12 @@ fn serve_hc_scheme_request(
     first_index_load: &Cell<bool>,
     asset_cache: &RefCell<HashMap<String, glib::Bytes>>,
 ) {
+    let uri_str = request.uri().map(|u| u.to_string()).unwrap_or_default();
+    if let Some(raw_target) = parse_hc_local_image_uri(&uri_str) {
+        serve_local_image_request(request, &raw_target, vault_dir);
+        return;
+    }
+
     let raw_path = request
         .path()
         .map(|p| p.to_string())
@@ -6615,10 +6626,10 @@ pub fn build_shell_html_with_nonce(
         None => String::new(),
     };
     // Strict CSP: disallow arbitrary inline scripts and network exfiltration in
-    // the top shell while permitting `hc://app` assets and per-load nonced
-    // scripts inside sandboxed `srcdoc` custom_html iframes.
+    // the top shell while permitting `hc://app` assets, `hc://local` local
+    // images, and per-load nonced scripts inside sandboxed `srcdoc` iframes.
     let csp = format!(
-        "default-src 'none'; script-src 'self' hc://app 'nonce-{widget_nonce}'; style-src 'self' hc://app 'unsafe-inline'; img-src 'self' hc://app data: https: http:; font-src 'self' hc://app data:; frame-src about: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+        "default-src 'none'; script-src 'self' hc://app 'nonce-{widget_nonce}'; style-src 'self' hc://app 'unsafe-inline'; img-src 'self' hc://app hc://local data: https: http:; font-src 'self' hc://app data:; frame-src about: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
     );
     format!(
         "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
@@ -6634,6 +6645,210 @@ fn finish_gbytes(request: &URISchemeRequest, gbytes: &glib::Bytes, content_type:
     let len = gbytes.len() as i64;
     let stream = gio::MemoryInputStream::from_bytes(gbytes);
     request.finish(&stream, len, Some(content_type));
+}
+
+fn serve_local_image_request(
+    request: &URISchemeRequest,
+    raw_target: &str,
+    vault_dir: Option<&Path>,
+) {
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some((path, mime)) = resolve_local_image_path(raw_target, vault_dir, home_dir.as_deref())
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        finish_bytes(request, bytes, mime);
+        return;
+    }
+    let mut err = glib::Error::new(
+        gio::IOErrorEnum::NotFound,
+        "Local image not found or disallowed",
+    );
+    request.finish_error(&mut err);
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_component(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn parse_hc_local_image_uri(uri: &str) -> Option<String> {
+    let prefix = uri.get(..11)?;
+    if !prefix.eq_ignore_ascii_case("hc://local/") {
+        return None;
+    }
+    let rest = &uri[11..];
+    if let Some((path_part, query)) = rest.split_once('?') {
+        if path_part.is_empty() || path_part == "file" {
+            for pair in query.split('&') {
+                if let Some(encoded) = pair.strip_prefix("path=") {
+                    return percent_decode_uri_component(encoded);
+                }
+            }
+        }
+        return None;
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    percent_decode_uri_component(rest)
+}
+
+pub fn local_image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+pub fn resolve_local_image_path(
+    raw_target: &str,
+    vault_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<(PathBuf, &'static str)> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+
+    let candidate: PathBuf = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let mut after_scheme = &trimmed[7..];
+        if after_scheme
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            after_scheme = &after_scheme[9..];
+        }
+        let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+        let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+        let decoded = percent_decode_uri_component(no_query)?;
+        if !decoded.starts_with('/') || decoded.contains('\0') {
+            return None;
+        }
+        PathBuf::from(decoded)
+    } else if let Some(after_tilde) = trimmed.strip_prefix("~/") {
+        let home = home_dir?;
+        let cleaned = after_tilde
+            .split('#')
+            .next()
+            .unwrap_or(after_tilde)
+            .split('?')
+            .next()
+            .unwrap_or(after_tilde);
+        let lit = home.join(after_tilde);
+        if lit.exists() {
+            lit
+        } else {
+            let clean_path = home.join(cleaned);
+            if clean_path.exists() {
+                clean_path
+            } else if let Some(decoded) = percent_decode_uri_component(cleaned)
+                && !decoded.contains('\0')
+            {
+                home.join(decoded)
+            } else {
+                clean_path
+            }
+        }
+    } else if trimmed.starts_with('/') {
+        let cleaned = trimmed
+            .split('#')
+            .next()
+            .unwrap_or(trimmed)
+            .split('?')
+            .next()
+            .unwrap_or(trimmed);
+        let lit = PathBuf::from(trimmed);
+        if lit.exists() {
+            lit
+        } else {
+            let clean_path = PathBuf::from(cleaned);
+            if clean_path.exists() {
+                clean_path
+            } else if let Some(decoded) = percent_decode_uri_component(cleaned)
+                && decoded.starts_with('/')
+                && !decoded.contains('\0')
+            {
+                PathBuf::from(decoded)
+            } else {
+                clean_path
+            }
+        }
+    } else {
+        let cleaned = trimmed
+            .split('#')
+            .next()
+            .unwrap_or(trimmed)
+            .split('?')
+            .next()
+            .unwrap_or(trimmed);
+        let base_dir: PathBuf = match vault_dir {
+            Some(v) => v.to_path_buf(),
+            None => std::env::current_dir().ok()?,
+        };
+        let base_norm = normalize_lexical(&base_dir);
+        let joined = normalize_lexical(&base_norm.join(cleaned));
+        let resolved_rel = if joined.exists() {
+            joined
+        } else if let Some(decoded) = percent_decode_uri_component(cleaned)
+            && !decoded.contains('\0')
+        {
+            normalize_lexical(&base_norm.join(decoded))
+        } else {
+            joined
+        };
+        if !resolved_rel.starts_with(&base_norm) {
+            return None;
+        }
+        resolved_rel
+    };
+
+    // Enforce image extension on the requested path before resolving symlinks.
+    let _ = local_image_mime(&candidate)?;
+
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    // Re-check extension on canonical target to block symlinks to non-images
+    // (e.g., `evil.png -> /etc/passwd`).
+    let mime = local_image_mime(&canonical)?;
+
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+
+    Some((canonical, mime))
 }
 
 pub fn safe_join_asset(base: &Path, rel: &str) -> Option<PathBuf> {
@@ -7098,6 +7313,11 @@ mod tests {
             safe_join_asset(base, "viewer.css").as_deref(),
             Some(Path::new("/tmp/assets/viewer.css"))
         );
+        assert_eq!(
+            safe_join_asset(base, "fonts/Euler-Math.otf").as_deref(),
+            Some(Path::new("/tmp/assets/fonts/Euler-Math.otf"))
+        );
+        assert_eq!(super::mime_for_path("fonts/Euler-Math.otf"), "font/otf");
         assert!(safe_join_asset(base, "../Cargo.toml").is_none());
         assert!(safe_join_asset(base, "fonts/../../secret").is_none());
         assert!(safe_join_asset(base, "/etc/passwd").is_none());
@@ -9053,6 +9273,93 @@ mod tests {
     }
 
     #[test]
+    fn resolves_local_images_strictly_and_blocks_non_images_and_traversals() {
+        let root = temp_test_dir("local-images");
+        let home = root.join("home");
+        let vault = root.join("vault");
+        let attachments = vault.join("attachments");
+        std::fs::create_dir_all(home.join("Pictures")).unwrap();
+        std::fs::create_dir_all(&attachments).unwrap();
+
+        let abs_png = root.join("my chart.png");
+        let home_svg = home.join("Pictures/diag.svg");
+        let vault_webp = attachments.join("shot.webp");
+        let secret_txt = root.join("secret.txt");
+        std::fs::write(&abs_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&home_svg, b"<svg/>").unwrap();
+        std::fs::write(&vault_webp, b"RIFF").unwrap();
+        std::fs::write(&secret_txt, b"top-secret").unwrap();
+
+        // Symlink pretending to be a PNG pointing to a non-image file.
+        let evil_link = root.join("evil.png");
+        let _ = std::os::unix::fs::symlink(&secret_txt, &evil_link);
+
+        // URI parsing (percent-encoded query parameter & spaces/Unicode).
+        assert_eq!(
+            super::parse_hc_local_image_uri("hc://local/file?path=%2Ftmp%2Fmy%20chart.png")
+                .as_deref(),
+            Some("/tmp/my chart.png")
+        );
+        assert_eq!(
+            super::parse_hc_local_image_uri("hc://local/file?path=~%2FPictures%2F%CF%80.svg")
+                .as_deref(),
+            Some("~/Pictures/π.svg")
+        );
+        assert!(super::parse_hc_local_image_uri("hc://app/viewer.css").is_none());
+
+        // Absolute path.
+        let (p_abs, m_abs) =
+            super::resolve_local_image_path(abs_png.to_str().unwrap(), Some(&vault), Some(&home))
+                .expect("abs png");
+        assert_eq!(p_abs, std::fs::canonicalize(&abs_png).unwrap());
+        assert_eq!(m_abs, "image/png");
+
+        // `file://` URI with percent-encoded space.
+        let file_uri = format!("file://{}", abs_png.to_str().unwrap().replace(' ', "%20"));
+        let (p_file, m_file) =
+            super::resolve_local_image_path(&file_uri, Some(&vault), Some(&home))
+                .expect("file:// png");
+        assert_eq!(p_file, std::fs::canonicalize(&abs_png).unwrap());
+        assert_eq!(m_file, "image/png");
+
+        // Tilde path `~/...`.
+        let (p_home, m_home) =
+            super::resolve_local_image_path("~/Pictures/diag.svg", Some(&vault), Some(&home))
+                .expect("home svg");
+        assert_eq!(p_home, std::fs::canonicalize(&home_svg).unwrap());
+        assert_eq!(m_home, "image/svg+xml");
+
+        // Relative path inside vault.
+        let (p_rel, m_rel) =
+            super::resolve_local_image_path("attachments/shot.webp", Some(&vault), Some(&home))
+                .expect("vault webp");
+        assert_eq!(p_rel, std::fs::canonicalize(&vault_webp).unwrap());
+        assert_eq!(m_rel, "image/webp");
+
+        // Reject non-image files, symlinks to non-images, and `..` traversal out of vault.
+        assert!(
+            super::resolve_local_image_path(
+                secret_txt.to_str().unwrap(),
+                Some(&vault),
+                Some(&home)
+            )
+            .is_none()
+        );
+        assert!(
+            super::resolve_local_image_path("/etc/passwd", Some(&vault), Some(&home)).is_none()
+        );
+        assert!(
+            super::resolve_local_image_path(evil_link.to_str().unwrap(), Some(&vault), Some(&home))
+                .is_none()
+        );
+        assert!(
+            super::resolve_local_image_path("../my chart.png", Some(&vault), Some(&home)).is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn shell_html_sets_strict_csp_nonced_scripts_and_json_boot_block() {
         let html = super::build_shell_html_with_nonce(
             r#"{"theme":"auto"}"#,
@@ -9065,6 +9372,7 @@ mod tests {
         assert!(html.contains(r#"<meta http-equiv="Content-Security-Policy""#));
         assert!(html.contains("default-src 'none'"));
         assert!(html.contains("script-src 'self' hc://app 'nonce-deadbeef01234567'"));
+        assert!(html.contains("img-src 'self' hc://app hc://local data: https: http:"));
         assert!(html.contains("connect-src 'none'"));
         assert!(html.contains("object-src 'none'"));
         assert!(html.contains("base-uri 'none'"));

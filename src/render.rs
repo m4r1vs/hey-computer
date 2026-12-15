@@ -7,7 +7,7 @@ use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag,
 use pulldown_latex::config::{DisplayMode, RenderConfig};
 
 use crate::highlight::{escape_html, highlight_code};
-use crate::present::disarm_html;
+use crate::present::{disarm_html, is_allowed_image_extension};
 
 /// Cache of already-highlighted code blocks keyed by `(lang, raw_code)` so
 /// streaming re-renders don't re-run `syntect` on unchanged blocks.
@@ -134,6 +134,44 @@ fn render_markdown_inner(
                 code_index += 1;
                 transformed.push(Event::Html(block_html.into()));
             }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
+                if let Some(rewritten) = rewrite_image_dest_url(dest_url, interactive) {
+                    transformed.push(Event::Start(Tag::Image {
+                        link_type: *link_type,
+                        dest_url: rewritten.into(),
+                        title: title.clone(),
+                        id: id.clone(),
+                    }));
+                    i += 1;
+                } else {
+                    // Defense in depth: non-image local paths or disallowed schemes
+                    // never emit `<img>`.
+                    let mut alt_buf = String::new();
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < raw_events.len() && depth > 0 {
+                        match &raw_events[i] {
+                            Event::Start(Tag::Image { .. }) => depth += 1,
+                            Event::End(TagEnd::Image) => depth -= 1,
+                            Event::Text(t) | Event::Code(t) => alt_buf.push_str(t),
+                            Event::SoftBreak | Event::HardBreak => alt_buf.push(' '),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let label = if alt_buf.trim().is_empty() {
+                        "[image]".to_string()
+                    } else {
+                        format!("[image: {}]", alt_buf.trim())
+                    };
+                    transformed.push(Event::Text(label.into()));
+                }
+            }
             Event::InlineMath(tex) => {
                 transformed.push(Event::Html(render_math(tex, false).into()));
                 i += 1;
@@ -256,6 +294,87 @@ fn strip_callout_marker_from_first_paragraph<'a>(
         } else if matches!(events.get(*idx), Some(Event::SoftBreak | Event::HardBreak)) {
             *idx += 1;
         }
+    }
+}
+
+/// Percent-encode an arbitrary UTF-8 string for safe inclusion as a query
+/// parameter value (`RFC 3986` unreserved characters stay literal).
+fn percent_encode_uri_component(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Extract an RFC 3986 URI scheme if `s` starts with `<scheme>:`.
+fn extract_uri_scheme(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    for (idx, c) in chars {
+        if c == ':' {
+            return Some((s[..idx].to_ascii_lowercase(), &s[idx + 1..]));
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Validate and (for interactive viewer rendering) rewrite Markdown image URLs:
+/// - `https://` and `http://` render directly as `<img src="…">`.
+/// - Local image links (`/abs`, `~/…`, `file://…`, relative paths) with an
+///   allowed image extension route through `hc://local/file?path=…` in
+///   interactive viewer mode, and stay untouched (zero `hc://` URIs) in
+///   standalone HTML exports.
+/// - Disallowed schemes (`javascript:`, `vbscript:`, `data:`, `blob:`, `ftp:`,
+///   `hc:`, protocol-relative `//`) or non-image local paths return `None`.
+fn rewrite_image_dest_url(dest_url: &str, interactive: bool) -> Option<String> {
+    let trimmed = dest_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.contains('\0') {
+        return None;
+    }
+
+    if let Some((scheme, after_colon)) = extract_uri_scheme(trimmed) {
+        match scheme.as_str() {
+            "http" | "https" if after_colon.starts_with("//") => {
+                return Some(trimmed.to_string());
+            }
+            "file" if after_colon.starts_with("//") && is_allowed_image_extension(trimmed) => {
+                return if interactive {
+                    Some(format!(
+                        "hc://local/file?path={}",
+                        percent_encode_uri_component(trimmed)
+                    ))
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            _ => return None,
+        }
+    }
+
+    if !is_allowed_image_extension(trimmed) {
+        return None;
+    }
+
+    if interactive {
+        Some(format!(
+            "hc://local/file?path={}",
+            percent_encode_uri_component(trimmed)
+        ))
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -1705,6 +1824,24 @@ html, body.hc-export-doc {
   border-left: 3px solid #B7B5AC;
   color: #403E3C;
   background-color: rgba(242, 240, 229, 0.55);
+  text-align: left;
+}
+
+.markdown-content blockquote p {
+  text-align: left;
+}
+
+.markdown-content img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 1.2rem auto;
+  border-radius: 10px;
+  border: 1px solid var(--hairline-border);
+}
+
+.markdown-content li img {
+  margin: 0.75rem 0;
 }
 
 .markdown-content code {
@@ -1723,17 +1860,9 @@ html, body.hc-export-doc {
   background-color: #F7F5EB;
 }
 
-.markdown-content .code-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0.32rem 0.78rem;
-  border-bottom: 1px solid var(--hairline-border);
-  background-color: #EFECE0;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.72rem;
-  color: #6F6E69;
-  text-transform: lowercase;
+.markdown-content .code-toolbar,
+.markdown-content .code-lang {
+  display: none;
 }
 
 .markdown-content .code-btn { display: none !important; }
@@ -1742,6 +1871,7 @@ html, body.hc-export-doc {
   margin: 0;
   padding: 0.82rem 0.95rem;
   overflow-x: auto;
+  overflow-y: hidden;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.82rem;
   line-height: 1.52;
@@ -1819,16 +1949,85 @@ html, body.hc-export-doc {
 
 .markdown-content .callout-body > :last-child { margin-bottom: 0; }
 
+math,
+math * {
+  font-family: "Euler Math", "Euler-Math", "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
+}
+
+.markdown-content .math-inline {
+  display: inline-block;
+  padding: 0 0.08rem;
+}
+
+.markdown-content del .math-inline,
+.markdown-content s .math-inline {
+  position: relative;
+}
+
+.markdown-content del .math-inline::after,
+.markdown-content s .math-inline::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 52%;
+  height: 0.08em;
+  background-color: currentColor;
+  pointer-events: none;
+}
+
 .markdown-content .math-display {
   margin: 1rem 0;
   overflow-x: auto;
   text-align: center;
 }
 
+.markdown-content mtable.menv-alignlike mtd {
+  padding-top: 0.22em;
+  padding-bottom: 0.22em;
+}
+
+.markdown-content mtable.menv-alignlike mtd:nth-child(odd) {
+  text-align: right;
+  text-align: -webkit-right;
+  justify-items: end;
+  padding-left: 1.2em;
+  padding-right: 0;
+}
+
+.markdown-content mtable.menv-alignlike mtd:first-child {
+  padding-left: 0;
+}
+
+.markdown-content mtable.menv-alignlike mtd:nth-child(even) {
+  text-align: left;
+  text-align: -webkit-left;
+  justify-items: start;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.markdown-content mtable.menv-cells-left mtd {
+  text-align: left;
+  text-align: -webkit-left;
+  justify-items: start;
+  padding: 0.2em 0.5em;
+}
+
+.markdown-content mtable.menv-arraylike mtd {
+  text-align: center;
+  text-align: -webkit-center;
+  justify-items: center;
+  padding: 0.22em 0.5em;
+}
+
 .markdown-content hr {
   border: 0;
-  border-top: 1px solid var(--hairline-border);
-  margin: 1.4rem 0;
+  height: 1.5px;
+  width: 120px;
+  max-width: 30%;
+  background-color: #6F6E69;
+  margin: 3.4em auto;
 }
 
 .export-widgets { margin-top: 1rem; }
@@ -1939,17 +2138,41 @@ mod tests {
     }
 
     #[test]
-    fn renders_gfm_callouts_tables_and_disarmed_remote_images() {
-        let md = "> [!TIP]\n> Prefer warm spare sessions.\n\n> [!WARNING]\n> Token cap approaching.\n\n| Mode | Cold | Warm |\n|---|---:|---:|\n| ACP | 940 ms | 32 ms |\n\n![Graph](https://example.org/plot.png)\n<script>evil()</script>\n";
+    fn renders_gfm_callouts_tables_and_embedded_images_while_blocking_unsafe_schemes() {
+        let md = "> [!TIP]\n> Prefer warm spare sessions.\n\n> [!WARNING]\n> Token cap approaching.\n\n| Mode | Cold | Warm |\n|---|---:|---:|\n| ACP | 940 ms | 32 ms |\n\n![Graph](https://example.org/plot.png)\n![Local](/tmp/my%20chart.png)\n![Home](~/Pictures/diagram.svg)\n![FileUri](file:///tmp/photo.webp)\n![Rel](attachments/shot.jpg)\n![BadJs](javascript:alert(1))\n![BadData](data:text/html,<script>evil()</script>)\n![BadFile](file:///etc/passwd)\n![BadLocal](/etc/passwd)\n<script>evil()</script>\n";
         let html = render_markdown(md);
         assert!(html.contains("<aside class=\"callout callout-tip\"><div class=\"callout-title\">Tip</div><div class=\"callout-body\">"));
         assert!(html.contains("<aside class=\"callout callout-warning\"><div class=\"callout-title\">Warning</div><div class=\"callout-body\">"));
         assert!(html.contains("<table>"));
         assert!(html.contains("940 ms"));
-        assert!(!html.contains("<img"));
-        assert!(html.contains("href=\"https://example.org/plot.png\""));
-        assert!(html.contains("image: Graph"));
-        assert!(!html.contains("<script>"));
+        // Remote web image renders directly as <img>.
+        assert!(
+            html.contains("<img src=\"https://example.org/plot.png\" alt=\"Graph\""),
+            "{html}"
+        );
+        // Local images route through hc://local/file?path=<percent-encoded>.
+        assert!(
+            html.contains("src=\"hc://local/file?path=%2Ftmp%2Fmy%2520chart.png\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("src=\"hc://local/file?path=~%2FPictures%2Fdiagram.svg\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("src=\"hc://local/file?path=file%3A%2F%2F%2Ftmp%2Fphoto.webp\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("src=\"hc://local/file?path=attachments%2Fshot.jpg\""),
+            "{html}"
+        );
+        // Dangerous schemes and non-image local files never emit <img>.
+        assert!(!html.contains("<img src=\"javascript:"), "{html}");
+        assert!(!html.contains("<img src=\"data:"), "{html}");
+        assert!(!html.contains("/etc/passwd\" alt=\"BadFile"), "{html}");
+        assert!(!html.contains("%2Fetc%2Fpasswd"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
     }
 
     #[test]
@@ -2075,7 +2298,7 @@ fn main() {
                 created_at: "2026-12-06 14:00".to_string(),
                 profile: "fast".to_string(),
                 lane: "thread".to_string(),
-                markdown: "Inline $E = mc^2$.\n\n```rust\nlet x = 1;\n```\n\n<script>alert(1)</script>".to_string(),
+                markdown: "Inline $E = mc^2$.\n\n![Local](/tmp/plot.png)\n\n```rust\nlet x = 1;\n```\n\n<script>alert(1)</script>".to_string(),
                 widget_html: Some(
                     "<div class=\"w-card\" onclick=\"evil()\"><img src=\"hc://app/icon.png\"><a href=\"hc://app/index.html\">link</a><script>bad()</script><span>Widget OK</span></div>".to_string(),
                 ),

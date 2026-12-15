@@ -3,6 +3,14 @@
    Visual identity: Flexoki Warm Paper & Ink + Reforma 1969 + JetBrains Mono
    ========================================================================== */
 
+@font-face {
+  font-family: "Euler Math";
+  src: url("fonts/Euler-Math.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root,
 [data-theme="light"] {
   color-scheme: light;
@@ -985,9 +993,11 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
 
 .markdown-content hr {
   border: none;
-  border-top: 1px solid var(--card-border);
-  margin: 2.1rem auto;
-  width: 45%;
+  height: 1.5px;
+  width: 120px;
+  max-width: 30%;
+  background-color: rgb(var(--muted-text-color));
+  margin: 3.4em auto;
 }
 
 .markdown-content blockquote {
@@ -998,10 +1008,28 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
   border-radius: 0 10px 10px 0;
   color: rgb(var(--primary-text-color));
   font-style: italic;
+  text-align: left;
+}
+
+.markdown-content blockquote p {
+  text-align: left;
 }
 
 .markdown-content blockquote p:last-child {
   margin-bottom: 0;
+}
+
+.markdown-content img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 1.25rem auto;
+  border-radius: 10px;
+  border: 1px solid var(--hairline-border);
+}
+
+.markdown-content li img {
+  margin: 0.75rem 0;
 }
 
 .markdown-content code {
@@ -1049,14 +1077,7 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
 }
 
 .code-lang {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 0.76rem;
-  color: rgba(var(--secondary-text-color), 0.72);
-  text-transform: lowercase;
-  letter-spacing: 0.03em;
-  padding: 0.14rem 0.4rem;
-  user-select: none;
-  pointer-events: none;
+  display: none;
 }
 
 .code-btn {
@@ -1112,7 +1133,7 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  padding: 1.1rem 1.35rem 1.1rem 1.2rem;
+  padding: 1.1rem 1.35rem 1.1rem 0.6rem;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 1rem;
   line-height: 1.65;
@@ -1126,7 +1147,7 @@ body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-lett
 
 .code-gutter span {
   display: block;
-  min-width: 1.65rem;
+  min-width: 1.15rem;
   min-height: 1.65em;
 }
 
@@ -1136,6 +1157,7 @@ pre.shiki-flexoki {
   padding: 1.1rem 1.2rem;
   margin: 0;
   overflow-x: auto;
+  overflow-y: hidden;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 1rem;
   line-height: 1.65;
@@ -1367,13 +1389,30 @@ pre.shiki-flexoki code {
 
 math,
 math * {
-  font-family: "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
+  font-family: "Euler Math", "Euler-Math", "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
 }
 
 .math-inline {
   display: inline-block;
   padding: 0 0.1rem;
   font-size: 1.06em;
+}
+
+.markdown-content del .math-inline,
+.markdown-content s .math-inline {
+  position: relative;
+}
+
+.markdown-content del .math-inline::after,
+.markdown-content s .math-inline::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 52%;
+  height: 0.08em;
+  background-color: currentColor;
+  pointer-events: none;
 }
 
 .math-display {
@@ -1388,7 +1427,50 @@ math * {
 }
 
 .math-display math {
-  display: block;
+  margin: 0 auto;
+}
+
+.markdown-content mtable.menv-alignlike mtd {
+  padding-top: 0.24em;
+  padding-bottom: 0.24em;
+}
+
+.markdown-content mtable.menv-alignlike mtd:nth-child(odd) {
+  text-align: right;
+  text-align: -webkit-right;
+  justify-items: end;
+  padding-left: 1.2em;
+  padding-right: 0;
+}
+
+.markdown-content mtable.menv-alignlike mtd:first-child {
+  padding-left: 0;
+}
+
+.markdown-content mtable.menv-alignlike mtd:nth-child(even) {
+  text-align: left;
+  text-align: -webkit-left;
+  justify-items: start;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.markdown-content mtable.menv-cells-left mtd {
+  text-align: left;
+  text-align: -webkit-left;
+  justify-items: start;
+  padding: 0.22em 0.55em;
+}
+
+.markdown-content mtable.menv-cells-left mtd:first-child {
+  padding-left: 0.25em;
+}
+
+.markdown-content mtable.menv-arraylike mtd {
+  text-align: center;
+  text-align: -webkit-center;
+  justify-items: center;
+  padding: 0.24em 0.55em;
 }
 
 .disarmed-image,
@@ -5092,8 +5174,7 @@ math * {
   }
 
   .markdown-content .code-toolbar {
-    background: #EFECE2 !important;
-    border-bottom: 1px solid #DAD8CE !important;
+    display: none !important;
   }
 
   .markdown-content .code-body {

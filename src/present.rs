@@ -752,13 +752,62 @@ fn normalize_ref_label(label: &str) -> String {
         .to_lowercase()
 }
 
-/// Whether a Markdown image destination is protocol-relative (`//…`) or carries
-/// an RFC 3986 URI scheme (`http:`, `https:`, `ftp:`, `data:`, `javascript:`,
-/// `file:`, …), after CommonMark destination unescaping.
+/// Whether `path` ends with an image file extension allowed for local
+/// embedded viewer images (ignoring optional `?query` and `#fragment`).
+pub fn is_allowed_image_extension(path: &str) -> bool {
+    let trimmed = path.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let file_name = without_query.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp" | "ico"
+    )
+}
+
+/// Extract the CommonMark destination token starting at `target` (which has
+/// already been trimmed of leading whitespace).
+fn extract_markdown_destination(target: &str) -> &str {
+    if let Some(after_lt) = target.strip_prefix('<') {
+        let end = after_lt.find(['>', '\n', '\r']).unwrap_or(after_lt.len());
+        return &after_lt[..end];
+    }
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => break,
+            _ => i += 1,
+        }
+    }
+    &target[..i]
+}
+
+/// Whether a Markdown image destination is disallowed: protocol-relative
+/// (`//…`), dangerous/non-web URI schemes (`javascript:`, `vbscript:`, `data:`,
+/// `blob:`, `ftp:`, `hc:`, …), or `file:` URIs that do not point to an allowed
+/// image extension. `http://`, `https://`, image `file://` URIs, and local
+/// paths are allowed to render directly as `<img>`.
 fn is_disarmed_target(target: &str) -> bool {
     let target = target.trim_start();
-    let target = target.strip_prefix('<').unwrap_or(target);
-    let prefix = unescape_destination_prefix(target);
+    let dest_raw = extract_markdown_destination(target);
+    let prefix = unescape_destination_prefix(dest_raw);
     let clean: String = prefix.chars().filter(|c| !c.is_ascii_control()).collect();
     if clean.starts_with("//") {
         return true;
@@ -770,15 +819,28 @@ fn is_disarmed_target(target: &str) -> bool {
     if !first.is_ascii_alphabetic() {
         return false;
     }
-    for c in chars {
+    let mut scheme = String::new();
+    scheme.push(first.to_ascii_lowercase());
+    let mut colon_pos = None;
+    for (idx, c) in clean.char_indices().skip(1) {
         if c == ':' {
-            return true;
+            colon_pos = Some(idx);
+            break;
         }
         if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
             return false;
         }
+        scheme.push(c.to_ascii_lowercase());
     }
-    false
+    let Some(colon_idx) = colon_pos else {
+        return false;
+    };
+    let after_colon = &clean[colon_idx + 1..];
+    match scheme.as_str() {
+        "http" | "https" => !after_colon.starts_with("//"),
+        "file" => !(after_colon.starts_with("//") && is_allowed_image_extension(dest_raw)),
+        _ => true,
+    }
 }
 
 /// Decode CommonMark backslash-punctuation escapes and common HTML character
@@ -6641,15 +6703,20 @@ mod tests {
         assert_eq!(disarm_html("$5 or $"), "$5 or $");
         assert!(!disarm_html("$5 <img src=x> $6").contains('<'));
         assert_eq!(disarm_html("\\<b>"), "&lt;b>");
-        // A remote image would be fetched as soon as the answer is shown; it
-        // becomes a link. A local one stays.
+        // Web (`http://`/`https://`) and local images stay images; raw HTML
+        // inside alt text is still escaped, and undefined references disarm.
         assert_eq!(
             disarm_html("![a <b> plot](https://x.example/p.png) and ![ref][1]!"),
-            "[image: a &lt;b> plot](https://x.example/p.png) and [image: ref][1]!"
+            "![a &lt;b> plot](https://x.example/p.png) and [image: ref][1]!"
         );
         assert_eq!(
             disarm_html("![plot](/tmp/plot.png) ![p]( <HTTP://x/y.png>) `![x](http://y)`"),
-            "![plot](/tmp/plot.png) [image: p]( <HTTP://x/y.png>) `![x](http://y)`"
+            "![plot](/tmp/plot.png) ![p]( <HTTP://x/y.png>) `![x](http://y)`"
+        );
+        // Dangerous schemes are still disarmed.
+        assert_eq!(
+            disarm_html("![evil](javascript:alert(1)) and ![vbs](vbscript:msgbox(1))"),
+            "[image: evil](javascript:alert(1)) and [image: vbs](vbscript:msgbox(1))"
         );
         // Code spans, fenced blocks and autolinks are left alone.
         assert_eq!(
@@ -6671,7 +6738,7 @@ mod tests {
     }
 
     #[test]
-    fn data_uri_and_scheme_images_are_disarmed_while_local_paths_stay() {
+    fn data_uri_and_dangerous_scheme_images_are_disarmed_while_web_and_local_images_stay() {
         assert_eq!(
             disarm_html("![svg](data:image/svg+xml,<svg onload=alert(1)>)"),
             "[image: svg](data:image/svg+xml,&lt;svg onload=alert(1)>)"
@@ -6679,32 +6746,43 @@ mod tests {
         for md in [
             "![x](DATA:image/png;base64,AA==)",
             "![x]( <data:image/svg+xml;base64,PHN2Zz4=>)",
+            "![x](data:text/html,<script>alert(1)</script>)",
             "![x](javascript:alert(1))",
+            "![x](vbscript:msgbox(1))",
             "![x](blob:https://x/1)",
             "![x](file:///etc/passwd)",
+            "![x](file:///tmp/secret.txt)",
             "![x](//cdn.example/a.png)",
             "![x](ftp://host/a.png)",
+            "![x](hc://app/icon.png)",
             "![x](data&#58;image/svg+xml,a)",
             "![x](data&#x3A;image/svg+xml,a)",
             "![x](data&colon;image/svg+xml,a)",
             "![x](da&#9;ta:image/svg+xml,a)",
-            "![x](https\\://evil.example/a.png)",
-            "![x](\nhttps://evil.example/a.png)",
+            "![x](javascript\\:alert(1))",
+            "![x](\njavascript:alert(1))",
         ] {
             let out = disarm_html(md);
             assert!(out.starts_with("[image: "), "{md} -> {out}");
         }
 
-        for local in [
+        for allowed in [
+            "![web](https://example.org/plot.png)",
+            "![web](http://example.org/plot.jpg)",
+            "![web](<HTTPS://example.org/plot.webp>)",
+            "![file](file:///tmp/plot.png)",
+            "![file](file:///home/mn/my%20photo.svg)",
             "![plot](/tmp/plot.png)",
+            "![plot](~/Pictures/plot.png)",
             "![plot](./plot.png)",
             "![plot](../img/a.png)",
+            "![plot](attachments/foo.png)",
             "![plot](dir/a:b.png)",
             "![plot](2026-01-01T12:00.png)",
             "![plot](plot.png)",
             "![empty]()",
         ] {
-            assert_eq!(disarm_html(local), local, "{local}");
+            assert_eq!(disarm_html(allowed), allowed, "{allowed}");
         }
     }
 
@@ -6712,16 +6790,20 @@ mod tests {
     fn reference_images_including_shortcuts_follow_their_definitions() {
         // Shortcut reference images (definition after and before, normalized).
         assert_eq!(
-            disarm_html("![pic]\n\n[pic]: https://evil.example/p.png\n"),
-            "[image: pic]\n\n[pic]: https://evil.example/p.png\n"
+            disarm_html("![pic]\n\n[pic]: https://example.org/p.png\n"),
+            "![pic]\n\n[pic]: https://example.org/p.png\n"
+        );
+        assert_eq!(
+            disarm_html("![pic]\n\n[pic]: javascript:alert(1)\n"),
+            "[image: pic]\n\n[pic]: javascript:alert(1)\n"
         );
         assert_eq!(
             disarm_html("[pic]: data:image/svg+xml,x\n\n![pic]\n"),
             "[pic]: data:image/svg+xml,x\n\n[image: pic]\n"
         );
         assert_eq!(
-            disarm_html("![  My\tPic ]\n\n[my pic]: https://evil.example/p.png\n"),
-            "[image:   My\tPic ]\n\n[my pic]: https://evil.example/p.png\n"
+            disarm_html("![  My\tPic ]\n\n[my pic]: data:text/html,hi\n"),
+            "[image:   My\tPic ]\n\n[my pic]: data:text/html,hi\n"
         );
         assert_eq!(
             disarm_html("![pic]\n\n[pic]: /tmp/local.png\n"),
@@ -6730,8 +6812,8 @@ mod tests {
 
         // Collapsed and full reference images.
         assert_eq!(
-            disarm_html("![pic][]\n\n[pic]: https://evil.example/p.png\n"),
-            "[image: pic][]\n\n[pic]: https://evil.example/p.png\n"
+            disarm_html("![pic][]\n\n[pic]: ftp://evil.example/p.png\n"),
+            "[image: pic][]\n\n[pic]: ftp://evil.example/p.png\n"
         );
         assert_eq!(
             disarm_html("![local][]\n\n[local]: /tmp/p.png\n"),
@@ -6755,61 +6837,63 @@ mod tests {
         );
 
         // Definitions inside fenced or indented code blocks do not apply.
-        let fenced = "![ref]\n\n```\n[ref]: https://evil.example/p.png\n```\n";
+        let fenced = "![ref]\n\n```\n[ref]: data:image/svg+xml,x\n```\n";
         assert_eq!(disarm_html(fenced), fenced);
-        let indented = "![ref]\n\n    [ref]: https://evil.example/p.png\n";
+        let indented = "![ref]\n\n    [ref]: data:image/svg+xml,x\n";
         assert_eq!(disarm_html(indented), indented);
 
         // Blockquoted, list-nested, and multi-line definitions do apply.
         assert_eq!(
-            disarm_html("![ref]\n\n> [ref]: https://evil.example/p.png\n"),
-            "[image: ref]\n\n> [ref]: https://evil.example/p.png\n"
+            disarm_html("![ref]\n\n> [ref]: javascript:alert(1)\n"),
+            "[image: ref]\n\n> [ref]: javascript:alert(1)\n"
         );
         assert_eq!(
             disarm_html("![ref]\n\n- [ref]: data:image/svg+xml,x\n"),
             "[image: ref]\n\n- [ref]: data:image/svg+xml,x\n"
         );
         assert_eq!(
-            disarm_html("![ref]\n\n[ref]:\n  https://evil.example/p.png\n"),
-            "[image: ref]\n\n[ref]:\n  https://evil.example/p.png\n"
+            disarm_html("![ref]\n\n[ref]:\n  javascript:alert(1)\n"),
+            "[image: ref]\n\n[ref]:\n  javascript:alert(1)\n"
         );
 
         // Conflicting duplicate definitions fail closed.
         assert_eq!(
-            disarm_html("![ref]\n\n[ref]: /tmp/a.png\n[ref]: https://evil.example/a.png\n"),
-            "[image: ref]\n\n[ref]: /tmp/a.png\n[ref]: https://evil.example/a.png\n"
+            disarm_html("![ref]\n\n[ref]: /tmp/a.png\n[ref]: data:image/svg+xml,x\n"),
+            "[image: ref]\n\n[ref]: /tmp/a.png\n[ref]: data:image/svg+xml,x\n"
         );
     }
 
     #[test]
     fn brackets_and_protected_spans_in_image_disarming() {
         assert_eq!(
-            disarm_html(r"![a \[b\]](https://evil.example/a.png)"),
-            r"[image: a \[b\]](https://evil.example/a.png)"
+            disarm_html(r"![a \[b\]](javascript:alert(1))"),
+            r"[image: a \[b\]](javascript:alert(1))"
         );
         assert_eq!(
-            disarm_html(r"![a \\](https://evil.example/a.png)"),
-            r"[image: a \\](https://evil.example/a.png)"
+            disarm_html(r"![a \\](javascript:alert(1))"),
+            r"[image: a \\](javascript:alert(1))"
         );
         assert_eq!(
-            disarm_html("![a [b]](https://evil.example/a.png)"),
-            "[image: a [b]](https://evil.example/a.png)"
+            disarm_html("![a [b]](javascript:alert(1))"),
+            "[image: a [b]](javascript:alert(1))"
         );
         assert_eq!(
-            disarm_html("![`]` ](https://evil.example/a.png)"),
-            "[image: `]` ](https://evil.example/a.png)"
+            disarm_html("![`]` ](javascript:alert(1))"),
+            "[image: `]` ](javascript:alert(1))"
         );
         assert_eq!(
-            disarm_html("![outer ![inner](https://x/in.png)](/tmp/a.png)"),
-            "![outer [image: inner](https://x/in.png)](/tmp/a.png)"
+            disarm_html("![outer ![inner](data:image/svg+xml,x)](/tmp/a.png)"),
+            "![outer [image: inner](data:image/svg+xml,x)](/tmp/a.png)"
         );
         assert_eq!(
-            disarm_html("![outer ![inner](/tmp/a.png)](https://x/out.png)"),
-            "[image: outer ![inner](/tmp/a.png)](https://x/out.png)"
+            disarm_html("![outer ![inner](/tmp/a.png)](data:image/svg+xml,x)"),
+            "[image: outer ![inner](/tmp/a.png)](data:image/svg+xml,x)"
         );
         assert_eq!(
-            disarm_html("`![x](data:image/svg+xml,x)` and `![ref]`\n\n[ref]: https://x/a.png\n"),
-            "`![x](data:image/svg+xml,x)` and `![ref]`\n\n[ref]: https://x/a.png\n"
+            disarm_html(
+                "`![x](data:image/svg+xml,x)` and `![ref]`\n\n[ref]: javascript:alert(1)\n"
+            ),
+            "`![x](data:image/svg+xml,x)` and `![ref]`\n\n[ref]: javascript:alert(1)\n"
         );
     }
 
@@ -7533,10 +7617,9 @@ mod tests {
         assert!(a.contains("&lt;script>alert(1)&lt;/script>"), "{a}");
 
         // 2. Backticks inside backtick fence info strings are inline code, not fences.
-        let b =
-            disarm_html("```code``` <script>alert(1)</script>\n![x](https://evil.example/a.png)\n");
+        let b = disarm_html("```code``` <script>alert(1)</script>\n![x](javascript:alert(1))\n");
         assert!(!b.contains("<script>"), "{b}");
-        assert!(b.contains("[image: x](https://evil.example/a.png)"), "{b}");
+        assert!(b.contains("[image: x](javascript:alert(1))"), "{b}");
 
         // 3. Multi-line inline code spans do not invert parity on line 2, while
         //    unclosed backticks before a blank line still disarm line 2.
@@ -7545,9 +7628,9 @@ mod tests {
         let c_unclosed = disarm_html("Unclosed `tick\n<script>alert(1)</script>\n\nNext para\n");
         assert!(!c_unclosed.contains("<script>"), "{c_unclosed}");
 
-        // 4. Currency `$` pairs do not swallow remote images or code-span backticks.
-        let d = disarm_html("It costs $5 (see ![p](https://evil.example/p.png)) or $10.");
-        assert!(d.contains("[image: p](https://evil.example/p.png)"), "{d}");
+        // 4. Currency `$` pairs do not swallow dangerous images or code-span backticks.
+        let d = disarm_html("It costs $5 (see ![p](data:image/svg+xml,x)) or $10.");
+        assert!(d.contains("[image: p](data:image/svg+xml,x)"), "{d}");
         let e = disarm_html("Price is $5 (`$10` in store) <script>alert(1)</script> `code`");
         assert!(!e.contains("<script>"), "{e}");
     }
