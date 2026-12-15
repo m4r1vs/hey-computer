@@ -535,6 +535,14 @@
     });
   }
 
+  function hostEditPromptExternal(text) {
+    if (rawHost && typeof rawHost.editPromptExternal === "function") {
+      rawHost.editPromptExternal({ text: String(text || "") });
+      return true;
+    }
+    return hostPost({ type: "edit_prompt_external", text: String(text || "") });
+  }
+
   function hostCloseWindow() {
     if (bootRestoreComplete) {
       hostSaveViewState(true);
@@ -1070,6 +1078,7 @@
         (projectDetail && projectDetail.summary && projectDetail.summary.slug) ||
         null,
       speaking: false,
+      externalEditing: false,
       findQuery: "",
       findActive: false,
       findCount: null,
@@ -6848,6 +6857,27 @@
         }
         break;
 
+      case "external_prompt_edited": {
+        state.externalEditing = false;
+        if (ev.error) {
+          showToast(String(ev.error), "warn");
+        } else if (!ev.cancelled && typeof ev.text === "string" && dom.composerInput) {
+          const normalized = ev.text.replace(/\r?\n$/, "");
+          dom.composerInput.value = normalized;
+          if (typeof dom.autoResizeComposer === "function") {
+            dom.autoResizeComposer();
+          }
+          const len = normalized.length;
+          try {
+            dom.composerInput.setSelectionRange(len, len);
+          } catch (_) {}
+        }
+        if (dom.composerInput) {
+          dom.composerInput.focus();
+        }
+        break;
+      }
+
       case "find_status":
         state.findFound = Boolean(ev.found);
         state.findCount = typeof ev.count === "number" ? ev.count : null;
@@ -7542,6 +7572,17 @@
       textarea.style.height = Math.min(150, textarea.scrollHeight) + "px";
       syncComposerDockClearance(true);
     }
+    dom.autoResizeComposer = autoResizeComposer;
+
+    function requestExternalPromptEdit() {
+      if (state.externalEditing) return;
+      state.externalEditing = true;
+      if (!hostEditPromptExternal(textarea.value)) {
+        state.externalEditing = false;
+        showToast("External editor unavailable", "warn");
+      }
+    }
+
     function submitComposer(steerMode) {
       const val = textarea.value.trim();
       if (!val) return;
@@ -7616,6 +7657,19 @@
         ev.preventDefault();
         ev.stopPropagation();
         deleteWordBackward(textarea);
+        return;
+      }
+
+      if (
+        ev.ctrlKey &&
+        !ev.altKey &&
+        !ev.metaKey &&
+        !ev.shiftKey &&
+        (ev.key === "g" || ev.key === "G")
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        requestExternalPromptEdit();
         return;
       }
 
@@ -7980,6 +8034,7 @@
       ["Shift+Enter / Ctrl+Enter", "New line in prompt"],
       ["Ctrl+Shift+Enter", "Steer active thread immediately"],
       ["Ctrl+W", "Delete previous word (in input)"],
+      ["Ctrl+G", "Edit prompt in Neovim"],
       ["s", "Speak / stop TTS"],
       ["P", "Projects view"],
       ["S", "Scheduled Actions view"],
