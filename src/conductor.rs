@@ -11022,6 +11022,10 @@ impl TurnOutput {
         self.protocol_scanner.reset();
     }
 
+    fn is_waiting_bg(&self) -> bool {
+        !self.segment_flushed && is_suppressed(&self.current_segment, WAIT_BG_TOKEN, &[])
+    }
+
     fn append_protocol_scan(&mut self, delta: &str) -> Option<&'static str> {
         self.protocol_scanner.push(delta)
     }
@@ -11382,6 +11386,7 @@ async fn turn(
     let mut remaining_turn: Option<Duration> = budgets.max_turn;
     let mut turn_active_since: Option<Instant> = budgets.max_turn.map(|_| Instant::now());
     let mut held_timers = false;
+    let mut was_waiting_bg = false;
 
     let at = || started.elapsed().as_secs_f64();
     let emit_progress = |last: &mut Option<String>,
@@ -11526,6 +11531,11 @@ async fn turn(
         let waiting_coding = ctx
             .running
             .is_some_and(|r| r.has_inflight_threads_tool("wait_coding_sessions"));
+        // When the assistant has explicitly yielded with `WAIT_BG` after
+        // running a tool (e.g. a backgrounded `run_command`), ACP emits no
+        // session updates until the command finishes. Pause the inactivity
+        // timer during that wait while keeping `max_turn` as the outer cap.
+        let waiting_bg = !tools.is_empty() && out.is_waiting_bg();
         // Pause both inactivity and max_turn budgets during blocking waits
         // (`ask_user`, `wait_coding_sessions`, or active delegated subagents)
         // so time spent waiting on a child or user does not burn the parent's
@@ -11545,8 +11555,17 @@ async fn turn(
                 turn_active_since = Some(Instant::now());
             }
             deadline = budgets.inactivity.map(|d| Instant::now() + d);
+        } else if !hold_timers && was_waiting_bg && !waiting_bg {
+            deadline = budgets.inactivity.map(|d| Instant::now() + d);
         }
         held_timers = hold_timers;
+        was_waiting_bg = waiting_bg;
+
+        let inactivity_deadline = if hold_timers || waiting_bg {
+            None
+        } else {
+            deadline
+        };
 
         let cur_turn_deadline = if hold_timers {
             None
@@ -11581,7 +11600,7 @@ async fn turn(
                     None => std::future::pending::<()>().await,
                 }
             } => Step::DelegateActivity,
-            () = sleep_until(if hold_timers { None } else { deadline }) => Step::Quiet,
+            () = sleep_until(inactivity_deadline) => Step::Quiet,
             () = sleep_until(cur_turn_deadline) => Step::TurnTimeout,
             reason = interrupts.wait() => Step::Cancelled(reason),
         };
@@ -15282,6 +15301,185 @@ done
             other => {
                 panic!("expected TurnTimeout after wait_coding_sessions resumed, got {other:?}")
             }
+        }
+
+        handle.shutdown();
+        let _ = task.await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inactivity_timeout_pauses_during_wait_bg_while_keeping_max_turn_cap() {
+        let dir = std::env::temp_dir().join(format!("hc-wait-bg-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let script = dir.join("mock_agent.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -u
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if printf '%s' "$line" | grep -q 'WAIT_BG_NO_TOOL'; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG"}}}}\n' "$sid"
+        while IFS= read -r next; do
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              break
+              ;;
+          esac
+        done
+      elif printf '%s' "$line" | grep -q 'WAIT_BG_EXCEED_MAX_TURN'; then
+        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-bg-2","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"sleep 60"}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG"}}}}\n' "$sid"
+        while IFS= read -r next; do
+          case "$next" in
+            *'"method":"session/cancel"'*)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+              break
+              ;;
+          esac
+        done
+      elif printf '%s' "$line" | grep -q 'WAIT_BG_OK'; then
+        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-bg-1","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"echo hi"}}'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG\\n"}}}}\n' "$sid"
+        sleep 0.9
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Task done"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Background upload complete"}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
+        cfg.agent.warm_start = false;
+        cfg.agent.inactivity_timeout_secs = 0.4;
+        cfg.agent.max_turn_secs = 1.6;
+        cfg.instructions.vault = dir.clone();
+
+        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, task) = spawn_with_store(
+            Arc::new(cfg),
+            presenter,
+            Arc::new(SystemContext),
+            Some((store.clone(), last_id)),
+        );
+
+        let mk_ask = |text: &str| AskParams {
+            text: text.to_string(),
+            new: true,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Typed,
+            reply_to: None,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Human,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+        };
+
+        // 1. After a tool call + WAIT_BG, staying silent past inactivity_timeout_secs (0.4 s) succeeds.
+        let (tx1, rx1) = oneshot::channel();
+        let _ = handle.ask(mk_ask("WAIT_BG_OK"), Sink::Client(tx1)).unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), rx1)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Answer { text, .. } => assert_eq!(text, "Background upload complete"),
+            other => panic!("expected Answer after WAIT_BG wait, got {other:?}"),
+        }
+
+        // 2. Staying silent in WAIT_BG past max_turn_secs (1.6 s) still aborts with TurnTimeout.
+        let (tx2, rx2) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("WAIT_BG_EXCEED_MAX_TURN"), Sink::Client(tx2))
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), rx2)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::Timeout);
+                assert!(
+                    message.contains("ran for more than"),
+                    "expected TurnTimeout message, got: {message}"
+                );
+            }
+            other => panic!("expected TurnTimeout on WAIT_BG past max_turn_secs, got {other:?}"),
+        }
+
+        // 3. Emitting WAIT_BG without any prior tool call does NOT bypass inactivity_timeout_secs.
+        let (tx3, rx3) = oneshot::channel();
+        let _ = handle
+            .ask(mk_ask("WAIT_BG_NO_TOOL"), Sink::Client(tx3))
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(6), rx3)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::Timeout);
+                assert!(
+                    message.contains("sent nothing"),
+                    "expected Quiet inactivity message without tool call, got: {message}"
+                );
+            }
+            other => panic!("expected Quiet timeout on tool-less WAIT_BG, got {other:?}"),
         }
 
         handle.shutdown();
