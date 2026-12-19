@@ -9892,6 +9892,20 @@ impl Conductor {
         Ok((session, resolved, seeded, false))
     }
 
+    /// Fallback model for the API-key automation agent when the requested
+    /// model is rejected by `session/set_config_option` (e.g. an OAuth-only
+    /// model not yet listed in agy's API-key model catalog).
+    fn automation_fallback_model(&self, failed_model: &str) -> Option<String> {
+        if self.credential != Credential::ApiKey {
+            return None;
+        }
+        let fallback = self.config.automation.fallback_model.trim();
+        if fallback.is_empty() || fallback == failed_model {
+            return None;
+        }
+        Some(fallback.to_string())
+    }
+
     #[allow(clippy::result_large_err)]
     async fn apply_profile_switch(
         &mut self,
@@ -9951,6 +9965,45 @@ impl Conductor {
                         return Err(self
                             .call_failed("session/set_config_option", CallError::Rpc(e))
                             .await);
+                    }
+                    if key == "model"
+                        && let Some(fallback) = self.automation_fallback_model(&value)
+                    {
+                        let retry = live
+                            .conn
+                            .call(
+                                "session/set_config_option",
+                                json!({"sessionId": session, "configId": "model", "value": fallback}),
+                                CONFIG_TIMEOUT,
+                            )
+                            .await;
+                        match retry {
+                            Ok(_) => {
+                                tracing::info!(
+                                    "mid-session switch to {value} unavailable on automated agent ({e}); fell back to {fallback}"
+                                );
+                                continue;
+                            }
+                            Err(CallError::Rpc(e2)) => {
+                                if is_auth_required(&e2) {
+                                    return Err(self
+                                        .call_failed(
+                                            "session/set_config_option",
+                                            CallError::Rpc(e2),
+                                        )
+                                        .await);
+                                }
+                                tracing::warn!(
+                                    "cannot switch model to {value} ({e}) or fallback {fallback} mid-session: {e2}"
+                                );
+                                return Ok(false);
+                            }
+                            Err(other) => {
+                                return Err(self
+                                    .call_failed("session/set_config_option", other)
+                                    .await);
+                            }
+                        }
                     }
                     tracing::warn!("cannot switch {key} to {value} mid-session: {e}");
                     return Ok(false);
@@ -10075,9 +10128,40 @@ impl Conductor {
                 )
                 .await;
             if let Err(e) = set {
-                tracing::warn!("cannot set {key} to {value}: {e}");
-                if key == "model" {
-                    model_set_failed = true;
+                let fallback = if key == "model"
+                    && matches!(e, CallError::Rpc(ref rpc) if !is_auth_required(rpc))
+                {
+                    self.automation_fallback_model(&value)
+                } else {
+                    None
+                };
+                if let Some(fallback) = fallback {
+                    let retry = live
+                        .conn
+                        .call(
+                            "session/set_config_option",
+                            json!({"sessionId": session, "configId": "model", "value": fallback}),
+                            CONFIG_TIMEOUT,
+                        )
+                        .await;
+                    match retry {
+                        Ok(_) => {
+                            tracing::info!(
+                                "model {value} unavailable on automated agent ({e}); fell back to {fallback}"
+                            );
+                        }
+                        Err(e2) => {
+                            tracing::warn!(
+                                "cannot set model to {value} ({e}) or fallback {fallback}: {e2}"
+                            );
+                            model_set_failed = true;
+                        }
+                    }
+                } else {
+                    tracing::warn!("cannot set {key} to {value}: {e}");
+                    if key == "model" {
+                        model_set_failed = true;
+                    }
                 }
             }
         }

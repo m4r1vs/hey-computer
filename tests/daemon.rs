@@ -282,7 +282,7 @@ async fn a_plain_answer_is_assembled_from_streamed_chunks() {
     // The session was configured as the config says, and switched out of the
     // mock's "auto" mode into "default".
     for line in [
-        "set model=gemini-4-hydrogen",
+        "set model=gemini-helium",
         "set thought_level=low",
         "set mode=default",
         "prompt mock-1 plain question",
@@ -1597,14 +1597,14 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     let r3 = client.next(Some(Duration::from_secs(10))).await.unwrap();
     assert_eq!(
         answer(&r3),
-        "model=gemini-4-hydrogen thought=low turn=3 in mock-2"
+        "model=gemini-helium thought=low turn=3 in mock-2"
     );
 
     // Starting a new default conversation consumes the preserved warm spare (mock-1).
     let r4 = h.ask("cfg", true).await;
     assert_eq!(
         answer(&r4),
-        "model=gemini-4-hydrogen thought=low turn=1 in mock-1"
+        "model=gemini-helium thought=low turn=1 in mock-1"
     );
 
     // Profile-specific budget (`deep`: max_tool_calls = 1) is enforced.
@@ -1721,7 +1721,7 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
     let r1 = h.ask("first", false).await;
     assert_eq!(
         answer(&r1),
-        "model=gemini-4-hydrogen thought=low turn=1 in mock-1"
+        "model=gemini-helium thought=low turn=1 in mock-1"
     );
     let cid1 = match &r1 {
         Reply::Answer {
@@ -6598,6 +6598,40 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
         mcp_cfg["mcpServers"]["subagents"]["env"]["HEY_COMPUTER_ACTOR"],
         "automated"
     );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automated_agent_falls_back_when_api_key_mode_rejects_model() {
+    let script = r#"{
+        "reject_models_with_key": ["gemini-helium"],
+        "default": ["config_info"]
+    }"#;
+    let h = Harness::start(script, |c| {
+        with_proxy(c);
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Interactive OAuth agent uses the default gemini-helium model directly.
+    let human = h.ask("cfg", true).await;
+    assert_eq!(
+        answer(&human),
+        "model=gemini-helium thought=low turn=1 in mock-1"
+    );
+
+    // Automated API-key agent rejects gemini-helium and falls back to
+    // automation.fallback_model (default: gemini-4-hydrogen) instead of
+    // leaving the agent's initial model active.
+    let (_, automated) = h
+        .ask_with(&with_ask(ask_request("cfg"), |_, auto, _, _| *auto = true))
+        .await;
+    assert_eq!(
+        answer(&automated),
+        "model=gemini-4-hydrogen thought=low turn=1 in key-1"
+    );
+    assert_eq!(h.log_count("set-rejected model=gemini-helium (key-1)"), 1);
+    assert_eq!(h.log_count("set model=gemini-4-hydrogen (key-1)"), 1);
     h.stop().await;
 }
 

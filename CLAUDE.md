@@ -360,6 +360,10 @@ subcommand is a client.
   `gemini-3.1-pro` (`thought_level` low/high); `session/set_config_option`
   accepted `gemini-4-hydrogen` (low/medium/high/xhigh, checked low and
   medium), `gemini-3.8-flash` (low/medium/high) and `gemini-4-neon` (high).
+  On agy 1.5.29, OAuth mode advertises `gemini-helium` (no `-4-` prefix,
+  low/medium/high/xhigh), while API-key mode still rejects `gemini-helium`
+  (`Unknown model ID`), so `[automation].fallback_model` (default
+  `gemini-4-hydrogen`) transparently falls back on API-key sessions.
   Not yet measured with a real key: a completed turn, tool permissions,
   `call_mcp_tool`, and whether the API-key agent touches a locked keyring.
 - Multi-session concurrency (measured on agy 1.5.13): default single-process `agy acp`

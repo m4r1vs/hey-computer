@@ -410,6 +410,10 @@ pub struct Automation {
     /// Stop the API-key agent after this long without automated work. Zero
     /// keeps it up.
     pub idle_stop_secs: f64,
+    /// Fallback model used when the API-key agent rejects a requested model
+    /// (for example, an OAuth-only model like `gemini-helium`). Empty disables
+    /// fallback and keeps the agent's initial model.
+    pub fallback_model: String,
     /// Merged over that agent's `settings.json`, after `agent.settings`.
     pub settings: toml::Table,
 }
@@ -422,6 +426,7 @@ impl Default for Automation {
             api_key_file: PathBuf::new(),
             warm_start: false,
             idle_stop_secs: 300.0,
+            fallback_model: "gemini-4-hydrogen".to_string(),
             settings: toml::Table::new(),
         }
     }
@@ -918,7 +923,7 @@ impl Default for Agent {
             ]
             .map(String::from)
             .to_vec(),
-            model: "gemini-4-hydrogen".to_string(),
+            model: "gemini-helium".to_string(),
             thought_level: "low".to_string(),
             warm_start: true,
             wait_for_keyring: false,
@@ -1869,6 +1874,9 @@ impl Config {
         {
             bail!("automation.api_key_file must be an absolute path");
         }
+        if automation.fallback_model.chars().any(char::is_control) {
+            bail!("automation.fallback_model must not contain control characters");
+        }
         if automation.auth == AutomationAuth::Oauth
             && (!url.is_empty() || !automation.api_key_file.as_os_str().is_empty())
         {
@@ -1947,7 +1955,8 @@ mod tests {
     fn defaults_round_trip_through_toml() {
         let text = toml::to_string(&Config::default()).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
-        assert_eq!(parsed.agent.model, "gemini-4-hydrogen");
+        assert_eq!(parsed.agent.model, "gemini-helium");
+        assert_eq!(parsed.automation.fallback_model, "gemini-4-hydrogen");
         assert_eq!(parsed.agent.max_turn_secs, 300.0);
         assert_eq!(parsed.agent.max_tool_calls, 30);
         assert_eq!(parsed.present.max_chars, 230);
@@ -2405,6 +2414,10 @@ mod tests {
             (
                 "[automation]\nauth = \"oauth\"\nbase_url = \"http://127.0.0.1:1\"\n",
                 "need automation.auth",
+            ),
+            (
+                "[automation]\nfallback_model = \"bad\\nmodel\"\n",
+                "automation.fallback_model",
             ),
         ] {
             let cfg: Config = toml::from_str(text).unwrap();

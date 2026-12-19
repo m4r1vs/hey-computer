@@ -488,7 +488,7 @@ state_dir = ""
 [agent]
 # The ACP agent: program and arguments, no shell. {agent_dir} is replaced.
 command = ["agy", "acp", "--gemini-dir", "{agent_dir}", "--agent", "hey-computer"]
-model = "gemini-4-hydrogen"         # set on every new session; "" leaves agy's choice
+model = "gemini-helium"             # set on every new session; "" leaves agy's choice
 thought_level = "low"               # likewise
 warm_start = true                   # start with the daemon, and restart after a crash
 idle_stop_secs = 0                  # stop the agent after this long unused; 0 = never
@@ -510,6 +510,7 @@ base_url = ""                       # GOOGLE_GEMINI_BASE_URL, e.g. a key-holding
 api_key_file = ""                   # absolute path of a file with the key; readable by your account
 warm_start = false                  # start it with the daemon instead of with its first task
 idle_stop_secs = 300                # stop it after this long without automated work; 0 = never
+fallback_model = "gemini-4-hydrogen" # fallback if the API-key agent rejects a requested model; "" disables
 # [automation.settings]             # merged over its settings.json, after [agent.settings]
 
 [threads]

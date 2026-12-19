@@ -62,6 +62,10 @@ pub struct Script {
     /// active `model` and `session/set_config_option("model", ...)` fails with
     /// `"Unknown model ID"`.
     pub empty_initial_models: bool,
+    /// Model IDs rejected with `"Unknown model ID"` when started with
+    /// `GEMINI_API_KEY` (simulating OAuth-only models unavailable in API-key
+    /// mode).
+    pub reject_models_with_key: Vec<String>,
     /// Advertise `agentCapabilities._meta.antigravity.systemPrompt.append = true`
     /// on `initialize` (matching `agy 1.5.21+`).
     pub advertise_system_prompt_append: bool,
@@ -482,7 +486,15 @@ impl Mock {
                     self.error(id, -32602, "unknown session");
                     return;
                 }
-                if self.script.empty_initial_models && key == "model" {
+                if (self.script.empty_initial_models
+                    || (self.identity.key
+                        && self
+                            .script
+                            .reject_models_with_key
+                            .iter()
+                            .any(|m| m == value)))
+                    && key == "model"
+                {
                     self.log
                         .line(&format!("set-rejected {key}={value} ({session})"));
                     self.error(id, -32602, &format!("Unknown model ID: {value}"));
