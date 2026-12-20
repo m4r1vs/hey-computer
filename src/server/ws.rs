@@ -2,6 +2,7 @@
 //! `/api/v1/ws` (Passkey session).
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -9,10 +10,24 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::daemon::{self, CallerTrust, DaemonServices};
-use crate::protocol::{MAX_REQUEST_LINE, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame};
+use crate::protocol::{MAX_REQUEST_LINE, Reply, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame};
 
 const MAX_CONCURRENT_WS_REQUESTS: usize = 32;
 const WS_CLOSE_REVOKED: u16 = 4403;
+const DISPATCH_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+/// Drop `reply_rx` first so `dispatch_request` observes `reply_tx.closed()` and
+/// runs its clean detach/cancel path, falling back to `disp.abort()` only if it
+/// does not finish within `DISPATCH_SHUTDOWN_GRACE`.
+async fn shutdown_dispatch(reply_rx: mpsc::Receiver<Reply>, mut disp: JoinHandle<()>) {
+    drop(reply_rx);
+    if tokio::time::timeout(DISPATCH_SHUTDOWN_GRACE, &mut disp)
+        .await
+        .is_err()
+    {
+        disp.abort();
+    }
+}
 
 /// Run one multiplexed WebSocket session until the peer disconnects or the
 /// authenticated device is revoked.
@@ -50,6 +65,17 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
     });
 
     let mut revoked_rx = svc.revoked_device_tx.subscribe();
+    let mut node_session: Option<(
+        String,
+        u64,
+        tokio::sync::oneshot::Receiver<crate::server::nodes::DisconnectReason>,
+    )> = match &trust {
+        CallerTrust::MtlsDevice(dev) if dev.role == crate::store::DeviceRole::HostNode => {
+            let (conn_id, replace_rx) = svc.nodes.register(dev, out_tx.clone()).await;
+            Some((dev.id.clone(), conn_id, replace_rx))
+        }
+        _ => None,
+    };
     let mut inflight: HashMap<String, (mpsc::Sender<()>, JoinHandle<()>)> = HashMap::new();
     let mut revoked = false;
 
@@ -58,11 +84,27 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         inflight.retain(|_, (_, jh)| !jh.is_finished());
 
         tokio::select! {
+            reason = async {
+                if let Some((_, _, rx)) = node_session.as_mut() {
+                    rx.await.ok()
+                } else {
+                    std::future::pending().await
+                }
+            }, if node_session.is_some() => {
+                if reason == Some(crate::server::nodes::DisconnectReason::Revoked) {
+                    tracing::info!("closing revoked host node WebSocket");
+                    revoked = true;
+                } else {
+                    tracing::info!("closing superseded host node WebSocket");
+                }
+                break;
+            }
             maybe_revoked = revoked_rx.recv(), if device_id.is_some() => {
                 if let Ok(rev_id) = maybe_revoked
                     && device_id.as_deref() == Some(rev_id.as_str())
                 {
                     tracing::info!(device_id = %rev_id, "closing WebSocket after device revocation");
+                    svc.nodes.disconnect_revoked(&rev_id).await;
                     revoked = true;
                     break;
                 }
@@ -101,9 +143,8 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                 }
                             }
                             WsClientFrame::CancelRequest { req_id } => {
-                                if let Some((cancel_tx, jh)) = inflight.remove(&req_id) {
-                                    drop(cancel_tx);
-                                    jh.abort();
+                                if let Some((cancel_tx, _jh)) = inflight.remove(&req_id) {
+                                    let _ = cancel_tx.try_send(());
                                 }
                             }
                             WsClientFrame::Request { req_id, request } => {
@@ -167,14 +208,12 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                                     .await
                                                     .is_err()
                                                 {
-                                                    drop(reply_rx);
-                                                    disp.abort();
+                                                    shutdown_dispatch(reply_rx, disp).await;
                                                     return;
                                                 }
                                             }
                                             _ = cancel_rx.recv() => {
-                                                drop(reply_rx);
-                                                disp.abort();
+                                                shutdown_dispatch(reply_rx, disp).await;
                                                 let _ = out_c
                                                     .send(WsServerFrame::Done {
                                                         req_id: req_id_c.clone(),
@@ -190,6 +229,57 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                 });
                                 inflight.insert(req_id, (cancel_tx, jh));
+                            }
+                            WsClientFrame::NodePresence { presence } => {
+                                let Some((ref dev_id, conn_id, _)) = node_session else {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "node_presence requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+                                svc.nodes
+                                    .update_presence(dev_id, conn_id, presence)
+                                    .await;
+                            }
+                            WsClientFrame::NodeRpcResponse { rpc_id, result } => {
+                                let Some((ref dev_id, conn_id, _)) = node_session else {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "node_rpc_response requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+                                svc.nodes
+                                    .resolve_rpc(dev_id, conn_id, &rpc_id, *result);
+                            }
+                            WsClientFrame::DismissEvent {
+                                conversation_id,
+                                turn_id,
+                                reason,
+                            } => {
+                                let Some((ref dev_id, _, _)) = node_session else {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "dismiss_event requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+                                svc.nodes.broadcast_dismiss(
+                                    conversation_id,
+                                    turn_id,
+                                    &reason,
+                                    Some(dev_id),
+                                );
                             }
                         }
                     }
@@ -208,9 +298,13 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         }
     }
 
-    for (_, (cancel_tx, jh)) in inflight.drain() {
+    if let Some((dev_id, conn_id, _)) = node_session.take() {
+        svc.nodes.unregister(&dev_id, conn_id).await;
+    }
+    for (_, (cancel_tx, _jh)) in inflight.drain() {
+        // Dropping `cancel_tx` wakes `cancel_rx.recv()` inside each wrapper
+        // task so it runs `shutdown_dispatch` cleanly within the grace window.
         drop(cancel_tx);
-        jh.abort();
     }
     drop(out_tx);
     if let Ok(mut ws_tx) = writer.await

@@ -152,6 +152,17 @@ pub enum Step {
         #[serde(default)]
         continue_on_deny: bool,
     },
+    /// Execute a real `hey-computer mcp-hosts` tool call over stdio JSON-RPC,
+    /// exercising `call_mcp_tool` permission + `inflight_hosts_calls` lifecycle.
+    McpHosts {
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+        #[serde(default)]
+        echo_result: bool,
+        #[serde(default)]
+        continue_on_deny: bool,
+    },
     /// Exit at once with this status, mid-turn.
     Exit(i32),
     /// Write this line as it is (not JSON, for example).
@@ -716,12 +727,46 @@ impl Mock {
                 Step::ResetBarrier(name) => {
                     self.state.lock().unwrap().barriers.remove(&name);
                 }
-                Step::McpThreads {
-                    tool,
-                    arguments,
-                    echo_result,
-                    continue_on_deny,
-                } => {
+                step @ (Step::McpThreads { .. } | Step::McpHosts { .. }) => {
+                    let (
+                        server_name,
+                        subcmd,
+                        log_prefix,
+                        tool,
+                        arguments,
+                        echo_result,
+                        continue_on_deny,
+                    ) = match step {
+                        Step::McpThreads {
+                            tool,
+                            arguments,
+                            echo_result,
+                            continue_on_deny,
+                        } => (
+                            "threads",
+                            "mcp-threads",
+                            "mcp_threads",
+                            tool,
+                            arguments,
+                            echo_result,
+                            continue_on_deny,
+                        ),
+                        Step::McpHosts {
+                            tool,
+                            arguments,
+                            echo_result,
+                            continue_on_deny,
+                        } => (
+                            "hosts",
+                            "mcp-hosts",
+                            "mcp_hosts",
+                            tool,
+                            arguments,
+                            echo_result,
+                            continue_on_deny,
+                        ),
+                        _ => unreachable!(),
+                    };
                     let base_args = if arguments.is_null() {
                         json!({})
                     } else {
@@ -732,7 +777,7 @@ impl Mock {
                     let call = format!("call_{req_num}");
                     let request = req_num.to_string();
                     let input = json!({
-                        "ServerName": "threads",
+                        "ServerName": server_name,
                         "ToolName": tool,
                         "Arguments": resolved_args,
                     });
@@ -796,7 +841,7 @@ impl Mock {
                     }
 
                     let mcp_result = self
-                        .run_mcp_threads_stdio(&tool, &resolved_args, &cancel)
+                        .run_internal_mcp_stdio(server_name, subcmd, &tool, &resolved_args, &cancel)
                         .await;
                     match mcp_result {
                         McpExecOutcome::Cancelled => {
@@ -808,7 +853,7 @@ impl Mock {
                         }
                         McpExecOutcome::Completed { text, is_error } => {
                             self.log.line(&format!(
-                                "mcp_threads {tool} {}",
+                                "{log_prefix} {tool} {}",
                                 if is_error { "err" } else { "ok" }
                             ));
                             self.update(
@@ -820,7 +865,7 @@ impl Mock {
                             }
                         }
                         McpExecOutcome::TransportError(err) => {
-                            self.log.line(&format!("mcp_threads {tool} failed: {err}"));
+                            self.log.line(&format!("{log_prefix} {tool} failed: {err}"));
                             self.update(
                                 &session,
                                 json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "failed"}),
@@ -994,8 +1039,10 @@ impl Mock {
         );
     }
 
-    async fn run_mcp_threads_stdio(
+    async fn run_internal_mcp_stdio(
         &self,
+        server_name: &str,
+        subcmd: &str,
         tool: &str,
         arguments: &Value,
         cancel: &Notify,
@@ -1012,13 +1059,15 @@ impl Mock {
                     .ok()
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             });
+        let sock_ptr = format!("/mcpServers/{server_name}/env/HEY_COMPUTER_SOCKET");
+        let actor_ptr = format!("/mcpServers/{server_name}/env/HEY_COMPUTER_ACTOR");
         let mcp_socket = mcp_cfg.as_ref().and_then(|cfg| {
-            cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_SOCKET")
+            cfg.pointer(&sock_ptr)
                 .and_then(Value::as_str)
                 .map(String::from)
         });
         let mcp_actor = mcp_cfg.as_ref().and_then(|cfg| {
-            cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_ACTOR")
+            cfg.pointer(&actor_ptr)
                 .and_then(Value::as_str)
                 .map(String::from)
         });
@@ -1030,7 +1079,7 @@ impl Mock {
             }
         };
         let mut cmd = tokio::process::Command::new(exe);
-        cmd.arg("mcp-threads")
+        cmd.arg(subcmd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -1045,7 +1094,7 @@ impl Mock {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return McpExecOutcome::TransportError(format!("spawning mcp-threads: {e}"));
+                return McpExecOutcome::TransportError(format!("spawning {subcmd}: {e}"));
             }
         };
         let Some(mut stdin) = child.stdin.take() else {

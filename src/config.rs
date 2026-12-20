@@ -47,6 +47,155 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub client: ClientConfig,
+    #[serde(default)]
+    pub node: NodeConfig,
+}
+
+/// Capability enable switches advertised by `hey-computer node` (`[node.capabilities]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeCapabilitiesConfig {
+    pub gather_context: bool,
+    pub present: bool,
+    pub dismiss: bool,
+    pub clipboard_copy: bool,
+    pub open_url: bool,
+    pub open_viewer: bool,
+    pub exec: bool,
+    pub tts: bool,
+}
+
+impl Default for NodeCapabilitiesConfig {
+    fn default() -> Self {
+        Self {
+            gather_context: true,
+            present: true,
+            dismiss: true,
+            clipboard_copy: true,
+            open_url: true,
+            open_viewer: true,
+            exec: true,
+            tts: true,
+        }
+    }
+}
+
+impl NodeCapabilitiesConfig {
+    /// Convert config flags to wire [`crate::protocol::NodeCapabilities`].
+    /// When `allow_exec` is `false`, `exec` is forced disabled.
+    pub fn to_wire(&self, allow_exec: bool) -> crate::protocol::NodeCapabilities {
+        crate::protocol::NodeCapabilities {
+            gather_context: self.gather_context,
+            present: self.present,
+            dismiss: self.dismiss,
+            clipboard_copy: self.clipboard_copy,
+            open_url: self.open_url,
+            open_viewer: self.open_viewer,
+            exec: self.exec && allow_exec,
+            tts: self.tts,
+        }
+    }
+}
+
+/// Configuration for the workstation Host Node daemon (`hey-computer node`, `[node]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Enable the workstation host node daemon.
+    pub enabled: bool,
+    /// Local compatibility Unix socket path (empty → `$XDG_RUNTIME_DIR/hey-computer.sock`).
+    pub socket: PathBuf,
+    /// Interval in seconds between presence heartbeats (`5..=300`).
+    pub heartbeat_secs: u64,
+    /// Renew the client mTLS certificate when fewer than this many days remain (`1..=60`).
+    pub cert_renew_before_days: u32,
+    /// Permit non-root `NodeRpc::Exec` requests on this node.
+    pub allow_exec: bool,
+    /// Default timeout in seconds for `NodeRpc::Exec` (`1..=600`).
+    pub exec_timeout_secs: u64,
+    /// Maximum captured bytes per stdout/stderr stream (`4096..=4_194_304`).
+    pub exec_max_output_bytes: usize,
+    /// Optional static location tag overriding `client.location`.
+    pub location_tag: String,
+    /// Per-capability enable flags advertised to the server.
+    #[serde(default)]
+    pub capabilities: NodeCapabilitiesConfig,
+    /// Optional command emitting JSON `{locked, idle_secs, active_window_hint}`.
+    pub presence_cmd: Vec<String>,
+    /// Initial WebSocket reconnect backoff delay in milliseconds.
+    pub reconnect_base_ms: u64,
+    /// Maximum WebSocket reconnect backoff delay in milliseconds.
+    pub reconnect_max_ms: u64,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            socket: PathBuf::new(),
+            heartbeat_secs: 15,
+            cert_renew_before_days: 14,
+            allow_exec: true,
+            exec_timeout_secs: 60,
+            exec_max_output_bytes: 262_144,
+            location_tag: String::new(),
+            capabilities: NodeCapabilitiesConfig::default(),
+            presence_cmd: Vec::new(),
+            reconnect_base_ms: 500,
+            reconnect_max_ms: 30_000,
+        }
+    }
+}
+
+impl NodeConfig {
+    /// Validate `[node]` ranges and invariants.
+    pub fn validate(&self) -> Result<()> {
+        if !(5..=300).contains(&self.heartbeat_secs) {
+            bail!(
+                "node.heartbeat_secs must be in 5..=300, got {}",
+                self.heartbeat_secs
+            );
+        }
+        if !(1..=60).contains(&self.cert_renew_before_days) {
+            bail!(
+                "node.cert_renew_before_days must be in 1..=60, got {}",
+                self.cert_renew_before_days
+            );
+        }
+        if !(1..=600).contains(&self.exec_timeout_secs) {
+            bail!(
+                "node.exec_timeout_secs must be in 1..=600, got {}",
+                self.exec_timeout_secs
+            );
+        }
+        if !(4096..=4_194_304).contains(&self.exec_max_output_bytes) {
+            bail!(
+                "node.exec_max_output_bytes must be in 4096..=4194304, got {}",
+                self.exec_max_output_bytes
+            );
+        }
+        if self.reconnect_base_ms == 0 {
+            bail!("node.reconnect_base_ms must be > 0");
+        }
+        if self.reconnect_max_ms < self.reconnect_base_ms {
+            bail!(
+                "node.reconnect_max_ms ({}) must be >= node.reconnect_base_ms ({})",
+                self.reconnect_max_ms,
+                self.reconnect_base_ms
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolve effective location tag, falling back to `client.location`.
+    pub fn effective_location_tag(&self, client: &ClientConfig) -> String {
+        let local = self.location_tag.trim();
+        if !local.is_empty() {
+            local.to_string()
+        } else {
+            client.location.trim().to_string()
+        }
+    }
 }
 
 /// Configuration for thin-client remote connectivity (`[client]`).
@@ -706,8 +855,14 @@ pub struct Agent {
     pub settings: toml::Table,
 }
 
+/// Mandatory baseline deny list (`SEC-5`) re-exported from [`crate::policy`].
+pub use crate::policy::MANDATORY_NODE_EXEC_DENY;
+
 /// Reserved internal MCP server name for unified thread orchestration.
 pub const INTERNAL_THREADS_MCP_SERVER: &str = "threads";
+
+/// Reserved internal MCP server name for remote host node capability tools.
+pub const INTERNAL_HOSTS_MCP_SERVER: &str = "hosts";
 
 /// Concurrency, warm-session pooling, and interaction settings for unified
 /// user threads (`[threads]`).
@@ -1114,9 +1269,10 @@ impl Default for Agent {
 impl Default for Permissions {
     fn default() -> Self {
         Self {
-            deny: ["sudo", "su", "doas", "pkexec", "run0"]
-                .map(String::from)
-                .to_vec(),
+            deny: MANDATORY_NODE_EXEC_DENY
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 }
@@ -1392,6 +1548,11 @@ impl Config {
                     "mcp.{name}: \"{INTERNAL_THREADS_MCP_SERVER}\" is reserved for hey-computer's internal threads server"
                 );
             }
+            if name.eq_ignore_ascii_case(INTERNAL_HOSTS_MCP_SERVER) {
+                bail!(
+                    "mcp.{name}: \"{INTERNAL_HOSTS_MCP_SERVER}\" is reserved for hey-computer's internal hosts server"
+                );
+            }
             let has_cmd = !server.command.is_empty();
             let has_url = !server.url.is_empty();
             if has_cmd == has_url {
@@ -1661,6 +1822,7 @@ impl Config {
         self.validate_coding()?;
         self.server.validate()?;
         self.client.validate()?;
+        self.node.validate()?;
         Ok(())
     }
 
@@ -2861,5 +3023,84 @@ mod tests {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");
         }
+    }
+
+    #[test]
+    fn node_config_defaults_round_trip_and_validation() {
+        assert_eq!(INTERNAL_HOSTS_MCP_SERVER, "hosts");
+
+        let defaults = Config::default();
+        defaults.validate().unwrap();
+        assert!(!defaults.node.enabled);
+        assert!(defaults.node.socket.as_os_str().is_empty());
+        assert_eq!(defaults.node.heartbeat_secs, 15);
+        assert_eq!(defaults.node.cert_renew_before_days, 14);
+        assert!(defaults.node.allow_exec);
+        assert_eq!(defaults.node.exec_timeout_secs, 60);
+        assert_eq!(defaults.node.exec_max_output_bytes, 262_144);
+        assert!(defaults.node.location_tag.is_empty());
+        assert_eq!(defaults.node.reconnect_base_ms, 500);
+        assert_eq!(defaults.node.reconnect_max_ms, 30_000);
+        assert!(defaults.node.capabilities.exec);
+        assert!(defaults.node.capabilities.present);
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [node]
+            enabled = true
+            socket = "/tmp/node.sock"
+            heartbeat_secs = 30
+            cert_renew_before_days = 7
+            allow_exec = false
+            exec_timeout_secs = 120
+            exec_max_output_bytes = 65536
+            location_tag = "studio"
+            presence_cmd = ["echo", "{}"]
+            reconnect_base_ms = 250
+            reconnect_max_ms = 10000
+
+            [node.capabilities]
+            exec = true
+            tts = false
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert!(
+            !parsed
+                .node
+                .capabilities
+                .to_wire(parsed.node.allow_exec)
+                .exec
+        );
+        assert!(!parsed.node.capabilities.to_wire(parsed.node.allow_exec).tts);
+        let serialized = toml::to_string(&parsed).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.node, parsed.node);
+
+        for bad in [
+            "[node]\nheartbeat_secs = 4\n",
+            "[node]\nheartbeat_secs = 301\n",
+            "[node]\ncert_renew_before_days = 0\n",
+            "[node]\ncert_renew_before_days = 61\n",
+            "[node]\nexec_timeout_secs = 0\n",
+            "[node]\nexec_timeout_secs = 601\n",
+            "[node]\nexec_max_output_bytes = 4095\n",
+            "[node]\nexec_max_output_bytes = 4194305\n",
+            "[node]\nreconnect_base_ms = 0\n",
+            "[node]\nreconnect_base_ms = 1000\nreconnect_max_ms = 500\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+
+        let reserved_mcp: Config = toml::from_str(
+            r#"
+            [mcp.hosts]
+            command = "echo"
+            "#,
+        )
+        .unwrap();
+        assert!(reserved_mcp.validate().is_err());
     }
 }

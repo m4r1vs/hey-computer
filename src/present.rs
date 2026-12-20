@@ -185,6 +185,16 @@ pub trait Presenter: Send + Sync + 'static {
     ) -> std::result::Result<(u64, oneshot::Receiver<()>), String> {
         Err("text-to-speech is not configured".to_string())
     }
+
+    /// Record the originating remote device ID for a turn so multi-host
+    /// presenters can apply `B2-1` active-host smart routing.
+    fn record_turn_origin(
+        &self,
+        _conversation_id: u64,
+        _turn_id: u64,
+        _origin_device_id: Option<String>,
+    ) {
+    }
 }
 
 /// The limits that decide between a notification and the viewer.

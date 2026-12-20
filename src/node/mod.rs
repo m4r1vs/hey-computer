@@ -1,0 +1,964 @@
+//! Workstation Host Node daemon (`hey-computer node`): maintains a single
+//! outbound mandatory-mTLS WSS connection to the centralized server, exposes a
+//! local compatibility Unix socket (`0600`) that proxies CLI/viewer requests
+//! with origin provenance and inline attachments, reports presence heartbeats,
+//! handles server-issued typed capability RPCs, and renews client certificates
+//! proactively before expiry.
+
+pub mod exec;
+pub mod handlers;
+pub mod presence;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::Connector;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use uuid::Uuid;
+
+use crate::attachments;
+use crate::config::Config;
+use crate::daemon;
+use crate::ipc;
+use crate::lines::{self, Line};
+use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc};
+use crate::policy::Policy;
+use crate::protocol::{MAX_REQUEST_LINE, Reply, Request, WsClientFrame, WsServerFrame};
+use crate::store;
+use crate::transport::{self, EnrolledCredentials, RemoteClient};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RENEW_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+const RENEW_MISCONFIG_COOLDOWN: Duration = Duration::from_secs(3600);
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Observable state handle returned by [`serve_node_with_ready`] for tests.
+#[derive(Clone, Debug)]
+pub struct NodeHandle {
+    pub connected: watch::Receiver<bool>,
+    pub cert_renewals: watch::Receiver<u64>,
+}
+
+struct ProxyEntry {
+    tx: mpsc::Sender<Reply>,
+    acknowledged: bool,
+}
+
+#[derive(Default)]
+struct ActiveLink {
+    ws_out_tx: Option<mpsc::Sender<String>>,
+    proxies: HashMap<String, ProxyEntry>,
+}
+
+impl ActiveLink {
+    fn clear_disconnected(&mut self) {
+        self.ws_out_tx = None;
+        let drained: Vec<_> = self.proxies.drain().collect();
+        for (_, entry) in drained {
+            let _ = entry.tx.try_send(Reply::Error {
+                message: "not connected to server".to_string(),
+            });
+        }
+    }
+
+    fn fail_unacknowledged(&mut self, message: &str) -> Vec<mpsc::Sender<Reply>> {
+        let keys: Vec<String> = self
+            .proxies
+            .iter()
+            .filter(|(_, e)| !e.acknowledged)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut failed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.proxies.remove(&key) {
+                failed.push(entry.tx);
+            }
+        }
+        let _ = message;
+        failed
+    }
+}
+
+/// Run the Host Node daemon until SIGTERM or SIGINT.
+pub async fn run(config: Config, explicit_socket: Option<&Path>) -> Result<()> {
+    exec::apply_no_new_privs()
+        .context("failed to apply PR_SET_NO_NEW_PRIVS on host node daemon")?;
+    let socket = if let Some(p) = explicit_socket {
+        p.to_path_buf()
+    } else if !config.node.socket.as_os_str().is_empty() {
+        config.node.socket.clone()
+    } else {
+        ipc::socket_path(None)?
+    };
+    serve_node(
+        config,
+        Some(socket),
+        Arc::new(SystemNodePlatform),
+        termination(),
+    )
+    .await
+}
+
+/// Serve the Host Node daemon with an injectable platform and shutdown signal.
+pub async fn serve_node(
+    config: Config,
+    socket: Option<PathBuf>,
+    platform: Arc<dyn NodePlatform>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    serve_node_with_ready(config, socket, platform, shutdown, None).await
+}
+
+/// Like [`serve_node`], optionally emitting a [`NodeHandle`] once initialized.
+pub async fn serve_node_with_ready(
+    config: Config,
+    socket: Option<PathBuf>,
+    platform: Arc<dyn NodePlatform>,
+    shutdown: impl Future<Output = ()>,
+    ready_tx: Option<oneshot::Sender<NodeHandle>>,
+) -> Result<()> {
+    config.validate()?;
+    let api_url = transport::effective_api_url(&config);
+    if api_url.is_empty() {
+        bail!("hey-computer node requires [client].api_url or HEY_COMPUTER_API_URL");
+    }
+    let state_dir = config.state_dir()?;
+    let cert_dir = config.client.effective_cert_dir(&state_dir);
+    let mut creds = transport::load_enrolled_credentials(&cert_dir).with_context(|| {
+        format!(
+            "missing enrolled credentials in {} — run `hey-computer enroll` first",
+            cert_dir.display()
+        )
+    })?;
+    let mut client =
+        RemoteClient::new(&api_url, &cert_dir, config.client.server_ca_cert.as_deref())?;
+
+    let listener = match &socket {
+        Some(path) => {
+            let l = daemon::bind(path).await?;
+            tracing::info!(socket = %path.display(), "host node compatibility socket listening");
+            Some(l)
+        }
+        None => None,
+    };
+
+    let config = Arc::new(config);
+    let policy = Arc::new(Policy::new(&config.permissions.deny).with_mandatory_node_exec_deny());
+    let link = Arc::new(Mutex::new(ActiveLink::default()));
+    let (connected_tx, connected_rx) = watch::channel(false);
+    let (renewals_tx, renewals_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(NodeHandle {
+            connected: connected_rx,
+            cert_renewals: renewals_rx,
+        });
+    }
+
+    let sock_task = listener.map(|l| {
+        tokio::spawn(accept_loop(
+            l,
+            Arc::clone(&config),
+            Arc::clone(&platform),
+            Arc::clone(&link),
+            shutdown_rx.clone(),
+        ))
+    });
+
+    let ws_task = tokio::spawn(async move {
+        let mut backoff_ms = config.node.reconnect_base_ms;
+        let max_backoff_ms = config.node.reconnect_max_ms.max(backoff_ms);
+        let mut renew_state = CertRenewState::default();
+        let mut sd = shutdown_rx;
+
+        loop {
+            if *sd.borrow() {
+                break;
+            }
+
+            if maybe_renew_cert(
+                &config,
+                &api_url,
+                &cert_dir,
+                &mut creds,
+                &mut client,
+                &renewals_tx,
+                &mut renew_state,
+            )
+            .await
+            {
+                // Rebuilt client with freshly renewed certificate.
+                backoff_ms = config.node.reconnect_base_ms;
+            }
+
+            let session_res = run_ws_session(
+                &config,
+                &api_url,
+                &cert_dir,
+                &mut creds,
+                &mut client,
+                &platform,
+                &policy,
+                &link,
+                &connected_tx,
+                &renewals_tx,
+                &mut renew_state,
+                &mut sd,
+            )
+            .await;
+
+            {
+                let mut guard = link.lock().expect("node link mutex poisoned");
+                guard.clear_disconnected();
+            }
+            let _ = connected_tx.send(false);
+
+            match session_res {
+                SessionExit::Shutdown => break,
+                SessionExit::RenewedReconnect => {
+                    backoff_ms = config.node.reconnect_base_ms;
+                    continue;
+                }
+                SessionExit::Disconnected { was_connected } => {
+                    if was_connected {
+                        backoff_ms = config.node.reconnect_base_ms;
+                    }
+                    let jitter_max = (backoff_ms / 4).max(1);
+                    let jitter = rand::thread_rng().gen_range(0..=jitter_max);
+                    let sleep_for = Duration::from_millis(backoff_ms.saturating_add(jitter));
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_for) => {}
+                        _ = wait_shutdown(&mut sd) => break,
+                    }
+                    backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
+                }
+            }
+        }
+    });
+
+    shutdown.await;
+    let _ = shutdown_tx.send(true);
+    if let Some(t) = sock_task {
+        let _ = t.await;
+    }
+    let _ = ws_task.await;
+    if let Some(path) = socket {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+enum SessionExit {
+    Shutdown,
+    RenewedReconnect,
+    Disconnected { was_connected: bool },
+}
+
+#[derive(Default)]
+struct CertRenewState {
+    next_allowed_at: Option<Instant>,
+    last_expires_at_ms: Option<i64>,
+}
+
+fn ws_server_frame_kind(frame: &WsServerFrame) -> &'static str {
+    match frame {
+        WsServerFrame::Hello { .. } => "hello",
+        WsServerFrame::Reply { .. } => "reply",
+        WsServerFrame::Done { .. } => "done",
+        WsServerFrame::Error { .. } => "error",
+        WsServerFrame::Pong { .. } => "pong",
+        WsServerFrame::NodeRpcRequest { .. } => "node_rpc_request",
+        WsServerFrame::PushEvent { .. } => "push_event",
+    }
+}
+
+fn needs_cert_renewal(creds: &EnrolledCredentials, renew_before_days: u32, now_ms: i64) -> bool {
+    let threshold_ms = i64::from(renew_before_days).saturating_mul(MS_PER_DAY);
+    creds.expires_at_ms.saturating_sub(now_ms) < threshold_ms
+}
+
+async fn maybe_renew_cert(
+    config: &Config,
+    api_url: &str,
+    cert_dir: &Path,
+    creds: &mut EnrolledCredentials,
+    client: &mut RemoteClient,
+    renewals_tx: &watch::Sender<u64>,
+    state: &mut CertRenewState,
+) -> bool {
+    let now_ms = store::unix_timestamp_ms();
+    if !needs_cert_renewal(creds, config.node.cert_renew_before_days, now_ms) {
+        return false;
+    }
+    if state.next_allowed_at.is_some_and(|t| Instant::now() < t) {
+        return false;
+    }
+    let prev_expires_at_ms = creds.expires_at_ms;
+    state.next_allowed_at = Some(Instant::now() + RENEW_RETRY_COOLDOWN);
+
+    tracing::info!(
+        device_id = %creds.device_id,
+        "client certificate near expiry; attempting renewal"
+    );
+    match client.renew_cert().await {
+        Ok(new_creds) => {
+            if new_creds.expires_at_ms <= prev_expires_at_ms
+                || state
+                    .last_expires_at_ms
+                    .is_some_and(|last| new_creds.expires_at_ms <= last)
+            {
+                tracing::warn!(
+                    device_id = %creds.device_id,
+                    prev_expires_at_ms,
+                    new_expires_at_ms = new_creds.expires_at_ms,
+                    "renewed client certificate did not advance expiry; backing off renewal"
+                );
+                state.next_allowed_at = Some(Instant::now() + RENEW_MISCONFIG_COOLDOWN);
+                return false;
+            }
+            match RemoteClient::new(api_url, cert_dir, config.client.server_ca_cert.as_deref()) {
+                Ok(new_client) => {
+                    let new_exp = new_creds.expires_at_ms;
+                    *creds = new_creds;
+                    *client = new_client;
+                    let next = renewals_tx.borrow().saturating_add(1);
+                    let _ = renewals_tx.send(next);
+                    state.last_expires_at_ms = Some(new_exp);
+                    if needs_cert_renewal(
+                        creds,
+                        config.node.cert_renew_before_days,
+                        store::unix_timestamp_ms(),
+                    ) {
+                        tracing::warn!(
+                            device_id = %creds.device_id,
+                            renew_before_days = config.node.cert_renew_before_days,
+                            "renewed certificate still falls inside cert_renew_before_days; backing off to prevent renew loop"
+                        );
+                        state.next_allowed_at = Some(Instant::now() + RENEW_MISCONFIG_COOLDOWN);
+                    } else {
+                        state.next_allowed_at = None;
+                    }
+                    tracing::info!(device_id = %creds.device_id, "client certificate renewed");
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!("reloading client TLS config after cert renewal failed: {e:#}");
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("client certificate renewal failed: {e:#}");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_session(
+    config: &Arc<Config>,
+    api_url: &str,
+    cert_dir: &Path,
+    creds: &mut EnrolledCredentials,
+    client: &mut RemoteClient,
+    platform: &Arc<dyn NodePlatform>,
+    policy: &Arc<Policy>,
+    link: &Arc<Mutex<ActiveLink>>,
+    connected_tx: &watch::Sender<bool>,
+    renewals_tx: &watch::Sender<u64>,
+    renew_state: &mut CertRenewState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> SessionExit {
+    let ws_req = match client.ws_url().into_client_request() {
+        Ok(req) => req,
+        Err(e) => {
+            tracing::warn!("invalid WebSocket URL: {e}");
+            return SessionExit::Disconnected {
+                was_connected: false,
+            };
+        }
+    };
+
+    let connect_fut = tokio_tungstenite::connect_async_tls_with_config(
+        ws_req,
+        None,
+        false,
+        Some(Connector::Rustls(client.tls_config())),
+    );
+    let mut ws = tokio::select! {
+        res = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => match res {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                tracing::debug!("node WebSocket connect failed: {e}");
+                return SessionExit::Disconnected { was_connected: false };
+            }
+            Err(_) => {
+                tracing::debug!("node WebSocket connect timed out");
+                return SessionExit::Disconnected { was_connected: false };
+            }
+        },
+        _ = wait_shutdown(shutdown) => return SessionExit::Shutdown,
+    };
+
+    let device_id = match tokio::select! {
+        res = tokio::time::timeout(CONNECT_TIMEOUT, ws.next()) => res,
+        _ = wait_shutdown(shutdown) => return SessionExit::Shutdown,
+    } {
+        Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str::<WsServerFrame>(&text) {
+            Ok(WsServerFrame::Hello { device_id, .. }) => {
+                device_id.unwrap_or_else(|| creds.device_id.clone())
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    frame = ws_server_frame_kind(&other),
+                    "unexpected initial WS frame"
+                );
+                return SessionExit::Disconnected {
+                    was_connected: false,
+                };
+            }
+            Err(e) => {
+                tracing::warn!("failed to decode server Hello frame: {e}");
+                return SessionExit::Disconnected {
+                    was_connected: false,
+                };
+            }
+        },
+        _ => {
+            return SessionExit::Disconnected {
+                was_connected: false,
+            };
+        }
+    };
+
+    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(256);
+    {
+        let mut guard = link.lock().expect("node link mutex poisoned");
+        guard.ws_out_tx = Some(ws_out_tx.clone());
+    }
+    let _ = connected_tx.send(true);
+    tracing::info!(device_id = %device_id, "host node connected to server");
+
+    // Send initial presence immediately on connect.
+    let initial_presence = platform
+        .collect_presence(&config.node, &config.client)
+        .await;
+    if let Ok(encoded) = serde_json::to_string(&WsClientFrame::NodePresence {
+        presence: initial_presence,
+    }) && ws.send(WsMessage::Text(encoded.into())).await.is_err()
+    {
+        return SessionExit::Disconnected {
+            was_connected: true,
+        };
+    }
+
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(config.node.heartbeat_secs));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            _ = wait_shutdown(shutdown) => {
+                let _ = ws.close(None).await;
+                return SessionExit::Shutdown;
+            }
+            _ = heartbeat.tick() => {
+                let presence = platform.collect_presence(&config.node, &config.client).await;
+                let frame = WsClientFrame::NodePresence { presence };
+                if let Ok(encoded) = serde_json::to_string(&frame)
+                    && ws.send(WsMessage::Text(encoded.into())).await.is_err()
+                {
+                    return SessionExit::Disconnected { was_connected: true };
+                }
+                if maybe_renew_cert(
+                    config,
+                    api_url,
+                    cert_dir,
+                    creds,
+                    client,
+                    renewals_tx,
+                    renew_state,
+                )
+                .await
+                {
+                    let _ = ws.close(None).await;
+                    return SessionExit::RenewedReconnect;
+                }
+            }
+            maybe_out = ws_out_rx.recv() => {
+                let Some(encoded) = maybe_out else {
+                    break;
+                };
+                if ws.send(WsMessage::Text(encoded.into())).await.is_err() {
+                    return SessionExit::Disconnected { was_connected: true };
+                }
+            }
+            maybe_in = ws.next() => {
+                let Some(Ok(msg)) = maybe_in else {
+                    return SessionExit::Disconnected { was_connected: true };
+                };
+                match msg {
+                    WsMessage::Text(text) => {
+                        let frame = match serde_json::from_str::<WsServerFrame>(&text) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::warn!("ignoring malformed server WS frame: {e}");
+                                continue;
+                            }
+                        };
+                        match frame {
+                            WsServerFrame::Reply { req_id, reply } => {
+                                let tx = {
+                                    let mut guard = link.lock().expect("node link mutex poisoned");
+                                    guard.proxies.get_mut(&req_id).map(|e| {
+                                        e.acknowledged = true;
+                                        e.tx.clone()
+                                    })
+                                };
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(*reply).await;
+                                }
+                            }
+                            WsServerFrame::Done { req_id } => {
+                                let mut guard = link.lock().expect("node link mutex poisoned");
+                                guard.proxies.remove(&req_id);
+                            }
+                            WsServerFrame::Error { req_id: Some(req_id), message } => {
+                                let tx = {
+                                    let mut guard = link.lock().expect("node link mutex poisoned");
+                                    guard.proxies.remove(&req_id).map(|e| e.tx)
+                                };
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(Reply::Error { message }).await;
+                                }
+                            }
+                            WsServerFrame::Error { req_id: None, message } => {
+                                tracing::warn!("server WS error: {message}");
+                                let failed = {
+                                    let mut guard = link.lock().expect("node link mutex poisoned");
+                                    guard.fail_unacknowledged(&message)
+                                };
+                                for tx in failed {
+                                    let _ = tx
+                                        .send(Reply::Error {
+                                            message: message.clone(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            WsServerFrame::NodeRpcRequest { rpc_id, rpc } => {
+                                let platform_c = Arc::clone(platform);
+                                let cfg_c = Arc::clone(config);
+                                let policy_c = Arc::clone(policy);
+                                let dev_id_c = device_id.clone();
+                                let out_c = ws_out_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = dispatch_node_rpc(
+                                        platform_c.as_ref(),
+                                        *rpc,
+                                        cfg_c.as_ref(),
+                                        policy_c.as_ref(),
+                                        &dev_id_c,
+                                    )
+                                    .await;
+                                    if let Ok(encoded) = serde_json::to_string(
+                                        &WsClientFrame::NodeRpcResponse {
+                                            rpc_id,
+                                            result: Box::new(result),
+                                        },
+                                    ) {
+                                        let _ = out_c.send(encoded).await;
+                                    }
+                                });
+                            }
+                            WsServerFrame::PushEvent { event } => {
+                                let platform_c = Arc::clone(platform);
+                                tokio::spawn(async move {
+                                    platform_c.on_push_event(*event).await;
+                                });
+                            }
+                            WsServerFrame::Hello { .. } | WsServerFrame::Pong { .. } => {}
+                        }
+                    }
+                    WsMessage::Ping(payload) => {
+                        if ws.send(WsMessage::Pong(payload)).await.is_err() {
+                            return SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
+                    WsMessage::Close(_) => {
+                        return SessionExit::Disconnected { was_connected: true };
+                    }
+                    WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}
+                }
+            }
+        }
+    }
+
+    SessionExit::Disconnected {
+        was_connected: true,
+    }
+}
+
+async fn accept_loop(
+    listener: UnixListener,
+    config: Arc<Config>,
+    platform: Arc<dyn NodePlatform>,
+    link: Arc<Mutex<ActiveLink>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let cfg_c = Arc::clone(&config);
+                        let plat_c = Arc::clone(&platform);
+                        let link_c = Arc::clone(&link);
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_local_client(stream, cfg_c, plat_c, link_c).await {
+                                tracing::debug!("local node socket client ended: {e:#}");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!("node socket accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            _ = wait_shutdown(&mut shutdown) => break,
+        }
+    }
+}
+
+async fn handle_local_client(
+    stream: UnixStream,
+    config: Arc<Config>,
+    platform: Arc<dyn NodePlatform>,
+    link: Arc<Mutex<ActiveLink>>,
+) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+
+    let line = tokio::time::timeout(REQUEST_TIMEOUT, lines::read(&mut reader, MAX_REQUEST_LINE))
+        .await
+        .context("local client sent no request")??;
+    let mut request = match line {
+        Line::Eof => return Ok(()),
+        Line::Text(line) => match serde_json::from_str::<Request>(&line) {
+            Ok(req) => req,
+            Err(e) => {
+                return write_reply(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!("not a request: {e}"),
+                    },
+                )
+                .await;
+            }
+        },
+        Line::TooLong(n) => {
+            return write_reply(
+                &mut write,
+                &Reply::Error {
+                    message: format!(
+                        "the request is {n} bytes, more than the {MAX_REQUEST_LINE} allowed"
+                    ),
+                },
+            )
+            .await;
+        }
+        Line::NotUtf8 => {
+            return write_reply(
+                &mut write,
+                &Reply::Error {
+                    message: "the request is not UTF-8".to_string(),
+                },
+            )
+            .await;
+        }
+    };
+
+    let ws_out_tx = {
+        let guard = link.lock().expect("node link mutex poisoned");
+        guard.ws_out_tx.clone()
+    };
+    let Some(ws_out_tx) = ws_out_tx else {
+        return write_reply(
+            &mut write,
+            &Reply::Error {
+                message: "not connected to server".to_string(),
+            },
+        )
+        .await;
+    };
+
+    if let Request::Ask {
+        ref mut origin,
+        ref mut attachments,
+        ..
+    } = request
+    {
+        let ambient = match origin.as_ref().and_then(|o| o.ambient_context.as_deref()) {
+            Some(_) => None,
+            None => {
+                platform
+                    .gather_context(config.context.browser, &config.context)
+                    .await
+            }
+        };
+        let default_origin = transport::build_origin_context(&config, ambient.clone());
+        let mut merged = origin.take().unwrap_or_default();
+        if merged.host.is_none() {
+            merged.host = default_origin.host;
+        }
+        if merged.platform.is_none() {
+            merged.platform = default_origin.platform;
+        }
+        if merged.location.is_none() {
+            let loc = config.node.effective_location_tag(&config.client);
+            merged.location = (!loc.is_empty()).then_some(loc).or(default_origin.location);
+        }
+        if merged.ambient_context.is_none() {
+            merged.ambient_context = ambient;
+        }
+        *origin = Some(merged);
+
+        if !attachments.is_empty() {
+            let raw = std::mem::take(attachments);
+            let inlined = tokio::task::spawn_blocking(move || attachments::inline_all(&raw))
+                .await
+                .context("attachment inlining task panicked")?;
+            match inlined {
+                Ok(list) => *attachments = list,
+                Err(e) => {
+                    return write_reply(
+                        &mut write,
+                        &Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    let req_id = Uuid::new_v4().to_string();
+    let encoded = match serde_json::to_string(&WsClientFrame::Request {
+        req_id: req_id.clone(),
+        request: Box::new(request),
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            return write_reply(
+                &mut write,
+                &Reply::Error {
+                    message: format!("encoding request failed: {e}"),
+                },
+            )
+            .await;
+        }
+    };
+    if encoded.len() > MAX_REQUEST_LINE {
+        return write_reply(
+            &mut write,
+            &Reply::Error {
+                message: format!(
+                    "the request is {} bytes, more than the {MAX_REQUEST_LINE} allowed",
+                    encoded.len()
+                ),
+            },
+        )
+        .await;
+    }
+
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Reply>(64);
+    let registered = {
+        let mut guard = link.lock().expect("node link mutex poisoned");
+        if guard.ws_out_tx.is_none() {
+            false
+        } else {
+            guard.proxies.insert(
+                req_id.clone(),
+                ProxyEntry {
+                    tx: reply_tx,
+                    acknowledged: false,
+                },
+            );
+            true
+        }
+    };
+    if !registered {
+        return write_reply(
+            &mut write,
+            &Reply::Error {
+                message: "not connected to server".to_string(),
+            },
+        )
+        .await;
+    }
+
+    if ws_out_tx.send(encoded).await.is_err() {
+        {
+            let mut guard = link.lock().expect("node link mutex poisoned");
+            guard.proxies.remove(&req_id);
+        }
+        return write_reply(
+            &mut write,
+            &Reply::Error {
+                message: "not connected to server".to_string(),
+            },
+        )
+        .await;
+    }
+
+    let mut eof_buf = [0u8; 1];
+    let mut disconnected = false;
+    loop {
+        tokio::select! {
+            maybe_reply = reply_rx.recv() => {
+                let Some(reply) = maybe_reply else {
+                    break;
+                };
+                if write_reply(&mut write, &reply).await.is_err() {
+                    disconnected = true;
+                    break;
+                }
+            }
+            read_res = reader.read(&mut eof_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(_) => continue,
+                }
+            }
+        }
+    }
+
+    if disconnected {
+        {
+            let mut guard = link.lock().expect("node link mutex poisoned");
+            guard.proxies.remove(&req_id);
+        }
+        if let Ok(cancel_encoded) = serde_json::to_string(&WsClientFrame::CancelRequest { req_id })
+        {
+            let _ = ws_out_tx.send(cancel_encoded).await;
+        }
+    }
+    Ok(())
+}
+
+async fn write_reply(write: &mut tokio::net::unix::OwnedWriteHalf, reply: &Reply) -> Result<()> {
+    let mut line = serde_json::to_vec(reply).context("encoding reply")?;
+    line.push(b'\n');
+    write.write_all(&line).await.context("writing reply")?;
+    write.flush().await.context("flushing reply")?;
+    Ok(())
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn termination() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::WS_PROTOCOL_VERSION;
+
+    #[test]
+    fn ws_server_frame_kind_covers_all_variants_without_payloads() {
+        assert_eq!(
+            ws_server_frame_kind(&WsServerFrame::Hello {
+                protocol_version: WS_PROTOCOL_VERSION,
+                device_id: None,
+                role: None,
+            }),
+            "hello"
+        );
+        assert_eq!(
+            ws_server_frame_kind(&WsServerFrame::Reply {
+                req_id: "r1".into(),
+                reply: Box::new(Reply::Ok {
+                    message: "secret-payload".into(),
+                }),
+            }),
+            "reply"
+        );
+        assert_eq!(
+            ws_server_frame_kind(&WsServerFrame::Error {
+                req_id: None,
+                message: "err".into(),
+            }),
+            "error"
+        );
+    }
+
+    #[test]
+    fn fail_unacknowledged_only_drains_unacknowledged_proxies() {
+        let mut link = ActiveLink::default();
+        let (tx_ack, mut rx_ack) = mpsc::channel(4);
+        let (tx_unack, _rx_unack) = mpsc::channel(4);
+        link.proxies.insert(
+            "ack".into(),
+            ProxyEntry {
+                tx: tx_ack,
+                acknowledged: true,
+            },
+        );
+        link.proxies.insert(
+            "unack".into(),
+            ProxyEntry {
+                tx: tx_unack,
+                acknowledged: false,
+            },
+        );
+
+        let failed = link.fail_unacknowledged("frame too large");
+        assert_eq!(failed.len(), 1);
+        assert!(link.proxies.contains_key("ack"));
+        assert!(!link.proxies.contains_key("unack"));
+        assert!(rx_ack.try_recv().is_err());
+    }
+}

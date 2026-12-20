@@ -1331,6 +1331,7 @@ async fn dashboard_revoke_device(
         }
     };
     if revoked {
+        state.svc.nodes.disconnect_revoked(&id).await;
         let _ = state.svc.revoked_device_tx.send(id.clone());
     }
     let _ = state

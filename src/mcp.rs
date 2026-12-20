@@ -24,8 +24,8 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-pub use crate::config::INTERNAL_THREADS_MCP_SERVER;
 use crate::config::{Config, McpServer};
+pub use crate::config::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER};
 use crate::ipc;
 use crate::protocol::{
     ACTOR_ENV, Actor, McpOAuthWarning, McpOAuthWarningKind, NotifyKind, QuestionKind, Reply,
@@ -642,6 +642,425 @@ fn resolve_mcp_ui_command() -> String {
 
 /// Maximum bytes read from a single secret file (`env_files` / `header_files`).
 const MAX_SECRET_BYTES: usize = 16 * 1024;
+
+/// Run the internal `hey-computer mcp-hosts` async JSON-RPC 2.0 server over stdio.
+pub async fn run_stdio_hosts_server(socket: Option<PathBuf>) -> Result<()> {
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    serve_hosts_stdio(stdin, stdout, socket).await
+}
+
+async fn serve_hosts_stdio<R, W>(reader: R, writer: W, socket: Option<PathBuf>) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_async_stdio_mcp(
+        reader,
+        writer,
+        "hey-computer-mcp-hosts",
+        hosts_tool_schemas(),
+        socket,
+        parse_hosts_tool_args,
+        |sock, call| async move { execute_hosts_call(sock.as_deref(), call).await },
+    )
+    .await
+}
+
+/// Parsed call to the internal `hosts` stdio MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsToolCall {
+    ListHosts {
+        caller_turn_id: Option<u64>,
+    },
+    ProbeHostContext {
+        host: String,
+        include_browser: bool,
+        caller_turn_id: Option<u64>,
+    },
+    HostExec {
+        host: String,
+        command: String,
+        cwd: Option<String>,
+        timeout_secs: Option<u64>,
+        caller_turn_id: Option<u64>,
+    },
+    HostPresent {
+        host: String,
+        title: String,
+        body: String,
+        speak: bool,
+        caller_turn_id: Option<u64>,
+    },
+    HostClipboardCopy {
+        host: String,
+        text: String,
+        caller_turn_id: Option<u64>,
+    },
+    HostOpenUrl {
+        host: String,
+        url: String,
+        caller_turn_id: Option<u64>,
+    },
+}
+
+const MAX_HOST_CLIPBOARD_BYTES: usize = 256 * 1024;
+
+fn parse_positive_caller_turn_id(args: &Value) -> std::result::Result<Option<u64>, String> {
+    match args.get("caller_turn_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(Some)
+            .ok_or_else(|| "`caller_turn_id` must be a positive integer".to_string()),
+    }
+}
+
+fn parse_required_non_empty(
+    args: &Value,
+    field: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    let val = args
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string field `{field}`"))?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(format!("`{field}` cannot be empty"));
+    }
+    if val.len() > max_bytes {
+        return Err(format!("`{field}` exceeds {max_bytes} bytes"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate and parse a `tools/call` invocation for the internal `hosts` MCP server.
+pub fn parse_hosts_tool_args(
+    tool_name: &str,
+    args: &Value,
+) -> std::result::Result<HostsToolCall, String> {
+    let caller_turn_id = parse_positive_caller_turn_id(args)?;
+    match tool_name {
+        "list_hosts" => Ok(HostsToolCall::ListHosts { caller_turn_id }),
+        "probe_host_context" => {
+            let host = parse_required_non_empty(args, "host", 128)?;
+            let include_browser = args
+                .get("include_browser")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(HostsToolCall::ProbeHostContext {
+                host,
+                include_browser,
+                caller_turn_id,
+            })
+        }
+        "host_exec" => {
+            let host = parse_required_non_empty(args, "host", 128)?;
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string field `command`".to_string())?;
+            if command.trim().is_empty() {
+                return Err("`command` cannot be empty".to_string());
+            }
+            if command.len() > 16 * 1024 {
+                return Err("`command` exceeds 16384 bytes".to_string());
+            }
+            let cwd = match args.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| "`cwd` must be a string".to_string())?;
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.len() > 1024 {
+                        return Err("`cwd` exceeds 1024 bytes".to_string());
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+            };
+            let timeout_secs = match args.get("timeout_secs") {
+                None | Some(Value::Null) => None,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| (1..=300).contains(&n))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        "`timeout_secs` must be an integer between 1 and 300".to_string()
+                    })?,
+            };
+            Ok(HostsToolCall::HostExec {
+                host,
+                command: command.to_string(),
+                cwd,
+                timeout_secs,
+                caller_turn_id,
+            })
+        }
+        "host_present" => {
+            let host = parse_required_non_empty(args, "host", 128)?;
+            let title = parse_required_non_empty(args, "title", 256)?;
+            let body = parse_required_non_empty(args, "body", 4096)?;
+            let speak = args.get("speak").and_then(Value::as_bool).unwrap_or(false);
+            Ok(HostsToolCall::HostPresent {
+                host,
+                title,
+                body,
+                speak,
+                caller_turn_id,
+            })
+        }
+        "host_clipboard_copy" => {
+            let host = parse_required_non_empty(args, "host", 128)?;
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string field `text`".to_string())?;
+            if text.is_empty() {
+                return Err("`text` cannot be empty".to_string());
+            }
+            if text.len() > MAX_HOST_CLIPBOARD_BYTES {
+                return Err(format!("`text` exceeds {MAX_HOST_CLIPBOARD_BYTES} bytes"));
+            }
+            Ok(HostsToolCall::HostClipboardCopy {
+                host,
+                text: text.to_string(),
+                caller_turn_id,
+            })
+        }
+        "host_open_url" => {
+            let host = parse_required_non_empty(args, "host", 128)?;
+            let url = parse_required_non_empty(args, "url", 2048)?;
+            Ok(HostsToolCall::HostOpenUrl {
+                host,
+                url,
+                caller_turn_id,
+            })
+        }
+        other => Err(format!("unknown hosts tool `{other}`")),
+    }
+}
+
+async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value {
+    let sock_path = match ipc::socket_path(socket) {
+        Ok(path) => path,
+        Err(e) => return mcp_error_result(format!("{e:#}")),
+    };
+    let req = match &call {
+        HostsToolCall::ListHosts { caller_turn_id } => Request::HostList {
+            caller_turn_id: *caller_turn_id,
+            from_mcp: true,
+        },
+        HostsToolCall::ProbeHostContext {
+            host,
+            include_browser,
+            caller_turn_id,
+        } => Request::HostProbeContext {
+            host: host.clone(),
+            include_browser: *include_browser,
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::HostExec {
+            host,
+            command,
+            cwd,
+            timeout_secs,
+            caller_turn_id,
+        } => Request::HostExec {
+            host: host.clone(),
+            command: command.clone(),
+            cwd: cwd.clone(),
+            timeout_secs: *timeout_secs,
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::HostPresent {
+            host,
+            title,
+            body,
+            speak,
+            caller_turn_id,
+        } => Request::HostPresent {
+            host: host.clone(),
+            title: title.clone(),
+            body: body.clone(),
+            speak: *speak,
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::HostClipboardCopy {
+            host,
+            text,
+            caller_turn_id,
+        } => Request::HostClipboardCopy {
+            host: host.clone(),
+            text: text.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::HostOpenUrl {
+            host,
+            url,
+            caller_turn_id,
+        } => Request::HostOpenUrl {
+            host: host.clone(),
+            url: url.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+    };
+
+    let mut client = match ipc::Client::send(&sock_path, &req).await {
+        Ok(client) => client,
+        Err(e) => return mcp_error_result(format!("{e:#}")),
+    };
+    let reply = match client.next(None).await {
+        Ok(reply) => reply,
+        Err(e) => return mcp_error_result(format!("{e:#}")),
+    };
+
+    match reply {
+        Reply::Error { message } => mcp_error_result(message),
+        Reply::HostList { hosts } => {
+            let payload = json!({ "hosts": hosts });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::HostContext {
+            host,
+            device_id,
+            ambient_context,
+        } => {
+            let payload = json!({
+                "host": host,
+                "device_id": device_id,
+                "ambient_context": ambient_context,
+            });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::HostExecResult {
+            host,
+            device_id,
+            exit_code,
+            stdout,
+            stderr,
+            truncated,
+            duration_ms,
+        } => {
+            let payload = json!({
+                "host": host,
+                "device_id": device_id,
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": truncated,
+                "duration_ms": duration_ms,
+            });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::Ok { message } => {
+            let payload = json!({ "ok": true, "message": message });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        other => mcp_error_result(format!("unexpected daemon reply: {other:?}")),
+    }
+}
+
+fn hosts_tool_schemas() -> Value {
+    let caller_turn_id_prop = json!({
+        "type": "integer",
+        "description": "Optional turn_id from [Turn metadata: ...]"
+    });
+    json!([
+        {
+            "name": "list_hosts",
+            "description": "List live connected host nodes with platform, lock/idle state, location tag, active window hint, and advertised capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                }
+            }
+        },
+        {
+            "name": "probe_host_context",
+            "description": "Probe ambient desktop context (and optionally active browser tab) from a connected host node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "include_browser": { "type": "boolean", "description": "Include active browser tab metadata when supported." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host"]
+            }
+        },
+        {
+            "name": "host_exec",
+            "description": "Execute a shell command on a connected host node (interactive human threads only; subject to command deny lists on both server and node).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "command": { "type": "string", "description": "Command line to execute on the target host." },
+                    "cwd": { "type": "string", "description": "Optional working directory on the target host." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Optional timeout in seconds (1..=300)." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host", "command"]
+            }
+        },
+        {
+            "name": "host_present",
+            "description": "Show a notification (optionally spoken) on a connected host node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "title": { "type": "string", "description": "Notification title." },
+                    "body": { "type": "string", "description": "Notification body." },
+                    "speak": { "type": "boolean", "description": "Speak the notification via node TTS when supported." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host", "title", "body"]
+            }
+        },
+        {
+            "name": "host_clipboard_copy",
+            "description": "Copy text to the clipboard of a connected host node (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "text": { "type": "string", "description": "UTF-8 text to place on the remote clipboard." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host", "text"]
+            }
+        },
+        {
+            "name": "host_open_url",
+            "description": "Open an http:// or https:// URL in the default browser on a connected host node (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "url": { "type": "string", "description": "Absolute http:// or https:// URL to open." },
+                    "caller_turn_id": caller_turn_id_prop
+                },
+                "required": ["host", "url"]
+            }
+        }
+    ])
+}
 
 /// Run the internal `hey-computer mcp-threads` async JSON-RPC 2.0 server over stdio.
 ///
@@ -1673,6 +2092,10 @@ pub fn build_mcp_config(
             INTERNAL_THREADS_MCP_SERVER.to_string(),
             build_internal_stdio_entry(&internal_cmd, "mcp-threads", socket, actor),
         );
+        servers.insert(
+            INTERNAL_HOSTS_MCP_SERVER.to_string(),
+            build_internal_stdio_entry(&internal_cmd, "mcp-hosts", socket, actor),
+        );
     }
     for (name, server) in &config.mcp {
         if !server.enabled {
@@ -2251,9 +2674,9 @@ mod tests {
         let empty = Config::default();
         let empty_doc =
             build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")), Actor::Human)
-                .expect("auto-registers mcp-ui and threads");
+                .expect("auto-registers mcp-ui, threads, and hosts");
         let empty_servers = empty_doc["mcpServers"].as_object().unwrap();
-        assert_eq!(empty_servers.len(), 2, "{empty_servers:?}");
+        assert_eq!(empty_servers.len(), 3, "{empty_servers:?}");
         assert_eq!(empty_servers["mcp-ui"]["type"], "stdio");
         assert_eq!(empty_servers["mcp-ui"]["args"], json!(["mcp-ui"]));
         assert_eq!(empty_servers["mcp-ui"]["enabled"], true);
@@ -2268,17 +2691,26 @@ mod tests {
             "human"
         );
         assert_eq!(empty_servers["threads"]["enabled"], true);
+        assert_eq!(empty_servers["hosts"]["type"], "stdio");
+        assert_eq!(empty_servers["hosts"]["args"], json!(["mcp-hosts"]));
+        assert_eq!(
+            empty_servers["hosts"]["env"]["HEY_COMPUTER_SOCKET"],
+            "/tmp/hc.sock"
+        );
+        assert_eq!(empty_servers["hosts"]["env"]["HEY_COMPUTER_ACTOR"], "human");
+        assert_eq!(empty_servers["hosts"]["enabled"], true);
 
-        // `threads` is NEVER registered for `Actor::Automated` (`AC-6.1`).
+        // `threads` and `hosts` are NEVER registered for `Actor::Automated` (`AC-6.1`, `SEC-4`).
         let automated_doc = build_mcp_config(&empty, None, None, Actor::Automated).unwrap();
         assert_eq!(automated_doc["mcpServers"].as_object().unwrap().len(), 1);
         assert!(automated_doc["mcpServers"].get("threads").is_none());
+        assert!(automated_doc["mcpServers"].get("hosts").is_none());
 
         let browser = Path::new("/tmp/hc-mcp-browser");
         let doc =
             build_mcp_config(&config, Some(browser), None, Actor::Human).expect("mcp config built");
         let servers = doc["mcpServers"].as_object().unwrap();
-        assert_eq!(servers.len(), 4, "{servers:?}");
+        assert_eq!(servers.len(), 5, "{servers:?}");
         assert_eq!(servers["mcp-ui"]["type"], "stdio");
         assert_eq!(servers["mcp-ui"]["args"], json!(["mcp-ui"]));
         assert_eq!(servers["mcp-ui"]["enabled"], true);
@@ -2286,6 +2718,11 @@ mod tests {
         assert_eq!(servers["threads"]["args"], json!(["mcp-threads"]));
         assert_eq!(
             servers["threads"]["env"],
+            json!({ "HEY_COMPUTER_ACTOR": "human" })
+        );
+        assert_eq!(servers["hosts"]["args"], json!(["mcp-hosts"]));
+        assert_eq!(
+            servers["hosts"]["env"],
             json!({ "HEY_COMPUTER_ACTOR": "human" })
         );
         assert_eq!(servers["nixos"]["type"], "stdio");
@@ -3659,5 +4096,70 @@ mod tests {
         assert_eq!(missing_one[0].kind, McpOAuthWarningKind::MissingToken);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hosts_tool_schemas_never_expose_actor_or_lane_and_parse_validates() {
+        let schemas = hosts_tool_schemas();
+        let arr = schemas.as_array().unwrap();
+        let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "list_hosts",
+                "probe_host_context",
+                "host_exec",
+                "host_present",
+                "host_clipboard_copy",
+                "host_open_url"
+            ]
+        );
+        for tool in arr {
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert!(
+                !props.contains_key("actor"),
+                "tool {} must not expose actor (SEC-4)",
+                tool["name"]
+            );
+            assert!(
+                !props.contains_key("lane"),
+                "tool {} must not expose lane (SEC-4)",
+                tool["name"]
+            );
+        }
+
+        assert_eq!(
+            parse_hosts_tool_args("list_hosts", &json!({ "caller_turn_id": 5 })).unwrap(),
+            HostsToolCall::ListHosts {
+                caller_turn_id: Some(5)
+            }
+        );
+        assert!(parse_hosts_tool_args("list_hosts", &json!({ "caller_turn_id": 0 })).is_err());
+        assert_eq!(
+            parse_hosts_tool_args(
+                "host_exec",
+                &json!({ "host": "desk", "command": "uptime", "cwd": "/tmp", "timeout_secs": 30 })
+            )
+            .unwrap(),
+            HostsToolCall::HostExec {
+                host: "desk".to_string(),
+                command: "uptime".to_string(),
+                cwd: Some("/tmp".to_string()),
+                timeout_secs: Some(30),
+                caller_turn_id: None,
+            }
+        );
+        assert!(
+            parse_hosts_tool_args("host_exec", &json!({ "host": "desk", "command": "  " }))
+                .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "host_exec",
+                &json!({ "host": "desk", "command": "ls", "timeout_secs": 999 })
+            )
+            .is_err()
+        );
+        assert!(parse_hosts_tool_args("unknown_tool", &json!({})).is_err());
     }
 }

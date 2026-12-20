@@ -152,28 +152,49 @@ pub fn load_all(specs: &[Attachment]) -> Result<Vec<LoadedAttachment>> {
     Ok(loaded)
 }
 
-/// Convert a path-based attachment into a self-contained inline payload so a
-/// remote client can send it over HTTPS/WSS without sharing a filesystem.
+/// Convert a single path-based attachment into a self-contained inline payload
+/// so a remote client can send it over HTTPS/WSS without sharing a filesystem.
 pub fn inline_from_path(spec: &Attachment) -> Result<Attachment> {
-    if spec.text.is_some() || spec.data_base64.is_some() {
-        return Ok(spec.clone());
-    }
     let mut total = 0usize;
-    match load_one(spec, &mut total)? {
-        LoadedAttachment::File { name, text, .. } => Ok(Attachment {
+    let loaded = load_one(spec, &mut total)?;
+    Ok(loaded_to_inline_attachment(loaded))
+}
+
+/// Convert every attachment into a self-contained inline payload while
+/// enforcing [`MAX_ATTACHMENTS`] and a shared [`MAX_TOTAL_RAW_BYTES`] budget
+/// across both already-inlined and file-backed entries.
+pub fn inline_all(specs: &[Attachment]) -> Result<Vec<Attachment>> {
+    if specs.len() > MAX_ATTACHMENTS {
+        bail!(
+            "too many attachments: {} given, at most {MAX_ATTACHMENTS} allowed",
+            specs.len()
+        );
+    }
+    let mut total_bytes: usize = 0;
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let loaded = load_one(spec, &mut total_bytes)?;
+        out.push(loaded_to_inline_attachment(loaded));
+    }
+    Ok(out)
+}
+
+fn loaded_to_inline_attachment(loaded: LoadedAttachment) -> Attachment {
+    match loaded {
+        LoadedAttachment::File { name, text, .. } => Attachment {
             kind: AttachmentKind::File,
             path: PathBuf::new(),
             name: Some(name),
             data_base64: None,
             text: Some(text),
-        }),
-        LoadedAttachment::Image { name, base64, .. } => Ok(Attachment {
+        },
+        LoadedAttachment::Image { name, base64, .. } => Attachment {
             kind: AttachmentKind::Image,
             path: PathBuf::new(),
             name: Some(name),
             data_base64: Some(base64),
             text: None,
-        }),
+        },
     }
 }
 
@@ -749,6 +770,90 @@ mod tests {
             }])
             .is_err()
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inline_all_enforces_count_and_shared_total_budget() {
+        let dir = scratch("inline_budget");
+        // 9 small attachments exceed MAX_ATTACHMENTS (8).
+        let mut nine = Vec::new();
+        for i in 0..=MAX_ATTACHMENTS {
+            let p = dir.join(format!("f{i}.txt"));
+            std::fs::write(&p, "hi").unwrap();
+            nine.push(Attachment {
+                kind: AttachmentKind::File,
+                path: p,
+                name: None,
+                data_base64: None,
+                text: None,
+            });
+        }
+        let err = inline_all(&nine).unwrap_err().to_string();
+        assert!(err.contains("too many attachments"), "{err}");
+
+        // 3x 6 MiB PNG images (18 MiB > 16 MiB shared MAX_TOTAL_RAW_BYTES) fail even though
+        // each individual image is below MAX_IMAGE_BYTES (10 MiB).
+        let mut big_png = vec![0u8; 6 * 1024 * 1024];
+        big_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let p1 = dir.join("img1.png");
+        let p2 = dir.join("img2.png");
+        let p3 = dir.join("img3.png");
+        std::fs::write(&p1, &big_png).unwrap();
+        std::fs::write(&p2, &big_png).unwrap();
+        std::fs::write(&p3, &big_png).unwrap();
+
+        let err = inline_all(&[
+            Attachment {
+                kind: AttachmentKind::Image,
+                path: p1.clone(),
+                name: None,
+                data_base64: None,
+                text: None,
+            },
+            Attachment {
+                kind: AttachmentKind::Image,
+                path: p2,
+                name: None,
+                data_base64: None,
+                text: None,
+            },
+            Attachment {
+                kind: AttachmentKind::Image,
+                path: p3,
+                name: None,
+                data_base64: None,
+                text: None,
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("combined size limit"), "{err}");
+
+        // Mixed already-inlined + path-backed attachments share the same 16 MiB budget.
+        let inline_big = inline_from_path(&Attachment {
+            kind: AttachmentKind::Image,
+            path: p1.clone(),
+            name: None,
+            data_base64: None,
+            text: None,
+        })
+        .unwrap();
+        let err = inline_all(&[
+            inline_big.clone(),
+            inline_big,
+            Attachment {
+                kind: AttachmentKind::Image,
+                path: p1,
+                name: None,
+                data_base64: None,
+                text: None,
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("combined size limit"), "{err}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

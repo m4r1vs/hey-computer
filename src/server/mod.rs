@@ -4,6 +4,8 @@
 pub mod auth;
 pub mod ca;
 pub mod http;
+pub mod nodes;
+pub mod routing;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -25,11 +27,29 @@ use crate::server::ca::PrivateCa;
 use crate::server::http::{ApiState, DashboardState, api_router, dashboard_router};
 
 /// Ephemeral/configured addresses reported once server listeners are bound.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerHandles {
     pub api_addr: Option<SocketAddr>,
     pub dashboard_addr: Option<SocketAddr>,
     pub ca: Arc<PrivateCa>,
+    nodes: Arc<nodes::NodeRegistry>,
+}
+
+impl std::fmt::Debug for ServerHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerHandles")
+            .field("api_addr", &self.api_addr)
+            .field("dashboard_addr", &self.dashboard_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerHandles {
+    /// Access the live server-side [`nodes::NodeRegistry`] for integration tests.
+    #[doc(hidden)]
+    pub fn node_registry(&self) -> Arc<nodes::NodeRegistry> {
+        Arc::clone(&self.nodes)
+    }
 }
 
 /// Bind and spawn the configured HTTPS/WSS API and dashboard listeners.
@@ -115,6 +135,7 @@ pub(crate) async fn spawn(
             api_addr,
             dashboard_addr,
             ca,
+            nodes: Arc::clone(&svc.nodes),
         },
         supervisor,
     ))

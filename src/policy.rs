@@ -93,6 +93,25 @@ fn takes_value(wrapper: &str, option: &str) -> bool {
 /// Shells whose `-c` argument is itself a command line.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "fish", "ksh"];
 
+/// POSIX shell prefix keywords that may precede a command word in the same
+/// segment (`! sudo id`, `if true; then sudo id; fi`, `while true; do sudo id; done`).
+const SHELL_PREFIX_KEYWORDS: &[&str] = &[
+    "!", "if", "then", "else", "elif", "do", "while", "until", "coproc",
+];
+
+/// Mandatory baseline privilege-escalation / system-rebuild commands (`SEC-5`)
+/// unconditionally denied on remote `host_exec` by both server and host node,
+/// even if `[permissions].deny = []` in config.
+pub const MANDATORY_NODE_EXEC_DENY: &[&str] = &[
+    "sudo",
+    "su",
+    "doas",
+    "pkexec",
+    "run0",
+    "nixos-rebuild",
+    "rebuild",
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
     deny: Vec<String>,
@@ -105,6 +124,18 @@ impl Policy {
         }
     }
 
+    /// Return a copy of this policy with [`MANDATORY_NODE_EXEC_DENY`]
+    /// unconditionally merged into the deny set (`SEC-5`).
+    pub fn with_mandatory_node_exec_deny(&self) -> Self {
+        let mut deny = self.deny.clone();
+        for &cmd in MANDATORY_NODE_EXEC_DENY {
+            if !deny.iter().any(|existing| existing == cmd) {
+                deny.push(cmd.to_string());
+            }
+        }
+        Self { deny }
+    }
+
     /// The denied command word `line` uses, if any.
     pub fn denied_word(&self, line: &str) -> Option<String> {
         if self.deny.is_empty() {
@@ -113,6 +144,18 @@ impl Policy {
         collect_command_words(line, 0, true)
             .into_iter()
             .find(|word| self.deny.iter().any(|d| d == word))
+    }
+
+    /// Like [`Self::denied_word`], unconditionally enforcing
+    /// [`MANDATORY_NODE_EXEC_DENY`] on top of this policy's configured deny
+    /// list (`SEC-5`).
+    pub fn denied_node_exec_word(&self, line: &str) -> Option<String> {
+        collect_command_words(line, 0, true)
+            .into_iter()
+            .find(|word| {
+                MANDATORY_NODE_EXEC_DENY.contains(&word.as_str())
+                    || self.deny.iter().any(|d| d == word)
+            })
     }
 }
 
@@ -246,6 +289,12 @@ pub struct LanePolicy {
     /// Checked before the internal-server early-allow (`true` only on visible/human
     /// standard turns; `false` on automated, restricted, and caller lanes).
     pub allow_threads: bool,
+    /// Whether the internal `hosts` server (`list_hosts`, `probe_host_context`,
+    /// `host_exec`, `host_present`, `host_clipboard_copy`, `host_open_url`) is
+    /// permitted on this lane. Checked before the internal-server early-allow
+    /// (`true` only on visible/human standard turns; `false` on automated,
+    /// restricted, and caller lanes).
+    pub allow_hosts: bool,
     /// Optional per-turn allowlist of MCP server names (`None` allows all
     /// configured servers when `allow_mcp` is true).
     pub allowed_mcp_servers: Option<Vec<String>>,
@@ -288,6 +337,7 @@ impl LanePolicy {
             allow_mcp: true,
             allow_mcp_ui: true,
             allow_threads: true,
+            allow_hosts: true,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
@@ -320,6 +370,7 @@ impl LanePolicy {
             allow_mcp: false,
             allow_mcp_ui: false,
             allow_threads: false,
+            allow_hosts: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers: Vec::new(),
@@ -348,6 +399,7 @@ impl LanePolicy {
         for internal in [
             crate::mcp::INTERNAL_UI_MCP_SERVER,
             crate::config::INTERNAL_THREADS_MCP_SERVER,
+            crate::config::INTERNAL_HOSTS_MCP_SERVER,
         ] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
                 known_mcp_servers.push(internal.to_string());
@@ -364,6 +416,7 @@ impl LanePolicy {
             allow_mcp: true,
             allow_mcp_ui: false,
             allow_threads: false,
+            allow_hosts: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
             known_mcp_servers,
@@ -399,6 +452,17 @@ impl LanePolicy {
     /// Whether this lane allows calls to the internal `threads` MCP server.
     pub fn allows_threads(&self) -> bool {
         self.allow_threads
+    }
+
+    /// Control whether this lane may call the internal `hosts` MCP server.
+    pub fn with_allow_hosts(mut self, allow: bool) -> Self {
+        self.allow_hosts = allow;
+        self
+    }
+
+    /// Whether this lane allows calls to the internal `hosts` MCP server.
+    pub fn allows_hosts(&self) -> bool {
+        self.allow_hosts
     }
 
     /// Return a copy of this policy scoped to a specific MCP server allowlist.
@@ -538,6 +602,17 @@ impl LanePolicy {
                     }
                 };
             }
+            if server.as_deref() == Some(crate::config::INTERNAL_HOSTS_MCP_SERVER) {
+                return if self.allow_hosts {
+                    ToolDecision::Allow
+                } else {
+                    ToolDecision::Deny {
+                        tag: "mcp".to_string(),
+                        detail,
+                        source: DenySource::Mcp,
+                    }
+                };
+            }
             if let Some(allowed) = &self.allowed_mcp_servers
                 && !server
                     .as_deref()
@@ -591,6 +666,22 @@ impl LanePolicy {
             });
             if !longer_known_threads_prefix && mcp_name.starts_with(&threads_prefix) {
                 return if self.allow_threads {
+                    ToolDecision::Allow
+                } else {
+                    ToolDecision::Deny {
+                        tag: "mcp".to_string(),
+                        detail: mcp_name.to_string(),
+                        source: DenySource::Mcp,
+                    }
+                };
+            }
+            let hosts_prefix = format!("mcp_{}_", crate::config::INTERNAL_HOSTS_MCP_SERVER);
+            let longer_known_hosts_prefix = self.known_mcp_servers.iter().any(|s| {
+                s.len() > crate::config::INTERNAL_HOSTS_MCP_SERVER.len()
+                    && mcp_name.starts_with(&format!("mcp_{s}_"))
+            });
+            if !longer_known_hosts_prefix && mcp_name.starts_with(&hosts_prefix) {
+                return if self.allow_hosts {
                     ToolDecision::Allow
                 } else {
                     ToolDecision::Deny {
@@ -832,8 +923,12 @@ fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) ->
     for segment in segments {
         let words = split_words(&segment.text);
         let mut i = 0;
-        // Assignments before the command: `FOO=1 sudo …`.
-        while i < words.len() && is_assignment(&words[i]) {
+        // Assignments and POSIX shell prefix keywords before the command:
+        // `FOO=1 sudo …`, `! sudo id`, `if true; then sudo id; fi`,
+        // `while true; do sudo id; done`.
+        while i < words.len()
+            && (is_assignment(&words[i]) || SHELL_PREFIX_KEYWORDS.contains(&words[i].as_str()))
+        {
             i += 1;
         }
         // Wrappers, with their options and (for timeout, nice -n) arguments.
@@ -886,7 +981,20 @@ fn collect_command_words(line: &str, depth: usize, include_subcommands: bool) ->
             continue;
         };
         let name = base_name(word);
-        if SHELLS.contains(&name.as_str()) {
+        if name == "eval" {
+            let mut eval_start = i + 1;
+            if words.get(eval_start).map(String::as_str) == Some("--") {
+                eval_start += 1;
+            }
+            if eval_start < words.len() {
+                let eval_line = words[eval_start..].join(" ");
+                found.extend(collect_command_words(
+                    &eval_line,
+                    depth + 1,
+                    include_subcommands,
+                ));
+            }
+        } else if SHELLS.contains(&name.as_str()) {
             for script in shell_scripts(&name, &words[i + 1..]) {
                 found.extend(collect_command_words(
                     script,
@@ -1773,6 +1881,53 @@ mod tests {
     }
 
     #[test]
+    fn sec5_shell_prefix_keywords_eval_and_mandatory_node_exec_floor() {
+        let p = Policy::new(&[]).with_mandatory_node_exec_deny();
+        for line in [
+            "! sudo id",
+            "! FOO=1 sudo id",
+            "if true; then sudo id; fi",
+            "if false; then echo ok; elif sudo id; then echo x; fi",
+            "if false; then echo ok; else sudo id; fi",
+            "while true; do sudo id; done",
+            "until false; do sudo id; done",
+            "coproc sudo id",
+            "eval \"sudo id\"",
+            "eval sudo id",
+            "eval -- \"if true; then sudo id; fi\"",
+            "builtin eval \"sudo id\"",
+            "nixos-rebuild switch --flake .",
+            "rebuild",
+            "sh -c '! sudo id'",
+            "sh -c 'if true; then nixos-rebuild switch; fi'",
+            "sh -c 'eval \"rebuild\"'",
+        ] {
+            assert!(
+                p.denied_word(line).is_some(),
+                "expected denied_word match for: {line}"
+            );
+            assert!(
+                Policy::new(&[]).denied_node_exec_word(line).is_some(),
+                "expected mandatory node exec deny floor to match even with empty deny list: {line}"
+            );
+        }
+
+        // Ordinary commands mentioning those words as arguments stay allowed.
+        for ok_line in [
+            "if true; then echo 'sudo id'; fi",
+            "while false; do echo nixos-rebuild; done",
+            "eval \"echo hello\"",
+            "! false",
+        ] {
+            assert_eq!(
+                Policy::new(&[]).denied_node_exec_word(ok_line),
+                None,
+                "expected allowed command: {ok_line}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_combined_and_complex_shell_c_flags() {
         let p = policy();
         for line in [
@@ -2532,6 +2687,105 @@ EOF
         assert_eq!(
             custom_prefix_policy.evaluate_permission(&json!({
                 "toolCall": {"kind": "other", "name": "mcp_threads_notify_user"}
+            })),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn hosts_mcp_server_is_isolated_to_human_standard_lane() {
+        use serde_json::json;
+
+        let std_default = LanePolicy::standard(&["sudo".to_string()]);
+        assert!(std_default.allows_hosts());
+
+        let std_empty_mcp = std_default.with_mcp_servers(Some(vec![]));
+        assert!(std_empty_mcp.allows_hosts());
+
+        let std_automated = LanePolicy::standard(&["sudo".to_string()]).with_allow_hosts(false);
+        assert!(!std_automated.allows_hosts());
+
+        let restricted = LanePolicy::restricted();
+        assert!(!restricted.allows_hosts());
+        let restricted_cal = LanePolicy::restricted()
+            .with_known_mcp_servers(vec!["google-workspace".to_string()])
+            .with_allowed_mcp_tools(vec!["google-workspace/get_events".to_string()]);
+        assert!(!restricted_cal.allows_hosts());
+
+        let caller_cfg = crate::config::Config::default();
+        let caller = LanePolicy::caller(&caller_cfg);
+        assert!(!caller.allows_hosts());
+        assert!(caller.known_mcp_servers.iter().any(|s| s == "hosts"));
+
+        let host_calls = [
+            json!({"toolCall": {
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "hosts", "ToolName": "host_exec", "Arguments": {"host": "desk", "command": "ls"}}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "hosts", "ToolName": "list_hosts", "Arguments": {}}
+            }}),
+            json!({"toolCall": {
+                "kind": "read",
+                "name": "list_resources",
+                "rawInput": {"ServerName": "hosts"}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "mcp_hosts_host_exec",
+                "rawInput": {"host": "desk", "command": "ls"}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "mcp_hosts_host_clipboard_copy",
+                "rawInput": {"host": "desk", "text": "hi"}
+            }}),
+            json!({"toolCall": {
+                "kind": "other",
+                "name": "mcp_hosts_host_open_url",
+                "rawInput": {"host": "desk", "url": "https://example.com"}
+            }}),
+        ];
+
+        for call in &host_calls {
+            assert_eq!(
+                std_default.evaluate_permission(call),
+                PermissionDecision::Allow,
+                "standard default should allow {call}"
+            );
+            assert_eq!(
+                std_empty_mcp.evaluate_permission(call),
+                PermissionDecision::Allow,
+                "standard empty mcp_servers allowlist should still allow {call}"
+            );
+            for denied_policy in [&std_automated, &restricted, &restricted_cal, &caller] {
+                assert!(
+                    matches!(
+                        denied_policy.evaluate_permission(call),
+                        PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+                    ),
+                    "{:?} lane must deny {call}",
+                    denied_policy.lane()
+                );
+            }
+        }
+
+        // Longest-prefix disambiguation: `hosts_custom` must not be confused with internal `hosts`.
+        let custom_prefix_policy = LanePolicy::standard(&[])
+            .with_known_mcp_servers(vec!["hosts".to_string(), "hosts_custom".to_string()])
+            .with_mcp_servers(Some(vec![]));
+        assert!(matches!(
+            custom_prefix_policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "other", "name": "mcp_hosts_custom_ping"}
+            })),
+            PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+        ));
+        assert_eq!(
+            custom_prefix_policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "other", "name": "mcp_hosts_list_hosts"}
             })),
             PermissionDecision::Allow
         );

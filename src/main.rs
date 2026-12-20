@@ -27,7 +27,7 @@ use hey_computer::protocol::{
     MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request, SpeakAction,
 };
 use hey_computer::{
-    coding, daemon, debug, mcp, memory, mock, projects, scheduler, store, transport,
+    coding, daemon, debug, mcp, memory, mock, node, projects, scheduler, store, transport,
 };
 
 #[derive(Debug, Parser)]
@@ -59,6 +59,8 @@ struct Cli {
 enum Command {
     /// Run the daemon that keeps the agent warm.
     Daemon,
+    /// Run the workstation host node daemon (outbound mTLS WSS + local compat socket).
+    Node,
     /// Hand the assistant a request: the arguments, or stdin when there are none.
     Ask {
         /// Wait for the answer and print it, instead of having the daemon show it.
@@ -401,6 +403,9 @@ enum Command {
     /// Internal stdio MCP server exposing unified thread tools.
     #[command(hide = true, name = "mcp-threads")]
     McpThreads,
+    /// Internal stdio MCP server exposing connected host node tools.
+    #[command(hide = true, name = "mcp-hosts")]
+    McpHosts,
     /// Check one part of the program on its own.
     #[command(hide = true)]
     Debug {
@@ -1217,9 +1222,31 @@ fn init_tracing(verbose: u8) {
         .init();
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Apply PR_SET_NO_NEW_PRIVS synchronously on the single main thread BEFORE
+    // spawning Tokio worker threads so every worker and spawned descendant
+    // inherits `NoNewPrivs: 1` (`SEC-5`). Fail closed if it cannot be applied.
+    if matches!(cli.command, Command::Node)
+        && let Err(e) = node::exec::apply_no_new_privs()
+    {
+        eprintln!("hey-computer node: failed to apply PR_SET_NO_NEW_PRIVS: {e}");
+        return ExitCode::FAILURE;
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("hey-computer: failed to build async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> ExitCode {
     // Internal MCP server and mock ACP agent own stdio; never initialize tracing
     // before handling `mcp-ui` or `mock-agent`.
     if matches!(cli.command, Command::McpUi) {
@@ -1236,6 +1263,15 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("hey-computer mcp-threads: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if matches!(cli.command, Command::McpHosts) {
+        return match mcp::run_stdio_hosts_server(cli.socket).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("hey-computer mcp-hosts: {e:#}");
                 ExitCode::FAILURE
             }
         };
@@ -1264,6 +1300,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     }
     if matches!(cli.command, Command::McpThreads) {
         mcp::run_stdio_threads_server(cli.socket).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(cli.command, Command::McpHosts) {
+        mcp::run_stdio_hosts_server(cli.socket).await?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Debug {
@@ -1405,6 +1445,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Daemon => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             daemon::run(config, &socket).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Node => {
+            node::run(config, cli.socket.as_deref()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Ask {
@@ -1623,7 +1667,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
             memory_cmd(&config, &transport, action, json).await
         }
-        Command::Speak { .. } | Command::View { .. } | Command::McpUi | Command::McpThreads => {
+        Command::Speak { .. }
+        | Command::View { .. }
+        | Command::McpUi
+        | Command::McpThreads
+        | Command::McpHosts => {
             unreachable!("handled above")
         }
         Command::Status { json } => {
@@ -3192,9 +3240,7 @@ async fn memory_cmd(
                     Reply::MemorySnapshot { snapshot } => snapshot,
                     other => return unexpected(other),
                 };
-                let tmp = std::env::temp_dir()
-                    .join(format!("hc-remote-memory-{}.md", std::process::id()));
-                std::fs::write(&tmp, &snapshot.target_content)?;
+                let (tmp, _guard) = write_private_temp_file(config, &snapshot.target_content)?;
                 let editor = std::env::var("VISUAL")
                     .or_else(|_| std::env::var("EDITOR"))
                     .unwrap_or_else(|_| "vi".to_string());
@@ -3204,11 +3250,9 @@ async fn memory_cmd(
                     .await
                     .with_context(|| format!("launching editor `{editor}`"))?;
                 if !status.success() {
-                    let _ = std::fs::remove_file(&tmp);
                     anyhow::bail!("editor exited with {status}");
                 }
                 let updated = std::fs::read_to_string(&tmp)?;
-                let _ = std::fs::remove_file(&tmp);
                 match transport
                     .request(&Request::MemoryWrite { content: updated })
                     .await?
@@ -3234,6 +3278,73 @@ async fn memory_cmd(
             other => unexpected(other),
         },
     }
+}
+
+struct PrivateTempFileGuard {
+    file: PathBuf,
+    ephemeral_dir: Option<PathBuf>,
+}
+
+impl Drop for PrivateTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        if let Some(dir) = &self.ephemeral_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Write `content` into a newly created `0600` file with a random suffix inside
+/// a private `0700` directory (`state_dir/tmp` or a fresh `0700` temp subdir).
+fn write_private_temp_file(
+    config: &Config,
+    content: &str,
+) -> Result<(PathBuf, PrivateTempFileGuard)> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let (dir, ephemeral_dir) = if let Ok(state_dir) = config.state_dir() {
+        let dir = state_dir.join("tmp");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .with_context(|| format!("creating private temp dir {}", dir.display()))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
+        (dir, None)
+    } else {
+        let dir = std::env::temp_dir().join(format!("hc-edit-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .with_context(|| format!("creating private temp dir {}", dir.display()))?;
+        (dir.clone(), Some(dir))
+    };
+
+    let path = dir.join(format!("remote-memory-{}.md", uuid::Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("creating private temp file {}", path.display()))?;
+    let guard = PrivateTempFileGuard {
+        file: path.clone(),
+        ephemeral_dir,
+    };
+    file.write_all(content.as_bytes())
+        .with_context(|| format!("writing private temp file {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flushing private temp file {}", path.display()))?;
+    Ok((path, guard))
 }
 
 fn validate_schedule_name(name: &str) -> Result<()> {
@@ -3951,14 +4062,7 @@ async fn ask(
     let accepted = match (text, resolve_attachments(files, images)) {
         (Ok(text), Ok(mut attachments)) => {
             let origin = if transport.is_remote() {
-                let mut inlined = Vec::with_capacity(attachments.len());
-                for att in &attachments {
-                    match attachments::inline_from_path(att) {
-                        Ok(inline) => inlined.push(inline),
-                        Err(e) => return Err(e),
-                    }
-                }
-                attachments = inlined;
+                attachments = attachments::inline_all(&attachments)?;
                 Some(transport::build_origin_context(config, None))
             } else {
                 None
@@ -5832,6 +5936,7 @@ mod tests {
             ],
             vec!["hey-computer", "mcp-ui"],
             vec!["hey-computer", "mcp-threads"],
+            vec!["hey-computer", "mcp-hosts"],
             vec!["hey-computer", "status", "--json"],
             vec!["hey-computer", "last"],
             vec!["hey-computer", "last", "--lane", "all", "--json"],
@@ -6200,6 +6305,8 @@ mod tests {
             ],
             vec!["hey-computer", "renew-cert", "--json"],
             vec!["hey-computer", "--remote", "status", "--json"],
+            vec!["hey-computer", "node"],
+            vec!["hey-computer", "--socket", "/tmp/node.sock", "node"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }

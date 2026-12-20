@@ -30,13 +30,13 @@ use crate::context::{self, ContextProvider, SystemContext};
 use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
-use crate::mcp::{INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER};
+use crate::mcp::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER};
 use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
 use crate::present::{Presentation, Presenter};
 use crate::protocol::{
     ACTOR_ENV, ActiveThreadSummary, Actor, AgentState, CallerKind, FailReason, InboxMessage,
-    InputSource, NotifyKind, PendingQuestion, QuestionKind, Reply, SpeakAction, Status, StatusNote,
-    StatusNoteKind, ThreadRunState, WidgetSpec, actor_env_value,
+    InputSource, NodeExecAuth, NotifyKind, OriginContext, PendingQuestion, QuestionKind, Reply,
+    SpeakAction, Status, StatusNote, StatusNoteKind, ThreadRunState, WidgetSpec, actor_env_value,
 };
 use crate::routing::{self, HeuristicResult, TierChoice};
 use crate::store::{self, Lane, NewTurn, Store, TurnOrigin, TurnRecord, TurnStatus};
@@ -535,6 +535,9 @@ pub struct Ask {
     pub hidden: bool,
     pub auto_routed_fast: bool,
     pub captured_ambient: Option<Option<String>>,
+    /// Remote origin metadata (without raw `ambient_context`) for prompt header
+    /// rendering and `B2-1` active-host smart routing.
+    pub origin_meta: Option<OriginContext>,
     pub escalated_once: bool,
     pub initial_icons: Vec<String>,
     pub accepted_at: Instant,
@@ -675,6 +678,7 @@ struct RunningHandles {
     is_needs_attention: Arc<AtomicBool>,
     saw_side_effect_tool: Arc<AtomicBool>,
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+    inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     pending_coding_wait: Arc<Mutex<Option<Vec<String>>>>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
 }
@@ -877,6 +881,20 @@ impl SharedActiveThread {
     }
 }
 
+/// Authoritative metadata for an active running turn used by
+/// [`Handle::authorize_host_rpc`] (`SEC-4`).
+#[derive(Debug, Clone)]
+struct ActiveTurnAuth {
+    conversation_id: u64,
+    turn_id: u64,
+    actor: Actor,
+    lane: Lane,
+    restricted: bool,
+    is_caller: bool,
+    hidden: bool,
+    inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+}
+
 /// What the socket handlers can see and do without waiting for the conductor.
 struct Shared {
     next_id: u64,
@@ -919,6 +937,13 @@ struct Shared {
     /// aborts (`TurnTimeout`, `DeniedTool`, etc.) to cascade-stop child coding
     /// sessions.
     coding_manager: Option<Arc<crate::coding::CodingManager>>,
+    /// Optional server-side host node registry for `<connected_hosts>` prompt
+    /// injection and cross-device dismissal broadcasts.
+    node_registry: Option<Arc<crate::server::nodes::NodeRegistry>>,
+    /// Authoritative active turn metadata mirrored from each conductor's
+    /// `self.threads` for synchronous `SEC-4` host RPC authorization.
+    human_host_auth: Vec<ActiveTurnAuth>,
+    automated_host_auth: Vec<ActiveTurnAuth>,
 }
 
 impl Shared {
@@ -1706,18 +1731,38 @@ impl Handle {
         } else {
             store::TurnOrigin::from_input_source(params.source)
         };
-        let (origin_device_id, origin_host, origin_platform, origin_location, pre_captured_ambient) =
-            match params.origin {
-                Some(ctx) => {
-                    let ambient = ctx
-                        .ambient_context
-                        .as_deref()
-                        .and_then(context::format_remote_desktop_context)
-                        .map(Some);
-                    (ctx.device_id, ctx.host, ctx.platform, ctx.location, ambient)
-                }
-                None => (None, None, None, None, None),
-            };
+        let (
+            origin_device_id,
+            origin_host,
+            origin_platform,
+            origin_location,
+            pre_captured_ambient,
+            origin_meta,
+        ) = match params.origin {
+            Some(ctx) => {
+                let ambient = ctx
+                    .ambient_context
+                    .as_deref()
+                    .and_then(context::format_remote_desktop_context)
+                    .map(Some);
+                let meta = OriginContext {
+                    device_id: ctx.device_id.clone(),
+                    host: ctx.host.clone(),
+                    platform: ctx.platform.clone(),
+                    location: ctx.location.clone(),
+                    ambient_context: None,
+                };
+                (
+                    ctx.device_id,
+                    ctx.host,
+                    ctx.platform,
+                    ctx.location,
+                    ambient,
+                    Some(meta),
+                )
+            }
+            None => (None, None, None, None, None, None),
+        };
         if let Some(store) = &self.store {
             store.create_turn(NewTurn {
                 id,
@@ -1768,6 +1813,7 @@ impl Handle {
             hidden: effective_hidden,
             auto_routed_fast: false,
             captured_ambient: pre_captured_ambient,
+            origin_meta,
             escalated_once: false,
             initial_icons: params.initial_icons,
             accepted_at: Instant::now(),
@@ -1980,6 +2026,110 @@ impl Handle {
         }
     }
 
+    /// Attach the server-side [`crate::server::nodes::NodeRegistry`] for
+    /// `<connected_hosts>` prompt injection and cross-device dismissals.
+    pub fn set_node_registry(&self, nodes: Arc<crate::server::nodes::NodeRegistry>) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.node_registry = Some(nodes);
+        }
+    }
+
+    /// Authoritatively authorize a host-node MCP RPC (`mcp-hosts`) strictly
+    /// from the conductor's live turn table and ACP-observed in-flight `hosts`
+    /// tool calls (`SEC-4`), never trusting any model-supplied actor or lane
+    /// and never falling back to an unrelated running human turn.
+    pub fn authorize_host_rpc(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        require_human_exec: bool,
+    ) -> std::result::Result<NodeExecAuth, String> {
+        let (is_restricted_tid, is_caller_tid, all_turns) = {
+            let shared = self
+                .shared
+                .lock()
+                .map_err(|_| "conductor shared state unavailable".to_string())?;
+            let is_restricted_tid =
+                caller_turn_id.is_some_and(|tid| shared.restricted_tasks.contains_key(&tid));
+            let is_caller_tid =
+                caller_turn_id.is_some_and(|tid| shared.caller_tasks.contains_key(&tid));
+            let mut turns =
+                Vec::with_capacity(shared.human_host_auth.len() + shared.automated_host_auth.len());
+            turns.extend(shared.human_host_auth.iter().cloned());
+            turns.extend(shared.automated_host_auth.iter().cloned());
+            (is_restricted_tid, is_caller_tid, turns)
+        };
+
+        let is_eligible = |t: &ActiveTurnAuth| -> bool {
+            !t.restricted
+                && !t.is_caller
+                && !t.hidden
+                && t.actor == Actor::Human
+                && t.lane == Lane::Thread
+                && t.turn_id > 0
+        };
+        let has_inflight_call = |t: &ActiveTurnAuth| -> bool {
+            t.inflight_hosts_calls
+                .lock()
+                .is_ok_and(|calls| calls.iter().any(|(_, name)| name == tool_name))
+        };
+
+        let target = if let Some(tid) = caller_turn_id {
+            if is_restricted_tid {
+                return Err(format!(
+                    "`{tool_name}` is denied on restricted lane turn #{tid}"
+                ));
+            }
+            if is_caller_tid {
+                return Err(format!(
+                    "`{tool_name}` is denied on caller lane turn #{tid}"
+                ));
+            }
+            let turn = all_turns
+                .iter()
+                .find(|t| t.turn_id == tid)
+                .ok_or_else(|| format!("turn #{tid} is not currently running"))?;
+            if turn.restricted || turn.is_caller {
+                return Err(format!("`{tool_name}` is denied on {:?} lane", turn.lane));
+            }
+            if !is_eligible(turn) {
+                return Err(format!(
+                    "`{tool_name}` requires an interactive human thread turn (SEC-4)"
+                ));
+            }
+            if !has_inflight_call(turn) {
+                return Err(format!(
+                    "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)"
+                ));
+            }
+            turn
+        } else {
+            let matching: Vec<&ActiveTurnAuth> = all_turns
+                .iter()
+                .filter(|t| is_eligible(t) && has_inflight_call(t))
+                .collect();
+            if matching.len() == 1 {
+                matching[0]
+            } else if matching.is_empty() {
+                return Err(format!(
+                    "`{tool_name}` requires an active ACP-approved `hosts/{tool_name}` call on an interactive human thread turn (SEC-4)"
+                ));
+            } else {
+                return Err(format!(
+                    "ambiguous caller for `{tool_name}`: pass caller_turn_id from [Turn metadata: ...]"
+                ));
+            }
+        };
+
+        let _ = require_human_exec;
+        Ok(NodeExecAuth {
+            turn_id: target.turn_id,
+            conversation_id: target.conversation_id,
+            actor: target.actor,
+            lane: target.lane,
+        })
+    }
+
     pub fn status(&self) -> Status {
         let shared = self
             .shared
@@ -2181,6 +2331,9 @@ pub fn spawn_with_full_deps(
         automated_agent: AgentState::Down,
         handled: 0,
         coding_manager: None,
+        node_registry: None,
+        human_host_auth: Vec::new(),
+        automated_host_auth: Vec::new(),
     }));
     let stop = Arc::new(CancelToken::default());
     let route = config.automation_route();
@@ -2283,7 +2436,11 @@ impl Conductor {
         let (messages, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
-        for internal in [INTERNAL_UI_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER] {
+        for internal in [
+            INTERNAL_UI_MCP_SERVER,
+            INTERNAL_THREADS_MCP_SERVER,
+            INTERNAL_HOSTS_MCP_SERVER,
+        ] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
                 known_mcp_servers.push(internal.to_string());
             }
@@ -2295,6 +2452,7 @@ impl Conductor {
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
                     .with_allow_threads(credential != Credential::ApiKey)
+                    .with_allow_hosts(credential != Credential::ApiKey)
                     .with_known_mcp_servers(known_mcp_servers)
                     .with_always_proceed(always_proceed),
             ),
@@ -4075,6 +4233,7 @@ impl Conductor {
                 is_needs_attention: Arc::new(AtomicBool::new(false)),
                 saw_side_effect_tool: Arc::new(AtomicBool::new(false)),
                 inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
+                inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
                 pending_coding_wait: Arc::new(Mutex::new(None)),
                 snapshot,
             };
@@ -4172,6 +4331,11 @@ impl Conductor {
                     .with_mcp_servers(Some(resolved.mcp_servers.clone()))
                     .with_allow_threads(
                         ask.actor == Actor::Human && self.credential != Credential::ApiKey,
+                    )
+                    .with_allow_hosts(
+                        !ask.hidden
+                            && ask.actor == Actor::Human
+                            && self.credential != Credential::ApiKey,
                     ),
             )
         };
@@ -4199,6 +4363,23 @@ impl Conductor {
             Sink::Present | Sink::Client(_) => None,
         };
         let presenter = (!ask.restricted && !ask.is_caller()).then(|| Arc::clone(&self.presenter));
+        if let Some(ref p) = presenter {
+            p.record_turn_origin(
+                root_cid,
+                ask.id,
+                ask.origin_meta.as_ref().and_then(|o| o.device_id.clone()),
+            );
+        }
+        let connected_hosts_block: Option<String> =
+            if !ask.restricted && !ask.is_caller() && ask.actor == Actor::Human {
+                self.shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.node_registry.clone())
+                    .and_then(|reg| context::format_connected_hosts(&reg.list_hosts()))
+            } else {
+                None
+            };
         let narration_max_chars =
             (!ask.restricted && !ask.is_caller() && self.config.threads.narration_max_chars > 0)
                 .then_some(self.config.threads.narration_max_chars);
@@ -4469,6 +4650,14 @@ impl Conductor {
                 let modality_header = (!ask.restricted && !ask.is_caller())
                     .then(|| context::format_modality(ask.source))
                     .flatten();
+                let origin_header =
+                    (!ask.restricted && !ask.is_caller() && ask.actor == Actor::Human)
+                        .then(|| {
+                            ask.origin_meta
+                                .as_ref()
+                                .and_then(context::format_origin_header)
+                        })
+                        .flatten();
                 let mut header_parts: Vec<&str> = Vec::new();
                 if let Some(ti) = turn_identity.as_deref() {
                     header_parts.push(ti);
@@ -4481,6 +4670,12 @@ impl Conductor {
                 }
                 if let Some(m) = modality_header {
                     header_parts.push(m);
+                }
+                if let Some(oh) = origin_header.as_deref() {
+                    header_parts.push(oh);
+                }
+                if let Some(chb) = connected_hosts_block.as_deref() {
+                    header_parts.push(chb);
                 }
                 if let Some(tc) = threads_context.as_deref() {
                     header_parts.push(tc);
@@ -5539,6 +5734,7 @@ impl Conductor {
             hidden: false,
             auto_routed_fast: false,
             captured_ambient: None,
+            origin_meta: None,
             escalated_once: false,
             initial_icons: Vec::new(),
             accepted_at: Instant::now(),
@@ -6111,8 +6307,29 @@ impl Conductor {
     fn publish_thread_state(&self) {
         let active_compute = self.active_thread_compute_count();
         let mut summaries = Vec::new();
+        let mut host_auth = Vec::new();
         for thread in self.threads.values() {
             if let Some(running) = &thread.running {
+                host_auth.push(ActiveTurnAuth {
+                    conversation_id: thread.conversation_id,
+                    turn_id: running.turn_id,
+                    actor: running.actor,
+                    lane: if running.restricted {
+                        Lane::Restricted
+                    } else if running.is_caller {
+                        Lane::Caller
+                    } else if running.actor == Actor::Automated
+                        || self.credential == Credential::ApiKey
+                    {
+                        Lane::Automated
+                    } else {
+                        Lane::Thread
+                    },
+                    restricted: running.restricted,
+                    is_caller: running.is_caller,
+                    hidden: running.hidden,
+                    inflight_hosts_calls: Arc::clone(&running.handles.inflight_hosts_calls),
+                });
                 if running.hidden {
                     continue;
                 }
@@ -6246,11 +6463,13 @@ impl Conductor {
                     shared.human_active_count = active_compute;
                     shared.human_queued_threads = queued;
                     shared.human_active_threads = summaries;
+                    shared.human_host_auth = host_auth;
                 }
                 Credential::ApiKey => {
                     shared.automated_active_count = active_compute;
                     shared.automated_queued_threads = queued;
                     shared.automated_active_threads = summaries;
+                    shared.automated_host_auth = host_auth;
                 }
             }
         }
@@ -10001,6 +10220,61 @@ fn record_threads_inflight(
     }
 }
 
+struct ClearInflightHostsGuard<'a>(Option<&'a RunningHandles>);
+
+impl Drop for ClearInflightHostsGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.0
+            && let Ok(mut calls) = r.inflight_hosts_calls.lock()
+        {
+            calls.clear();
+        }
+    }
+}
+
+fn clear_hosts_inflight(running: Option<&RunningHandles>, tc_id: Option<&str>) {
+    let Some(r) = running else {
+        return;
+    };
+    let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
+        return;
+    };
+    let key = tc_id.unwrap_or("__hosts_call");
+    calls.retain(|(cid, _)| cid != key);
+}
+
+fn record_hosts_inflight(
+    running: Option<&RunningHandles>,
+    allows_hosts: bool,
+    call: &Value,
+    tc_id_override: Option<&str>,
+    status: Option<&str>,
+) {
+    let Some(r) = running else {
+        return;
+    };
+    let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
+        return;
+    };
+    let tc_id = tc_id_override.or_else(|| acp::tool_call_id(call));
+    if matches!(status, Some("completed" | "failed" | "cancelled")) {
+        let key = tc_id.unwrap_or("__hosts_call");
+        calls.retain(|(cid, _)| cid != key);
+        return;
+    }
+    if !allows_hosts {
+        return;
+    }
+    if let Some(hc) = acp::extract_mcp_hosts_call(call) {
+        let key = tc_id.unwrap_or("__hosts_call").to_string();
+        if let Some((_, existing_tool)) = calls.iter_mut().find(|(cid, _)| cid == &key) {
+            *existing_tool = hc.tool_name;
+        } else {
+            calls.push_back((key, hc.tool_name));
+        }
+    }
+}
+
 async fn turn(
     client: &AcpClient,
     mut sub: SessionSubscription,
@@ -10009,6 +10283,7 @@ async fn turn(
     interrupts: Interrupts<'_>,
     ctx: &TurnContext<'_>,
 ) -> TurnEnd {
+    let _clear_hosts_guard = ClearInflightHostsGuard(ctx.running);
     let policy = ctx.policy;
     let budgets = ctx.budgets;
     let id = ctx.id;
@@ -10246,6 +10521,7 @@ async fn turn(
                                 tools.push(kind);
                             }
                             if let Some(denied_info) = policy.denied_update_info(&update) {
+                                clear_hosts_inflight(ctx.running, acp::tool_call_id(&update));
                                 let status = update.get("status").and_then(Value::as_str);
                                 if status == Some("completed")
                                     || (denied_info.abort_on_in_progress
@@ -10279,6 +10555,13 @@ async fn turn(
                                     .as_ref()
                                     .is_some_and(|tc| tc.tool_name == "wait_coding_sessions");
                                 record_threads_inflight(ctx.running, &update, None, status);
+                                record_hosts_inflight(
+                                    ctx.running,
+                                    policy.allows_hosts(),
+                                    &update,
+                                    None,
+                                    status,
+                                );
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
                                     allowed_call_ids.insert(tc_id.to_string());
                                 }
@@ -10379,6 +10662,7 @@ async fn turn(
                                 if !is_allowed_status_delta
                                     && let Some(denied_info) = policy.denied_update_info(&update)
                                 {
+                                    clear_hosts_inflight(ctx.running, tc_id);
                                     if status == Some("completed")
                                         || (denied_info.abort_on_in_progress
                                             && status == Some("in_progress"))
@@ -10407,10 +10691,20 @@ async fn turn(
                                     }
                                 }
                             }
+                            if matches!(status, Some("completed" | "failed" | "cancelled")) {
+                                clear_hosts_inflight(ctx.running, tc_id);
+                            }
                             let is_pending_denied =
                                 tc_id.is_some_and(|id| pending_denied_calls.contains_key(id));
                             if !is_denied_call && !is_pending_denied {
                                 record_threads_inflight(ctx.running, &update, tc_id, status);
+                                record_hosts_inflight(
+                                    ctx.running,
+                                    policy.allows_hosts(),
+                                    &update,
+                                    tc_id,
+                                    status,
+                                );
                                 stage_widget(
                                     &update,
                                     &mut ui_calls,
@@ -10478,6 +10772,7 @@ async fn turn(
                     PermissionDecision::Deny { tag, detail } => {
                         tracing::info!("request {id}: +{:.2} s refused a {tag} call", at());
                         if let Some(tc_id) = params.get("toolCall").and_then(acp::tool_call_id) {
+                            clear_hosts_inflight(ctx.running, Some(tc_id));
                             pending_denied_calls.remove(tc_id);
                             allowed_call_ids.remove(tc_id);
                             denied_call_ids.insert(tc_id.to_string());
@@ -10504,13 +10799,29 @@ async fn turn(
                                 acp::tool_call_id(tc),
                                 None,
                             );
+                            record_hosts_inflight(
+                                ctx.running,
+                                policy.allows_hosts(),
+                                &params,
+                                acp::tool_call_id(tc),
+                                None,
+                            );
                             if let Some(tc_id) = acp::tool_call_id(tc) {
                                 pending_denied_calls.remove(tc_id);
                                 allowed_call_ids.insert(tc_id.to_string());
                             }
                             stage_widget(tc, &mut ui_calls, &mut pending_widgets, &mut widget_seq);
-                        } else if is_threads_call {
-                            record_threads_inflight(ctx.running, &params, None, None);
+                        } else {
+                            if is_threads_call {
+                                record_threads_inflight(ctx.running, &params, None, None);
+                            }
+                            record_hosts_inflight(
+                                ctx.running,
+                                policy.allows_hosts(),
+                                &params,
+                                None,
+                                None,
+                            );
                         }
                         icon_tracker.observe_permission(ctx.icons, params.get("toolCall"));
                         if !is_threads_call {
@@ -11585,6 +11896,9 @@ mod tests {
             automated_agent: AgentState::Down,
             handled: 0,
             coding_manager: None,
+            node_registry: None,
+            human_host_auth: Vec::new(),
+            automated_host_auth: Vec::new(),
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -11592,7 +11906,9 @@ mod tests {
             credential: Credential::OAuth,
             serves_restricted: true,
             policy: Arc::new(
-                LanePolicy::standard(&config.permissions.deny).with_allow_threads(true),
+                LanePolicy::standard(&config.permissions.deny)
+                    .with_allow_threads(true)
+                    .with_allow_hosts(true),
             ),
             config: Arc::new(config),
             presenter: crate::present::Recorder::new(),
@@ -11665,6 +11981,7 @@ mod tests {
             hidden: false,
             auto_routed_fast: false,
             captured_ambient: None,
+            origin_meta: None,
             escalated_once: false,
             initial_icons: Vec::new(),
             accepted_at: Instant::now(),

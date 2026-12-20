@@ -95,6 +95,7 @@ pub(crate) struct DaemonServices {
     pub(crate) notify_filter: Arc<NotificationFilter>,
     pub(crate) messenger: MessengerHandle,
     pub(crate) presenter: Arc<dyn Presenter>,
+    pub(crate) nodes: Arc<crate::server::nodes::NodeRegistry>,
     pub(crate) revoked_device_tx: tokio::sync::broadcast::Sender<String>,
     pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
 }
@@ -250,6 +251,14 @@ pub async fn serve_with_full_deps_and_ready(
     tracing::info!("listening on {}", socket.display());
 
     let config = Arc::new(config);
+    let nodes = Arc::new(crate::server::nodes::NodeRegistry::new(
+        store.clone(),
+        crate::policy::Policy::new(&config.permissions.deny),
+    ));
+    let presenter: Arc<dyn Presenter> = Arc::new(crate::server::routing::MultiHostPresenter::new(
+        Arc::clone(&presenter),
+        Arc::clone(&nodes),
+    ));
     let (handle, mut conductor) = conductor::spawn_with_full_deps(
         Arc::clone(&config),
         Arc::clone(&presenter),
@@ -280,6 +289,7 @@ pub async fn serve_with_full_deps_and_ready(
         crate::policy::Policy::new(&config.permissions.deny),
     ));
     handle.set_coding_manager(Arc::clone(&coding));
+    handle.set_node_registry(Arc::clone(&nodes));
     let (revoked_device_tx, _) = tokio::sync::broadcast::channel(64);
     let services = DaemonServices {
         config: Arc::clone(&config),
@@ -291,6 +301,7 @@ pub async fn serve_with_full_deps_and_ready(
         notify_filter: Arc::new(NotificationFilter::new(config.notifications.clone())),
         messenger: messenger_handle.clone(),
         presenter,
+        nodes,
         revoked_device_tx,
         ca: Arc::new(tokio::sync::OnceCell::new()),
     };
@@ -419,7 +430,7 @@ async fn termination() {
 }
 
 /// Take over the socket, refusing to displace a daemon that is running.
-async fn bind(path: &Path) -> Result<UnixListener> {
+pub(crate) async fn bind(path: &Path) -> Result<UnixListener> {
     if UnixStream::connect(path).await.is_ok() {
         bail!(
             "another hey-computer daemon is already listening on {}",
@@ -761,7 +772,11 @@ async fn dispatch_request_inner(
                         }
                         Some(ctx)
                     }
-                    _ => origin,
+                    CallerTrust::WebSession { .. } => origin.map(|mut ctx| {
+                        ctx.device_id = None;
+                        ctx
+                    }),
+                    CallerTrust::LocalUnix => origin,
                 },
             };
             if stream {
@@ -2035,6 +2050,7 @@ async fn dispatch_request_inner(
             let reply = match svc.store.revoke_device(id.clone(), now_ms).await {
                 Ok(revoked) => {
                     if revoked {
+                        svc.nodes.disconnect_revoked(&id).await;
                         let _ = svc.revoked_device_tx.send(id.clone());
                     }
                     let _ = svc
@@ -2173,7 +2189,488 @@ async fn dispatch_request_inner(
                 };
             send_reply(&reply_tx, reply.clone()).await
         }
+        Request::HostList {
+            caller_turn_id,
+            from_mcp,
+        } => {
+            if matches!(trust, CallerTrust::MtlsDevice(_)) {
+                audit_host_denied(svc, &trust, caller_turn_id, "node.list_hosts", "mtls_pivot")
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "host listing is denied for mTLS device callers".to_string(),
+                    },
+                )
+                .await;
+            }
+            if matches!(trust, CallerTrust::LocalUnix)
+                && (from_mcp || caller_turn_id.is_some())
+                && let Err(reason) =
+                    svc.handle
+                        .authorize_host_rpc("list_hosts", caller_turn_id, false)
+            {
+                audit_host_denied(
+                    svc,
+                    &trust,
+                    caller_turn_id,
+                    "node.list_hosts",
+                    "unauthorized_lane",
+                )
+                .await;
+                return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+            }
+            let mut hosts = svc.nodes.list_hosts();
+            if matches!(trust, CallerTrust::LocalUnix) && !from_mcp && caller_turn_id.is_none() {
+                for host in &mut hosts {
+                    host.active_window_hint = None;
+                }
+            }
+            send_reply(&reply_tx, Reply::HostList { hosts }).await
+        }
+        Request::HostProbeContext {
+            host,
+            include_browser,
+            caller_turn_id,
+        } => {
+            if !matches!(trust, CallerTrust::LocalUnix) {
+                audit_host_denied(
+                    svc,
+                    &trust,
+                    caller_turn_id,
+                    "node.gather_context",
+                    "non_local_caller",
+                )
+                .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "probe_host_context is only permitted via local daemon socket"
+                            .to_string(),
+                    },
+                )
+                .await;
+            }
+            let auth =
+                match svc
+                    .handle
+                    .authorize_host_rpc("probe_host_context", caller_turn_id, false)
+                {
+                    Ok(auth) => auth,
+                    Err(reason) => {
+                        audit_host_denied(
+                            svc,
+                            &trust,
+                            caller_turn_id,
+                            "node.gather_context",
+                            "unauthorized_lane",
+                        )
+                        .await;
+                        return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                    }
+                };
+            let target_info = match svc.nodes.resolve_host(&host) {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("host `{host}` unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::GatherContext { include_browser },
+                    Some(&auth),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::Context { ambient_context }) => {
+                    Reply::HostContext {
+                        host: target_info.name,
+                        device_id: target_info.device_id,
+                        ambient_context,
+                    }
+                }
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected node reply for probe_host_context: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("host `{host}` probe failed: {code:?}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::HostExec {
+            host,
+            command,
+            cwd,
+            timeout_secs,
+            caller_turn_id,
+        } => {
+            if !matches!(trust, CallerTrust::LocalUnix) {
+                audit_host_denied(svc, &trust, caller_turn_id, "node.exec", "non_local_caller")
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "host_exec is only permitted via local daemon socket".to_string(),
+                    },
+                )
+                .await;
+            }
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("host_exec", caller_turn_id, true)
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.exec",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
+            let target_info = match svc.nodes.resolve_host(&host) {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("host `{host}` unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let clamped_timeout = timeout_secs.unwrap_or(30).clamp(1, 300);
+            let rpc_timeout = Duration::from_secs(clamped_timeout.saturating_add(5));
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::Exec {
+                        command,
+                        cwd,
+                        timeout_secs: Some(clamped_timeout),
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    rpc_timeout,
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::ExecOutput {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    truncated,
+                    duration_ms,
+                }) => Reply::HostExecResult {
+                    host: target_info.name,
+                    device_id: target_info.device_id,
+                    exit_code: exit_code.unwrap_or(-1),
+                    stdout,
+                    stderr,
+                    truncated,
+                    duration_ms,
+                },
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected node reply for host_exec: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("host `{host}` exec failed: {code:?}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::HostPresent {
+            host,
+            title,
+            body,
+            speak,
+            caller_turn_id,
+        } => {
+            if !matches!(trust, CallerTrust::LocalUnix) {
+                audit_host_denied(
+                    svc,
+                    &trust,
+                    caller_turn_id,
+                    "node.present",
+                    "non_local_caller",
+                )
+                .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "host_present is only permitted via local daemon socket"
+                            .to_string(),
+                    },
+                )
+                .await;
+            }
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("host_present", caller_turn_id, true)
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.present",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
+            let target_info = match svc.nodes.resolve_host(&host) {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("host `{host}` unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let item = crate::protocol::NodePresentation {
+                title,
+                body,
+                urgency: crate::protocol::NodeUrgency::Normal,
+                conversation_id: Some(auth.conversation_id),
+                turn_id: Some(auth.turn_id),
+                kind: crate::protocol::NodePresentationKind::Notification,
+                speak,
+            };
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::Present { item },
+                    Some(&auth),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::Ok) => Reply::Ok {
+                    message: format!("presented on `{}`", target_info.name),
+                },
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected node reply for host_present: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("host `{host}` present failed: {code:?}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::HostClipboardCopy {
+            host,
+            text,
+            caller_turn_id,
+        } => {
+            if !matches!(trust, CallerTrust::LocalUnix) {
+                audit_host_denied(
+                    svc,
+                    &trust,
+                    caller_turn_id,
+                    "node.clipboard_copy",
+                    "non_local_caller",
+                )
+                .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "host_clipboard_copy is only permitted via local daemon socket"
+                            .to_string(),
+                    },
+                )
+                .await;
+            }
+            let auth =
+                match svc
+                    .handle
+                    .authorize_host_rpc("host_clipboard_copy", caller_turn_id, true)
+                {
+                    Ok(auth) => auth,
+                    Err(reason) => {
+                        audit_host_denied(
+                            svc,
+                            &trust,
+                            caller_turn_id,
+                            "node.clipboard_copy",
+                            "unauthorized_lane",
+                        )
+                        .await;
+                        return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                    }
+                };
+            let target_info = match svc.nodes.resolve_host(&host) {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("host `{host}` unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::ClipboardCopy { text },
+                    Some(&auth),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::Ok) => Reply::Ok {
+                    message: format!("copied to clipboard on `{}`", target_info.name),
+                },
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected node reply for host_clipboard_copy: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("host `{host}` clipboard copy failed: {code:?}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::HostOpenUrl {
+            host,
+            url,
+            caller_turn_id,
+        } => {
+            if !matches!(trust, CallerTrust::LocalUnix) {
+                audit_host_denied(
+                    svc,
+                    &trust,
+                    caller_turn_id,
+                    "node.open_url",
+                    "non_local_caller",
+                )
+                .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "host_open_url is only permitted via local daemon socket"
+                            .to_string(),
+                    },
+                )
+                .await;
+            }
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("host_open_url", caller_turn_id, true)
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.open_url",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
+            let target_info = match svc.nodes.resolve_host(&host) {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("host `{host}` unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::OpenUrl { url },
+                    Some(&auth),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::Ok) => Reply::Ok {
+                    message: format!("opened URL on `{}`", target_info.name),
+                },
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected node reply for host_open_url: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("host `{host}` open URL failed: {code:?}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
     }
+}
+
+async fn audit_host_denied(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    turn_id: Option<u64>,
+    event_type: &str,
+    reason: &str,
+) {
+    let device_id = match trust {
+        CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
+        _ => None,
+    };
+    let _ = svc
+        .store
+        .append_audit_event(store::NewAuditEvent {
+            created_at: store::unix_timestamp_ms(),
+            actor: trust.actor_label().to_string(),
+            device_id,
+            turn_id: turn_id.filter(|&t| t > 0),
+            event_type: event_type.to_string(),
+            summary: format!("{event_type} denied ({reason})"),
+            outcome: store::AuditOutcome::Denied,
+            meta: serde_json::json!({ "reason": reason }),
+        })
+        .await;
 }
 
 fn resolve_coding_start_defaults(

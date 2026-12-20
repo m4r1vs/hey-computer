@@ -1,0 +1,1165 @@
+//! Server-side registry of live connected [`DeviceRole::HostNode`] sessions,
+//! typed capability RPC routing, `SEC-4`/`SEC-5` double-enforcement, and
+//! metadata-only audit logging.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::policy::Policy;
+use crate::protocol::{
+    Actor, HostSummary, NodeCapabilities, NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc,
+    NodeRpcResult, PushEvent, WsServerFrame,
+};
+use crate::server::auth::AuthenticatedDevice;
+use crate::store::{self, AuditOutcome, Lane, NewAuditEvent, Store};
+
+const MAX_LOCATION_TAG_CHARS: usize = 64;
+const MAX_WINDOW_HINT_CHARS: usize = 160;
+const MAX_DISMISS_REASON_CHARS: usize = 128;
+
+/// Reason a live `HostNode` WebSocket session is being closed by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    Replaced,
+    Revoked,
+}
+
+struct LiveNode {
+    conn_id: u64,
+    device_id: String,
+    name: String,
+    platform: String,
+    allowed_capabilities: Option<NodeCapabilities>,
+    presence: NodePresence,
+    last_seen_at_ms: i64,
+    tx: mpsc::Sender<WsServerFrame>,
+    replace_tx: Option<oneshot::Sender<DisconnectReason>>,
+}
+
+impl LiveNode {
+    fn summary(&self) -> HostSummary {
+        HostSummary {
+            device_id: self.device_id.clone(),
+            name: self.name.clone(),
+            platform: self.platform.clone(),
+            location_tag: self.presence.location_tag.clone(),
+            online: true,
+            locked: self.presence.locked,
+            idle_secs: self.presence.idle_secs,
+            active_window_hint: self.presence.active_window_hint.clone(),
+            capabilities: self.presence.capabilities,
+            last_seen_at_ms: self.last_seen_at_ms,
+        }
+    }
+}
+
+struct PendingRpc {
+    device_id: String,
+    conn_id: u64,
+    tx: oneshot::Sender<NodeRpcResult>,
+}
+
+/// RAII guard that removes an in-flight `rpc_id` from `pending_rpcs` if
+/// `NodeRegistry::call_rpc` returns early or its future is dropped/cancelled.
+struct PendingRpcGuard {
+    inner: Arc<Mutex<RegistryInner>>,
+    rpc_id: String,
+    active: bool,
+}
+
+impl PendingRpcGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingRpcGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut guard) = self.inner.lock()
+        {
+            guard.pending_rpcs.remove(&self.rpc_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    by_id: HashMap<String, LiveNode>,
+    by_name: HashMap<String, String>,
+    pending_rpcs: HashMap<String, PendingRpc>,
+    next_conn_id: u64,
+}
+
+impl RegistryInner {
+    fn resolve_id(&self, target: &str) -> Option<&LiveNode> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(node) = self.by_id.get(trimmed) {
+            return Some(node);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let dev_id = self.by_name.get(&lower)?;
+        self.by_id.get(dev_id)
+    }
+
+    fn fail_pending_for(&mut self, device_id: &str, conn_id: Option<u64>, message: &str) {
+        let keys: Vec<String> = self
+            .pending_rpcs
+            .iter()
+            .filter(|(_, p)| p.device_id == device_id && conn_id.is_none_or(|cid| p.conn_id == cid))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(pending) = self.pending_rpcs.remove(&key) {
+                let _ = pending.tx.send(NodeRpcResult::Error {
+                    code: NodeErrorCode::Offline,
+                    message: message.to_string(),
+                });
+            }
+        }
+    }
+
+    fn remove_name_if_matches(&mut self, name: &str, device_id: &str) {
+        let key = name.to_ascii_lowercase();
+        if self.by_name.get(&key).map(String::as_str) == Some(device_id) {
+            self.by_name.remove(&key);
+        }
+    }
+}
+
+/// Live registry of connected `HostNode` WebSocket sessions.
+#[derive(Clone)]
+pub struct NodeRegistry {
+    inner: Arc<Mutex<RegistryInner>>,
+    store: Store,
+    deny_policy: Arc<Policy>,
+}
+
+impl NodeRegistry {
+    pub fn new(store: Store, deny_policy: Policy) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RegistryInner::default())),
+            store,
+            deny_policy: Arc::new(deny_policy.with_mandatory_node_exec_deny()),
+        }
+    }
+
+    /// Register a newly connected `HostNode` WebSocket session, replacing any
+    /// stale session for the same `device_id`.
+    ///
+    /// Returns `(conn_id, replace_rx)`. If a newer connection replaces this
+    /// one (or the device is revoked), `replace_rx` fires with the
+    /// [`DisconnectReason`] so the stale socket loop exits promptly.
+    pub async fn register(
+        &self,
+        dev: &AuthenticatedDevice,
+        tx: mpsc::Sender<WsServerFrame>,
+    ) -> (u64, oneshot::Receiver<DisconnectReason>) {
+        let now_ms = store::unix_timestamp_ms();
+        let allowed_capabilities = if dev.capabilities.is_empty() {
+            None
+        } else {
+            Some(NodeCapabilities::from_names(&dev.capabilities))
+        };
+        let (replace_tx, replace_rx) = oneshot::channel();
+        let old_replace_tx = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            guard.next_conn_id = guard.next_conn_id.saturating_add(1);
+            let conn_id = guard.next_conn_id;
+
+            let old_tx = if let Some(mut stale) = guard.by_id.remove(&dev.id) {
+                guard.remove_name_if_matches(&stale.name, &dev.id);
+                guard.fail_pending_for(
+                    &dev.id,
+                    Some(stale.conn_id),
+                    "host node session replaced by newer connection",
+                );
+                stale.replace_tx.take()
+            } else {
+                None
+            };
+
+            guard
+                .by_name
+                .insert(dev.name.to_ascii_lowercase(), dev.id.clone());
+            guard.by_id.insert(
+                dev.id.clone(),
+                LiveNode {
+                    conn_id,
+                    device_id: dev.id.clone(),
+                    name: dev.name.clone(),
+                    platform: dev.platform.clone(),
+                    allowed_capabilities,
+                    presence: NodePresence::default(),
+                    last_seen_at_ms: now_ms,
+                    tx,
+                    replace_tx: Some(replace_tx),
+                },
+            );
+            (conn_id, old_tx)
+        };
+
+        if let Some(old_tx) = old_replace_tx.1 {
+            let _ = old_tx.send(DisconnectReason::Replaced);
+        }
+
+        if let Err(e) = self
+            .store
+            .update_device_presence(dev.id.clone(), true, false, String::new(), now_ms)
+            .await
+        {
+            tracing::warn!(device_id = %dev.id, "failed to mark node online in store: {e:#}");
+        }
+
+        (old_replace_tx.0, replace_rx)
+    }
+
+    /// Unregister a disconnected socket ONLY if it is still the active
+    /// `conn_id` for `device_id`. Prevents stale socket teardowns from
+    /// clobbering a live reconnect.
+    pub async fn unregister(&self, device_id: &str, conn_id: u64) {
+        let now_ms = store::unix_timestamp_ms();
+        let removed_presence = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            guard.fail_pending_for(device_id, Some(conn_id), "host node disconnected");
+            let matches = guard
+                .by_id
+                .get(device_id)
+                .is_some_and(|n| n.conn_id == conn_id);
+            if matches {
+                let node = guard.by_id.remove(device_id).expect("checked present");
+                guard.remove_name_if_matches(&node.name, device_id);
+                Some((node.presence.locked, node.presence.location_tag))
+            } else {
+                None
+            }
+        };
+
+        if let Some((locked, location_tag)) = removed_presence
+            && let Err(e) = self
+                .store
+                .update_device_presence(device_id.to_string(), false, locked, location_tag, now_ms)
+                .await
+        {
+            tracing::warn!(device_id = %device_id, "failed to mark node offline in store: {e:#}");
+        }
+    }
+
+    /// Update presence metadata for the active `conn_id` of `device_id`.
+    /// Sanitizes free-text hints and enforces any enrollment capability allowlist.
+    pub async fn update_presence(&self, device_id: &str, conn_id: u64, presence: NodePresence) {
+        let now_ms = store::unix_timestamp_ms();
+        let sanitized_loc = sanitize_single_line(&presence.location_tag, MAX_LOCATION_TAG_CHARS);
+        let sanitized_hint = presence
+            .active_window_hint
+            .as_deref()
+            .map(|h| sanitize_single_line(h, MAX_WINDOW_HINT_CHARS))
+            .filter(|h| !h.is_empty());
+
+        let persisted = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            let Some(node) = guard.by_id.get_mut(device_id) else {
+                return;
+            };
+            if node.conn_id != conn_id {
+                return;
+            }
+            let effective_caps = match node.allowed_capabilities {
+                Some(allowed) => presence.capabilities.intersect(allowed),
+                None => presence.capabilities,
+            };
+            node.presence = NodePresence {
+                locked: presence.locked,
+                location_tag: sanitized_loc.clone(),
+                idle_secs: presence.idle_secs,
+                active_window_hint: sanitized_hint,
+                capabilities: effective_caps,
+            };
+            node.last_seen_at_ms = now_ms;
+            Some((presence.locked, sanitized_loc))
+        };
+
+        if let Some((locked, location_tag)) = persisted
+            && let Err(e) = self
+                .store
+                .update_device_presence(device_id.to_string(), true, locked, location_tag, now_ms)
+                .await
+        {
+            tracing::warn!(device_id = %device_id, "failed to persist node presence: {e:#}");
+        }
+    }
+
+    /// List all currently connected host nodes in deterministic order.
+    pub fn list_hosts(&self) -> Vec<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        let mut hosts: Vec<HostSummary> = guard.by_id.values().map(LiveNode::summary).collect();
+        hosts.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        hosts
+    }
+
+    /// Resolve a live host by exact `device_id` or case-insensitive `name`.
+    pub fn resolve_host(&self, target: &str) -> Result<HostSummary, NodeErrorCode> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard
+            .resolve_id(target)
+            .map(LiveNode::summary)
+            .ok_or(NodeErrorCode::Offline)
+    }
+
+    /// Invoke a typed capability RPC on `target`, enforcing `SEC-4` (lane/actor),
+    /// `SEC-5` (command deny list), capability availability, timeout, and
+    /// metadata-only audit logging.
+    pub async fn call_rpc(
+        &self,
+        target: &str,
+        rpc: NodeRpc,
+        auth_context: Option<&NodeExecAuth>,
+        timeout: Duration,
+    ) -> Result<NodeRpcResult, NodeErrorCode> {
+        let now_ms = store::unix_timestamp_ms();
+        let event_type = rpc_event_type(&rpc);
+
+        // Server-side SEC-4: privileged host capabilities require an interactive
+        // human Thread turn with a valid turn_id.
+        if rpc_requires_human_thread(&rpc) {
+            let ctx_ok = auth_context.is_some_and(is_human_thread_auth);
+            let embedded_ok = match &rpc {
+                NodeRpc::Exec { auth, .. } => {
+                    is_human_thread_auth(auth) && auth_context.is_some_and(|ctx| ctx == auth)
+                }
+                _ => true,
+            };
+            if !ctx_ok || !embedded_ok {
+                let target_device_id = self.resolve_host(target).ok().map(|h| h.device_id);
+                let mut meta = rpc_metadata(&rpc);
+                meta["reason"] = serde_json::json!("unauthorized_lane");
+                if let Some(ctx) = auth_context {
+                    meta["lane"] = serde_json::json!(ctx.lane.as_str());
+                    meta["actor"] = serde_json::json!(actor_label(ctx.actor));
+                }
+                self.record_audit(
+                    now_ms,
+                    auth_context.map_or("unknown", |a| actor_label(a.actor)),
+                    target_device_id,
+                    auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+                    event_type,
+                    format!("{event_type} denied (unauthorized_lane)"),
+                    AuditOutcome::Denied,
+                    meta,
+                )
+                .await;
+                return Err(NodeErrorCode::UnauthorizedLane);
+            }
+        }
+
+        // Server-side SEC-5 defense-in-depth on Exec command deny list
+        // (unconditionally merges MANDATORY_NODE_EXEC_DENY even if deny = []).
+        if let NodeRpc::Exec { command, .. } = &rpc
+            && let Some(denied_word) = self.deny_policy.denied_node_exec_word(command)
+        {
+            let target_device_id = self.resolve_host(target).ok().map(|h| h.device_id);
+            let mut meta = rpc_metadata(&rpc);
+            meta["reason"] = serde_json::json!("denied_command");
+            meta["denied_word"] = serde_json::json!(denied_word);
+            self.record_audit(
+                now_ms,
+                auth_context.map_or("unknown", |a| actor_label(a.actor)),
+                target_device_id,
+                auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+                event_type,
+                format!("{event_type} denied (policy)"),
+                AuditOutcome::Denied,
+                meta,
+            )
+            .await;
+            return Err(NodeErrorCode::DeniedCommand);
+        }
+
+        let rpc_id = Uuid::new_v4().to_string();
+        let (device_id, tx, rx) = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            let Some(node) = guard.resolve_id(target) else {
+                return Err(NodeErrorCode::Offline);
+            };
+            if !has_capability_for(&node.presence.capabilities, &rpc) {
+                return Err(NodeErrorCode::UnsupportedCapability);
+            }
+            let device_id = node.device_id.clone();
+            let conn_id = node.conn_id;
+            let tx = node.tx.clone();
+            let (resp_tx, resp_rx) = oneshot::channel();
+            guard.pending_rpcs.insert(
+                rpc_id.clone(),
+                PendingRpc {
+                    device_id: device_id.clone(),
+                    conn_id,
+                    tx: resp_tx,
+                },
+            );
+            (device_id, tx, resp_rx)
+        };
+        let mut pending_guard = PendingRpcGuard {
+            inner: Arc::clone(&self.inner),
+            rpc_id: rpc_id.clone(),
+            active: true,
+        };
+
+        let meta_base = rpc_metadata(&rpc);
+        let send_frame = WsServerFrame::NodeRpcRequest {
+            rpc_id: rpc_id.clone(),
+            rpc: Box::new(rpc),
+        };
+        if tx.send(send_frame).await.is_err() {
+            return Err(NodeErrorCode::Offline);
+        }
+
+        let outcome = tokio::time::timeout(timeout, rx).await;
+        let result = match outcome {
+            Ok(Ok(res)) => {
+                pending_guard.disarm();
+                Ok(res)
+            }
+            Ok(Err(_)) => Err(NodeErrorCode::Offline),
+            Err(_) => Err(NodeErrorCode::Timeout),
+        };
+        drop(pending_guard);
+
+        let mut meta = meta_base;
+        let (audit_outcome, summary) = match &result {
+            Ok(NodeRpcResult::ExecOutput {
+                exit_code,
+                stdout,
+                stderr,
+                truncated,
+                duration_ms,
+            }) => {
+                meta["exit_code"] = serde_json::json!(exit_code);
+                meta["duration_ms"] = serde_json::json!(duration_ms);
+                meta["stdout_bytes"] = serde_json::json!(stdout.len());
+                meta["stderr_bytes"] = serde_json::json!(stderr.len());
+                meta["truncated"] = serde_json::json!(truncated);
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::Error { code, .. }) => {
+                meta["error_code"] = serde_json::json!(code);
+                let out = match code {
+                    NodeErrorCode::UnauthorizedLane | NodeErrorCode::DeniedCommand => {
+                        AuditOutcome::Denied
+                    }
+                    _ => AuditOutcome::Error,
+                };
+                (out, format!("{event_type} error ({code:?})"))
+            }
+            Ok(_) => (AuditOutcome::Ok, format!("{event_type} ok")),
+            Err(code) => {
+                meta["error_code"] = serde_json::json!(code);
+                (
+                    AuditOutcome::Error,
+                    format!("{event_type} error ({code:?})"),
+                )
+            }
+        };
+
+        self.record_audit(
+            store::unix_timestamp_ms(),
+            auth_context.map_or("system", |a| actor_label(a.actor)),
+            Some(device_id),
+            auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+            event_type,
+            summary,
+            audit_outcome,
+            meta,
+        )
+        .await;
+
+        result
+    }
+
+    /// Deliver a `NodeRpcResponse` frame to its pending waiter ONLY if the
+    /// responding `(device_id, conn_id)` owns that `rpc_id`.
+    pub fn resolve_rpc(
+        &self,
+        device_id: &str,
+        conn_id: u64,
+        rpc_id: &str,
+        result: NodeRpcResult,
+    ) -> bool {
+        let pending = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            let owned = guard
+                .pending_rpcs
+                .get(rpc_id)
+                .is_some_and(|p| p.device_id == device_id && p.conn_id == conn_id);
+            if !owned {
+                tracing::warn!(
+                    device_id = %device_id,
+                    rpc_id = %rpc_id,
+                    "dropped unsolicited or cross-node RPC response"
+                );
+                return false;
+            }
+            guard.pending_rpcs.remove(rpc_id)
+        };
+        if let Some(pending) = pending {
+            let _ = pending.tx.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Push a [`PushEvent`] to a specific connected host node without blocking.
+    pub fn push_event(&self, device_id: &str, event: PushEvent) -> bool {
+        let tx = {
+            let guard = self.inner.lock().expect("node registry mutex poisoned");
+            guard.by_id.get(device_id).map(|n| n.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        tx.try_send(WsServerFrame::PushEvent {
+            event: Box::new(event),
+        })
+        .is_ok()
+    }
+
+    /// Broadcast a dismissal event to all connected host nodes (optionally
+    /// excluding the node that originated the dismissal).
+    pub fn broadcast_dismiss(
+        &self,
+        conversation_id: u64,
+        turn_id: Option<u64>,
+        reason: &str,
+        exclude_device_id: Option<&str>,
+    ) {
+        let sanitized_reason = sanitize_single_line(reason, MAX_DISMISS_REASON_CHARS);
+        let targets: Vec<mpsc::Sender<WsServerFrame>> = {
+            let guard = self.inner.lock().expect("node registry mutex poisoned");
+            guard
+                .by_id
+                .values()
+                .filter(|n| exclude_device_id.is_none_or(|ex| n.device_id != ex))
+                .map(|n| n.tx.clone())
+                .collect()
+        };
+        let event = PushEvent::Dismiss {
+            conversation_id,
+            turn_id,
+            reason: sanitized_reason,
+        };
+        for tx in targets {
+            let _ = tx.try_send(WsServerFrame::PushEvent {
+                event: Box::new(event.clone()),
+            });
+        }
+    }
+
+    /// Select the most active unlocked connected desktop capable of `present`
+    /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
+    pub fn active_unlocked_desktop(&self, exclude_device_id: Option<&str>) -> Option<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard
+            .by_id
+            .values()
+            .filter(|n| {
+                !n.presence.locked
+                    && n.presence.capabilities.present
+                    && exclude_device_id.is_none_or(|ex| n.device_id != ex)
+            })
+            .min_by(|a, b| {
+                a.presence
+                    .idle_secs
+                    .cmp(&b.presence.idle_secs)
+                    .then_with(|| b.last_seen_at_ms.cmp(&a.last_seen_at_ms))
+                    .then_with(|| a.device_id.cmp(&b.device_id))
+            })
+            .map(LiveNode::summary)
+    }
+
+    /// Immediately drop a revoked device from the registry, fail any pending
+    /// RPCs, notify its socket to close, and mark `online = false`.
+    pub async fn disconnect_revoked(&self, device_id: &str) {
+        let now_ms = store::unix_timestamp_ms();
+        let removed = {
+            let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+            guard.fail_pending_for(device_id, None, "host node revoked");
+            if let Some(mut node) = guard.by_id.remove(device_id) {
+                guard.remove_name_if_matches(&node.name, device_id);
+                Some((
+                    node.replace_tx.take(),
+                    node.presence.locked,
+                    node.presence.location_tag,
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((replace_tx, locked, location_tag)) = removed {
+            if let Some(tx) = replace_tx {
+                let _ = tx.send(DisconnectReason::Revoked);
+            }
+            if let Err(e) = self
+                .store
+                .update_device_presence(device_id.to_string(), false, locked, location_tag, now_ms)
+                .await
+            {
+                tracing::warn!(
+                    device_id = %device_id,
+                    "failed to mark revoked node offline in store: {e:#}"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_audit(
+        &self,
+        created_at: i64,
+        actor: &str,
+        device_id: Option<String>,
+        turn_id: Option<u64>,
+        event_type: &str,
+        summary: String,
+        outcome: AuditOutcome,
+        meta: serde_json::Value,
+    ) {
+        if let Err(e) = self
+            .store
+            .append_audit_event(NewAuditEvent {
+                created_at,
+                actor: actor.to_string(),
+                device_id,
+                turn_id,
+                event_type: event_type.to_string(),
+                summary,
+                outcome,
+                meta,
+            })
+            .await
+        {
+            tracing::warn!(event_type, "failed to append node audit event: {e:#}");
+        }
+    }
+}
+
+/// Extract metadata-only `(argv0, cmd_sha256)` for audit logging.
+/// Never returns command arguments or full command lines.
+pub(crate) fn exec_command_metadata(command: &str) -> (String, String) {
+    let argv0 = crate::policy::command_words(command, 0)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let argv0_clean = sanitize_single_line(&argv0, 64);
+    let sha = hex::encode(Sha256::digest(command.as_bytes()));
+    (argv0_clean, sha)
+}
+
+/// Strip control characters (including newlines), trim, and bound char count.
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn is_human_thread_auth(auth: &NodeExecAuth) -> bool {
+    auth.actor == Actor::Human && auth.lane == Lane::Thread && auth.turn_id > 0
+}
+
+fn actor_label(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Human => "human",
+        Actor::Automated => "automated",
+    }
+}
+
+fn rpc_requires_human_thread(rpc: &NodeRpc) -> bool {
+    matches!(
+        rpc,
+        NodeRpc::Exec { .. }
+            | NodeRpc::ClipboardCopy { .. }
+            | NodeRpc::OpenUrl { .. }
+            | NodeRpc::OpenViewer { .. }
+    )
+}
+
+fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
+    match rpc {
+        NodeRpc::GatherContext { .. } => "node.gather_context",
+        NodeRpc::Present { .. } => "node.present",
+        NodeRpc::DismissNotification { .. } => "node.dismiss",
+        NodeRpc::ClipboardCopy { .. } => "node.clipboard_copy",
+        NodeRpc::OpenUrl { .. } => "node.open_url",
+        NodeRpc::OpenViewer { .. } => "node.open_viewer",
+        NodeRpc::Exec { .. } => "node.exec",
+    }
+}
+
+fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
+    match rpc {
+        NodeRpc::GatherContext { .. } => caps.gather_context,
+        NodeRpc::Present { .. } => caps.present,
+        NodeRpc::DismissNotification { .. } => caps.dismiss,
+        NodeRpc::ClipboardCopy { .. } => caps.clipboard_copy,
+        NodeRpc::OpenUrl { .. } => caps.open_url,
+        NodeRpc::OpenViewer { .. } => caps.open_viewer,
+        NodeRpc::Exec { .. } => caps.exec,
+    }
+}
+
+/// Metadata-only JSON summary for `audit_log` (never contains command args,
+/// stdout/stderr, clipboard text, viewer markdown, URL queries, or prompts).
+fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
+    match rpc {
+        NodeRpc::Exec { command, .. } => {
+            let (argv0, cmd_sha256) = exec_command_metadata(command);
+            serde_json::json!({
+                "argv0": argv0,
+                "cmd_sha256": cmd_sha256,
+            })
+        }
+        NodeRpc::OpenUrl { url } => {
+            let parsed = url::Url::parse(url).ok();
+            serde_json::json!({
+                "scheme": parsed.as_ref().map(|u| u.scheme().to_string()).unwrap_or_default(),
+                "host": parsed.as_ref().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
+            })
+        }
+        NodeRpc::ClipboardCopy { text } => serde_json::json!({ "bytes": text.len() }),
+        NodeRpc::OpenViewer { markdown, .. } => serde_json::json!({ "bytes": markdown.len() }),
+        NodeRpc::GatherContext { include_browser } => {
+            serde_json::json!({ "include_browser": include_browser })
+        }
+        NodeRpc::Present { item } => serde_json::json!({
+            "kind": item.kind,
+            "speak": item.speak,
+        }),
+        NodeRpc::DismissNotification {
+            conversation_id,
+            turn_id,
+            ..
+        } => serde_json::json!({
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::History;
+    use crate::store::{DeviceRole, NewDevice};
+
+    async fn test_store() -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-nodes-unit-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+        (dir, store)
+    }
+
+    fn test_device(id: &str, name: &str, caps: Vec<String>) -> AuthenticatedDevice {
+        AuthenticatedDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+            role: DeviceRole::HostNode,
+            platform: "linux".to_string(),
+            capabilities: caps,
+            cert_serial: format!("serial-{id}"),
+            cert_fingerprint: format!("fp-{id}"),
+        }
+    }
+
+    async fn seed_device(store: &Store, dev: &AuthenticatedDevice) {
+        store
+            .upsert_device(NewDevice {
+                id: dev.id.clone(),
+                name: dev.name.clone(),
+                role: dev.role,
+                platform: dev.platform.clone(),
+                cert_serial: Some(dev.cert_serial.clone()),
+                cert_fingerprint: Some(dev.cert_fingerprint.clone()),
+                capabilities: dev.capabilities.clone(),
+                created_at: store::unix_timestamp_ms(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn all_caps() -> NodeCapabilities {
+        NodeCapabilities {
+            gather_context: true,
+            present: true,
+            dismiss: true,
+            clipboard_copy: true,
+            open_url: true,
+            open_viewer: true,
+            exec: true,
+            tts: true,
+        }
+    }
+
+    fn human_auth(turn_id: u64) -> NodeExecAuth {
+        NodeExecAuth {
+            turn_id,
+            conversation_id: 1,
+            actor: Actor::Human,
+            lane: Lane::Thread,
+        }
+    }
+
+    #[tokio::test]
+    async fn register_replace_unregister_and_presence_sanitization() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::new(&["sudo".to_string()]));
+        let dev = test_device(
+            "dev-a",
+            "Workstation",
+            vec!["present".into(), "exec".into()],
+        );
+        seed_device(&store, &dev).await;
+
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (conn1, replace1) = reg.register(&dev, tx1).await;
+        assert_eq!(reg.list_hosts().len(), 1);
+        assert_eq!(reg.resolve_host("workstation").unwrap().device_id, "dev-a");
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (conn2, _replace2) = reg.register(&dev, tx2).await;
+        assert_ne!(conn1, conn2);
+        // Old connection received replace signal.
+        assert!(replace1.await.is_ok());
+
+        // Stale unregister must NOT drop live conn2.
+        reg.unregister("dev-a", conn1).await;
+        assert_eq!(reg.list_hosts().len(), 1);
+        assert!(store::get_device(&dir, "dev-a").unwrap().unwrap().online);
+
+        // Presence sanitizes control chars and intersects enrollment allowlist.
+        reg.update_presence(
+            "dev-a",
+            conn2,
+            NodePresence {
+                locked: false,
+                location_tag: "office\n\t\r".repeat(20),
+                idle_secs: 7,
+                active_window_hint: Some("editor\x07title".to_string()),
+                capabilities: all_caps(),
+            },
+        )
+        .await;
+        let host = reg.resolve_host("dev-a").unwrap();
+        assert!(!host.location_tag.contains('\n'));
+        assert!(host.location_tag.chars().count() <= MAX_LOCATION_TAG_CHARS);
+        assert_eq!(host.active_window_hint.as_deref(), Some("editortitle"));
+        assert!(host.capabilities.present);
+        assert!(host.capabilities.exec);
+        assert!(!host.capabilities.clipboard_copy);
+
+        // Active unregister marks offline.
+        reg.unregister("dev-a", conn2).await;
+        assert!(reg.list_hosts().is_empty());
+        assert!(!store::get_device(&dir, "dev-a").unwrap().unwrap().online);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sec4_sec5_and_cross_node_rpc_spoofing_guards() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::new(&["sudo".to_string()]));
+        let dev_a = test_device("dev-a", "alpha", vec![]);
+        let dev_b = test_device("dev-b", "beta", vec![]);
+        seed_device(&store, &dev_a).await;
+        seed_device(&store, &dev_b).await;
+
+        let (tx_a, mut rx_a) = mpsc::channel(8);
+        let (conn_a, _) = reg.register(&dev_a, tx_a).await;
+        reg.update_presence(
+            "dev-a",
+            conn_a,
+            NodePresence {
+                locked: false,
+                location_tag: "desk".to_string(),
+                idle_secs: 5,
+                active_window_hint: None,
+                capabilities: all_caps(),
+            },
+        )
+        .await;
+
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        let (conn_b, _) = reg.register(&dev_b, tx_b).await;
+
+        // SEC-4: Automated/Restricted/Caller/missing auth denied on privileged RPCs.
+        for bad_auth in [
+            None,
+            Some(NodeExecAuth {
+                turn_id: 10,
+                conversation_id: 1,
+                actor: Actor::Automated,
+                lane: Lane::Thread,
+            }),
+            Some(NodeExecAuth {
+                turn_id: 10,
+                conversation_id: 1,
+                actor: Actor::Human,
+                lane: Lane::Restricted,
+            }),
+            Some(NodeExecAuth {
+                turn_id: 0,
+                conversation_id: 1,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            }),
+        ] {
+            let err = reg
+                .call_rpc(
+                    "alpha",
+                    NodeRpc::Exec {
+                        command: "echo secret-arg".to_string(),
+                        cwd: None,
+                        timeout_secs: Some(5),
+                        auth: bad_auth.clone().unwrap_or_else(|| human_auth(10)),
+                    },
+                    bad_auth.as_ref(),
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, NodeErrorCode::UnauthorizedLane);
+        }
+
+        // SEC-5: Deny list blocks `sudo` even for Human Thread turns, without logging args.
+        let secret_cmd = "sudo cat /tmp/TOP_SECRET_TOKEN_XYZ";
+        let err = reg
+            .call_rpc(
+                "alpha",
+                NodeRpc::Exec {
+                    command: secret_cmd.to_string(),
+                    cwd: None,
+                    timeout_secs: Some(5),
+                    auth: human_auth(11),
+                },
+                Some(&human_auth(11)),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, NodeErrorCode::DeniedCommand);
+
+        let audits = store::list_audit_events(&dir, 20).unwrap();
+        assert!(!audits.is_empty());
+        let audits_json = serde_json::to_string(&audits).unwrap();
+        assert!(!audits_json.contains("TOP_SECRET_TOKEN_XYZ"));
+        assert!(!audits_json.contains("secret-arg"));
+        assert!(audits.iter().any(|a| a.outcome == AuditOutcome::Denied));
+
+        // Cross-node RPC response spoofing guard.
+        let reg_c = reg.clone();
+        let auth = human_auth(12);
+        let call_task = tokio::spawn(async move {
+            reg_c
+                .call_rpc(
+                    "alpha",
+                    NodeRpc::Exec {
+                        command: "echo hello".to_string(),
+                        cwd: None,
+                        timeout_secs: Some(5),
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        let rpc_id = match rx_a.recv().await.unwrap() {
+            WsServerFrame::NodeRpcRequest { rpc_id, .. } => rpc_id,
+            other => panic!("expected NodeRpcRequest, got {other:?}"),
+        };
+
+        // dev-b tries to spoof dev-a's response -> rejected.
+        assert!(!reg.resolve_rpc(
+            "dev-b",
+            conn_b,
+            &rpc_id,
+            NodeRpcResult::ExecOutput {
+                exit_code: Some(0),
+                stdout: "spoofed".to_string(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 1,
+            },
+        ));
+        // Wrong conn_id for dev-a -> rejected.
+        assert!(!reg.resolve_rpc("dev-a", conn_a + 99, &rpc_id, NodeRpcResult::Ok));
+        // Legitimate owner resolves cleanly.
+        assert!(reg.resolve_rpc(
+            "dev-a",
+            conn_a,
+            &rpc_id,
+            NodeRpcResult::ExecOutput {
+                exit_code: Some(0),
+                stdout: "real".to_string(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 3,
+            },
+        ));
+
+        match call_task.await.unwrap().unwrap() {
+            NodeRpcResult::ExecOutput { stdout, .. } => assert_eq!(stdout, "real"),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // Verify metadata-only audit does not leak stdout ("real") or full cmd.
+        let audits = store::list_audit_events(&dir, 5).unwrap();
+        let latest = serde_json::to_string(&audits[0]).unwrap();
+        assert!(!latest.contains("echo hello"));
+        assert!(!latest.contains("\"real\""));
+        assert_eq!(audits[0].meta["argv0"], "echo");
+        assert_eq!(audits[0].meta["stdout_bytes"], 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_unlocked_desktop_selection_and_dismiss_broadcast() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::default());
+        let d1 = test_device("d1", "one", vec![]);
+        let d2 = test_device("d2", "two", vec![]);
+        let d3 = test_device("d3", "three", vec![]);
+        for d in [&d1, &d2, &d3] {
+            seed_device(&store, d).await;
+        }
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let (tx3, mut rx3) = mpsc::channel(8);
+        let (c1, _) = reg.register(&d1, tx1).await;
+        let (c2, _) = reg.register(&d2, tx2).await;
+        let (c3, _) = reg.register(&d3, tx3).await;
+
+        reg.update_presence(
+            "d1",
+            c1,
+            NodePresence {
+                locked: true,
+                idle_secs: 0,
+                capabilities: all_caps(),
+                ..Default::default()
+            },
+        )
+        .await;
+        reg.update_presence(
+            "d2",
+            c2,
+            NodePresence {
+                locked: false,
+                idle_secs: 30,
+                capabilities: all_caps(),
+                ..Default::default()
+            },
+        )
+        .await;
+        reg.update_presence(
+            "d3",
+            c3,
+            NodePresence {
+                locked: false,
+                idle_secs: 10,
+                capabilities: all_caps(),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(reg.active_unlocked_desktop(None).unwrap().device_id, "d3");
+        assert_eq!(
+            reg.active_unlocked_desktop(Some("d3")).unwrap().device_id,
+            "d2"
+        );
+
+        reg.broadcast_dismiss(42, Some(7), "read\nnow", Some("d3"));
+        assert!(rx3.try_recv().is_err());
+        assert!(matches!(
+            rx1.try_recv().unwrap(),
+            WsServerFrame::PushEvent { event }
+                if matches!(*event, PushEvent::Dismiss { conversation_id: 42, turn_id: Some(7), ref reason } if reason == "readnow")
+        ));
+        assert!(matches!(
+            rx2.try_recv().unwrap(),
+            WsServerFrame::PushEvent { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_rpc_guard_cleans_up_on_cancelled_future() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::default());
+        let dev = test_device("d1", "box1", Vec::new());
+        seed_device(&store, &dev).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let (c1, _) = reg.register(&dev, tx).await;
+        reg.update_presence(
+            "d1",
+            c1,
+            NodePresence {
+                capabilities: all_caps(),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let reg_c = reg.clone();
+        let handle = tokio::spawn(async move {
+            let _ = reg_c
+                .call_rpc(
+                    "d1",
+                    NodeRpc::GatherContext {
+                        include_browser: false,
+                    },
+                    None,
+                    Duration::from_secs(30),
+                )
+                .await;
+        });
+
+        // Wait until the RPC frame is sent so pending_rpcs has the entry.
+        let frame = rx.recv().await.unwrap();
+        assert!(matches!(frame, WsServerFrame::NodeRpcRequest { .. }));
+        assert_eq!(reg.inner.lock().unwrap().pending_rpcs.len(), 1);
+
+        // Cancel the caller future; PendingRpcGuard must remove the entry.
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(reg.inner.lock().unwrap().pending_rpcs.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

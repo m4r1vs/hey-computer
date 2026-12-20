@@ -30,6 +30,7 @@ pub mod mcp;
 pub mod memory;
 pub mod messenger;
 pub mod mock;
+pub mod node;
 pub mod notify_filter;
 pub mod policy;
 pub mod present;

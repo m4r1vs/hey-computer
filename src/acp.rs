@@ -888,6 +888,19 @@ pub fn resolve_mcp_call(
                 ));
             }
         }
+        let hosts_prefix = format!("{}_", crate::config::INTERNAL_HOSTS_MCP_SERVER);
+        if let Some(tool) = rest.strip_prefix(&hosts_prefix) {
+            let longer_known = known_servers.iter().any(|s| {
+                s.len() > crate::config::INTERNAL_HOSTS_MCP_SERVER.len()
+                    && rest.starts_with(&format!("{s}_"))
+            });
+            if !longer_known {
+                return Some((
+                    crate::config::INTERNAL_HOSTS_MCP_SERVER.to_string(),
+                    (!tool.is_empty()).then(|| tool.to_string()),
+                ));
+            }
+        }
         if let Some(server) = known_servers
             .iter()
             .filter(|s| rest.starts_with(&format!("{s}_")))
@@ -1067,6 +1080,51 @@ pub fn extract_mcp_threads_call(params: &Value) -> Option<McpThreadsCall> {
         .and_then(|a| a.get("caller_turn_id"))
         .and_then(Value::as_u64);
     Some(McpThreadsCall {
+        tool_name: tool_name.to_string(),
+        caller_turn_id,
+    })
+}
+
+/// Extracted `hosts` internal MCP tool invocation, supporting both lazy
+/// `call_mcp_tool` and eager `mcp_hosts_*` forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHostsCall {
+    pub tool_name: String,
+    pub caller_turn_id: Option<u64>,
+}
+
+/// Extract `(tool_name, caller_turn_id)` when `params` targets the internal
+/// `hosts` server from ACP `tool_call`, `tool_call_update`, or
+/// `session/request_permission` params.
+pub fn extract_mcp_hosts_call(params: &Value) -> Option<McpHostsCall> {
+    let call = params.get("toolCall").unwrap_or(params);
+    let name = call.get("name").and_then(Value::as_str);
+    if name == Some("call_mcp_tool") {
+        if mcp_server_name(call).as_deref() != Some(crate::config::INTERNAL_HOSTS_MCP_SERVER) {
+            return None;
+        }
+        let tool_name = mcp_tool_name(call)?;
+        let args = extract_mcp_ui_arguments(call, true);
+        let caller_turn_id = args
+            .as_ref()
+            .and_then(|a| a.get("caller_turn_id"))
+            .and_then(Value::as_u64);
+        return Some(McpHostsCall {
+            tool_name,
+            caller_turn_id,
+        });
+    }
+    let prefix = format!("mcp_{}_", crate::config::INTERNAL_HOSTS_MCP_SERVER);
+    let tool_name = name?.strip_prefix(&prefix)?;
+    if tool_name.is_empty() {
+        return None;
+    }
+    let args = extract_mcp_ui_arguments(call, false);
+    let caller_turn_id = args
+        .as_ref()
+        .and_then(|a| a.get("caller_turn_id"))
+        .and_then(Value::as_u64);
+    Some(McpHostsCall {
         tool_name: tool_name.to_string(),
         caller_turn_id,
     })
@@ -2190,5 +2248,47 @@ done
             reaped,
             "stubborn SIGTERM-ignoring child pid {stubborn_pid} survived Connection::shutdown()"
         );
+    }
+
+    #[test]
+    fn extracts_lazy_and_eager_mcp_hosts_calls() {
+        let lazy = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "name": "call_mcp_tool",
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec",
+                "Arguments": { "host": "node-a", "command": "echo hi", "caller_turn_id": 42 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call(&lazy),
+            Some(McpHostsCall {
+                tool_name: "host_exec".to_string(),
+                caller_turn_id: Some(42),
+            })
+        );
+
+        let eager = json!({
+            "toolCall": {
+                "toolCallId": "call_2",
+                "name": "mcp_hosts_list_hosts",
+                "rawInput": {}
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call(&eager),
+            Some(McpHostsCall {
+                tool_name: "list_hosts".to_string(),
+                caller_turn_id: None,
+            })
+        );
+
+        let other = json!({
+            "name": "call_mcp_tool",
+            "rawInput": { "ServerName": "threads", "ToolName": "notify_user" }
+        });
+        assert_eq!(extract_mcp_hosts_call(&other), None);
     }
 }

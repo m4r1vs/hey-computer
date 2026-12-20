@@ -190,6 +190,14 @@ impl RemoteClient {
         &self.api_base
     }
 
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    pub fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.tls_config)
+    }
+
     pub fn cert_dir(&self) -> &Path {
         &self.cert_dir
     }
@@ -518,7 +526,7 @@ pub fn build_origin_context(config: &Config, ambient_context: Option<String>) ->
     }
 }
 
-fn effective_api_url(config: &Config) -> String {
+pub(crate) fn effective_api_url(config: &Config) -> String {
     if let Ok(env_url) = std::env::var("HEY_COMPUTER_API_URL") {
         let trimmed = env_url.trim();
         if !trimmed.is_empty() {
@@ -528,7 +536,7 @@ fn effective_api_url(config: &Config) -> String {
     config.client.api_url.trim().to_string()
 }
 
-fn normalize_base_url(raw: &str) -> Result<String> {
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).with_context(|| format!("invalid URL `{raw}`"))?;
     match parsed.scheme() {
@@ -539,7 +547,7 @@ fn normalize_base_url(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn derive_ws_url(api_base: &str) -> Result<String> {
+pub(crate) fn derive_ws_url(api_base: &str) -> Result<String> {
     let mut url = Url::parse(api_base).with_context(|| format!("invalid API URL `{api_base}`"))?;
     let ws_scheme = match url.scheme() {
         "https" => "wss",
@@ -553,7 +561,7 @@ fn derive_ws_url(api_base: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn build_client_tls_config(
+pub(crate) fn build_client_tls_config(
     extra_ca_path: Option<&Path>,
     client_cert_pem: Option<&str>,
     client_key_pem: Option<&str>,
@@ -595,7 +603,13 @@ fn build_client_tls_config(
     Ok(Arc::new(cfg))
 }
 
-fn persist_credentials(
+pub(crate) fn load_enrolled_credentials(cert_dir: &Path) -> Result<EnrolledCredentials> {
+    let path = cert_dir.join(DEVICE_META_FILE);
+    let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub(crate) fn persist_credentials(
     cert_dir: &Path,
     key_pem: &str,
     cert_pem: &str,

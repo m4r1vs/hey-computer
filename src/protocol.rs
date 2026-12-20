@@ -58,7 +58,7 @@ pub const MAX_REQUEST_LINE: usize = 24 * 1024 * 1024;
 pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 
 /// Version advertised in [`WsServerFrame::Hello`].
-pub const WS_PROTOCOL_VERSION: u32 = 1;
+pub const WS_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -855,6 +855,56 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Internal `mcp-hosts` / diagnostics: list live connected host nodes.
+    HostList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        from_mcp: bool,
+    },
+    /// Internal `mcp-hosts`: probe ambient context from a connected host node.
+    HostProbeContext {
+        host: String,
+        #[serde(default)]
+        include_browser: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: execute a command on a connected host node (`SEC-4`/`SEC-5`).
+    HostExec {
+        host: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: present a notification (optionally spoken) on a host node.
+    HostPresent {
+        host: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        speak: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: copy text to the clipboard of a connected host node.
+    HostClipboardCopy {
+        host: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: open an http/https URL on a connected host node.
+    HostOpenUrl {
+        host: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1116,9 +1166,285 @@ pub enum Reply {
     AuditList {
         events: Vec<crate::store::AuditEvent>,
     },
+    HostList {
+        hosts: Vec<HostSummary>,
+    },
+    HostContext {
+        host: String,
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ambient_context: Option<String>,
+    },
+    HostExecResult {
+        host: String,
+        device_id: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+        duration_ms: u64,
+    },
     Error {
         message: String,
     },
+}
+
+/// Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`].
+///
+/// Missing fields deserialize as `false` (fail-closed on the wire).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeCapabilities {
+    pub gather_context: bool,
+    pub present: bool,
+    pub dismiss: bool,
+    pub clipboard_copy: bool,
+    pub open_url: bool,
+    pub open_viewer: bool,
+    pub exec: bool,
+    pub tts: bool,
+}
+
+impl NodeCapabilities {
+    /// Convert enabled flags to canonical snake_case capability names.
+    pub fn to_names(self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (flag, name) in [
+            (self.gather_context, "gather_context"),
+            (self.present, "present"),
+            (self.dismiss, "dismiss"),
+            (self.clipboard_copy, "clipboard_copy"),
+            (self.open_url, "open_url"),
+            (self.open_viewer, "open_viewer"),
+            (self.exec, "exec"),
+            (self.tts, "tts"),
+        ] {
+            if flag {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    /// Build capability flags from canonical snake_case capability names.
+    /// Unknown names are ignored.
+    pub fn from_names<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut caps = Self::default();
+        for name in names {
+            match name.as_ref().trim() {
+                "gather_context" => caps.gather_context = true,
+                "present" => caps.present = true,
+                "dismiss" => caps.dismiss = true,
+                "clipboard_copy" => caps.clipboard_copy = true,
+                "open_url" => caps.open_url = true,
+                "open_viewer" => caps.open_viewer = true,
+                "exec" => caps.exec = true,
+                "tts" => caps.tts = true,
+                _ => {}
+            }
+        }
+        caps
+    }
+
+    /// Intersect two capability sets (defense-in-depth against enrollment allowlists).
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            gather_context: self.gather_context && other.gather_context,
+            present: self.present && other.present,
+            dismiss: self.dismiss && other.dismiss,
+            clipboard_copy: self.clipboard_copy && other.clipboard_copy,
+            open_url: self.open_url && other.open_url,
+            open_viewer: self.open_viewer && other.open_viewer,
+            exec: self.exec && other.exec,
+            tts: self.tts && other.tts,
+        }
+    }
+}
+
+/// Live presence heartbeat reported by a connected host node.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodePresence {
+    pub locked: bool,
+    pub location_tag: String,
+    pub idle_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_hint: Option<String>,
+    pub capabilities: NodeCapabilities,
+}
+
+/// Execution provenance carried by privileged [`NodeRpc::Exec`] calls so both
+/// the server and host node can independently enforce `SEC-4`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeExecAuth {
+    pub turn_id: u64,
+    pub conversation_id: u64,
+    pub actor: Actor,
+    pub lane: crate::store::Lane,
+}
+
+/// Notification urgency level for remote [`NodePresentation`] payloads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeUrgency {
+    Low,
+    #[default]
+    Normal,
+}
+
+/// Classification of a remote [`NodePresentation`] payload.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodePresentationKind {
+    #[default]
+    Notification,
+    Question,
+    Completion,
+    Draft,
+}
+
+/// Serializable presentation payload sent to remote host nodes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodePresentation {
+    pub title: String,
+    pub body: String,
+    pub urgency: NodeUrgency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    pub kind: NodePresentationKind,
+    pub speak: bool,
+}
+
+/// Structured error codes returned by [`NodeRpcResult::Error`] and
+/// server-side `NodeRegistry` resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeErrorCode {
+    UnauthorizedLane,
+    DeniedCommand,
+    Offline,
+    Timeout,
+    UnsupportedCapability,
+    InvalidArgument,
+    Failed,
+}
+
+/// Typed capability RPC issued by the server to a connected host node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeRpc {
+    GatherContext {
+        #[serde(default)]
+        include_browser: bool,
+    },
+    Present {
+        item: NodePresentation,
+    },
+    DismissNotification {
+        conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        #[serde(default)]
+        reason: String,
+    },
+    ClipboardCopy {
+        text: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    OpenViewer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        markdown: String,
+        #[serde(default)]
+        focus_composer: bool,
+    },
+    Exec {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+        auth: NodeExecAuth,
+    },
+}
+
+/// Typed result returned by a host node for a [`NodeRpc`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeRpcResult {
+    Context {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ambient_context: Option<String>,
+    },
+    Ok,
+    ExecOutput {
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+        duration_ms: u64,
+    },
+    Error {
+        code: NodeErrorCode,
+        message: String,
+    },
+}
+
+/// Server-pushed event delivered over `/v1/ws` to connected host nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PushEvent {
+    Present {
+        event_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        item: NodePresentation,
+    },
+    Dismiss {
+        conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        #[serde(default)]
+        reason: String,
+    },
+    DraftDismiss {
+        id: u64,
+        token: String,
+    },
+    NotifyAck {
+        event_id: String,
+    },
+}
+
+/// Read-only view of a connected host node's presence and capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSummary {
+    pub device_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub location_tag: String,
+    pub online: bool,
+    pub locked: bool,
+    pub idle_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_hint: Option<String>,
+    pub capabilities: NodeCapabilities,
+    pub last_seen_at_ms: i64,
 }
 
 /// Client-to-server multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
@@ -1135,6 +1461,20 @@ pub enum WsClientFrame {
     Ping {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts_ms: Option<i64>,
+    },
+    NodePresence {
+        presence: NodePresence,
+    },
+    NodeRpcResponse {
+        rpc_id: String,
+        result: Box<NodeRpcResult>,
+    },
+    DismissEvent {
+        conversation_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
+        #[serde(default)]
+        reason: String,
     },
 }
 
@@ -1164,6 +1504,13 @@ pub enum WsServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
         message: String,
+    },
+    NodeRpcRequest {
+        rpc_id: String,
+        rpc: Box<NodeRpc>,
+    },
+    PushEvent {
+        event: Box<PushEvent>,
     },
 }
 
@@ -2180,6 +2527,264 @@ mod tests {
             let encoded = serde_json::to_string(&frame).unwrap();
             let decoded: WsServerFrame = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, frame);
+        }
+    }
+
+    #[test]
+    fn node_types_and_v2_frames_round_trip() {
+        assert_eq!(WS_PROTOCOL_VERSION, 2);
+
+        let caps = NodeCapabilities::from_names(["gather_context", "present", "exec", "unknown"]);
+        assert_eq!(caps.to_names(), vec!["gather_context", "present", "exec"]);
+        assert!(!caps.clipboard_copy);
+        assert_eq!(NodeCapabilities::from_names(caps.to_names()), caps);
+        assert_eq!(
+            caps.intersect(NodeCapabilities::from_names(["present", "tts"])),
+            NodeCapabilities::from_names(["present"])
+        );
+
+        let presence = NodePresence {
+            locked: false,
+            location_tag: "office".to_string(),
+            idle_secs: 12,
+            active_window_hint: Some("editor".to_string()),
+            capabilities: caps,
+        };
+        let encoded = serde_json::to_string(&presence).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NodePresence>(&encoded).unwrap(),
+            presence
+        );
+
+        // Unknown fields must be rejected (deny_unknown_fields).
+        assert!(serde_json::from_str::<NodePresence>(r#"{"locked":false,"extra":true}"#).is_err());
+        assert!(serde_json::from_str::<NodeCapabilities>(r#"{"exec":true,"bogus":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<NodeExecAuth>(
+                r#"{"turn_id":1,"conversation_id":2,"actor":"human","lane":"thread","x":1}"#
+            )
+            .is_err()
+        );
+
+        let pres = NodePresentation {
+            title: "Build finished".to_string(),
+            body: "All checks passed.".to_string(),
+            urgency: NodeUrgency::Normal,
+            conversation_id: Some(7),
+            turn_id: Some(11),
+            kind: NodePresentationKind::Completion,
+            speak: true,
+        };
+
+        let rpcs = [
+            NodeRpc::GatherContext {
+                include_browser: true,
+            },
+            NodeRpc::Present { item: pres.clone() },
+            NodeRpc::DismissNotification {
+                conversation_id: 7,
+                turn_id: Some(11),
+                reason: "clicked".to_string(),
+            },
+            NodeRpc::ClipboardCopy {
+                text: "hello".to_string(),
+            },
+            NodeRpc::OpenUrl {
+                url: "https://example.com".to_string(),
+            },
+            NodeRpc::OpenViewer {
+                turn_id: Some(11),
+                markdown: "# Title".to_string(),
+                focus_composer: true,
+            },
+            NodeRpc::Exec {
+                command: "echo hi".to_string(),
+                cwd: Some("/tmp".to_string()),
+                timeout_secs: Some(15),
+                auth: NodeExecAuth {
+                    turn_id: 11,
+                    conversation_id: 7,
+                    actor: Actor::Human,
+                    lane: crate::store::Lane::Thread,
+                },
+            },
+        ];
+        for rpc in &rpcs {
+            let encoded = serde_json::to_string(rpc).unwrap();
+            assert_eq!(&serde_json::from_str::<NodeRpc>(&encoded).unwrap(), rpc);
+        }
+
+        let results = [
+            NodeRpcResult::Context {
+                ambient_context: Some("time: 12:00".to_string()),
+            },
+            NodeRpcResult::Ok,
+            NodeRpcResult::ExecOutput {
+                exit_code: Some(0),
+                stdout: "hi\n".to_string(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 5,
+            },
+            NodeRpcResult::Error {
+                code: NodeErrorCode::UnauthorizedLane,
+                message: "denied".to_string(),
+            },
+            NodeRpcResult::Error {
+                code: NodeErrorCode::DeniedCommand,
+                message: "policy".to_string(),
+            },
+        ];
+        for result in &results {
+            let encoded = serde_json::to_string(result).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
+                result
+            );
+        }
+
+        let events = [
+            PushEvent::Present {
+                event_id: "ev-1".to_string(),
+                conversation_id: Some(7),
+                turn_id: Some(11),
+                item: pres,
+            },
+            PushEvent::Dismiss {
+                conversation_id: 7,
+                turn_id: None,
+                reason: "read".to_string(),
+            },
+            PushEvent::DraftDismiss {
+                id: 3,
+                token: "tok".to_string(),
+            },
+            PushEvent::NotifyAck {
+                event_id: "ev-1".to_string(),
+            },
+        ];
+        for event in &events {
+            let encoded = serde_json::to_string(event).unwrap();
+            assert_eq!(&serde_json::from_str::<PushEvent>(&encoded).unwrap(), event);
+        }
+
+        let summary = HostSummary {
+            device_id: "dev-1".to_string(),
+            name: "laptop".to_string(),
+            platform: "linux".to_string(),
+            location_tag: "home".to_string(),
+            online: true,
+            locked: false,
+            idle_secs: 3,
+            active_window_hint: Some("terminal".to_string()),
+            capabilities: caps,
+            last_seen_at_ms: 1_700_000_000_000,
+        };
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HostSummary>(&encoded).unwrap(),
+            summary
+        );
+
+        let node_client_frames = [
+            WsClientFrame::NodePresence { presence },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "rpc-1".to_string(),
+                result: Box::new(NodeRpcResult::Ok),
+            },
+            WsClientFrame::DismissEvent {
+                conversation_id: 7,
+                turn_id: Some(11),
+                reason: "dismissed".to_string(),
+            },
+        ];
+        for frame in node_client_frames {
+            let encoded = serde_json::to_string(&frame).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WsClientFrame>(&encoded).unwrap(),
+                frame
+            );
+        }
+
+        let node_server_frames = [
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "rpc-1".to_string(),
+                rpc: Box::new(rpcs[0].clone()),
+            },
+            WsServerFrame::PushEvent {
+                event: Box::new(events[0].clone()),
+            },
+        ];
+        for frame in node_server_frames {
+            let encoded = serde_json::to_string(&frame).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WsServerFrame>(&encoded).unwrap(),
+                frame
+            );
+        }
+
+        let host_requests = [
+            Request::HostList {
+                caller_turn_id: Some(7),
+                from_mcp: true,
+            },
+            Request::HostProbeContext {
+                host: "desk-node".to_string(),
+                include_browser: true,
+                caller_turn_id: Some(7),
+            },
+            Request::HostExec {
+                host: "desk-node".to_string(),
+                command: "echo ok".to_string(),
+                cwd: Some("/tmp".to_string()),
+                timeout_secs: Some(15),
+                caller_turn_id: Some(7),
+            },
+            Request::HostPresent {
+                host: "desk-node".to_string(),
+                title: "Notice".to_string(),
+                body: "Done".to_string(),
+                speak: true,
+                caller_turn_id: Some(7),
+            },
+            Request::HostClipboardCopy {
+                host: "desk-node".to_string(),
+                text: "copied".to_string(),
+                caller_turn_id: None,
+            },
+            Request::HostOpenUrl {
+                host: "desk-node".to_string(),
+                url: "https://example.com".to_string(),
+                caller_turn_id: Some(9),
+            },
+        ];
+        for req in &host_requests {
+            let encoded = serde_json::to_string(req).unwrap();
+            assert_eq!(&serde_json::from_str::<Request>(&encoded).unwrap(), req);
+        }
+
+        let host_replies = [
+            Reply::HostList {
+                hosts: vec![summary.clone()],
+            },
+            Reply::HostContext {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                ambient_context: Some("app=editor".to_string()),
+            },
+            Reply::HostExecResult {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                exit_code: 0,
+                stdout: "ok\n".to_string(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 42,
+            },
+        ];
+        for rep in &host_replies {
+            let encoded = serde_json::to_string(rep).unwrap();
+            assert_eq!(&serde_json::from_str::<Reply>(&encoded).unwrap(), rep);
         }
     }
 }
