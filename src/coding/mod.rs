@@ -4,6 +4,8 @@
 pub mod discovery;
 pub mod driver;
 pub mod jump;
+pub mod pty;
+pub mod sandbox;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -38,21 +40,85 @@ pub use jump::{
     resolve_pane_session_id, validate_session_id,
 };
 
-use crate::config::{CodingConfig, Config};
+use crate::coding::pty::PtySession;
+use crate::coding::sandbox::{SandboxAcpTransport, SandboxBackend, SandboxHandle, SandboxSpec};
+use crate::config::{CodingConfig, CodingTargetDefault, Config, CredentialScope};
 use crate::memory;
 use crate::policy::Policy;
+use crate::protocol::{
+    Actor, CodingTarget, NodeCodingEvent, NodeErrorCode, NodeExecAuth, NodeRpc, NodeRpcResult,
+};
+use crate::server::caller_auth::{CallerTokenGrant, CallerTokenRegistry};
+use crate::server::nodes::NodeRegistry;
+use crate::server::pty_ws::{
+    BoxFuture as PtyBoxFuture, PtyAttachBackend, PtyAttachError, PtyReservation,
+};
 use crate::store::{
-    self, CodingPendingQuestion, CodingQuestionItem, CodingSessionOwner, CodingSessionRecord,
-    CodingSessionStateUpdate, CodingSessionStatus, Store,
+    self, AuditOutcome, CodingPendingQuestion, CodingQuestionItem, CodingSessionOwner,
+    CodingSessionRecord, CodingSessionStateUpdate, CodingSessionStatus, Lane, NewAuditEvent, Store,
 };
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SUMMARY_CHARS: usize = 600;
 const MAX_MEMORY_NOTE_CHARS: usize = 220;
+const NODE_CHECK_REPO_TIMEOUT: Duration = Duration::from_secs(1);
+const NODE_DISCOVER_TIMEOUT: Duration = Duration::from_millis(1500);
+const NODE_CODING_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const NODE_CODING_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum size in bytes of a persisted coding session final-report artifact.
 pub const MAX_CODING_OUTPUT_BYTES: usize = 512 * 1024;
 const CODING_OUTPUT_TRUNCATION_FOOTER: &str = "\n\n[truncated at 512 KiB]";
+
+/// Execution backend associated with a persisted coding session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionBackend {
+    Local,
+    RemoteNode { device_id: String },
+    Sandbox { sandbox_id: String },
+}
+
+/// Concrete target resolved by [`CodingManager::resolve_coding_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCodingTarget {
+    LocalDaemon,
+    RemoteNode {
+        device_id: String,
+        host_name: String,
+        resolved_cwd: Option<PathBuf>,
+    },
+    Sandbox,
+}
+
+/// Routing and authorization context for dual-mode coding session starts.
+#[derive(Debug, Default, Clone)]
+pub struct StartRoutingContext {
+    pub target: Option<String>,
+    pub repo: Option<String>,
+    pub origin_device_id: Option<String>,
+    pub auth: Option<NodeExecAuth>,
+    pub project_repos: Vec<String>,
+    /// When set (e.g. for `DeviceRole::HostNode` callers), restricts routing so
+    /// the request may ONLY target `sandbox` or `local:<restrict_host_device_id>`.
+    pub restrict_host_device_id: Option<String>,
+}
+
+/// Determine the [`SessionBackend`] for a persisted [`CodingSessionRecord`].
+pub fn session_backend_for(rec: &CodingSessionRecord) -> SessionBackend {
+    if rec.target_host == "sandbox" || rec.sandbox_id.is_some() {
+        let sandbox_id = rec
+            .sandbox_id
+            .clone()
+            .unwrap_or_else(|| format!("sb-{}", rec.id));
+        return SessionBackend::Sandbox { sandbox_id };
+    }
+    if let Some(device_id) = CodingTarget::parse_local_device_id(&rec.target_host) {
+        return SessionBackend::RemoteNode {
+            device_id: device_id.to_string(),
+        };
+    }
+    SessionBackend::Local
+}
 
 /// Parameters for [`CodingManager::start_session`].
 #[derive(Debug, Clone)]
@@ -137,6 +203,12 @@ impl ManagedSession {
     }
 }
 
+#[derive(Clone)]
+struct LiveSandbox {
+    spec: SandboxSpec,
+    handle: SandboxHandle,
+}
+
 #[derive(Default)]
 struct SessionPool {
     live: HashMap<String, Arc<ManagedSession>>,
@@ -144,6 +216,36 @@ struct SessionPool {
     /// `(parent_turn_id, cancelled_during_spawn)` so concurrency slots are
     /// reserved atomically and parent cancel-cascade catches in-flight spawns.
     starting: HashMap<String, (Option<u64>, Arc<AtomicBool>)>,
+    /// Active server-side sandboxes keyed by managed `session_id`.
+    sandboxes: HashMap<String, LiveSandbox>,
+    /// In-flight sandbox starts reserving `[coding.sandbox].max_concurrent` slots.
+    starting_sandboxes: HashSet<String>,
+    /// Active interactive PTY attachments keyed by `session_id` -> `(attach_token, cancel_tx)`.
+    /// Prevents concurrent/duplicate PTY attaches and allows `stop()`/`shutdown_all()` to
+    /// immediately abort live PTY WebSockets and terminate PTY children.
+    active_ptys: HashMap<String, (u64, watch::Sender<bool>)>,
+    next_pty_token: u64,
+}
+
+/// RAII guard removing an active PTY entry from `SessionPool::active_ptys` on drop
+/// (checking `attach_token` to avoid ABA races on rapid re-attach).
+struct ActivePtyGuard {
+    pool: Arc<std::sync::Mutex<SessionPool>>,
+    session_id: String,
+    attach_token: u64,
+}
+
+impl Drop for ActivePtyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock()
+            && pool
+                .active_ptys
+                .get(&self.session_id)
+                .is_some_and(|(tok, _)| *tok == self.attach_token)
+        {
+            pool.active_ptys.remove(&self.session_id);
+        }
+    }
 }
 
 /// RAII concurrency-slot reservation held across `CodingDriver::spawn`.
@@ -151,6 +253,7 @@ struct SessionPool {
 struct StartSlotGuard {
     pool: Arc<std::sync::Mutex<SessionPool>>,
     id: String,
+    is_sandbox: bool,
     cancelled: Arc<AtomicBool>,
     armed: bool,
 }
@@ -163,7 +266,16 @@ impl StartSlotGuard {
     fn commit(mut self, handle: Arc<ManagedSession>) {
         if let Ok(mut pool) = self.pool.lock() {
             pool.starting.remove(&self.id);
+            pool.starting_sandboxes.remove(&self.id);
             pool.live.insert(self.id.clone(), handle);
+        }
+        self.armed = false;
+    }
+
+    fn commit_remote(mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.starting.remove(&self.id);
+            pool.starting_sandboxes.remove(&self.id);
         }
         self.armed = false;
     }
@@ -175,12 +287,17 @@ impl Drop for StartSlotGuard {
             && let Ok(mut pool) = self.pool.lock()
         {
             pool.starting.remove(&self.id);
+            if self.is_sandbox {
+                pool.starting_sandboxes.remove(&self.id);
+            }
         }
     }
 }
 
 /// Daemon-hosted async manager for parallel orchestrated `agy` and `claude`
-/// coding sessions backed by [`Store`] (`history.db`).
+/// coding sessions backed by [`Store`] (`history.db`), supporting local daemon,
+/// connected Host Node (`local:<device_id>`), and server sandbox (`sandbox`)
+/// execution backends.
 pub struct CodingManager {
     store: Store,
     config: CodingConfig,
@@ -190,6 +307,10 @@ pub struct CodingManager {
     project_memory_max_chars: usize,
     pool: Arc<std::sync::Mutex<SessionPool>>,
     state_tx: watch::Sender<u64>,
+    nodes: Option<Arc<NodeRegistry>>,
+    sandbox: Option<Arc<dyn SandboxBackend>>,
+    caller_tokens: Option<Arc<CallerTokenRegistry>>,
+    server_mode: bool,
 }
 
 impl CodingManager {
@@ -212,7 +333,34 @@ impl CodingManager {
             project_memory_max_chars,
             pool: Arc::new(std::sync::Mutex::new(SessionPool::default())),
             state_tx,
+            nodes: None,
+            sandbox: None,
+            caller_tokens: None,
+            server_mode: false,
         }
+    }
+
+    /// Attach the server-side [`NodeRegistry`] for `local:<host>` routing and unified discovery.
+    pub fn with_nodes(mut self, nodes: Arc<NodeRegistry>) -> Self {
+        self.nodes = Some(nodes);
+        self
+    }
+
+    /// Attach a [`SandboxBackend`] and [`CallerTokenRegistry`] for `sandbox` coding sessions.
+    pub fn with_sandbox(
+        mut self,
+        sandbox: Arc<dyn SandboxBackend>,
+        caller_tokens: Arc<CallerTokenRegistry>,
+    ) -> Self {
+        self.sandbox = Some(sandbox);
+        self.caller_tokens = Some(caller_tokens);
+        self
+    }
+
+    /// Mark whether the daemon is operating in centralized server mode.
+    pub fn with_server_mode(mut self, enabled: bool) -> Self {
+        self.server_mode = enabled;
+        self
     }
 
     fn notify_state_changed(&self) {
@@ -232,11 +380,197 @@ impl CodingManager {
         ))
     }
 
-    /// Spawn a new orchestrated coding session, persist it to `history.db`, and
-    /// dispatch the initial prompt asynchronously.
+    /// Resolve the concrete execution target (`LocalDaemon`, `RemoteNode`, or
+    /// `Sandbox`) according to the dual-mode smart routing matrix:
+    /// - Explicit `sandbox` -> requires enabled sandbox backend (loud error otherwise).
+    /// - Explicit `local:<host>` -> requires online `coding`-capable node (loud error otherwise).
+    /// - Explicit `local` -> origin host node when present, else local daemon.
+    /// - `auto` -> probes origin node then active unlocked `coding` desktop via
+    ///   `NodeRpc::CodingCheckRepo` (1s timeout) when `prefer_local_when_repo_exists`
+    ///   is enabled, falling back to `Sandbox` when enabled, or `LocalDaemon` in
+    ///   legacy single-host mode.
+    pub async fn resolve_coding_target(
+        &self,
+        requested: Option<&str>,
+        origin_device_id: Option<&str>,
+        cwd: Option<&Path>,
+        repo: Option<&str>,
+    ) -> Result<ResolvedCodingTarget> {
+        self.resolve_coding_target_scoped(requested, origin_device_id, cwd, repo, None)
+            .await
+    }
+
+    async fn resolve_coding_target_scoped(
+        &self,
+        requested: Option<&str>,
+        origin_device_id: Option<&str>,
+        cwd: Option<&Path>,
+        repo: Option<&str>,
+        restrict_host_device_id: Option<&str>,
+    ) -> Result<ResolvedCodingTarget> {
+        let target = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => CodingTarget::parse(raw)?,
+            None => match self.config.routing.default_target {
+                CodingTargetDefault::Auto => CodingTarget::Auto,
+                CodingTargetDefault::Sandbox => CodingTarget::Sandbox,
+            },
+        };
+
+        match target {
+            CodingTarget::Sandbox => {
+                if !self.config.sandbox.enabled || self.sandbox.is_none() {
+                    bail!("sandbox coding target is disabled ([coding.sandbox].enabled = false)");
+                }
+                Ok(ResolvedCodingTarget::Sandbox)
+            }
+            CodingTarget::Local(host) if !host.is_empty() => {
+                let nodes = self.nodes.as_ref().ok_or_else(|| {
+                    anyhow!("host node registry unavailable; cannot target `local:{host}`")
+                })?;
+                let info = nodes
+                    .resolve_host(&host)
+                    .map_err(|_| anyhow!("host node `{host}` is offline or unknown"))?;
+                if let Some(allowed_dev) = restrict_host_device_id
+                    && info.device_id != allowed_dev
+                {
+                    bail!(
+                        "host node `{allowed_dev}` is not permitted to target different host `{}`",
+                        info.name
+                    );
+                }
+                if !info.capabilities.coding {
+                    bail!(
+                        "host node `{}` does not advertise the `coding` capability",
+                        info.name
+                    );
+                }
+                Ok(ResolvedCodingTarget::RemoteNode {
+                    device_id: info.device_id,
+                    host_name: info.name,
+                    resolved_cwd: cwd.map(Path::to_path_buf),
+                })
+            }
+            CodingTarget::Local(_) => {
+                if let Some(dev_id) = origin_device_id
+                    && let Some(nodes) = self.nodes.as_ref()
+                {
+                    if let Some(allowed_dev) = restrict_host_device_id
+                        && dev_id != allowed_dev
+                    {
+                        bail!(
+                            "host node `{allowed_dev}` is not permitted to target different host `{dev_id}`"
+                        );
+                    }
+                    let info = nodes
+                        .resolve_host(dev_id)
+                        .map_err(|_| anyhow!("origin host node `{dev_id}` is offline"))?;
+                    if !info.capabilities.coding {
+                        bail!(
+                            "origin host node `{}` does not advertise the `coding` capability",
+                            info.name
+                        );
+                    }
+                    return Ok(ResolvedCodingTarget::RemoteNode {
+                        device_id: info.device_id,
+                        host_name: info.name,
+                        resolved_cwd: cwd.map(Path::to_path_buf),
+                    });
+                }
+                if let Some(allowed_dev) = restrict_host_device_id {
+                    bail!(
+                        "host node `{allowed_dev}` may only target `sandbox` or `local:{allowed_dev}`"
+                    );
+                }
+                Ok(ResolvedCodingTarget::LocalDaemon)
+            }
+            CodingTarget::Auto => {
+                if self.config.routing.prefer_local_when_repo_exists
+                    && let Some(nodes) = self.nodes.as_ref()
+                {
+                    let mut candidates = Vec::new();
+                    if let Some(dev_id) = origin_device_id
+                        && restrict_host_device_id.is_none_or(|allowed| allowed == dev_id)
+                        && let Ok(info) = nodes.resolve_host(dev_id)
+                        && info.capabilities.coding
+                    {
+                        candidates.push(info);
+                    }
+                    if restrict_host_device_id.is_none()
+                        && let Some(desktop) =
+                            nodes.active_unlocked_coding_desktop(origin_device_id)
+                        && !candidates.iter().any(|c| c.device_id == desktop.device_id)
+                    {
+                        candidates.push(desktop);
+                    }
+
+                    let check_path = cwd
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let check_slug = repo
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty() && !r.contains("://") && !r.contains(':'))
+                        .map(ToOwned::to_owned);
+
+                    if check_path.is_some() || check_slug.is_some() {
+                        for host in candidates {
+                            let res = nodes
+                                .call_rpc(
+                                    &host.device_id,
+                                    NodeRpc::CodingCheckRepo {
+                                        path: check_path.clone(),
+                                        repo_slug: check_slug.clone(),
+                                    },
+                                    None,
+                                    NODE_CHECK_REPO_TIMEOUT,
+                                )
+                                .await;
+                            if let Ok(NodeRpcResult::CodingRepoCheck {
+                                exists: true,
+                                resolved_cwd,
+                            }) = res
+                            {
+                                return Ok(ResolvedCodingTarget::RemoteNode {
+                                    device_id: host.device_id,
+                                    host_name: host.name,
+                                    resolved_cwd: resolved_cwd
+                                        .map(PathBuf::from)
+                                        .or_else(|| cwd.map(Path::to_path_buf)),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if self.config.sandbox.enabled && self.sandbox.is_some() {
+                    return Ok(ResolvedCodingTarget::Sandbox);
+                }
+
+                if restrict_host_device_id.is_none() && repo.is_none() && cwd.is_some() {
+                    return Ok(ResolvedCodingTarget::LocalDaemon);
+                }
+
+                bail!(
+                    "could not route coding session: no online coding-capable host node matched and server sandbox is disabled"
+                )
+            }
+        }
+    }
+
+    /// Spawn a new orchestrated coding session using legacy local parameters.
     pub async fn start_session(
         self: &Arc<Self>,
         params: StartCodingSessionParams,
+    ) -> Result<CodingSessionRecord> {
+        self.start_session_with_routing(params, StartRoutingContext::default())
+            .await
+    }
+
+    /// Spawn a new orchestrated coding session with dual-mode target routing
+    /// (`local`, `local:<host>`, `sandbox`, or `auto`).
+    pub async fn start_session_with_routing(
+        self: &Arc<Self>,
+        params: StartCodingSessionParams,
+        routing: StartRoutingContext,
     ) -> Result<CodingSessionRecord> {
         let prompt = params.prompt.trim().to_string();
         if prompt.is_empty() {
@@ -246,6 +580,55 @@ impl CodingManager {
         let cli = params.cli.unwrap_or_else(|| {
             CodingCli::parse(&self.config.default_cli).unwrap_or(CodingCli::Agy)
         });
+        let raw_cwd = (!params.cwd.as_os_str().is_empty()).then_some(params.cwd.as_path());
+        let repo_arg = routing
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let resolved = self
+            .resolve_coding_target_scoped(
+                routing.target.as_deref(),
+                routing.origin_device_id.as_deref(),
+                raw_cwd,
+                repo_arg,
+                routing.restrict_host_device_id.as_deref(),
+            )
+            .await?;
+
+        match resolved {
+            ResolvedCodingTarget::LocalDaemon => {
+                self.start_local_daemon_session(params, cli, prompt).await
+            }
+            ResolvedCodingTarget::RemoteNode {
+                device_id,
+                resolved_cwd,
+                ..
+            } => {
+                self.start_remote_node_session(
+                    params,
+                    cli,
+                    prompt,
+                    device_id,
+                    resolved_cwd,
+                    routing.auth,
+                )
+                .await
+            }
+            ResolvedCodingTarget::Sandbox => {
+                self.start_sandbox_session(params, cli, prompt, repo_arg, &routing.project_repos)
+                    .await
+            }
+        }
+    }
+
+    async fn start_local_daemon_session(
+        self: &Arc<Self>,
+        params: StartCodingSessionParams,
+        cli: CodingCli,
+        prompt: String,
+    ) -> Result<CodingSessionRecord> {
         let cwd = if params.cwd.as_os_str().is_empty() {
             dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
         } else {
@@ -255,84 +638,24 @@ impl CodingManager {
             bail!("coding session cwd does not exist: {}", cwd.display());
         }
 
-        let model = params
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                if cli == CodingCli::Agy {
-                    self.config.agy_model.clone()
-                } else {
-                    None
-                }
-            });
-
+        let model = self.effective_model(cli, params.model.as_deref());
         let id = generate_coding_session_id();
-        // Reserve a concurrency slot under the pool mutex BEFORE awaiting
-        // `CodingDriver::spawn` so parallel starts cannot exceed `max_concurrent`.
-        let slot_guard = {
-            let mut pool = self
-                .pool
-                .lock()
-                .expect("coding session pool mutex is never poisoned");
-            let active_count = pool.live.len() + pool.starting.len();
-            let max_concurrent = self.config.max_concurrent.max(1);
-            if active_count >= max_concurrent {
-                bail!(
-                    "maximum concurrent orchestrated coding sessions reached ({active_count}/{max_concurrent})"
-                );
-            }
-            let cancelled = Arc::new(AtomicBool::new(false));
-            pool.starting
-                .insert(id.clone(), (params.parent_turn_id, Arc::clone(&cancelled)));
-            StartSlotGuard {
-                pool: Arc::clone(&self.pool),
-                id: id.clone(),
-                cancelled,
-                armed: true,
-            }
-        };
+        let slot_guard = self.reserve_start_slot(&id, params.parent_turn_id, false)?;
 
         let now_ms = store::unix_timestamp_ms();
-        let title = params
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|t| discovery::collapse_single_line(t, 120))
-            .unwrap_or_else(|| discovery::collapse_single_line(&prompt, 80));
-
-        let mut rec = CodingSessionRecord {
-            id: id.clone(),
-            cli: cli.as_str().to_string(),
-            conv_id: None,
-            project_slug: params
-                .project_slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            cwd: cwd.to_string_lossy().into_owned(),
+        let title = effective_title(params.title.as_deref(), &prompt);
+        let mut rec = new_coding_record(
+            id.clone(),
+            cli,
+            params.project_slug.as_deref(),
+            cwd.to_string_lossy().into_owned(),
             title,
-            model: model.clone().unwrap_or_default(),
-            owner: CodingSessionOwner::Orchestrator,
-            status: CodingSessionStatus::Spawning,
-            tmux_pane: None,
-            tmux_window: None,
-            handback_requested: false,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            handed_off_at_ms: None,
-            last_summary: String::new(),
-            last_error: None,
-            parent_turn_id: params.parent_turn_id,
-            pending_question: None,
-            last_output_path: None,
-            target_host: String::new(),
-            sandbox_id: None,
-        };
+            model.clone().unwrap_or_default(),
+            params.parent_turn_id,
+            "local".to_string(),
+            None,
+            now_ms,
+        );
         self.store.upsert_coding_session(rec.clone()).await?;
 
         let spawn_cfg = DriverSpawnConfig {
@@ -347,20 +670,7 @@ impl CodingManager {
         let driver = match CodingDriver::spawn(cli, spawn_cfg).await {
             Ok(d) => d,
             Err(err) => {
-                let msg = format!("{err:#}");
-                let _ = self
-                    .store
-                    .update_coding_session_state(
-                        id.clone(),
-                        CodingSessionStateUpdate {
-                            status: Some(CodingSessionStatus::Failed),
-                            last_error: Some(Some(msg)),
-                            updated_at_ms: store::unix_timestamp_ms(),
-                            ..CodingSessionStateUpdate::default()
-                        },
-                    )
-                    .await;
-                self.notify_state_changed();
+                self.mark_start_failed(&id, &err).await;
                 return Err(err);
             }
         };
@@ -388,9 +698,6 @@ impl CodingManager {
         rec.status = CodingSessionStatus::Running;
         rec.updated_at_ms = store::unix_timestamp_ms();
         let handle = Arc::new(ManagedSession::new(driver, params.parent_turn_id));
-        // Atomically promote reservation -> live driver handle before publishing
-        // `Running` in SQLite so concurrent `status` / `send_turn` callers always
-        // observe `driver_attached`.
         slot_guard.commit(Arc::clone(&handle));
 
         if let Err(err) = self
@@ -417,6 +724,542 @@ impl CodingManager {
         Ok(rec)
     }
 
+    async fn start_remote_node_session(
+        self: &Arc<Self>,
+        params: StartCodingSessionParams,
+        cli: CodingCli,
+        prompt: String,
+        device_id: String,
+        resolved_cwd: Option<PathBuf>,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<CodingSessionRecord> {
+        let auth = self
+            .require_human_node_auth(auth, "node.coding_start", Some(&device_id))
+            .await?;
+        let nodes = self
+            .nodes
+            .as_ref()
+            .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+        let cwd = resolved_cwd
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| (!params.cwd.as_os_str().is_empty()).then_some(params.cwd.clone()))
+            .ok_or_else(|| {
+                anyhow!("remote host coding session requires a working directory (`--cwd`)")
+            })?;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let model = self.effective_model(cli, params.model.as_deref());
+        let id = generate_coding_session_id();
+        let slot_guard = self.reserve_start_slot(&id, params.parent_turn_id, false)?;
+
+        let now_ms = store::unix_timestamp_ms();
+        let title = effective_title(params.title.as_deref(), &prompt);
+        let target_host = CodingTarget::format_local_device(&device_id);
+        let mut rec = new_coding_record(
+            id.clone(),
+            cli,
+            params.project_slug.as_deref(),
+            cwd_str.clone(),
+            title.clone(),
+            model.clone().unwrap_or_default(),
+            params.parent_turn_id,
+            target_host,
+            None,
+            now_ms,
+        );
+        self.store.upsert_coding_session(rec.clone()).await?;
+
+        let rpc = NodeRpc::CodingStart {
+            session_id: id.clone(),
+            cli: cli.as_str().to_string(),
+            cwd: cwd_str,
+            prompt,
+            project_slug: rec.project_slug.clone(),
+            title: Some(title),
+            model,
+            resume_conv_id: None,
+            auth: auth.clone(),
+        };
+
+        let rpc_res = nodes
+            .call_rpc(&device_id, rpc, Some(&auth), NODE_CODING_RPC_TIMEOUT)
+            .await;
+
+        let (conv_id, started_title) = match rpc_res {
+            Ok(NodeRpcResult::CodingStarted { conv_id, title }) => (conv_id, title),
+            Ok(NodeRpcResult::Error { code, message }) => {
+                let err =
+                    anyhow!("host node `{device_id}` rejected coding start ({code:?}): {message}");
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+            Ok(other) => {
+                let err = anyhow!("unexpected node reply for coding start: {other:?}");
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+            Err(code) => {
+                let err = anyhow!("host node `{device_id}` coding start failed: {code:?}");
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+        };
+
+        if slot_guard.is_cancelled() {
+            let _ = nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingStop {
+                        session_id: id.clone(),
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    NODE_CODING_CONTROL_TIMEOUT,
+                )
+                .await;
+            let _ = self
+                .store
+                .update_coding_session_state(
+                    id.clone(),
+                    CodingSessionStateUpdate {
+                        conv_id: Some(conv_id),
+                        status: Some(CodingSessionStatus::Exited),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await;
+            self.notify_state_changed();
+            bail!("parent turn was cancelled while starting remote coding session `{id}`");
+        }
+
+        slot_guard.commit_remote();
+
+        // Only advance `Spawning -> Running` if an async `TurnCompleted` /
+        // `NeedsAttention` / `TurnFailed` event has not already moved the row.
+        let latest = store::get_coding_session(&self.state_dir, &id)?.unwrap_or(rec.clone());
+        let next_status = (latest.status == CodingSessionStatus::Spawning)
+            .then_some(CodingSessionStatus::Running);
+        let merged_conv_id = latest.conv_id.or(conv_id);
+        let now_ms = store::unix_timestamp_ms();
+        self.store
+            .update_coding_session_state(
+                id.clone(),
+                CodingSessionStateUpdate {
+                    conv_id: Some(merged_conv_id.clone()),
+                    title: started_title.filter(|t| !t.trim().is_empty()),
+                    status: next_status,
+                    updated_at_ms: now_ms,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await?;
+
+        self.notify_state_changed();
+        rec = store::get_coding_session(&self.state_dir, &id)?.unwrap_or(rec);
+        Ok(rec)
+    }
+
+    async fn start_sandbox_session(
+        self: &Arc<Self>,
+        params: StartCodingSessionParams,
+        cli: CodingCli,
+        prompt: String,
+        repo_arg: Option<&str>,
+        project_repos: &[String],
+    ) -> Result<CodingSessionRecord> {
+        if !self.config.sandbox.enabled {
+            bail!("sandbox coding target is disabled ([coding.sandbox].enabled = false)");
+        }
+        let sandbox = self
+            .sandbox
+            .as_ref()
+            .ok_or_else(|| anyhow!("sandbox backend is not configured"))?;
+        let caller_tokens = self
+            .caller_tokens
+            .as_ref()
+            .ok_or_else(|| anyhow!("caller token registry is not configured"))?;
+
+        let (repo_url, branch, credential_scope) =
+            self.resolve_sandbox_repo(repo_arg, params.project_slug.as_deref(), project_repos)?;
+        let model = self.effective_model(cli, params.model.as_deref());
+        let id = generate_coding_session_id();
+        let sandbox_id = format!("sb-{id}");
+        sandbox::validate_sandbox_id(&sandbox_id)?;
+
+        let slot_guard = self.reserve_start_slot(&id, params.parent_turn_id, true)?;
+
+        let now_ms = store::unix_timestamp_ms();
+        let title = effective_title(params.title.as_deref(), &prompt);
+        let mut rec = new_coding_record(
+            id.clone(),
+            cli,
+            params.project_slug.as_deref(),
+            "/workspace".to_string(),
+            title,
+            model.clone().unwrap_or_default(),
+            params.parent_turn_id,
+            "sandbox".to_string(),
+            Some(sandbox_id.clone()),
+            now_ms,
+        );
+        self.store.upsert_coding_session(rec.clone()).await?;
+
+        let ttl_ms = (self.config.sandbox.idle_ttl_secs as i64).saturating_mul(1000);
+        let caller_token = caller_tokens.issue(CallerTokenGrant {
+            session_id: id.clone(),
+            sandbox_id: sandbox_id.clone(),
+            project_slug: rec.project_slug.clone(),
+            cwd: PathBuf::from("/workspace"),
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        });
+
+        let spec = SandboxSpec {
+            sandbox_id: sandbox_id.clone(),
+            session_id: id.clone(),
+            cli,
+            repo_url,
+            branch,
+            credential_scope,
+            project_slug: rec.project_slug.clone(),
+            model: model.clone(),
+            caller_token,
+            claude_oauth_token: None,
+            resume_conv_id: None,
+        };
+
+        let sb_handle = match sandbox.prepare_worktree(&spec).await {
+            Ok(h) => h,
+            Err(err) => {
+                caller_tokens.revoke_for_session(&id);
+                caller_tokens.revoke_for_sandbox(&sandbox_id);
+                let _ = sandbox.teardown(&sandbox_id).await;
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+        };
+
+        let acp_transport = match sandbox.open_acp(&spec, &sb_handle).await {
+            Ok(t) => t,
+            Err(err) => {
+                caller_tokens.revoke_for_session(&id);
+                caller_tokens.revoke_for_sandbox(&sandbox_id);
+                let _ = sandbox.teardown(&sandbox_id).await;
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+        };
+
+        let spawn_cfg = DriverSpawnConfig {
+            session_id: id.clone(),
+            cwd: sb_handle.worktree_path.clone(),
+            model: model.clone(),
+            resume_conv_id: None,
+            coding_config: self.config.clone(),
+            deny_policy: self.deny_policy.with_mandatory_node_exec_deny(),
+        };
+
+        let driver_res = match acp_transport {
+            SandboxAcpTransport::LocalPlan(plan) => {
+                CodingDriver::spawn_from_plan(cli, &plan, spawn_cfg).await
+            }
+            SandboxAcpTransport::RunnerStreams {
+                stdin,
+                stdout,
+                cancel,
+            } => CodingDriver::spawn_from_streams(cli, stdin, stdout, cancel, spawn_cfg).await,
+        };
+        let driver = match driver_res {
+            Ok(d) => d,
+            Err(err) => {
+                caller_tokens.revoke_for_session(&id);
+                caller_tokens.revoke_for_sandbox(&sandbox_id);
+                let _ = sandbox.teardown(&sandbox_id).await;
+                self.mark_start_failed(&id, &err).await;
+                return Err(err);
+            }
+        };
+
+        if slot_guard.is_cancelled() {
+            let conv_id = driver.conv_id().map(ToOwned::to_owned);
+            driver.close().await;
+            caller_tokens.revoke_for_session(&id);
+            caller_tokens.revoke_for_sandbox(&sandbox_id);
+            let _ = sandbox.teardown(&sandbox_id).await;
+            let _ = self
+                .store
+                .update_coding_session_state(
+                    id.clone(),
+                    CodingSessionStateUpdate {
+                        conv_id: Some(conv_id),
+                        status: Some(CodingSessionStatus::Exited),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await;
+            self.notify_state_changed();
+            bail!("parent turn was cancelled while starting sandbox coding session `{id}`");
+        }
+
+        rec.conv_id = driver.conv_id().map(ToOwned::to_owned);
+        rec.status = CodingSessionStatus::Running;
+        rec.updated_at_ms = store::unix_timestamp_ms();
+        let handle = Arc::new(ManagedSession::new(driver, params.parent_turn_id));
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            pool.sandboxes.insert(
+                id.clone(),
+                LiveSandbox {
+                    spec,
+                    handle: sb_handle,
+                },
+            );
+        }
+        slot_guard.commit(Arc::clone(&handle));
+
+        if let Err(err) = self
+            .store
+            .update_coding_session_state(
+                id.clone(),
+                CodingSessionStateUpdate {
+                    conv_id: Some(rec.conv_id.clone()),
+                    status: Some(CodingSessionStatus::Running),
+                    updated_at_ms: rec.updated_at_ms,
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await
+        {
+            self.detach_dead_handle(&id, &handle).await;
+            self.cleanup_sandbox_resources(&id, Some(&sandbox_id)).await;
+            self.notify_state_changed();
+            return Err(err);
+        }
+
+        self.notify_state_changed();
+        self.spawn_turn_task(id, handle, prompt, rec.project_slug.clone());
+        Ok(rec)
+    }
+
+    fn resolve_sandbox_repo(
+        &self,
+        repo_arg: Option<&str>,
+        project_slug: Option<&str>,
+        project_repos: &[String],
+    ) -> Result<(String, Option<String>, CredentialScope)> {
+        let sb = &self.config.sandbox;
+
+        // 1. Declarative `[coding.sandbox.repos.<slug>]`
+        if let Some(key) = repo_arg
+            && let Some(entry) = sb.repos.get(key)
+        {
+            let _ = sandbox::validate_repo_url(
+                &entry.url,
+                &sb.allowed_repo_hosts,
+                &sb.vpn_gitlab_host,
+            )?;
+            return Ok((
+                entry.url.clone(),
+                entry.default_branch.clone(),
+                entry.credential_scope,
+            ));
+        }
+        if let Some(slug) = project_slug
+            && let Some(entry) = sb.repos.get(slug)
+        {
+            let _ = sandbox::validate_repo_url(
+                &entry.url,
+                &sb.allowed_repo_hosts,
+                &sb.vpn_gitlab_host,
+            )?;
+            return Ok((
+                entry.url.clone(),
+                entry.default_branch.clone(),
+                entry.credential_scope,
+            ));
+        }
+
+        // 2. Project metadata (`repos:` frontmatter)
+        for raw in project_repos {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(entry) = sb.repos.get(trimmed) {
+                let _ = sandbox::validate_repo_url(
+                    &entry.url,
+                    &sb.allowed_repo_hosts,
+                    &sb.vpn_gitlab_host,
+                )?;
+                return Ok((
+                    entry.url.clone(),
+                    entry.default_branch.clone(),
+                    entry.credential_scope,
+                ));
+            }
+            if let Ok((_host, scope)) =
+                sandbox::validate_repo_url(trimmed, &sb.allowed_repo_hosts, &sb.vpn_gitlab_host)
+            {
+                return Ok((trimmed.to_string(), None, scope));
+            }
+        }
+
+        // 3. Explicit allowlisted `--repo` URL via `sandbox::validate_repo_url`
+        if let Some(raw) = repo_arg {
+            let (_host, scope) =
+                sandbox::validate_repo_url(raw, &sb.allowed_repo_hosts, &sb.vpn_gitlab_host)?;
+            return Ok((raw.to_string(), None, scope));
+        }
+
+        bail!(
+            "sandbox coding session requires a configured [coding.sandbox.repos.<slug>] entry, \
+             project repo metadata, or an allowlisted --repo URL"
+        )
+    }
+
+    fn effective_model(&self, cli: CodingCli, requested: Option<&str>) -> Option<String> {
+        requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                if cli == CodingCli::Agy {
+                    self.config.agy_model.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn reserve_start_slot(
+        &self,
+        id: &str,
+        parent_turn_id: Option<u64>,
+        is_sandbox: bool,
+    ) -> Result<StartSlotGuard> {
+        let mut pool = self
+            .pool
+            .lock()
+            .expect("coding session pool mutex is never poisoned");
+        let active_count = pool.live.len() + pool.starting.len();
+        let max_concurrent = self.config.max_concurrent.max(1);
+        if active_count >= max_concurrent {
+            bail!(
+                "maximum concurrent orchestrated coding sessions reached ({active_count}/{max_concurrent})"
+            );
+        }
+        if is_sandbox {
+            let active_sandboxes = pool.sandboxes.len() + pool.starting_sandboxes.len();
+            let sb_max = self.config.sandbox.max_concurrent.max(1);
+            if active_sandboxes >= sb_max {
+                bail!(
+                    "maximum concurrent sandbox coding sessions reached ({active_sandboxes}/{sb_max})"
+                );
+            }
+            pool.starting_sandboxes.insert(id.to_string());
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        pool.starting
+            .insert(id.to_string(), (parent_turn_id, Arc::clone(&cancelled)));
+        Ok(StartSlotGuard {
+            pool: Arc::clone(&self.pool),
+            id: id.to_string(),
+            is_sandbox,
+            cancelled,
+            armed: true,
+        })
+    }
+
+    async fn mark_start_failed(&self, id: &str, err: &anyhow::Error) {
+        let msg = format!("{err:#}");
+        let _ = self
+            .store
+            .update_coding_session_state(
+                id.to_string(),
+                CodingSessionStateUpdate {
+                    status: Some(CodingSessionStatus::Failed),
+                    last_error: Some(Some(msg)),
+                    updated_at_ms: store::unix_timestamp_ms(),
+                    ..CodingSessionStateUpdate::default()
+                },
+            )
+            .await;
+        self.notify_state_changed();
+    }
+
+    async fn require_human_node_auth(
+        &self,
+        auth: Option<NodeExecAuth>,
+        event_type: &str,
+        device_id: Option<&str>,
+    ) -> Result<NodeExecAuth> {
+        if let Some(ref a) = auth
+            && a.actor == Actor::Human
+            && a.lane == Lane::Thread
+            && a.turn_id > 0
+        {
+            return Ok(a.clone());
+        }
+        let _ = self
+            .store
+            .append_audit_event(NewAuditEvent {
+                created_at: store::unix_timestamp_ms(),
+                actor: auth
+                    .as_ref()
+                    .map_or("unknown", |a| match a.actor {
+                        Actor::Human => "human",
+                        Actor::Automated => "automated",
+                    })
+                    .to_string(),
+                device_id: device_id.map(str::to_string),
+                turn_id: None,
+                event_type: event_type.to_string(),
+                summary: format!("{event_type} denied (unauthorized_lane)"),
+                outcome: AuditOutcome::Denied,
+                meta: serde_json::json!({
+                    "reason": "unauthorized_lane",
+                    "lane": auth.as_ref().map(|a| a.lane.as_str()).unwrap_or("none"),
+                }),
+            })
+            .await;
+        bail!(
+            "unauthorized_lane: host node coding requires interactive human thread authorization (SEC-4)"
+        )
+    }
+
+    async fn cleanup_sandbox_resources(&self, session_id: &str, sandbox_id: Option<&str>) {
+        let live_sb = {
+            let mut pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            pool.sandboxes.remove(session_id)
+        };
+        let effective_sb_id = live_sb
+            .as_ref()
+            .map(|s| s.handle.sandbox_id.clone())
+            .or_else(|| sandbox_id.map(str::to_string));
+
+        if let Some(tokens) = self.caller_tokens.as_ref() {
+            tokens.revoke_for_session(session_id);
+            if let Some(ref sb_id) = effective_sb_id {
+                tokens.revoke_for_sandbox(sb_id);
+            }
+        }
+        if let (Some(sandbox), Some(sb_id)) = (self.sandbox.as_ref(), effective_sb_id.as_deref())
+            && let Err(e) = sandbox.teardown(sb_id).await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                sandbox_id = %sb_id,
+                "sandbox teardown failed during cleanup: {e:#}"
+            );
+        }
+    }
+
     /// Send a follow-up prompt to an orchestrated session owned by the
     /// orchestrator. Transparently resumes the driver via `conv_id` if the
     /// daemon was restarted since the session was created.
@@ -424,6 +1267,17 @@ impl CodingManager {
         self: &Arc<Self>,
         id: &str,
         prompt: String,
+    ) -> Result<CodingSessionRecord> {
+        self.send_turn_with_auth(id, prompt, None).await
+    }
+
+    /// Dual-mode `send_turn` carrying authoritative server `NodeExecAuth` for
+    /// remote Host Node sessions (`SEC-4`).
+    pub async fn send_turn_with_auth(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: String,
+        auth: Option<NodeExecAuth>,
     ) -> Result<CodingSessionRecord> {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() {
@@ -443,6 +1297,120 @@ impl CodingManager {
                  respond with `hey-computer coding answer {id} ...` or take over with `hey-computer coding takeover {id}`"
             );
         }
+
+        if let SessionBackend::RemoteNode { device_id } = session_backend_for(&rec) {
+            if matches!(
+                rec.status,
+                CodingSessionStatus::Running
+                    | CodingSessionStatus::Spawning
+                    | CodingSessionStatus::HandingBack
+            ) {
+                bail!("coding session `{id}` is busy ({})", rec.status);
+            }
+            let auth = self
+                .require_human_node_auth(auth, "node.coding_send", Some(&device_id))
+                .await?;
+            let nodes = self
+                .nodes
+                .as_ref()
+                .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+            rec.status = CodingSessionStatus::Running;
+            rec.last_error = None;
+            rec.pending_question = None;
+            rec.updated_at_ms = store::unix_timestamp_ms();
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        status: Some(CodingSessionStatus::Running),
+                        last_error: Some(None),
+                        pending_question: Some(None),
+                        updated_at_ms: rec.updated_at_ms,
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+            self.notify_state_changed();
+
+            let send_res = nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingSend {
+                        session_id: rec.id.clone(),
+                        prompt: prompt.clone(),
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    NODE_CODING_CONTROL_TIMEOUT,
+                )
+                .await;
+            match send_res {
+                Ok(NodeRpcResult::Ok) => {}
+                Ok(NodeRpcResult::Error {
+                    code: NodeErrorCode::Failed,
+                    ref message,
+                }) if message.contains("no live driver") && rec.conv_id.is_some() => {
+                    // Transparent resume on the host node using persisted conv_id.
+                    let resume_res = nodes
+                        .call_rpc(
+                            &device_id,
+                            NodeRpc::CodingStart {
+                                session_id: rec.id.clone(),
+                                cli: rec.cli.clone(),
+                                cwd: rec.cwd.clone(),
+                                prompt,
+                                project_slug: rec.project_slug.clone(),
+                                title: (!rec.title.is_empty()).then(|| rec.title.clone()),
+                                model: (!rec.model.is_empty()).then(|| rec.model.clone()),
+                                resume_conv_id: rec.conv_id.clone(),
+                                auth: auth.clone(),
+                            },
+                            Some(&auth),
+                            NODE_CODING_RPC_TIMEOUT,
+                        )
+                        .await;
+                    match resume_res {
+                        Ok(NodeRpcResult::CodingStarted { .. }) => {}
+                        Ok(NodeRpcResult::Error { code, message }) => {
+                            let err = anyhow!(
+                                "host node `{device_id}` coding resume failed ({code:?}): {message}"
+                            );
+                            self.mark_start_failed(&rec.id, &err).await;
+                            return Err(err);
+                        }
+                        Ok(other) => {
+                            let err = anyhow!("unexpected node reply for coding resume: {other:?}");
+                            self.mark_start_failed(&rec.id, &err).await;
+                            return Err(err);
+                        }
+                        Err(code) => {
+                            let err =
+                                anyhow!("host node `{device_id}` coding resume failed: {code:?}");
+                            self.mark_start_failed(&rec.id, &err).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(NodeRpcResult::Error { code, message }) => {
+                    let err =
+                        anyhow!("host node `{device_id}` coding send failed ({code:?}): {message}");
+                    self.mark_start_failed(&rec.id, &err).await;
+                    return Err(err);
+                }
+                Ok(other) => {
+                    let err = anyhow!("unexpected node reply for coding send: {other:?}");
+                    self.mark_start_failed(&rec.id, &err).await;
+                    return Err(err);
+                }
+                Err(code) => {
+                    let err = anyhow!("host node `{device_id}` coding send failed: {code:?}");
+                    self.mark_start_failed(&rec.id, &err).await;
+                    return Err(err);
+                }
+            }
+            return Ok(store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec));
+        }
+
         let driver_attached = self
             .pool
             .lock()
@@ -524,6 +1492,20 @@ impl CodingManager {
         answers: Option<Value>,
         text: Option<String>,
     ) -> Result<CodingSessionRecord> {
+        self.answer_question_with_auth(id, action, answers, text, None)
+            .await
+    }
+
+    /// Dual-mode `answer_question` carrying authoritative server `NodeExecAuth`
+    /// for remote Host Node sessions (`SEC-4`).
+    pub async fn answer_question_with_auth(
+        &self,
+        id: &str,
+        action: &str,
+        answers: Option<Value>,
+        text: Option<String>,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<CodingSessionRecord> {
         let normalized_action = action.trim().to_ascii_lowercase();
         if !matches!(normalized_action.as_str(), "accept" | "decline" | "cancel") {
             bail!(
@@ -533,6 +1515,66 @@ impl CodingManager {
 
         let rec = store::get_coding_session(&self.state_dir, id)?
             .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
+
+        if let SessionBackend::RemoteNode { device_id } = session_backend_for(&rec) {
+            if rec.status != CodingSessionStatus::NeedsAttention {
+                bail!(
+                    "coding session `{id}` is not waiting for an answer (status: {})",
+                    rec.status
+                );
+            }
+            let auth = self
+                .require_human_node_auth(auth, "node.coding_answer", Some(&device_id))
+                .await?;
+            let nodes = self
+                .nodes
+                .as_ref()
+                .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+            match nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingAnswer {
+                        session_id: rec.id.clone(),
+                        action: normalized_action,
+                        answers,
+                        text,
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    NODE_CODING_CONTROL_TIMEOUT,
+                )
+                .await
+            {
+                Ok(NodeRpcResult::Ok) => {
+                    let latest =
+                        store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec);
+                    if latest.status == CodingSessionStatus::NeedsAttention {
+                        let _ = self
+                            .store
+                            .update_coding_session_state(
+                                latest.id.clone(),
+                                CodingSessionStateUpdate {
+                                    status: Some(CodingSessionStatus::Running),
+                                    pending_question: Some(None),
+                                    updated_at_ms: store::unix_timestamp_ms(),
+                                    ..CodingSessionStateUpdate::default()
+                                },
+                            )
+                            .await;
+                        self.notify_state_changed();
+                    }
+                    return Ok(
+                        store::get_coding_session(&self.state_dir, &latest.id)?.unwrap_or(latest)
+                    );
+                }
+                Ok(NodeRpcResult::Error { code, message }) => {
+                    bail!("host node `{device_id}` coding answer failed ({code:?}): {message}")
+                }
+                Ok(other) => bail!("unexpected node reply for coding answer: {other:?}"),
+                Err(code) => bail!("host node `{device_id}` coding answer failed: {code:?}"),
+            }
+        }
+
         let handle = self
             .pool
             .lock()
@@ -574,11 +1616,6 @@ impl CodingManager {
             (reply, tx)
         };
 
-        // Hand the reply to `spawn_turn_task`'s elicitation future, which
-        // performs the `NeedsAttention -> Running` DB update strictly before
-        // releasing the ACP driver and only while `!handle.closed`. This makes
-        // both `Running`-after-`Idle` and `Running`-overwrites-terminal races
-        // impossible.
         let (ack_tx, ack_rx) = oneshot::channel();
         if reply_tx.send((reply, ack_tx)).is_err() {
             bail!("coding session `{id}` turn ended before the answer could be delivered");
@@ -707,6 +1744,16 @@ impl CodingManager {
     /// closes the driver cleanly to flush SQLite/JSONL, opens `claude --resume`
     /// / `agy --resume` in tmux tagged with `@hc_*`, and focuses `ghostty.default`.
     pub async fn takeover(&self, id: &str) -> Result<TakeoverOutcome> {
+        self.takeover_with_auth(id, None).await
+    }
+
+    /// Dual-mode `takeover` carrying authoritative server `NodeExecAuth` for
+    /// remote Host Node sessions (`SEC-4`).
+    pub async fn takeover_with_auth(
+        &self,
+        id: &str,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<TakeoverOutcome> {
         let rec = store::get_coding_session(&self.state_dir, id)?
             .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
         let cli = CodingCli::parse(&rec.cli)
@@ -714,6 +1761,131 @@ impl CodingManager {
 
         if rec.owner == CodingSessionOwner::Transitioning {
             bail!("coding session `{id}` is already transitioning");
+        }
+
+        let backend = session_backend_for(&rec);
+        if matches!(backend, SessionBackend::Sandbox { .. }) {
+            bail!(
+                "sandbox coding session `{id}` uses interactive WSS PTY attach; run `hey-computer coding attach {id}` or attach from the dashboard"
+            );
+        }
+
+        if let SessionBackend::RemoteNode { device_id } = backend {
+            let auth = self
+                .require_human_node_auth(auth, "node.coding_takeover", Some(&device_id))
+                .await?;
+            let nodes = self
+                .nodes
+                .as_ref()
+                .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+            let conv_id = rec.conv_id.clone().ok_or_else(|| {
+                anyhow!(
+                    "coding session `{id}` has no CLI conversation ID yet; wait for initialization"
+                )
+            })?;
+            jump::validate_session_id(&conv_id)?;
+
+            let prev_owner = rec.owner;
+            let prev_status = rec.status;
+            let prev_handback_requested = rec.handback_requested;
+
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        owner: Some(CodingSessionOwner::Transitioning),
+                        handback_requested: Some(false),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+
+            let rpc_res = nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingTakeover {
+                        session_id: rec.id.clone(),
+                        conv_id: conv_id.clone(),
+                        cli: rec.cli.clone(),
+                        cwd: rec.cwd.clone(),
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    NODE_CODING_CONTROL_TIMEOUT,
+                )
+                .await;
+
+            let window = match rpc_res {
+                Ok(NodeRpcResult::CodingTakeoverWindow {
+                    tmux_session_id,
+                    tmux_window_id,
+                    tmux_pane_id,
+                    resolved_cwd,
+                    cwd_fell_back,
+                    focused_window,
+                }) => TakeoverWindowTarget {
+                    tmux_session_id,
+                    tmux_window_id,
+                    tmux_pane_id,
+                    resolved_cwd: PathBuf::from(resolved_cwd),
+                    cwd_fell_back,
+                    focused_window,
+                },
+                other => {
+                    let err_msg = match other {
+                        Ok(NodeRpcResult::Error { code, message }) => {
+                            format!("host node `{device_id}` takeover failed ({code:?}): {message}")
+                        }
+                        Ok(unexpected) => {
+                            format!("unexpected node reply for takeover: {unexpected:?}")
+                        }
+                        Err(code) => format!("host node `{device_id}` takeover failed: {code:?}"),
+                    };
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            rec.id.clone(),
+                            CodingSessionStateUpdate {
+                                owner: Some(prev_owner),
+                                status: Some(prev_status),
+                                handback_requested: Some(prev_handback_requested),
+                                last_error: Some(Some(err_msg.clone())),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                    bail!("{err_msg}");
+                }
+            };
+
+            let now_ms = store::unix_timestamp_ms();
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        conv_id: Some(Some(conv_id)),
+                        owner: Some(CodingSessionOwner::User),
+                        status: Some(CodingSessionStatus::HandedOff),
+                        tmux_pane: Some(Some(window.tmux_pane_id.clone())),
+                        tmux_window: Some(Some(window.tmux_window_id.clone())),
+                        handback_requested: Some(false),
+                        handed_off_at_ms: Some(Some(now_ms)),
+                        last_error: Some(None),
+                        pending_question: Some(None),
+                        updated_at_ms: now_ms,
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+            self.notify_state_changed();
+            let updated = store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec);
+            return Ok(TakeoverOutcome {
+                session: updated,
+                window,
+            });
         }
 
         let prev_owner = rec.owner;
@@ -860,6 +2032,17 @@ impl CodingManager {
         id: &str,
         followup_prompt: Option<String>,
     ) -> Result<HandbackOutcome> {
+        self.handback_with_auth(id, followup_prompt, None).await
+    }
+
+    /// Dual-mode `handback` carrying authoritative server `NodeExecAuth` for
+    /// remote Host Node sessions (`SEC-4`) and resuming sandboxed ACP drivers.
+    pub async fn handback_with_auth(
+        self: &Arc<Self>,
+        id: &str,
+        followup_prompt: Option<String>,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<HandbackOutcome> {
         let rec = store::get_coding_session(&self.state_dir, id)?
             .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
         if rec.owner == CodingSessionOwner::Transitioning {
@@ -871,6 +2054,243 @@ impl CodingManager {
             .conv_id
             .clone()
             .ok_or_else(|| anyhow!("coding session `{id}` has no CLI conversation ID to resume"))?;
+
+        if let SessionBackend::RemoteNode { device_id } = session_backend_for(&rec) {
+            jump::validate_session_id(&conv_id)?;
+            let auth = self
+                .require_human_node_auth(auth, "node.coding_handback", Some(&device_id))
+                .await?;
+            let nodes = self
+                .nodes
+                .as_ref()
+                .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+
+            let prev_owner = rec.owner;
+            let prev_status = rec.status;
+            let prev_pane = rec.tmux_pane.clone();
+            let prev_window = rec.tmux_window.clone();
+
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        handback_requested: Some(true),
+                        owner: Some(CodingSessionOwner::Transitioning),
+                        status: Some(CodingSessionStatus::HandingBack),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+
+            let followup = followup_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            let rpc_res = nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingHandback {
+                        session_id: rec.id.clone(),
+                        conv_id,
+                        cli: rec.cli.clone(),
+                        cwd: rec.cwd.clone(),
+                        tmux_pane: rec.tmux_pane.clone(),
+                        model: (!rec.model.trim().is_empty()).then(|| rec.model.clone()),
+                        followup_prompt: followup.clone(),
+                        handed_off_at_ms: rec.handed_off_at_ms,
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    NODE_CODING_RPC_TIMEOUT,
+                )
+                .await;
+
+            let user_turn_summary = match rpc_res {
+                Ok(NodeRpcResult::CodingHandbackOk { user_turn_summary }) => user_turn_summary,
+                other => {
+                    let err_msg = match other {
+                        Ok(NodeRpcResult::Error { code, message }) => {
+                            format!("host node `{device_id}` handback failed ({code:?}): {message}")
+                        }
+                        Ok(unexpected) => {
+                            format!("unexpected node reply for handback: {unexpected:?}")
+                        }
+                        Err(code) => format!("host node `{device_id}` handback failed: {code:?}"),
+                    };
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            rec.id.clone(),
+                            CodingSessionStateUpdate {
+                                owner: Some(prev_owner),
+                                status: Some(prev_status),
+                                tmux_pane: Some(prev_pane),
+                                tmux_window: Some(prev_window),
+                                handback_requested: Some(false),
+                                last_error: Some(Some(err_msg.clone())),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                    bail!("{err_msg}");
+                }
+            };
+
+            let latest =
+                store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec.clone());
+            let desired_status = if followup.is_some() {
+                if latest.status == CodingSessionStatus::HandingBack {
+                    Some(CodingSessionStatus::Running)
+                } else {
+                    None
+                }
+            } else {
+                Some(CodingSessionStatus::Idle)
+            };
+            let clear_output_path = followup.is_none() && user_turn_summary.is_some();
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        owner: Some(CodingSessionOwner::Orchestrator),
+                        status: desired_status,
+                        tmux_pane: Some(None),
+                        tmux_window: Some(None),
+                        handback_requested: Some(false),
+                        last_summary: user_turn_summary.clone(),
+                        last_error: Some(None),
+                        pending_question: Some(None),
+                        last_output_path: clear_output_path.then_some(None),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+            self.notify_state_changed();
+            let updated = store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec);
+            return Ok(HandbackOutcome {
+                session: updated,
+                user_turn_summary,
+            });
+        }
+
+        if let SessionBackend::Sandbox { .. } = session_backend_for(&rec) {
+            jump::validate_session_id(&conv_id)?;
+            let sandbox = self
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| anyhow!("sandbox backend is not configured"))?;
+            let live_sb = {
+                let pool = self
+                    .pool
+                    .lock()
+                    .expect("coding session pool mutex is never poisoned");
+                pool.sandboxes.get(&rec.id).cloned()
+            }
+            .ok_or_else(|| {
+                anyhow!("sandbox coding session `{id}` is no longer active and cannot hand back")
+            })?;
+
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        handback_requested: Some(true),
+                        owner: Some(CodingSessionOwner::Transitioning),
+                        status: Some(CodingSessionStatus::HandingBack),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+
+            // Abort any lingering interactive PTY attachment before resuming ACP.
+            self.cancel_active_pty(&rec.id);
+
+            let _ = self.close_live_driver(&rec.id).await;
+            let mut spec = live_sb.spec.clone();
+            spec.resume_conv_id = Some(conv_id.clone());
+            let acp_transport = match sandbox.open_acp(&spec, &live_sb.handle).await {
+                Ok(t) => t,
+                Err(err) => {
+                    self.mark_start_failed(&rec.id, &err).await;
+                    return Err(err);
+                }
+            };
+            let model = (!rec.model.trim().is_empty()).then(|| rec.model.clone());
+            let spawn_cfg = DriverSpawnConfig {
+                session_id: rec.id.clone(),
+                cwd: live_sb.handle.worktree_path.clone(),
+                model,
+                resume_conv_id: Some(conv_id),
+                coding_config: self.config.clone(),
+                deny_policy: self.deny_policy.with_mandatory_node_exec_deny(),
+            };
+            let driver_res = match acp_transport {
+                SandboxAcpTransport::LocalPlan(plan) => {
+                    CodingDriver::spawn_from_plan(cli, &plan, spawn_cfg).await
+                }
+                SandboxAcpTransport::RunnerStreams {
+                    stdin,
+                    stdout,
+                    cancel,
+                } => CodingDriver::spawn_from_streams(cli, stdin, stdout, cancel, spawn_cfg).await,
+            };
+            let driver = match driver_res {
+                Ok(d) => d,
+                Err(err) => {
+                    self.mark_start_failed(&rec.id, &err).await;
+                    return Err(err);
+                }
+            };
+            let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
+            self.pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned")
+                .live
+                .insert(rec.id.clone(), Arc::clone(&handle));
+
+            let followup = followup_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let next_status = if followup.is_some() {
+                CodingSessionStatus::Running
+            } else {
+                CodingSessionStatus::Idle
+            };
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        owner: Some(CodingSessionOwner::Orchestrator),
+                        status: Some(next_status),
+                        tmux_pane: Some(None),
+                        tmux_window: Some(None),
+                        handback_requested: Some(false),
+                        last_error: Some(None),
+                        pending_question: Some(None),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+            self.notify_state_changed();
+            if let Some(prompt) = followup {
+                self.spawn_turn_task(rec.id.clone(), handle, prompt, rec.project_slug.clone());
+            }
+            let updated = store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec);
+            return Ok(HandbackOutcome {
+                session: updated,
+                user_turn_summary: None,
+            });
+        }
 
         let prev_owner = rec.owner;
         let prev_status = rec.status;
@@ -1061,9 +2481,68 @@ impl CodingManager {
 
     /// Cleanly shut down a coding session's driver and mark it `Exited`.
     pub async fn stop(&self, id: &str) -> Result<CodingSessionRecord> {
+        self.stop_with_auth(id, None).await
+    }
+
+    /// Dual-mode `stop` enforcing `SEC-4` for remote Host Node sessions and
+    /// revoking scoped `Caller` tokens + tearing down sandbox resources for
+    /// server sandboxes.
+    pub async fn stop_with_auth(
+        &self,
+        id: &str,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<CodingSessionRecord> {
         let rec = store::get_coding_session(&self.state_dir, id)?
             .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
-        let _ = self.close_live_driver(&rec.id).await;
+
+        match session_backend_for(&rec) {
+            SessionBackend::RemoteNode { device_id } => {
+                let auth = self
+                    .require_human_node_auth(auth, "node.coding_stop", Some(&device_id))
+                    .await?;
+                if let Some(nodes) = self.nodes.as_ref() {
+                    match nodes
+                        .call_rpc(
+                            &device_id,
+                            NodeRpc::CodingStop {
+                                session_id: rec.id.clone(),
+                                auth: auth.clone(),
+                            },
+                            Some(&auth),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        Ok(NodeRpcResult::Error {
+                            code: NodeErrorCode::UnauthorizedLane,
+                            message,
+                        }) => bail!("unauthorized_lane: {message}"),
+                        Err(NodeErrorCode::UnauthorizedLane) => {
+                            bail!("unauthorized_lane: host node rejected coding stop")
+                        }
+                        Ok(NodeRpcResult::Ok) => {}
+                        other => {
+                            tracing::debug!(
+                                session_id = %rec.id,
+                                device_id = %device_id,
+                                "remote node coding stop returned non-ok (continuing local cleanup): {other:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            SessionBackend::Sandbox { sandbox_id } => {
+                // Immediately close any live interactive PTY WebSocket and terminate its child.
+                self.cancel_active_pty(&rec.id);
+                let _ = self.close_live_driver(&rec.id).await;
+                self.cleanup_sandbox_resources(&rec.id, Some(&sandbox_id))
+                    .await;
+            }
+            SessionBackend::Local => {
+                self.cancel_active_pty(&rec.id);
+                let _ = self.close_live_driver(&rec.id).await;
+            }
+        }
 
         let now_ms = store::unix_timestamp_ms();
         self.store
@@ -1146,7 +2625,13 @@ impl CodingManager {
             ) {
                 continue;
             }
-            match self.stop(&id).await {
+            let cascade_auth = (tid > 0).then_some(NodeExecAuth {
+                turn_id: tid,
+                conversation_id: 0,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            });
+            match self.stop_with_auth(&id, cascade_auth).await {
                 Ok(_) => {
                     tracing::info!(
                         "cascade-stopped coding session `{id}` spawned by cancelled/aborted turn #{tid}"
@@ -1165,7 +2650,7 @@ impl CodingManager {
 
     /// Shut down every active orchestrated driver cleanly (called on daemon exit).
     pub async fn shutdown_all(&self) {
-        let handles: Vec<(String, Arc<ManagedSession>)> = {
+        let (handles, sandbox_ids, pty_cancels) = {
             let mut pool = self
                 .pool
                 .lock()
@@ -1173,8 +2658,20 @@ impl CodingManager {
             for (_, cancelled_flag) in pool.starting.values() {
                 cancelled_flag.store(true, Ordering::SeqCst);
             }
-            pool.live.drain().collect()
+            pool.starting_sandboxes.clear();
+            let cancels: Vec<watch::Sender<bool>> =
+                pool.active_ptys.drain().map(|(_, (_, tx))| tx).collect();
+            let sb_ids: Vec<(String, String)> = pool
+                .sandboxes
+                .drain()
+                .map(|(sid, sb)| (sid, sb.handle.sandbox_id))
+                .collect();
+            let live: Vec<(String, Arc<ManagedSession>)> = pool.live.drain().collect();
+            (live, sb_ids, cancels)
         };
+        for tx in pty_cancels {
+            let _ = tx.send(true);
+        }
         for (id, handle) in handles {
             handle.shutting_down.store(true, Ordering::SeqCst);
             handle.closed.store(true, Ordering::SeqCst);
@@ -1220,7 +2717,659 @@ impl CodingManager {
                     .await;
             }
         }
+        if let Some(tokens) = self.caller_tokens.as_ref() {
+            for (sid, sb_id) in sandbox_ids {
+                tokens.revoke_for_session(&sid);
+                tokens.revoke_for_sandbox(&sb_id);
+            }
+        }
         self.notify_state_changed();
+    }
+
+    /// Consume an asynchronous [`NodeCodingEvent`] emitted by a connected Host Node.
+    ///
+    /// **Cross-host spoofing guard:** strictly verifies
+    /// `rec.target_host == format!("local:{device_id}")` using the server's
+    /// mTLS-authenticated `device_id` before mutating SQLite or waking any
+    /// `CodingWait` / `ThreadWaitCoding` waiters. Spoofed events targeting
+    /// another node or a sandbox session are audited and dropped.
+    pub async fn handle_node_coding_event(
+        &self,
+        device_id: &str,
+        session_id: &str,
+        event: NodeCodingEvent,
+    ) {
+        if validate_managed_session_id(session_id).is_err() {
+            tracing::warn!(device_id = %device_id, "dropped node coding event with invalid session_id");
+            return;
+        }
+        let rec = match store::get_coding_session(&self.state_dir, session_id) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    session_id = %session_id,
+                    "dropped node coding event for unknown session"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    session_id = %session_id,
+                    "failed loading coding session for node event: {e:#}"
+                );
+                return;
+            }
+        };
+
+        let expected_target = CodingTarget::format_local_device(device_id);
+        if rec.target_host != expected_target {
+            tracing::warn!(
+                device_id = %device_id,
+                session_id = %session_id,
+                "dropped spoofed node coding event targeting mismatched session"
+            );
+            let _ = self
+                .store
+                .append_audit_event(NewAuditEvent {
+                    created_at: store::unix_timestamp_ms(),
+                    actor: "host_node".to_string(),
+                    device_id: Some(device_id.to_string()),
+                    turn_id: None,
+                    event_type: "node.coding_event_spoofed".to_string(),
+                    summary: "dropped spoofed coding event from non-owning host node".to_string(),
+                    outcome: AuditOutcome::Denied,
+                    meta: serde_json::json!({
+                        "session_id": session_id,
+                        "expected_target": rec.target_host,
+                    }),
+                })
+                .await;
+            return;
+        }
+
+        let now_ms = store::unix_timestamp_ms();
+        match event {
+            NodeCodingEvent::ConvIdLearned { conv_id } => {
+                if !conv_id.trim().is_empty() {
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            session_id.to_string(),
+                            CodingSessionStateUpdate {
+                                conv_id: Some(Some(conv_id)),
+                                updated_at_ms: now_ms,
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                }
+            }
+            NodeCodingEvent::NeedsAttention { question } => {
+                if rec.owner != CodingSessionOwner::Orchestrator {
+                    return;
+                }
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        session_id.to_string(),
+                        CodingSessionStateUpdate {
+                            status: Some(CodingSessionStatus::NeedsAttention),
+                            pending_question: Some(Some(question)),
+                            updated_at_ms: now_ms,
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+                self.notify_state_changed();
+            }
+            NodeCodingEvent::TurnRunning => {
+                if rec.owner != CodingSessionOwner::Orchestrator {
+                    return;
+                }
+                if matches!(
+                    rec.status,
+                    CodingSessionStatus::NeedsAttention
+                        | CodingSessionStatus::Spawning
+                        | CodingSessionStatus::HandingBack
+                ) {
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            session_id.to_string(),
+                            CodingSessionStateUpdate {
+                                status: Some(CodingSessionStatus::Running),
+                                pending_question: Some(None),
+                                updated_at_ms: now_ms,
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                }
+            }
+            NodeCodingEvent::TurnCompleted {
+                conv_id,
+                title,
+                summary,
+                final_text,
+                truncated: _,
+            } => {
+                if rec.owner != CodingSessionOwner::Orchestrator {
+                    if let Some(cid) = conv_id {
+                        let _ = self
+                            .store
+                            .update_coding_session_state(
+                                session_id.to_string(),
+                                CodingSessionStateUpdate {
+                                    conv_id: Some(Some(cid)),
+                                    updated_at_ms: now_ms,
+                                    ..CodingSessionStateUpdate::default()
+                                },
+                            )
+                            .await;
+                    }
+                    return;
+                }
+                let effective_summary = if !summary.trim().is_empty() {
+                    discovery::collapse_single_line(&summary, MAX_SUMMARY_CHARS)
+                } else {
+                    discovery::collapse_single_line(&final_text, MAX_SUMMARY_CHARS)
+                };
+                let last_output_path = if !final_text.is_empty() {
+                    match write_coding_output_artifact(&self.state_dir, session_id, &final_text) {
+                        Ok(path) => Some(Some(path)),
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                "failed to write server-side coding output artifact: {err:#}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        session_id.to_string(),
+                        CodingSessionStateUpdate {
+                            conv_id: conv_id.map(Some),
+                            title: title.filter(|t| !t.trim().is_empty()),
+                            status: Some(CodingSessionStatus::Idle),
+                            last_summary: (!effective_summary.is_empty())
+                                .then_some(effective_summary.clone()),
+                            last_error: Some(None),
+                            pending_question: Some(None),
+                            last_output_path,
+                            updated_at_ms: now_ms,
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+                if !effective_summary.is_empty()
+                    && let Some(slug) = rec.project_slug.as_deref()
+                {
+                    self.append_project_progress_note(slug, session_id, &effective_summary);
+                }
+                self.notify_state_changed();
+            }
+            NodeCodingEvent::TurnFailed {
+                conv_id,
+                title,
+                error,
+            } => {
+                if rec.owner != CodingSessionOwner::Orchestrator {
+                    return;
+                }
+                let err_summary = discovery::collapse_single_line(&error, MAX_SUMMARY_CHARS);
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        session_id.to_string(),
+                        CodingSessionStateUpdate {
+                            conv_id: conv_id.map(Some),
+                            title: title.filter(|t| !t.trim().is_empty()),
+                            status: Some(CodingSessionStatus::Failed),
+                            last_error: Some(Some(if err_summary.is_empty() {
+                                "remote coding session failed".to_string()
+                            } else {
+                                err_summary
+                            })),
+                            pending_question: Some(None),
+                            updated_at_ms: now_ms,
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+                self.notify_state_changed();
+            }
+            NodeCodingEvent::Stopped { conv_id } => {
+                if rec.owner != CodingSessionOwner::Orchestrator {
+                    return;
+                }
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        session_id.to_string(),
+                        CodingSessionStateUpdate {
+                            conv_id: conv_id.map(Some),
+                            status: Some(CodingSessionStatus::Exited),
+                            pending_question: Some(None),
+                            updated_at_ms: now_ms,
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+                self.notify_state_changed();
+            }
+        }
+    }
+
+    /// Unified listing merging persisted server SQLite rows (enriched with
+    /// `target_host_name` and `sandbox_id`) with parallel `NodeRpc::CodingDiscover`
+    /// fan-out across online `coding`-capable host nodes (`1.5s` timeout each,
+    /// emitting non-fatal warnings for timed-out or offline nodes).
+    pub async fn list_unified(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+        include_terminal: bool,
+        target_filter: Option<&str>,
+    ) -> Result<(Vec<DiscoveredCodingSession>, Vec<String>)> {
+        let parsed_filter = match target_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(CodingTarget::parse(raw)?),
+            None => None,
+        };
+
+        let persisted = store::list_coding_sessions(&self.state_dir, None, include_terminal)?;
+        let devices = store::list_devices(&self.state_dir).unwrap_or_default();
+        let mut device_names: HashMap<String, String> = devices
+            .iter()
+            .map(|d| (d.id.clone(), d.name.clone()))
+            .collect();
+
+        let online_hosts = self
+            .nodes
+            .as_ref()
+            .map(|n| n.list_hosts())
+            .unwrap_or_default();
+        for host in &online_hosts {
+            device_names.insert(host.device_id.clone(), host.name.clone());
+        }
+        let online_ids: HashSet<String> =
+            online_hosts.iter().map(|h| h.device_id.clone()).collect();
+
+        let mut warnings: Vec<String> = Vec::new();
+        let mut sessions: Vec<DiscoveredCodingSession> = Vec::new();
+
+        // Determine if an explicit target_filter targets a single host name/id.
+        let filter_device_id: Option<String> = match &parsed_filter {
+            Some(CodingTarget::Local(host)) if !host.is_empty() => {
+                if let Some(h) = online_hosts
+                    .iter()
+                    .find(|h| h.device_id == *host || h.name.eq_ignore_ascii_case(host))
+                {
+                    Some(h.device_id.clone())
+                } else if let Some(d) = devices
+                    .iter()
+                    .find(|d| d.id == *host || d.name.eq_ignore_ascii_case(host))
+                {
+                    warnings.push(format!(
+                        "host node `{}` is offline; showing cached server records only",
+                        d.name
+                    ));
+                    Some(d.id.clone())
+                } else {
+                    warnings.push(format!(
+                        "host node `{host}` is offline or unknown; showing cached server records only"
+                    ));
+                    Some(host.clone())
+                }
+            }
+            _ => None,
+        };
+
+        // Warn about offline enrolled HostNodes that advertise `coding` or have persisted sessions.
+        if parsed_filter != Some(CodingTarget::Sandbox) {
+            let mut warned_offline: HashSet<String> = HashSet::new();
+            for dev in &devices {
+                if dev.role == store::DeviceRole::HostNode
+                    && dev.revoked_at.is_none()
+                    && !online_ids.contains(&dev.id)
+                    && (dev.capabilities.iter().any(|c| c == "coding")
+                        || persisted
+                            .iter()
+                            .any(|r| r.target_host == CodingTarget::format_local_device(&dev.id)))
+                {
+                    if let Some(ref wanted_id) = filter_device_id
+                        && wanted_id != &dev.id
+                    {
+                        continue;
+                    }
+                    if filter_device_id.is_none() && warned_offline.insert(dev.id.clone()) {
+                        warnings.push(format!(
+                            "host node `{}` is offline; showing cached server records only",
+                            dev.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Parallel 1.5s fan-out to online `coding`-capable Host Nodes.
+        let fanout_nodes: Vec<_> = if parsed_filter == Some(CodingTarget::Sandbox) {
+            Vec::new()
+        } else {
+            online_hosts
+                .iter()
+                .filter(|h| {
+                    h.capabilities.coding
+                        && filter_device_id
+                            .as_deref()
+                            .is_none_or(|wanted| h.device_id == wanted)
+                })
+                .cloned()
+                .collect()
+        };
+
+        if let Some(nodes) = self.nodes.as_ref()
+            && !fanout_nodes.is_empty()
+        {
+            let discover_limit = if limit == 0 { 50 } else { limit.clamp(1, 200) };
+            let query_owned = query.map(str::to_string);
+            let futs = fanout_nodes.into_iter().map(|host| {
+                let nodes_c = Arc::clone(nodes);
+                let q = query_owned.clone();
+                async move {
+                    let res = nodes_c
+                        .call_rpc(
+                            &host.device_id,
+                            NodeRpc::CodingDiscover {
+                                limit: discover_limit,
+                                query: q,
+                            },
+                            None,
+                            NODE_DISCOVER_TIMEOUT,
+                        )
+                        .await;
+                    (host, res)
+                }
+            });
+            for (host, res) in futures_util::future::join_all(futs).await {
+                match res {
+                    Ok(NodeRpcResult::CodingSessions {
+                        sessions: mut discovered,
+                    }) => {
+                        let target_host = CodingTarget::format_local_device(&host.device_id);
+                        for s in &mut discovered {
+                            s.target_host = target_host.clone();
+                            s.target_host_name = Some(host.name.clone());
+                            s.sandbox_id = None;
+                        }
+                        sessions.extend(discovered);
+                    }
+                    Ok(NodeRpcResult::Error { code, message }) => {
+                        warnings.push(format!(
+                            "host node `{}` discovery failed ({code:?}): {message}",
+                            host.name
+                        ));
+                    }
+                    Ok(_) => {
+                        warnings.push(format!(
+                            "host node `{}` returned unexpected discovery reply",
+                            host.name
+                        ));
+                    }
+                    Err(code) => {
+                        warnings.push(format!(
+                            "host node `{}` discovery timed out or failed ({code:?})",
+                            host.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Single-host local daemon discovery when not in centralized server mode.
+        if !self.server_mode
+            && parsed_filter != Some(CodingTarget::Sandbox)
+            && online_hosts.is_empty()
+        {
+            let sd = self.state_dir.clone();
+            let q = query.map(str::to_string);
+            let lim = if limit == 0 { 50 } else { limit };
+            if let Ok(Ok(local_found)) = tokio::task::spawn_blocking(move || {
+                discovery::discover_coding_sessions(&sd, lim, q.as_deref())
+            })
+            .await
+            {
+                sessions.extend(local_found);
+            }
+        }
+
+        // Merge persisted server SQLite rows (remote nodes, sandboxes, and local daemon).
+        let live_pool_ids: HashSet<String> = {
+            let pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            pool.live.keys().cloned().collect()
+        };
+
+        for rec in &persisted {
+            let Some(rec_cli) = CodingCli::parse(&rec.cli) else {
+                continue;
+            };
+            let target_host = if rec.target_host.trim().is_empty() {
+                "local".to_string()
+            } else {
+                rec.target_host.clone()
+            };
+            let target_host_name = CodingTarget::parse_local_device_id(&target_host)
+                .and_then(|dev_id| device_names.get(dev_id).cloned());
+            let is_remote = CodingTarget::parse_local_device_id(&target_host).is_some();
+            let is_sandbox = target_host == "sandbox" || rec.sandbox_id.is_some();
+            let is_live_in_pool = live_pool_ids.contains(&rec.id);
+
+            let (is_live, disc_status) = match rec.status {
+                CodingSessionStatus::Spawning
+                | CodingSessionStatus::Running
+                | CodingSessionStatus::HandingBack => {
+                    if is_live_in_pool || is_remote {
+                        (true, DiscoveredSessionStatus::Running)
+                    } else {
+                        (false, DiscoveredSessionStatus::Stopped)
+                    }
+                }
+                CodingSessionStatus::NeedsAttention => (
+                    is_live_in_pool || is_remote,
+                    DiscoveredSessionStatus::NeedsAttention,
+                ),
+                CodingSessionStatus::Idle => {
+                    (is_live_in_pool || is_remote, DiscoveredSessionStatus::Idle)
+                }
+                CodingSessionStatus::HandedOff => (true, DiscoveredSessionStatus::HandedOff),
+                CodingSessionStatus::Exited => (false, DiscoveredSessionStatus::Stopped),
+                CodingSessionStatus::Failed => (false, DiscoveredSessionStatus::Failed),
+            };
+
+            let meta = ManagedSessionMeta {
+                id: rec.id.clone(),
+                owner: rec.owner,
+                status: rec.status,
+                project_slug: rec.project_slug.clone(),
+                last_summary: rec.last_summary.clone(),
+                handback_requested: rec.handback_requested,
+            };
+
+            let existing = sessions.iter_mut().find(|s| {
+                s.target_host == target_host
+                    && ((s.managed.as_ref().is_some_and(|m| m.id == rec.id))
+                        || (s.cli == rec_cli
+                            && rec
+                                .conv_id
+                                .as_deref()
+                                .is_some_and(|cid| s.session_id == cid)))
+            });
+
+            if let Some(entry) = existing {
+                entry.managed = Some(meta);
+                if entry.project_slug.is_none() {
+                    entry.project_slug = rec.project_slug.clone();
+                }
+                if !rec.title.trim().is_empty() {
+                    entry.title = rec.title.clone();
+                }
+                if entry.tmux_pane_id.is_none() && rec.tmux_pane.is_some() {
+                    entry.tmux_pane_id = rec.tmux_pane.clone();
+                    entry.tmux_window_id = rec.tmux_window.clone();
+                }
+                entry.updated_at_ms = entry.updated_at_ms.max(rec.updated_at_ms);
+                entry.target_host = target_host;
+                entry.target_host_name = target_host_name;
+                entry.sandbox_id = rec.sandbox_id.clone();
+                if is_remote || is_sandbox {
+                    entry.is_live = entry.is_live || is_live;
+                    if !rec.status.is_terminal() {
+                        entry.status = disc_status;
+                    }
+                }
+            } else {
+                let sid = rec.conv_id.clone().unwrap_or_else(|| rec.id.clone());
+                let title = if !rec.title.trim().is_empty() {
+                    rec.title.clone()
+                } else {
+                    sid.clone()
+                };
+                sessions.push(DiscoveredCodingSession {
+                    cli: rec_cli,
+                    session_id: sid,
+                    title,
+                    cwd: rec.cwd.clone(),
+                    status: disc_status,
+                    is_live,
+                    is_background_job: false,
+                    bg_job_id: None,
+                    pid: None,
+                    tmux_session_id: None,
+                    tmux_session_name: None,
+                    tmux_window_id: rec.tmux_window.clone(),
+                    tmux_window_name: None,
+                    tmux_pane_id: rec.tmux_pane.clone(),
+                    updated_at_ms: rec.updated_at_ms,
+                    project_slug: rec.project_slug.clone(),
+                    managed: Some(meta),
+                    target_host,
+                    target_host_name,
+                    sandbox_id: rec.sandbox_id.clone(),
+                });
+            }
+        }
+
+        // Apply optional target filter.
+        if let Some(ref tf) = parsed_filter {
+            sessions.retain(|s| match tf {
+                CodingTarget::Auto => true,
+                CodingTarget::Sandbox => s.target_host == "sandbox" || s.sandbox_id.is_some(),
+                CodingTarget::Local(host) if host.is_empty() => {
+                    s.target_host == "local" || s.target_host.starts_with("local:")
+                }
+                CodingTarget::Local(host) => {
+                    let wanted_target = filter_device_id
+                        .as_deref()
+                        .map(CodingTarget::format_local_device)
+                        .unwrap_or_else(|| CodingTarget::format_local_device(host));
+                    s.target_host == wanted_target
+                        || s.target_host_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(host))
+                }
+            });
+        }
+
+        // Apply optional substring query filter.
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = q.to_ascii_lowercase();
+            sessions.retain(|s| discovery::matches_query(s, &needle));
+        }
+
+        // Deterministic sort: live first, priority status rank, newest first.
+        sessions.sort_by(|a, b| {
+            b.is_live
+                .cmp(&a.is_live)
+                .then_with(|| {
+                    discovery::status_rank(a.status).cmp(&discovery::status_rank(b.status))
+                })
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+
+        if limit > 0 && sessions.len() > limit {
+            sessions.truncate(limit);
+        }
+
+        Ok((sessions, warnings))
+    }
+
+    /// Read the clean final output report for an orchestrated session across
+    /// `Local`, `RemoteNode` (enforcing `SEC-4` and preferring the server's
+    /// cached `0600` artifact with fallback to `NodeRpc::CodingOutput`), and
+    /// `Sandbox`.
+    pub async fn read_output(
+        &self,
+        id: &str,
+        tail: Option<usize>,
+        auth: Option<NodeExecAuth>,
+    ) -> Result<(String, Option<String>, bool)> {
+        validate_managed_session_id(id)?;
+        let rec = store::get_coding_session(&self.state_dir, id)?
+            .ok_or_else(|| anyhow!("coding session `{id}` not found"))?;
+
+        if let SessionBackend::RemoteNode { device_id } = session_backend_for(&rec) {
+            let auth = self
+                .require_human_node_auth(auth, "node.coding_output", Some(&device_id))
+                .await?;
+            if rec.last_output_path.is_some()
+                && let Ok(read) = read_coding_output_artifact(&self.state_dir, id, tail)
+            {
+                return Ok((read.text, Some(read.last_output_path), read.truncated));
+            }
+            let nodes = self
+                .nodes
+                .as_ref()
+                .ok_or_else(|| anyhow!("host node registry unavailable"))?;
+            match nodes
+                .call_rpc(
+                    &device_id,
+                    NodeRpc::CodingOutput {
+                        session_id: rec.id.clone(),
+                        tail,
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(NodeRpcResult::CodingOutput {
+                    text,
+                    last_output_path,
+                    truncated,
+                }) => return Ok((text, last_output_path, truncated)),
+                Ok(NodeRpcResult::Error { code, message }) => {
+                    bail!("host node `{device_id}` coding output failed ({code:?}): {message}")
+                }
+                Ok(other) => bail!("unexpected node reply for coding output: {other:?}"),
+                Err(code) => bail!("host node `{device_id}` coding output failed: {code:?}"),
+            }
+        }
+
+        let read = read_coding_output_artifact(&self.state_dir, id, tail)?;
+        Ok((read.text, Some(read.last_output_path), read.truncated))
     }
 
     async fn ensure_live_driver(&self, rec: &CodingSessionRecord) -> Result<Arc<ManagedSession>> {
@@ -1243,6 +3392,41 @@ impl CodingManager {
             )
         })?;
         let model = (!rec.model.trim().is_empty()).then(|| rec.model.clone());
+
+        if let SessionBackend::Sandbox { .. } = session_backend_for(rec) {
+            let sandbox = self
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| anyhow!("sandbox backend is not configured"))?;
+            let live_sb = {
+                let pool = self
+                    .pool
+                    .lock()
+                    .expect("coding session pool mutex is never poisoned");
+                pool.sandboxes.get(&rec.id).cloned()
+            }
+            .ok_or_else(|| anyhow!("sandbox `{}` is no longer active", rec.id))?;
+            let mut spec = live_sb.spec.clone();
+            spec.resume_conv_id = Some(conv_id.clone());
+            let plan = sandbox.build_spawn_plan(&spec, &live_sb.handle).await?;
+            let spawn_cfg = DriverSpawnConfig {
+                session_id: rec.id.clone(),
+                cwd: live_sb.handle.worktree_path.clone(),
+                model,
+                resume_conv_id: Some(conv_id),
+                coding_config: self.config.clone(),
+                deny_policy: self.deny_policy.with_mandatory_node_exec_deny(),
+            };
+            let driver = CodingDriver::spawn_from_plan(cli, &plan, spawn_cfg).await?;
+            let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
+            self.pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned")
+                .live
+                .insert(rec.id.clone(), Arc::clone(&handle));
+            return Ok(handle);
+        }
+
         let spawn_cfg = DriverSpawnConfig {
             session_id: rec.id.clone(),
             cwd: PathBuf::from(&rec.cwd),
@@ -1464,7 +3648,11 @@ impl CodingManager {
                     } else {
                         error_summary
                     };
-                    tracing::warn!("coding session `{id}` reported error: {error_msg}");
+                    tracing::warn!(
+                        session_id = %id,
+                        error_bytes = error_msg.len(),
+                        "coding session reported an error"
+                    );
                     let _ = mgr
                         .store
                         .update_coding_session_state(
@@ -1528,7 +3716,11 @@ impl CodingManager {
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    tracing::warn!("coding session `{id}` turn failed: {msg}");
+                    tracing::warn!(
+                        session_id = %id,
+                        error_bytes = msg.len(),
+                        "coding session turn failed"
+                    );
                     let _ = mgr
                         .store
                         .update_coding_session_state(
@@ -1549,6 +3741,19 @@ impl CodingManager {
                 }
             }
         });
+    }
+
+    fn cancel_active_pty(&self, session_id: &str) {
+        let tx = {
+            let pool = self
+                .pool
+                .lock()
+                .expect("coding session pool mutex is never poisoned");
+            pool.active_ptys.get(session_id).map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
     }
 
     fn append_project_progress_note(&self, slug: &str, session_id: &str, summary: &str) {
@@ -1576,6 +3781,278 @@ impl CodingManager {
         ) {
             tracing::debug!("skipped coding progress note for project `{slug}`: {e:#}");
         }
+    }
+}
+
+impl PtyAttachBackend for CodingManager {
+    fn reserve_pty<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> PtyBoxFuture<'a, std::result::Result<PtyReservation, PtyAttachError>> {
+        Box::pin(async move {
+            validate_managed_session_id(session_id)
+                .map_err(|e| PtyAttachError::bad_request(format!("{e:#}")))?;
+            let rec = store::get_coding_session(&self.state_dir, session_id)
+                .map_err(|e| PtyAttachError::backend(format!("{e:#}")))?
+                .ok_or_else(|| {
+                    PtyAttachError::not_found(format!("coding session `{session_id}` not found"))
+                })?;
+            if !matches!(session_backend_for(&rec), SessionBackend::Sandbox { .. }) {
+                return Err(PtyAttachError::bad_request(format!(
+                    "interactive WSS PTY attach is only supported for sandbox sessions (session `{session_id}` target is `{}`)",
+                    rec.target_host
+                )));
+            }
+            if self.sandbox.is_none() {
+                return Err(PtyAttachError::unavailable(
+                    "sandbox backend is not configured",
+                ));
+            }
+            if rec.owner == CodingSessionOwner::Transitioning {
+                return Err(PtyAttachError::conflict(format!(
+                    "coding session `{session_id}` is already transitioning"
+                )));
+            }
+
+            let (attach_token, cancel_rx) = {
+                let mut pool = self
+                    .pool
+                    .lock()
+                    .expect("coding session pool mutex is never poisoned");
+                if !pool.sandboxes.contains_key(session_id) {
+                    return Err(PtyAttachError::not_found(format!(
+                        "sandbox coding session `{session_id}` is not active"
+                    )));
+                }
+                if pool.active_ptys.contains_key(session_id) {
+                    return Err(PtyAttachError::conflict(format!(
+                        "coding session `{session_id}` already has an active PTY attachment"
+                    )));
+                }
+                pool.next_pty_token = pool.next_pty_token.wrapping_add(1);
+                let token = pool.next_pty_token;
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                pool.active_ptys
+                    .insert(session_id.to_string(), (token, cancel_tx));
+                (token, cancel_rx)
+            };
+
+            let guard = ActivePtyGuard {
+                pool: Arc::clone(&self.pool),
+                session_id: session_id.to_string(),
+                attach_token,
+            };
+            Ok(PtyReservation {
+                cancel_rx: Some(cancel_rx),
+                guard: Some(Box::new(guard)),
+            })
+        })
+    }
+
+    fn attach_pty<'a>(
+        &'a self,
+        session_id: &'a str,
+        cols: u16,
+        rows: u16,
+        mut reservation: PtyReservation,
+    ) -> PtyBoxFuture<'a, Result<PtySession>> {
+        Box::pin(async move {
+            // If a direct caller bypassed `reserve_pty`, atomically reserve a slot now
+            // so concurrent attaches are ALWAYS rejected before mutating session state.
+            if reservation.guard.is_none() {
+                reservation = self
+                    .reserve_pty(session_id)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+            }
+
+            let rec = store::get_coding_session(&self.state_dir, session_id)?
+                .ok_or_else(|| anyhow!("coding session `{session_id}` not found"))?;
+            let sandbox = self
+                .sandbox
+                .as_ref()
+                .ok_or_else(|| anyhow!("sandbox backend is not configured"))?;
+            let live_sb = {
+                let pool = self
+                    .pool
+                    .lock()
+                    .expect("coding session pool mutex is never poisoned");
+                pool.sandboxes.get(session_id).cloned()
+            }
+            .ok_or_else(|| anyhow!("sandbox coding session `{session_id}` is not active"))?;
+
+            let prev_owner = rec.owner;
+            let prev_status = rec.status;
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        owner: Some(CodingSessionOwner::Transitioning),
+                        handback_requested: Some(false),
+                        updated_at_ms: store::unix_timestamp_ms(),
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+
+            // Flush/close active ACP driver to preserve `conv_id` before opening PTY.
+            let flushed_conv_id = self.close_live_driver(&rec.id).await;
+            let latest =
+                store::get_coding_session(&self.state_dir, &rec.id)?.unwrap_or(rec.clone());
+            let conv_id = match flushed_conv_id.or(latest.conv_id.clone()) {
+                Some(cid) => cid,
+                None => {
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            rec.id.clone(),
+                            CodingSessionStateUpdate {
+                                owner: Some(prev_owner),
+                                status: Some(prev_status),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                    bail!("sandbox coding session `{session_id}` has no CLI conversation ID yet");
+                }
+            };
+            if let Err(err) = jump::validate_session_id(&conv_id) {
+                let _ = self
+                    .store
+                    .update_coding_session_state(
+                        rec.id.clone(),
+                        CodingSessionStateUpdate {
+                            owner: Some(prev_owner),
+                            status: Some(prev_status),
+                            updated_at_ms: store::unix_timestamp_ms(),
+                            ..CodingSessionStateUpdate::default()
+                        },
+                    )
+                    .await;
+                self.notify_state_changed();
+                return Err(err);
+            }
+
+            let mut spec = live_sb.spec.clone();
+            spec.resume_conv_id = Some(conv_id.clone());
+            let pty = match sandbox.open_pty(&spec, &live_sb.handle, cols, rows).await {
+                Ok(p) => p,
+                Err(err) => {
+                    let restored_status = if prev_owner == CodingSessionOwner::Orchestrator {
+                        CodingSessionStatus::Idle
+                    } else {
+                        prev_status
+                    };
+                    let _ = self
+                        .store
+                        .update_coding_session_state(
+                            rec.id.clone(),
+                            CodingSessionStateUpdate {
+                                conv_id: Some(Some(conv_id)),
+                                owner: Some(prev_owner),
+                                status: Some(restored_status),
+                                last_error: Some(Some(format!("PTY attach failed: {err:#}"))),
+                                updated_at_ms: store::unix_timestamp_ms(),
+                                ..CodingSessionStateUpdate::default()
+                            },
+                        )
+                        .await;
+                    self.notify_state_changed();
+                    return Err(err);
+                }
+            };
+
+            let now_ms = store::unix_timestamp_ms();
+            self.store
+                .update_coding_session_state(
+                    rec.id.clone(),
+                    CodingSessionStateUpdate {
+                        conv_id: Some(Some(conv_id)),
+                        owner: Some(CodingSessionOwner::User),
+                        status: Some(CodingSessionStatus::HandedOff),
+                        handback_requested: Some(false),
+                        handed_off_at_ms: Some(Some(now_ms)),
+                        last_error: Some(None),
+                        pending_question: Some(None),
+                        updated_at_ms: now_ms,
+                        ..CodingSessionStateUpdate::default()
+                    },
+                )
+                .await?;
+            self.notify_state_changed();
+            Ok(pty.with_cancel_and_guard(reservation.cancel_rx, reservation.guard))
+        })
+    }
+}
+
+impl PtyAttachBackend for Arc<CodingManager> {
+    fn reserve_pty<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> PtyBoxFuture<'a, std::result::Result<PtyReservation, PtyAttachError>> {
+        (**self).reserve_pty(session_id)
+    }
+
+    fn attach_pty<'a>(
+        &'a self,
+        session_id: &'a str,
+        cols: u16,
+        rows: u16,
+        reservation: PtyReservation,
+    ) -> PtyBoxFuture<'a, Result<PtySession>> {
+        (**self).attach_pty(session_id, cols, rows, reservation)
+    }
+}
+
+fn effective_title(requested: Option<&str>, prompt: &str) -> String {
+    requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| discovery::collapse_single_line(t, 120))
+        .unwrap_or_else(|| discovery::collapse_single_line(prompt, 80))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_coding_record(
+    id: String,
+    cli: CodingCli,
+    project_slug: Option<&str>,
+    cwd: String,
+    title: String,
+    model: String,
+    parent_turn_id: Option<u64>,
+    target_host: String,
+    sandbox_id: Option<String>,
+    now_ms: i64,
+) -> CodingSessionRecord {
+    CodingSessionRecord {
+        id,
+        cli: cli.as_str().to_string(),
+        conv_id: None,
+        project_slug: project_slug
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        cwd,
+        title,
+        model,
+        owner: CodingSessionOwner::Orchestrator,
+        status: CodingSessionStatus::Spawning,
+        tmux_pane: None,
+        tmux_window: None,
+        handback_requested: false,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        handed_off_at_ms: None,
+        last_summary: String::new(),
+        last_error: None,
+        parent_turn_id,
+        pending_question: None,
+        last_output_path: None,
+        target_host,
+        sandbox_id,
     }
 }
 
@@ -1970,7 +4447,7 @@ fn apply_answer_for_question(
     }
 }
 
-fn build_elicitation_content(
+pub(crate) fn build_elicitation_content(
     session_id: &str,
     question: &CodingPendingQuestion,
     answers: Option<Value>,

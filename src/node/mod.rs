@@ -5,6 +5,7 @@
 //! handles server-issued typed capability RPCs, and renews client certificates
 //! proactively before expiry.
 
+pub mod coding;
 pub mod exec;
 pub mod handlers;
 pub mod presence;
@@ -31,7 +32,8 @@ use crate::config::Config;
 use crate::daemon;
 use crate::ipc;
 use crate::lines::{self, Line};
-use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc};
+use crate::node::coding::NodeCodingPool;
+use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc_with_coding};
 use crate::policy::Policy;
 use crate::protocol::{MAX_REQUEST_LINE, Reply, Request, WsClientFrame, WsServerFrame};
 use crate::store;
@@ -155,6 +157,10 @@ pub async fn serve_node_with_ready(
 
     let config = Arc::new(config);
     let policy = Arc::new(Policy::new(&config.permissions.deny).with_mandatory_node_exec_deny());
+    let coding_pool = Arc::new(NodeCodingPool::new(
+        config.coding.clone(),
+        (*policy).clone(),
+    ));
     let link = Arc::new(Mutex::new(ActiveLink::default()));
     let (connected_tx, connected_rx) = watch::channel(false);
     let (renewals_tx, renewals_rx) = watch::channel(0u64);
@@ -177,6 +183,7 @@ pub async fn serve_node_with_ready(
         ))
     });
 
+    let coding_pool_ws = Arc::clone(&coding_pool);
     let ws_task = tokio::spawn(async move {
         let mut backoff_ms = config.node.reconnect_base_ms;
         let max_backoff_ms = config.node.reconnect_max_ms.max(backoff_ms);
@@ -211,6 +218,7 @@ pub async fn serve_node_with_ready(
                 &mut client,
                 &platform,
                 &policy,
+                &coding_pool_ws,
                 &link,
                 &connected_tx,
                 &renewals_tx,
@@ -219,6 +227,7 @@ pub async fn serve_node_with_ready(
             )
             .await;
 
+            coding_pool_ws.set_ws_out_tx(None);
             {
                 let mut guard = link.lock().expect("node link mutex poisoned");
                 guard.clear_disconnected();
@@ -254,6 +263,7 @@ pub async fn serve_node_with_ready(
         let _ = t.await;
     }
     let _ = ws_task.await;
+    coding_pool.shutdown_all().await;
     if let Some(path) = socket {
         let _ = std::fs::remove_file(path);
     }
@@ -375,6 +385,7 @@ async fn run_ws_session(
     client: &mut RemoteClient,
     platform: &Arc<dyn NodePlatform>,
     policy: &Arc<Policy>,
+    coding_pool: &Arc<NodeCodingPool>,
     link: &Arc<Mutex<ActiveLink>>,
     connected_tx: &watch::Sender<bool>,
     renewals_tx: &watch::Sender<u64>,
@@ -444,6 +455,7 @@ async fn run_ws_session(
     };
 
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(256);
+    coding_pool.set_ws_out_tx(Some(ws_out_tx.clone()));
     {
         let mut guard = link.lock().expect("node link mutex poisoned");
         guard.ws_out_tx = Some(ws_out_tx.clone());
@@ -562,11 +574,13 @@ async fn run_ws_session(
                                 let platform_c = Arc::clone(platform);
                                 let cfg_c = Arc::clone(config);
                                 let policy_c = Arc::clone(policy);
+                                let coding_c = Arc::clone(coding_pool);
                                 let dev_id_c = device_id.clone();
                                 let out_c = ws_out_tx.clone();
                                 tokio::spawn(async move {
-                                    let result = dispatch_node_rpc(
+                                    let result = dispatch_node_rpc_with_coding(
                                         platform_c.as_ref(),
+                                        Some(&coding_c),
                                         *rpc,
                                         cfg_c.as_ref(),
                                         policy_c.as_ref(),

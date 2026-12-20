@@ -177,6 +177,7 @@ pub enum PolicyLane {
     Standard,
     Restricted,
     Caller,
+    SandboxCaller,
 }
 
 /// Reason category behind a [`LanePolicy`] denial.
@@ -426,14 +427,80 @@ impl LanePolicy {
         }
     }
 
+    /// Server-side coding sandbox `Caller`-lane policy (`SEC-7`): strictly
+    /// read-only and fail-closed.
+    ///
+    /// Denies all mutating, exec, network, search, and unknown tool kinds
+    /// (`RESTRICTED_DENY_KINDS`) and risky tool names (`RESTRICTED_DENY_NAMES`),
+    /// disables all MCP servers (`allow_mcp = false`, `allowed_mcp_servers = Some(vec![])`,
+    /// `allow_mcp_ui = false`, `allow_threads = false`, `allow_hosts = false`),
+    /// and constrains filesystem reads strictly to the configured Obsidian vault
+    /// root and/or the sandbox's bound project doc/memory directory (empty/deny-all
+    /// if neither is configured — NEVER `None`).
+    pub fn sandbox_caller(
+        config: &crate::config::Config,
+        bound_project_paths: Vec<PathBuf>,
+    ) -> Self {
+        let mut deny = config.permissions.deny.clone();
+        for cmd in ["claude", "agy", "hey-computer ask", "hey-computer coding"] {
+            if !deny.iter().any(|existing| existing == cmd) {
+                deny.push(cmd.to_string());
+            }
+        }
+        let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
+        for internal in [
+            crate::mcp::INTERNAL_UI_MCP_SERVER,
+            crate::config::INTERNAL_THREADS_MCP_SERVER,
+            crate::config::INTERNAL_HOSTS_MCP_SERVER,
+        ] {
+            if !known_mcp_servers.iter().any(|s| s == internal) {
+                known_mcp_servers.push(internal.to_string());
+            }
+        }
+        let mut allowed_read_paths = Vec::new();
+        if !config.instructions.vault.as_os_str().is_empty() {
+            allowed_read_paths.push(config.instructions.vault.clone());
+        }
+        for path in bound_project_paths {
+            if !path.as_os_str().is_empty() && !allowed_read_paths.iter().any(|p| p == &path) {
+                allowed_read_paths.push(path);
+            }
+        }
+        Self {
+            lane: PolicyLane::SandboxCaller,
+            deny_commands: Policy::new(&deny),
+            deny_tool_kinds: RESTRICTED_DENY_KINDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            deny_tool_names: RESTRICTED_DENY_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allow_mcp: false,
+            allow_mcp_ui: false,
+            allow_threads: false,
+            allow_hosts: false,
+            allowed_mcp_servers: Some(Vec::new()),
+            allowed_mcp_tools: Vec::new(),
+            known_mcp_servers,
+            allowed_read_paths: Some(allowed_read_paths),
+            allowed_mcp_schema_agent_dir: None,
+            always_proceed: false,
+        }
+    }
+
     /// Which lane this policy governs.
     pub fn lane(&self) -> PolicyLane {
         self.lane
     }
 
-    /// Whether this policy governs a restricted lane.
+    /// Whether this policy governs a restricted or sandbox-caller lane.
     pub fn is_restricted(&self) -> bool {
-        self.lane == PolicyLane::Restricted
+        matches!(
+            self.lane,
+            PolicyLane::Restricted | PolicyLane::SandboxCaller
+        )
     }
 
     /// Control whether this lane runs on an `always-proceed` agent where
@@ -1225,7 +1292,7 @@ fn skip_escaped(line: &str, backslash_pos: usize) -> usize {
 }
 
 /// Whether `line[pos]` (`#`) starts a shell comment (must be at token start,
-/// outside quotes — never inside words like `.#worknix` or `${#arr[@]}`).
+/// outside quotes — never inside words like `.#myhost` or `${#arr[@]}`).
 fn is_comment_start(line: &str, pos: usize) -> bool {
     let bytes = line.as_bytes();
     bytes.get(pos) == Some(&b'#')
@@ -2412,8 +2479,8 @@ mod tests {
   "$(cat <<'EOF'
 Run a complete verification pass.
 1) Don't commit changes (unbalanced parens or apostrophes in prose).
-2) Run `nixos-rebuild build --flake .#worknix` and `nix flake check`.
-3) Check `nix eval .#darwinConfigurations.nixbook.config.homebrew.casks`.
+2) Run `nixos-rebuild build --flake .#myhost` and `nix flake check`.
+3) Check `nix eval .#darwinConfigurations.mylaptop.config.homebrew.casks`.
 STRICT RULES:
 - NEVER run `rebuild`, `nixos-rebuild switch`, `nh`, or `home-manager switch`.
 EOF
@@ -2440,7 +2507,7 @@ EOF
             "echo ok # never run `sudo id` here",
             "echo $( # don't break on ) inside comment\n echo ok )",
             // `#` inside a word (flake ref) is NOT a comment, and not denied here.
-            "nix eval .#worknix",
+            "nix eval .#myhost",
         ] {
             assert_eq!(p.denied_word(allowed), None, "should allow:\n{allowed}");
         }
@@ -2482,7 +2549,7 @@ EOF
             "cat <<< \"$(sudo id)\"",
             "cat <<< 'ok'; sudo id",
             // `#` mid-word (flake ref) does NOT comment out `&& sudo id`.
-            "nix eval .#worknix && sudo id",
+            "nix eval .#myhost && sudo id",
         ] {
             assert!(p.denied_word(denied).is_some(), "should deny:\n{denied}");
         }
@@ -3071,5 +3138,133 @@ EOF
             bare.evaluate_permission(&allow_vault),
             PermissionDecision::Deny { ref tag, .. } if tag == "read"
         ));
+    }
+
+    #[test]
+    fn sandbox_caller_policy_enforces_sec7_read_only_confinement() {
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!(
+            "hc-policy-sandbox-caller-sec7-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let vault = root.join("vault");
+        let proj_dir = root.join("state/projects/demo");
+        let other_proj = root.join("state/projects/other");
+        let secret_dir = root.join("secrets");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&other_proj).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let vault_note = vault.join("notes.md");
+        let proj_mem = proj_dir.join("memory.md");
+        let other_mem = other_proj.join("memory.md");
+        let host_secret = secret_dir.join("id_ed25519");
+        std::fs::write(&vault_note, "# Vault\n").unwrap();
+        std::fs::write(&proj_mem, "# Demo\n").unwrap();
+        std::fs::write(&other_mem, "# Secret Other Project\n").unwrap();
+        std::fs::write(&host_secret, "PRIVATE KEY\n").unwrap();
+
+        // Symlink inside vault pointing outside to host secret must still be denied.
+        let escape_link = vault.join("escape.md");
+        std::os::unix::fs::symlink(&host_secret, &escape_link).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.instructions.vault = vault.clone();
+        cfg.mcp
+            .insert("slack".to_string(), crate::config::McpServer::default());
+
+        let policy = LanePolicy::sandbox_caller(&cfg, vec![proj_dir.clone()]);
+        assert_eq!(policy.lane(), PolicyLane::SandboxCaller);
+        assert!(policy.is_restricted());
+        assert!(!policy.allow_mcp);
+        assert!(!policy.allow_mcp_ui);
+        assert!(!policy.allow_threads);
+        assert!(!policy.allow_hosts);
+        assert_eq!(policy.allowed_mcp_servers, Some(Vec::new()));
+        assert!(policy.allowed_read_paths.is_some());
+
+        // 1. All mutating / exec / network / search tool kinds are denied (and abort on in_progress).
+        for call in [
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "id"}}}),
+            json!({"toolCall": {"kind": "edit", "name": "edit_file", "rawInput": {"Path": vault_note.to_str().unwrap()}}}),
+            json!({"toolCall": {"kind": "delete", "name": "delete_file"}}),
+            json!({"toolCall": {"kind": "move", "name": "move_file"}}),
+            json!({"toolCall": {"kind": "fetch", "name": "read_url_content", "rawInput": {"Url": "https://example.com"}}}),
+            json!({"toolCall": {"kind": "search", "name": "search_web"}}),
+            json!({"toolCall": {"kind": "other", "name": "custom_tool"}}),
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate_permission(&call),
+                    PermissionDecision::Deny { .. }
+                ),
+                "expected sandbox_caller to deny {call}"
+            );
+            let info = policy
+                .denied_update_info(&call["toolCall"])
+                .expect("expected denied_update_info");
+            assert!(info.abort_on_in_progress);
+        }
+
+        // 2. All MCP servers (external and internal) are denied (both lazy and eager forms).
+        for mcp_call in [
+            json!({"toolCall": {"kind": "other", "name": "call_mcp_tool", "rawInput": {"ServerName": "slack", "ToolName": "list_channels"}}}),
+            json!({"toolCall": {"kind": "other", "name": "call_mcp_tool", "rawInput": {"ServerName": "hosts", "ToolName": "host_exec"}}}),
+            json!({"toolCall": {"kind": "other", "name": "call_mcp_tool", "rawInput": {"ServerName": "threads", "ToolName": "notify_user"}}}),
+            json!({"toolCall": {"kind": "other", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_slack_list_channels"}}),
+            json!({"toolCall": {"kind": "other", "name": "mcp_hosts_host_exec"}}),
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate_permission(&mcp_call),
+                    PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+                ),
+                "expected sandbox_caller to deny MCP call {mcp_call}"
+            );
+        }
+
+        // 3. Reads inside vault and bound project dir are allowed; outside / other project / symlink escape denied.
+        assert_eq!(
+            policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": vault_note.to_str().unwrap()}}
+            })),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": proj_mem.to_str().unwrap()}}
+            })),
+            PermissionDecision::Allow
+        );
+        for bad_read in [&other_mem, &host_secret, &escape_link] {
+            assert!(
+                matches!(
+                    policy.evaluate_permission(&json!({
+                        "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": bad_read.to_str().unwrap()}}
+                    })),
+                    PermissionDecision::Deny { ref tag, .. } if tag == "read"
+                ),
+                "expected sandbox_caller to deny read of {}",
+                bad_read.display()
+            );
+        }
+
+        // 4. Empty vault + empty bound_project_paths fails closed (`Some([])`, NEVER `None`).
+        let mut empty_cfg = crate::config::Config::default();
+        empty_cfg.instructions.vault = PathBuf::new();
+        let deny_all = LanePolicy::sandbox_caller(&empty_cfg, Vec::new());
+        assert_eq!(deny_all.allowed_read_paths, Some(Vec::new()));
+        assert!(matches!(
+            deny_all.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": vault_note.to_str().unwrap()}}
+            })),
+            PermissionDecision::Deny { ref tag, .. } if tag == "read"
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

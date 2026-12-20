@@ -102,6 +102,12 @@ pub struct DiscoveredCodingSession {
     pub project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<ManagedSessionMeta>,
+    #[serde(default)]
+    pub target_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
 }
 
 /// Selected fields parsed from `/proc/<pid>/stat` after the last `)`.
@@ -703,7 +709,7 @@ pub fn discover_coding_sessions_with(
     Ok(sessions)
 }
 
-fn status_rank(status: DiscoveredSessionStatus) -> u8 {
+pub(crate) fn status_rank(status: DiscoveredSessionStatus) -> u8 {
     match status {
         DiscoveredSessionStatus::NeedsAttention => 0,
         DiscoveredSessionStatus::Running => 1,
@@ -715,8 +721,8 @@ fn status_rank(status: DiscoveredSessionStatus) -> u8 {
     }
 }
 
-fn matches_query(s: &DiscoveredCodingSession, needle_lower: &str) -> bool {
-    let fields: [Option<&str>; 8] = [
+pub(crate) fn matches_query(s: &DiscoveredCodingSession, needle_lower: &str) -> bool {
+    let fields: [Option<&str>; 11] = [
         Some(s.cli.as_str()),
         Some(s.session_id.as_str()),
         Some(s.title.as_str()),
@@ -725,6 +731,9 @@ fn matches_query(s: &DiscoveredCodingSession, needle_lower: &str) -> bool {
         s.tmux_session_name.as_deref(),
         s.tmux_window_name.as_deref(),
         s.managed.as_ref().map(|m| m.id.as_str()),
+        (!s.target_host.is_empty()).then_some(s.target_host.as_str()),
+        s.target_host_name.as_deref(),
+        s.sandbox_id.as_deref(),
     ];
     fields
         .into_iter()
@@ -1059,6 +1068,9 @@ fn discover_claude_sessions(
             updated_at_ms,
             project_slug: None,
             managed: None,
+            target_host: "local".to_string(),
+            target_host_name: None,
+            sandbox_id: None,
         });
     }
 
@@ -1102,6 +1114,9 @@ fn discover_claude_sessions(
             updated_at_ms: live.started_at_ms,
             project_slug: None,
             managed: None,
+            target_host: "local".to_string(),
+            target_host_name: None,
+            sandbox_id: None,
         });
     }
 
@@ -1132,6 +1147,9 @@ fn discover_claude_sessions(
             updated_at_ms: bg.updated_at_ms,
             project_slug: None,
             managed: None,
+            target_host: "local".to_string(),
+            target_host_name: None,
+            sandbox_id: None,
         });
     }
 
@@ -1343,6 +1361,9 @@ fn discover_agy_sessions(
             updated_at_ms: mod_secs.saturating_mul(1000),
             project_slug: None,
             managed: None,
+            target_host: "local".to_string(),
+            target_host_name: None,
+            sandbox_id: None,
         });
     }
 
@@ -1668,6 +1689,12 @@ pub fn merge_managed_sessions(
                 }
             }
             existing.managed = Some(meta);
+            if !rec.target_host.trim().is_empty() {
+                existing.target_host = rec.target_host.clone();
+            }
+            if existing.sandbox_id.is_none() && rec.sandbox_id.is_some() {
+                existing.sandbox_id = rec.sandbox_id.clone();
+            }
         }
     }
 
@@ -1754,6 +1781,13 @@ pub fn merge_managed_sessions(
                 last_summary: rec.last_summary.clone(),
                 handback_requested: rec.handback_requested,
             }),
+            target_host: if rec.target_host.trim().is_empty() {
+                "local".to_string()
+            } else {
+                rec.target_host.clone()
+            },
+            target_host_name: None,
+            sandbox_id: rec.sandbox_id.clone(),
         });
     }
 }

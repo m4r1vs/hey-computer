@@ -87,7 +87,7 @@ pub fn validate_session_id(id: &str) -> Result<()> {
 
 /// Parse the stdout/stderr/exit status of `tmux new-window -P -F "#{window_id}\x1f#{pane_id}"`.
 ///
-/// Marius's `tmux.conf` `after-new-window` hook can exit `1` with `"no current client"`
+/// A user `tmux.conf` `after-new-window` hook can exit `1` with `"no current client"`
 /// when no client is attached, even though the window was created and valid
 /// `@wid\x1f%pid` coordinates were printed to stdout.
 pub fn parse_tmux_new_window_result(
@@ -132,8 +132,8 @@ fn extract_window_and_pane(stdout: &str) -> Option<(String, String)> {
 
 /// Format the Hyprland Lua focus dispatcher for an exact window address.
 ///
-/// Hyprland on `worknix` uses `configType = "lua"`, where plain
-/// `hyprctl dispatch focuswindow ...` fails with a Lua error while exiting `0`.
+/// Compositor setups using Lua config (`configType = "lua"`) reject plain
+/// `hyprctl dispatch focuswindow ...` with a Lua error while exiting `0`.
 pub fn hyprland_focus_command(address: &str) -> String {
     let clean = address
         .trim()

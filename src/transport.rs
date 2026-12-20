@@ -194,6 +194,26 @@ impl RemoteClient {
         &self.ws_url
     }
 
+    /// Derive the mandatory-mTLS interactive PTY WebSocket URL
+    /// (`wss://<api>/v1/coding/{id}/pty?cols=..&rows=..`) for a managed coding session.
+    pub fn coding_pty_ws_url(&self, session_id: &str, cols: u16, rows: u16) -> Result<String> {
+        crate::coding::validate_managed_session_id(session_id)?;
+        let (c, r) = crate::coding::pty::clamp_pty_size(cols, rows);
+        let mut url = Url::parse(&self.api_base)
+            .with_context(|| format!("invalid API URL `{}`", self.api_base))?;
+        let ws_scheme = match url.scheme() {
+            "https" => "wss",
+            "http" => "ws",
+            other => bail!("unsupported API URL scheme `{other}`"),
+        };
+        url.set_scheme(ws_scheme)
+            .map_err(|_| anyhow::anyhow!("cannot convert API URL scheme to {ws_scheme}"))?;
+        let base_path = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base_path}/v1/coding/{session_id}/pty"));
+        url.set_query(Some(&format!("cols={c}&rows={r}")));
+        Ok(url.to_string())
+    }
+
     pub fn tls_config(&self) -> Arc<rustls::ClientConfig> {
         Arc::clone(&self.tls_config)
     }
@@ -526,7 +546,7 @@ pub fn build_origin_context(config: &Config, ambient_context: Option<String>) ->
     }
 }
 
-pub(crate) fn effective_api_url(config: &Config) -> String {
+pub fn effective_api_url(config: &Config) -> String {
     if let Ok(env_url) = std::env::var("HEY_COMPUTER_API_URL") {
         let trimmed = env_url.trim();
         if !trimmed.is_empty() {

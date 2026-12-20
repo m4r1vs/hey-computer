@@ -234,6 +234,9 @@ pub struct AskParams {
     pub thread_hop: u8,
     /// Optional multi-host invocation provenance and remote ambient context.
     pub origin: Option<crate::protocol::OriginContext>,
+    /// Internal-only flag set strictly from `CallerTrust::SandboxCaller` (NEVER
+    /// deserializable from wire requests) to enforce `LanePolicy::sandbox_caller` (`SEC-7`).
+    pub sandbox_caller: bool,
 }
 
 /// Bounded settle wait right after `initialize` so remote HTTP/SSE MCP servers
@@ -532,6 +535,7 @@ pub struct Ask {
     pub caller_cwd: Option<PathBuf>,
     pub depth: u8,
     pub orchestrated_session_id: Option<String>,
+    pub sandbox_caller: bool,
     pub hidden: bool,
     pub auto_routed_fast: bool,
     pub captured_ambient: Option<Option<String>>,
@@ -853,6 +857,7 @@ struct TurnMeta {
     automated: bool,
     profile: String,
     project_slug: Option<String>,
+    origin_device_id: Option<String>,
 }
 
 struct ThreadTurnEntry {
@@ -1716,6 +1721,7 @@ impl Handle {
                     automated: actor == Actor::Automated || effective_restricted,
                     profile: stored_profile.clone(),
                     project_slug: effective_project.clone(),
+                    origin_device_id: params.origin.as_ref().and_then(|o| o.device_id.clone()),
                 },
             );
         }
@@ -1810,6 +1816,7 @@ impl Handle {
             caller_cwd: params.caller_cwd,
             depth: params.depth,
             orchestrated_session_id,
+            sandbox_caller: params.sandbox_caller,
             hidden: effective_hidden,
             auto_routed_fast: false,
             captured_ambient: pre_captured_ambient,
@@ -2128,6 +2135,143 @@ impl Handle {
             actor: target.actor,
             lane: target.lane,
         })
+    }
+
+    /// Return the server-authenticated `origin_device_id` recorded for `turn_id`, if any.
+    pub fn turn_origin_device_id(&self, turn_id: u64) -> Option<String> {
+        let shared = self.shared.lock().ok()?;
+        shared
+            .turn_meta
+            .get(&turn_id)
+            .and_then(|m| m.origin_device_id.clone())
+    }
+
+    /// True if any automated, restricted, or caller turn is currently active or queued.
+    pub fn has_active_untrusted_turn(&self) -> bool {
+        let Ok(shared) = self.shared.lock() else {
+            return false;
+        };
+        shared.automated_active_count > 0
+            || shared.automated_queued_threads > 0
+            || shared.unaccepted_automated_asks > 0
+            || !shared.automated_host_auth.is_empty()
+            || !shared.restricted_tasks.is_empty()
+            || shared.restricted_queued > 0
+            || !shared.caller_tasks.is_empty()
+            || shared.caller_queued > 0
+    }
+
+    /// Authoritatively authorize a local-node coding RPC from conductor's live
+    /// turn table (`SEC-4`), strictly blocking `Automated`, `Restricted`, and
+    /// `Caller` turns without ever trusting client-supplied actor/lane flags or
+    /// historical completed turns.
+    ///
+    /// Always fails closed whenever any untrusted (`Automated`, `Restricted`, or
+    /// `Caller`) turn is active or queued. Never falls back to `shared.turn_meta`
+    /// or persisted SQLite turns.
+    pub fn authorize_coding_turn(
+        &self,
+        parent_turn_id: Option<u64>,
+        from_agent_turn: bool,
+    ) -> std::result::Result<NodeExecAuth, String> {
+        let shared = self
+            .shared
+            .lock()
+            .map_err(|_| "conductor shared state unavailable".to_string())?;
+
+        let has_untrusted = shared.automated_active_count > 0
+            || shared.automated_queued_threads > 0
+            || shared.unaccepted_automated_asks > 0
+            || !shared.automated_host_auth.is_empty()
+            || !shared.restricted_tasks.is_empty()
+            || shared.restricted_queued > 0
+            || !shared.caller_tasks.is_empty()
+            || shared.caller_queued > 0;
+
+        if let Some(tid) = parent_turn_id {
+            if tid == 0 {
+                return Err("coding RPC denied: invalid parent_turn_id 0 (SEC-4)".to_string());
+            }
+            if shared.restricted_tasks.contains_key(&tid) {
+                return Err(format!(
+                    "coding RPC denied on restricted lane turn #{tid} (SEC-4)"
+                ));
+            }
+            if shared.caller_tasks.contains_key(&tid) {
+                return Err(format!(
+                    "coding RPC denied on caller lane turn #{tid} (SEC-4)"
+                ));
+            }
+            if shared.automated_host_auth.iter().any(|t| t.turn_id == tid) {
+                return Err(format!(
+                    "coding RPC denied on automated turn #{tid} (SEC-4)"
+                ));
+            }
+            if has_untrusted {
+                return Err(
+                    "coding RPC denied while an automated, restricted, or caller turn is active (SEC-4)"
+                        .to_string(),
+                );
+            }
+            if let Some(turn) = shared.human_host_auth.iter().find(|t| t.turn_id == tid) {
+                if turn.restricted
+                    || turn.is_caller
+                    || turn.hidden
+                    || turn.actor != Actor::Human
+                    || turn.lane != Lane::Thread
+                {
+                    return Err(format!(
+                        "coding RPC requires an interactive human thread turn (turn #{tid}, SEC-4)"
+                    ));
+                }
+                return Ok(NodeExecAuth {
+                    turn_id: turn.turn_id,
+                    conversation_id: turn.conversation_id,
+                    actor: Actor::Human,
+                    lane: Lane::Thread,
+                });
+            }
+            // Fail closed: historical / unknown / non-running turns can NEVER authorize coding RPCs.
+            return Err(format!(
+                "coding RPC denied: turn #{tid} is not a currently running interactive human thread turn (SEC-4)"
+            ));
+        }
+
+        if has_untrusted {
+            return Err(
+                "coding RPC denied while an automated, restricted, or caller turn is active (SEC-4)"
+                    .to_string(),
+            );
+        }
+
+        if from_agent_turn {
+            let eligible: Vec<&ActiveTurnAuth> = shared
+                .human_host_auth
+                .iter()
+                .filter(|t| {
+                    !t.restricted
+                        && !t.is_caller
+                        && !t.hidden
+                        && t.actor == Actor::Human
+                        && t.lane == Lane::Thread
+                        && t.turn_id > 0
+                })
+                .collect();
+            if let Some(first) = eligible.first() {
+                return Ok(NodeExecAuth {
+                    turn_id: first.turn_id,
+                    conversation_id: first.conversation_id,
+                    actor: Actor::Human,
+                    lane: Lane::Thread,
+                });
+            }
+            return Err(
+                "coding RPC from agent turn requires an active interactive human thread turn (SEC-4)"
+                    .to_string(),
+            );
+        }
+
+        Ok(NodeExecAuth::direct_human_coding())
     }
 
     pub fn status(&self) -> Status {
@@ -4305,7 +4449,19 @@ impl Conductor {
             .state_dir
             .clone()
             .or_else(|| self.config.state_dir().ok());
-        let policy = if ask.is_caller() {
+        let policy = if ask.sandbox_caller {
+            let mut bound_project_paths = Vec::new();
+            if let Some(ref slug) = ask.project
+                && let Some(ref sd) = state_dir_for_blocks
+                && crate::projects::validate_slug(slug).is_ok()
+            {
+                bound_project_paths.push(sd.join("projects").join(slug));
+            }
+            Arc::new(
+                LanePolicy::sandbox_caller(&self.config, bound_project_paths)
+                    .with_always_proceed(self.policy.always_proceed),
+            )
+        } else if ask.is_caller() {
             Arc::new(
                 LanePolicy::caller(&self.config).with_always_proceed(self.policy.always_proceed),
             )
@@ -5683,6 +5839,7 @@ impl Conductor {
                 automated: false,
                 profile: stored_profile.clone(),
                 project_slug: project_slug.clone(),
+                origin_device_id: None,
             },
         );
         drop(shared);
@@ -5731,6 +5888,7 @@ impl Conductor {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            sandbox_caller: false,
             hidden: false,
             auto_routed_fast: false,
             captured_ambient: None,
@@ -10927,6 +11085,7 @@ async fn turn(
                     let context = match policy.lane() {
                         PolicyLane::Restricted => "in a restricted lane",
                         PolicyLane::Caller => "in a caller lane",
+                        PolicyLane::SandboxCaller => "in a sandbox caller lane",
                         PolicyLane::Standard => "without permission",
                     };
                     (
@@ -11256,6 +11415,7 @@ pub async fn ask_once(
                 interrupt: false,
                 thread_hop: 0,
                 origin: None,
+                sandbox_caller: false,
             },
             Sink::Client(tx),
         )
@@ -11760,6 +11920,7 @@ mod tests {
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Present,
             )
@@ -11791,6 +11952,7 @@ mod tests {
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Present,
             )
@@ -11819,6 +11981,7 @@ mod tests {
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Present,
             )
@@ -11847,6 +12010,7 @@ mod tests {
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Present,
             )
@@ -11978,6 +12142,7 @@ mod tests {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            sandbox_caller: false,
             hidden: false,
             auto_routed_fast: false,
             captured_ambient: None,
@@ -12119,6 +12284,7 @@ mod tests {
             interrupt: false,
             thread_hop: 0,
             origin: None,
+            sandbox_caller: false,
         };
 
         // Saturate regular thread queue (limit 1).
@@ -12332,6 +12498,7 @@ done
                 interrupt: false,
                 thread_hop: 0,
                 origin: None,
+                sandbox_caller: false,
             };
 
         // 1. Voice ask routes to `fast`, captures desktop=true, exposes active_threads,
@@ -12642,6 +12809,7 @@ done
             interrupt: false,
             thread_hop: 0,
             origin: None,
+            sandbox_caller: false,
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -12820,6 +12988,7 @@ done
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Client(tx1),
             )
@@ -13046,6 +13215,7 @@ done
             interrupt,
             thread_hop: 0,
             origin: None,
+            sandbox_caller: false,
         };
 
         // 1. Pre-tool Narration (AC-2.3) + Queue-Next (AC-3.2) + attach_to_thread (AC-4.3..4.4).
@@ -13335,6 +13505,7 @@ done
                     interrupt: false,
                     thread_hop: 0,
                     origin: None,
+                    sandbox_caller: false,
                 },
                 Sink::Client(tx),
             )

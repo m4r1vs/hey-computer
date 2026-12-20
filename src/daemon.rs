@@ -12,9 +12,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 use crate::attachments;
-use crate::coding::{CodingCli, CodingManager, StartCodingSessionParams};
+use crate::coding::sandbox::{BwrapSandboxBackend, RunnerSocketSandboxBackend, SandboxBackend};
+use crate::coding::{CodingCli, CodingManager, StartCodingSessionParams, StartRoutingContext};
 use crate::conductor::{self, Handle, Sink};
-use crate::config::Config;
+use crate::config::{Config, SandboxBackendKind};
 use crate::context::{ContextProvider, SystemContext};
 use crate::keyring::{DbusKeyringWatcher, KeyringWatcher};
 use crate::lines::{self, Line};
@@ -96,6 +97,8 @@ pub(crate) struct DaemonServices {
     pub(crate) messenger: MessengerHandle,
     pub(crate) presenter: Arc<dyn Presenter>,
     pub(crate) nodes: Arc<crate::server::nodes::NodeRegistry>,
+    pub(crate) caller_tokens: Arc<crate::server::caller_auth::CallerTokenRegistry>,
+    pub pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
     pub(crate) revoked_device_tx: tokio::sync::broadcast::Sender<String>,
     pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
 }
@@ -127,6 +130,11 @@ pub(crate) enum CallerTrust {
         credential_id: String,
         step_up_active: bool,
     },
+    SandboxCaller {
+        session_id: String,
+        sandbox_id: String,
+        project_slug: Option<String>,
+    },
 }
 
 impl CallerTrust {
@@ -134,7 +142,7 @@ impl CallerTrust {
         match self {
             Self::LocalUnix => true,
             Self::WebSession { step_up_active, .. } => *step_up_active,
-            Self::MtlsDevice(_) => false,
+            Self::MtlsDevice(_) | Self::SandboxCaller { .. } => false,
         }
     }
 
@@ -143,6 +151,7 @@ impl CallerTrust {
             Self::LocalUnix => "local_unix",
             Self::MtlsDevice(_) => "mtls",
             Self::WebSession { .. } => "webauthn",
+            Self::SandboxCaller { .. } => "sandbox_caller",
         }
     }
 }
@@ -205,6 +214,64 @@ pub async fn serve_with_full_deps_and_ready(
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
     shutdown: impl Future<Output = ()>,
     ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
+) -> Result<()> {
+    serve_with_full_deps_ready_and_pty(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        connectivity,
+        shutdown,
+        ready_tx,
+        None,
+    )
+    .await
+}
+
+/// Like [`serve_with_full_deps_and_ready`], allowing callers and integration
+/// tests to inject a [`crate::server::pty_ws::PtyAttachBackend`].
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_full_deps_ready_and_pty(
+    config: Config,
+    socket: &Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: impl Future<Output = ()>,
+    ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
+    pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
+) -> Result<()> {
+    serve_with_full_deps_ready_and_backends(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        connectivity,
+        shutdown,
+        ready_tx,
+        pty_backend,
+        None,
+    )
+    .await
+}
+
+/// Like [`serve_with_full_deps_ready_and_pty`], also allowing callers and
+/// offline integration tests to inject a [`SandboxBackend`].
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_full_deps_ready_and_backends(
+    config: Config,
+    socket: &Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: impl Future<Output = ()>,
+    ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
+    pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
+    sandbox_backend: Option<Arc<dyn SandboxBackend>>,
 ) -> Result<()> {
     // `Config::load` validates too, but a config built in code (the tests,
     // another front end) comes here directly.
@@ -280,16 +347,52 @@ pub async fn serve_with_full_deps_and_ready(
         store.clone(),
         Arc::clone(&presenter),
     );
-    let coding = Arc::new(CodingManager::new(
+    let caller_tokens = Arc::new(crate::server::caller_auth::CallerTokenRegistry::new());
+    let effective_sandbox: Option<Arc<dyn SandboxBackend>> = match sandbox_backend {
+        Some(sb) => Some(sb),
+        None if config.coding.sandbox.enabled => match config.coding.sandbox.backend {
+            SandboxBackendKind::RunnerSocket => Some(Arc::new(RunnerSocketSandboxBackend::new(
+                config.coding.sandbox.clone(),
+                config.coding.clone(),
+            ))),
+            SandboxBackendKind::Bwrap => Some(Arc::new(BwrapSandboxBackend::new(
+                config.coding.sandbox.clone(),
+                config.coding.clone(),
+            ))),
+        },
+        None => None,
+    };
+    let mut coding_mgr = CodingManager::new(
         store.clone(),
         config.coding.clone(),
         paths.state_dir.clone(),
         config.instructions.vault.clone(),
         config.projects.memory_max_chars,
         crate::policy::Policy::new(&config.permissions.deny),
-    ));
+    )
+    .with_nodes(Arc::clone(&nodes))
+    .with_server_mode(config.server.enabled);
+    if let Some(sb) = effective_sandbox {
+        coding_mgr = coding_mgr.with_sandbox(sb, Arc::clone(&caller_tokens));
+    }
+    let coding = Arc::new(coding_mgr);
+    {
+        let coding_for_events = Arc::clone(&coding);
+        nodes.set_coding_event_sink(Arc::new(move |device_id, session_id, event| {
+            let coding_c = Arc::clone(&coding_for_events);
+            Box::pin(async move {
+                coding_c
+                    .handle_node_coding_event(&device_id, &session_id, event)
+                    .await;
+            })
+        }));
+    }
     handle.set_coding_manager(Arc::clone(&coding));
     handle.set_node_registry(Arc::clone(&nodes));
+    let effective_pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>> =
+        pty_backend.or_else(|| {
+            Some(Arc::clone(&coding) as Arc<dyn crate::server::pty_ws::PtyAttachBackend>)
+        });
     let (revoked_device_tx, _) = tokio::sync::broadcast::channel(64);
     let services = DaemonServices {
         config: Arc::clone(&config),
@@ -302,6 +405,8 @@ pub async fn serve_with_full_deps_and_ready(
         messenger: messenger_handle.clone(),
         presenter,
         nodes,
+        caller_tokens,
+        pty_backend: effective_pty_backend,
         revoked_device_tx,
         ca: Arc::new(tokio::sync::OnceCell::new()),
     };
@@ -538,6 +643,154 @@ async fn dispatch_request_inner(
     trust: CallerTrust,
     reply_tx: tokio::sync::mpsc::Sender<Reply>,
 ) -> Result<()> {
+    // Fail-closed allowlist for sandbox `Caller`-lane bearer tokens (`SEC-7`).
+    let request = match &trust {
+        CallerTrust::SandboxCaller {
+            session_id,
+            sandbox_id,
+            project_slug,
+        } => match request {
+            Request::Ask {
+                text,
+                wait,
+                new,
+                profile: _,
+                suppress_token: _,
+                attachments,
+                source,
+                reply_to,
+                interrupt: _,
+                thread_hop: _,
+                stream,
+                distill: _,
+                schedule_id: _,
+                automated: _,
+                project: _,
+                caller,
+                caller_cwd: _,
+                depth: _,
+                orchestrated_session_id: _,
+                origin: _,
+            } => {
+                // Never allow a sandbox to trigger host-filesystem attachment reads.
+                if attachments.iter().any(|a| !a.path.as_os_str().is_empty()) {
+                    let _ = svc
+                        .store
+                        .append_audit_event(store::NewAuditEvent {
+                            created_at: store::unix_timestamp_ms(),
+                            actor: "sandbox_caller".to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "sandbox_caller_denied".to_string(),
+                            summary: "sandbox caller denied host-path attachment".to_string(),
+                            outcome: store::AuditOutcome::Denied,
+                            meta: serde_json::json!({
+                                "sandbox_id": sandbox_id,
+                                "session_id": session_id,
+                                "request": "ask",
+                                "reason": "host_path_attachment",
+                            }),
+                        })
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: "sandbox caller cannot attach host file paths".to_string(),
+                        },
+                    )
+                    .await;
+                }
+                // Enforce strict per-session `reply_to` ownership (SEC-7): a sandbox may only
+                // continue turns it previously created itself, preventing cross-session exfiltration.
+                if let Some(tid) = reply_to
+                    && !svc.caller_tokens.owns_turn_id(session_id, tid)
+                {
+                    let _ = svc
+                        .store
+                        .append_audit_event(store::NewAuditEvent {
+                            created_at: store::unix_timestamp_ms(),
+                            actor: "sandbox_caller".to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "sandbox_caller_denied".to_string(),
+                            summary: "sandbox caller denied unowned reply_to turn".to_string(),
+                            outcome: store::AuditOutcome::Denied,
+                            meta: serde_json::json!({
+                                "sandbox_id": sandbox_id,
+                                "session_id": session_id,
+                                "request": "ask",
+                                "reason": "reply_to_not_owned",
+                                "reply_to": tid,
+                            }),
+                        })
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!(
+                                "sandbox caller is not permitted to reply_to turn #{tid}"
+                            ),
+                        },
+                    )
+                    .await;
+                }
+                Request::Ask {
+                    text,
+                    wait,
+                    new,
+                    profile: None,
+                    suppress_token: None,
+                    attachments,
+                    source,
+                    reply_to,
+                    interrupt: false,
+                    thread_hop: 0,
+                    stream,
+                    distill: false,
+                    schedule_id: None,
+                    automated: false,
+                    project: project_slug.clone(),
+                    caller: Some(caller.unwrap_or(protocol::CallerKind::Claude)),
+                    caller_cwd: Some(PathBuf::from("/workspace")),
+                    depth: 1,
+                    orchestrated_session_id: Some(session_id.clone()),
+                    origin: None,
+                }
+            }
+            Request::CodingStatus { id: Some(ref sid) } if sid == session_id => request,
+            other => {
+                let req_name = other.kind_name();
+                let _ = svc
+                    .store
+                    .append_audit_event(store::NewAuditEvent {
+                        created_at: store::unix_timestamp_ms(),
+                        actor: "sandbox_caller".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "sandbox_caller_denied".to_string(),
+                        summary: format!("sandbox caller denied request {req_name}"),
+                        outcome: store::AuditOutcome::Denied,
+                        meta: serde_json::json!({
+                            "sandbox_id": sandbox_id,
+                            "session_id": session_id,
+                            "request": req_name,
+                        }),
+                    })
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: format!(
+                            "sandbox caller token is not permitted to invoke `{req_name}`"
+                        ),
+                    },
+                )
+                .await;
+            }
+        },
+        _ => request,
+    };
+
     let handle = &svc.handle;
     let scheduler = &svc.scheduler;
     match request {
@@ -733,6 +986,7 @@ async fn dispatch_request_inner(
                     }
                 }
             };
+            let is_sandbox_caller = matches!(&trust, CallerTrust::SandboxCaller { .. });
             let params = conductor::AskParams {
                 text,
                 new,
@@ -776,8 +1030,10 @@ async fn dispatch_request_inner(
                         ctx.device_id = None;
                         ctx
                     }),
+                    CallerTrust::SandboxCaller { .. } => None,
                     CallerTrust::LocalUnix => origin,
                 },
+                sandbox_caller: is_sandbox_caller,
             };
             if stream {
                 // Interactive streaming clients (such as `hey-computer-viewer`)
@@ -797,6 +1053,9 @@ async fn dispatch_request_inner(
                     Ok(id) => id,
                     Err(message) => return send_reply(&reply_tx, Reply::Error { message }).await,
                 };
+                if let CallerTrust::SandboxCaller { ref session_id, .. } = trust {
+                    svc.caller_tokens.record_turn_id(session_id, id);
+                }
                 if let Err(err) = send_reply(&reply_tx, Reply::Accepted { id }).await {
                     if detach_to_present {
                         detach_stream_rx(&mut rx);
@@ -868,7 +1127,12 @@ async fn dispatch_request_inner(
             }
             if !wait {
                 return match handle.ask(params, Sink::Present) {
-                    Ok(id) => send_reply(&reply_tx, Reply::Accepted { id }).await,
+                    Ok(id) => {
+                        if let CallerTrust::SandboxCaller { ref session_id, .. } = trust {
+                            svc.caller_tokens.record_turn_id(session_id, id);
+                        }
+                        send_reply(&reply_tx, Reply::Accepted { id }).await
+                    }
                     Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
                 };
             }
@@ -877,6 +1141,9 @@ async fn dispatch_request_inner(
                 Ok(id) => id,
                 Err(message) => return send_reply(&reply_tx, Reply::Error { message }).await,
             };
+            if let CallerTrust::SandboxCaller { ref session_id, .. } = trust {
+                svc.caller_tokens.record_turn_id(session_id, id);
+            }
             send_reply(&reply_tx, Reply::Accepted { id }).await?;
             // The client waits for the answer; if it hangs up first, the
             // request is cancelled, since nobody would see the answer.
@@ -1157,6 +1424,8 @@ async fn dispatch_request_inner(
             project_slug,
             title,
             model,
+            target,
+            repo,
             parent_turn_id,
             from_agent_turn,
         } => {
@@ -1195,14 +1464,14 @@ async fn dispatch_request_inner(
             let sd_clone = svc.state_dir.clone();
             let cwd_clone = cwd.clone();
             let proj_clone = explicit_project.clone();
-            let (resolved_cli, resolved_project, workflow_instructions) =
+            let (resolved_cli, resolved_project, workflow_instructions, project_repos) =
                 tokio::task::spawn_blocking(move || {
                     resolve_coding_start_defaults(
                         &cfg_clone,
                         &sd_clone,
                         explicit_cli,
                         proj_clone,
-                        &cwd_clone,
+                        cwd_clone.as_deref(),
                     )
                 })
                 .await
@@ -1210,10 +1479,12 @@ async fn dispatch_request_inner(
                     let fallback = explicit_cli.unwrap_or_else(|| {
                         CodingCli::parse(&svc.config.coding.default_cli).unwrap_or(CodingCli::Agy)
                     });
-                    (fallback, explicit_project, String::new())
+                    (fallback, explicit_project, String::new(), Vec::new())
                 });
             let skip_workflow = resolved_cli == CodingCli::Claude
-                && is_legacy_claude_md_boilerplate(&workflow_instructions, &cwd);
+                && cwd
+                    .as_deref()
+                    .is_some_and(|p| is_legacy_claude_md_boilerplate(&workflow_instructions, p));
             let effective_prompt = if workflow_instructions.trim().is_empty() || skip_workflow {
                 prompt
             } else {
@@ -1246,17 +1517,71 @@ async fn dispatch_request_inner(
             } else {
                 None
             };
+
+            let origin_device_id = match &trust {
+                CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
+                CallerTrust::WebSession { .. } | CallerTrust::SandboxCaller { .. } => None,
+                CallerTrust::LocalUnix => effective_parent_turn_id.and_then(|tid| {
+                    handle.turn_origin_device_id(tid).or_else(|| {
+                        store::get_turn(&svc.state_dir, tid)
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.origin_device_id)
+                    })
+                }),
+            };
+
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                effective_parent_turn_id,
+                from_agent_turn,
+                true,
+                CodingAuthScope::Start {
+                    target: target.as_deref(),
+                },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(
+                        svc,
+                        &trust,
+                        effective_parent_turn_id,
+                        "coding_start",
+                        reason_code,
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            let restrict_host_device_id = match &trust {
+                CallerTrust::MtlsDevice(dev) if dev.role == store::DeviceRole::HostNode => {
+                    Some(dev.id.clone())
+                }
+                _ => None,
+            };
+
             match svc
                 .coding
-                .start_session(StartCodingSessionParams {
-                    cli: Some(resolved_cli),
-                    cwd,
-                    prompt: effective_prompt,
-                    project_slug: resolved_project,
-                    title,
-                    model,
-                    parent_turn_id: effective_parent_turn_id,
-                })
+                .start_session_with_routing(
+                    StartCodingSessionParams {
+                        cli: Some(resolved_cli),
+                        cwd: cwd.unwrap_or_default(),
+                        prompt: effective_prompt,
+                        project_slug: resolved_project,
+                        title,
+                        model,
+                        parent_turn_id: effective_parent_turn_id,
+                    },
+                    StartRoutingContext {
+                        target,
+                        repo,
+                        origin_device_id,
+                        auth: Some(auth),
+                        project_repos,
+                        restrict_host_device_id,
+                    },
+                )
                 .await
             {
                 Ok(rec) => match serde_json::to_value(rec) {
@@ -1289,61 +1614,166 @@ async fn dispatch_request_inner(
                 }
             }
         }
-        Request::CodingSend { id, prompt } => match svc.coding.send_turn(&id, prompt).await {
-            Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+        Request::CodingList {
+            limit,
+            query,
+            include_terminal,
+            target,
+        } => {
+            let capped = limit.unwrap_or(30).clamp(1, 200);
+            match svc
+                .coding
+                .list_unified(
+                    capped,
+                    query.as_deref(),
+                    include_terminal,
+                    target.as_deref(),
+                )
+                .await
+            {
+                Ok((sessions, warnings)) => {
+                    send_reply(&reply_tx, Reply::CodingList { sessions, warnings }).await
+                }
                 Err(e) => {
                     send_reply(
                         &reply_tx,
                         Reply::Error {
-                            message: format!("serializing coding session: {e}"),
+                            message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
-            },
-            Err(e) => {
-                send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                )
-                .await
             }
-        },
+        }
+        Request::CodingOutput { id, tail } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                false,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_output", reason_code).await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc.coding.read_output(&id, tail, Some(auth)).await {
+                Ok((text, last_output_path, truncated)) => {
+                    send_reply(
+                        &reply_tx,
+                        Reply::CodingOutput {
+                            text,
+                            last_output_path,
+                            truncated,
+                        },
+                    )
+                    .await
+                }
+                Err(e) => {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        Request::CodingSend { id, prompt } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                true,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_send", reason_code).await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc
+                .coding
+                .send_turn_with_auth(&id, prompt, Some(auth))
+                .await
+            {
+                Ok(rec) => match serde_json::to_value(rec) {
+                    Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
+                                message: format!("serializing coding session: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
+                Err(e) => {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
         Request::CodingAnswer {
             id,
             action,
             answers,
             text,
-        } => match svc
-            .coding
-            .answer_question(&id, &action, answers, text)
-            .await
-        {
-            Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+        } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                true,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_answer", reason_code).await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc
+                .coding
+                .answer_question_with_auth(&id, &action, answers, text, Some(auth))
+                .await
+            {
+                Ok(rec) => match serde_json::to_value(rec) {
+                    Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
+                                message: format!("serializing coding session: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
                 Err(e) => {
                     send_reply(
                         &reply_tx,
                         Reply::Error {
-                            message: format!("serializing coding session: {e}"),
+                            message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
-            },
-            Err(e) => {
-                send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                )
-                .await
             }
-        },
+        }
         Request::CodingStatus { id } => match svc.coding.status(id.as_deref()).await {
             Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
             Err(e) => {
@@ -1386,75 +1816,125 @@ async fn dispatch_request_inner(
                 }
             }
         }
-        Request::CodingTakeover { id } => match svc.coding.takeover(&id).await {
-            Ok(outcome) => match serde_json::to_value(outcome) {
-                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+        Request::CodingTakeover { id } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                true,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_takeover", reason_code)
+                        .await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc.coding.takeover_with_auth(&id, Some(auth)).await {
+                Ok(outcome) => match serde_json::to_value(outcome) {
+                    Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
+                                message: format!("serializing takeover outcome: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
                 Err(e) => {
                     send_reply(
                         &reply_tx,
                         Reply::Error {
-                            message: format!("serializing takeover outcome: {e}"),
+                            message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
-            },
-            Err(e) => {
-                send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                )
-                .await
             }
-        },
-        Request::CodingHandback { id, prompt } => match svc.coding.handback(&id, prompt).await {
-            Ok(outcome) => match serde_json::to_value(outcome) {
-                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+        }
+        Request::CodingHandback { id, prompt } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                true,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_handback", reason_code)
+                        .await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc.coding.handback_with_auth(&id, prompt, Some(auth)).await {
+                Ok(outcome) => match serde_json::to_value(outcome) {
+                    Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
+                                message: format!("serializing handback outcome: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
                 Err(e) => {
                     send_reply(
                         &reply_tx,
                         Reply::Error {
-                            message: format!("serializing handback outcome: {e}"),
+                            message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
-            },
-            Err(e) => {
-                send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                )
-                .await
             }
-        },
-        Request::CodingStop { id } => match svc.coding.stop(&id).await {
-            Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+        }
+        Request::CodingStop { id } => {
+            let auth = match authorize_coding_request(
+                svc,
+                &trust,
+                None,
+                false,
+                true,
+                CodingAuthScope::ExistingSession { session_id: &id },
+            ) {
+                Ok(auth) => auth,
+                Err((reason_code, message)) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_stop", reason_code).await;
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                }
+            };
+            match svc.coding.stop_with_auth(&id, Some(auth)).await {
+                Ok(rec) => match serde_json::to_value(rec) {
+                    Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                    Err(e) => {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
+                                message: format!("serializing coding session: {e}"),
+                            },
+                        )
+                        .await
+                    }
+                },
                 Err(e) => {
                     send_reply(
                         &reply_tx,
                         Reply::Error {
-                            message: format!("serializing coding session: {e}"),
+                            message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
-            },
-            Err(e) => {
-                send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                )
-                .await
             }
-        },
+        }
         Request::HistoryFeed {
             limit,
             lane,
@@ -2673,23 +3153,164 @@ async fn audit_host_denied(
         .await;
 }
 
+async fn audit_coding_auth_denied(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    turn_id: Option<u64>,
+    op: &str,
+    reason: &str,
+) {
+    let device_id = match trust {
+        CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
+        _ => None,
+    };
+    let _ = svc
+        .store
+        .append_audit_event(store::NewAuditEvent {
+            created_at: store::unix_timestamp_ms(),
+            actor: trust.actor_label().to_string(),
+            device_id,
+            turn_id: turn_id.filter(|&t| t > 0),
+            event_type: "coding_auth_denied".to_string(),
+            summary: format!("{op} denied ({reason})"),
+            outcome: store::AuditOutcome::Denied,
+            meta: serde_json::json!({
+                "op": op,
+                "reason": reason,
+            }),
+        })
+        .await;
+}
+
+enum CodingAuthScope<'a> {
+    Start { target: Option<&'a str> },
+    ExistingSession { session_id: &'a str },
+}
+
+/// Authoritatively determine server-side `NodeExecAuth` for a coding RPC (`SEC-4`),
+/// enforcing:
+/// - `SandboxCaller` is unconditionally denied.
+/// - `WebSession` requires fresh passkey step-up (`step_up_active == true`) on mutating RPCs.
+/// - `MtlsDevice` with `DeviceRole::HostNode` is scoped strictly to `sandbox` or its own
+///   `local:<device_id>` (forbidding cross-node control).
+/// - `LocalUnix` authorizes ONLY from live running interactive human Thread turns in
+///   conductor (`!has_untrusted`) or direct unattributed human CLI (`!has_untrusted`),
+///   NEVER from historical `turn_meta` or persisted SQLite turns.
+fn authorize_coding_request(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    explicit_turn_id: Option<u64>,
+    from_agent_turn: bool,
+    mutating: bool,
+    scope: CodingAuthScope<'_>,
+) -> std::result::Result<protocol::NodeExecAuth, (&'static str, String)> {
+    match trust {
+        CallerTrust::SandboxCaller { .. } => Err((
+            "sandbox_caller_denied",
+            "sandbox caller token is not permitted to invoke coding RPCs (SEC-4)".to_string(),
+        )),
+        CallerTrust::WebSession { step_up_active, .. } => {
+            if mutating && !*step_up_active {
+                return Err((
+                    "step_up_required",
+                    "mutating coding RPC requires fresh passkey step-up authentication".to_string(),
+                ));
+            }
+            if let Some(tid) = explicit_turn_id {
+                return svc
+                    .handle
+                    .authorize_coding_turn(Some(tid), false)
+                    .map_err(|msg| ("unauthorized_lane", msg));
+            }
+            Ok(protocol::NodeExecAuth::direct_human_coding())
+        }
+        CallerTrust::MtlsDevice(dev) => {
+            if dev.role == store::DeviceRole::HostNode {
+                match scope {
+                    CodingAuthScope::Start { target } => {
+                        if let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) {
+                            match protocol::CodingTarget::parse(raw) {
+                                Ok(protocol::CodingTarget::Sandbox)
+                                | Ok(protocol::CodingTarget::Auto) => {}
+                                Ok(protocol::CodingTarget::Local(host)) if host.is_empty() => {}
+                                Ok(protocol::CodingTarget::Local(host)) => {
+                                    let resolved_id =
+                                        svc.nodes.resolve_host(&host).ok().map(|h| h.device_id);
+                                    let is_self = match resolved_id {
+                                        Some(ref resolved) => resolved == &dev.id,
+                                        None => {
+                                            host == dev.id || host.eq_ignore_ascii_case(&dev.name)
+                                        }
+                                    };
+                                    if !is_self {
+                                        return Err((
+                                            "cross_node_denied",
+                                            format!(
+                                                "host node `{}` is not permitted to target different host `{host}`",
+                                                dev.name
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    return Err(("invalid_target", format!("{e:#}")));
+                                }
+                            }
+                        }
+                    }
+                    CodingAuthScope::ExistingSession { session_id } => {
+                        if let Ok(Some(rec)) = store::get_coding_session(&svc.state_dir, session_id)
+                        {
+                            let own_target = protocol::CodingTarget::format_local_device(&dev.id);
+                            if rec.target_host != "sandbox" && rec.target_host != own_target {
+                                return Err((
+                                    "cross_node_denied",
+                                    format!(
+                                        "host node `{}` is not permitted to manage coding session owned by `{}`",
+                                        dev.name, rec.target_host
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(tid) = explicit_turn_id {
+                return svc
+                    .handle
+                    .authorize_coding_turn(Some(tid), false)
+                    .map_err(|msg| ("unauthorized_lane", msg));
+            }
+            Ok(protocol::NodeExecAuth::direct_human_coding())
+        }
+        CallerTrust::LocalUnix => svc
+            .handle
+            .authorize_coding_turn(explicit_turn_id, from_agent_turn)
+            .map_err(|msg| ("unauthorized_lane", msg)),
+    }
+}
+
 fn resolve_coding_start_defaults(
     config: &Config,
     state_dir: &Path,
     explicit_cli: Option<CodingCli>,
     explicit_project: Option<String>,
-    cwd: &Path,
-) -> (CodingCli, Option<String>, String) {
+    cwd: Option<&Path>,
+) -> (CodingCli, Option<String>, String, Vec<String>) {
     let mut matched_work: Option<bool> = None;
+    let mut project_repos: Vec<String> = Vec::new();
     let project_slug = if let Some(slug) = explicit_project {
         if config.projects.enabled
             && let Ok(Some(summary)) = crate::projects::get_project(config, state_dir, &slug)
         {
             matched_work = summary.work;
+            project_repos = summary.repos;
         }
         Some(slug)
-    } else if config.projects.enabled {
-        crate::projects::find_projects_for_cwd(config, state_dir, cwd)
+    } else if config.projects.enabled
+        && let Some(dir) = cwd.filter(|p| !p.as_os_str().is_empty())
+    {
+        crate::projects::find_projects_for_cwd(config, state_dir, dir)
             .ok()
             .and_then(|list| {
                 list.into_iter()
@@ -2697,6 +3318,7 @@ fn resolve_coding_start_defaults(
             })
             .map(|summary| {
                 matched_work = summary.work;
+                project_repos = summary.repos;
                 summary.slug
             })
     } else {
@@ -2722,7 +3344,12 @@ fn resolve_coding_start_defaults(
         })
         .unwrap_or_else(|| CodingCli::parse(&config.coding.default_cli).unwrap_or(CodingCli::Agy));
 
-    (resolved_cli, project_slug, agent_cfg.workflow_instructions)
+    (
+        resolved_cli,
+        project_slug,
+        agent_cfg.workflow_instructions,
+        project_repos,
+    )
 }
 
 /// Returns true when `instructions` consists solely of the legacy auto-generated
@@ -2898,6 +3525,7 @@ async fn handle_notify_hold(
             interrupt: false,
             thread_hop: 0,
             origin: None,
+            sandbox_caller: false,
         },
         Sink::Client(tx),
     ) {

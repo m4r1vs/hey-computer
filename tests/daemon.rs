@@ -6980,7 +6980,7 @@ async fn coding_wait_online_polls_until_session_finishes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_behave_accurately()
 {
-    let heredoc_cmd = "hey-computer coding start --cli agy --cwd /tmp \"$(cat <<'EOF'\n1) Run `nixos-rebuild build --flake .#worknix`\n2) NEVER run `rebuild` or `nixos-rebuild switch`\nEOF\n)\"";
+    let heredoc_cmd = "hey-computer coding start --cli agy --cwd /tmp \"$(cat <<'EOF'\n1) Run `nixos-rebuild build --flake .#myhost`\n2) NEVER run `rebuild` or `nixos-rebuild switch`\nEOF\n)\"";
     let huge_denied_cmd = format!("sudo echo {}\nline2 {}", "a".repeat(140), "b".repeat(140));
     let script = serde_json::json!({
         "turns": [
@@ -9767,11 +9767,13 @@ done
         &h.socket,
         &Request::CodingStart {
             cli: Some("agy".to_string()),
-            cwd: h.dir.clone(),
+            cwd: Some(h.dir.clone()),
             prompt: "child of disconnect_parent".to_string(),
             project_slug: None,
             title: None,
             model: None,
+            target: None,
+            repo: None,
             parent_turn_id: Some(disconnect_turn_id),
             from_agent_turn: true,
         },
@@ -9835,15 +9837,24 @@ done
         Reply::Accepted { id } => id,
         other => panic!("expected Accepted, got {other:?}"),
     };
+    h.eventually("abort_parent is running", || {
+        hey_computer::store::get_turn(&state_dir, abort_turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Running)
+    })
+    .await;
     let coding_id_2 = match ipc::request(
         &h.socket,
         &Request::CodingStart {
             cli: Some("agy".to_string()),
-            cwd: h.dir.clone(),
+            cwd: Some(h.dir.clone()),
             prompt: "child of abort_parent".to_string(),
             project_slug: None,
             title: None,
             model: None,
+            target: None,
+            repo: None,
             parent_turn_id: Some(abort_turn_id),
             from_agent_turn: true,
         },
@@ -9969,11 +9980,13 @@ done
         &h.socket,
         &Request::CodingStart {
             cli: Some("agy".to_string()),
-            cwd: h.dir.clone(),
+            cwd: Some(h.dir.clone()),
             prompt: "ambiguous parent".to_string(),
             project_slug: None,
             title: None,
             model: None,
+            target: None,
+            repo: None,
             parent_turn_id: None,
             from_agent_turn: true,
         },
@@ -10215,11 +10228,13 @@ async fn start_mock_coding_session(
         socket,
         &Request::CodingStart {
             cli: Some("agy".to_string()),
-            cwd: cwd.to_path_buf(),
+            cwd: Some(cwd.to_path_buf()),
             prompt: prompt.to_string(),
             project_slug: None,
             title: Some("Mock coding task".to_string()),
             model: None,
+            target: None,
+            repo: None,
             parent_turn_id: Some(parent_turn_id),
             from_agent_turn: true,
         },

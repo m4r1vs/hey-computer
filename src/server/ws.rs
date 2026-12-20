@@ -38,7 +38,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
     let (device_id, role) = match &trust {
         CallerTrust::MtlsDevice(dev) => (Some(dev.id.clone()), Some(dev.role)),
         CallerTrust::WebSession { .. } => (None, Some(crate::store::DeviceRole::Web)),
-        CallerTrust::LocalUnix => (None, None),
+        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => (None, None),
     };
 
     let hello = WsServerFrame::Hello {
@@ -280,6 +280,21 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                     &reason,
                                     Some(dev_id),
                                 );
+                            }
+                            WsClientFrame::CodingEvent { session_id, event } => {
+                                let Some((ref dev_id, _, _)) = node_session else {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "coding_event requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+                                svc.nodes
+                                    .dispatch_coding_event(dev_id, session_id, *event)
+                                    .await;
                             }
                         }
                     }

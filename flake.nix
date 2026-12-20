@@ -75,6 +75,8 @@
           "hey-computer-viewer"
           "--bin"
           "hey-computer-bridge"
+          "--bin"
+          "hc-sandbox-runner"
         ];
         # Tests run in `checks.build` (debug profile) so system rebuilds stay
         # fast and never fail on test-harness timing.
@@ -234,7 +236,7 @@
         cargoBuildType = "debug";
         cargoCheckType = "debug";
         doCheck = true;
-        nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.sqlcipher];
+        nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
         installPhase = "touch $out";
         dontFixup = true;
       });

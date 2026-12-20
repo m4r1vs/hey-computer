@@ -63,6 +63,7 @@ pub struct NodeCapabilitiesConfig {
     pub open_viewer: bool,
     pub exec: bool,
     pub tts: bool,
+    pub coding: bool,
 }
 
 impl Default for NodeCapabilitiesConfig {
@@ -76,6 +77,7 @@ impl Default for NodeCapabilitiesConfig {
             open_viewer: true,
             exec: true,
             tts: true,
+            coding: true,
         }
     }
 }
@@ -93,6 +95,7 @@ impl NodeCapabilitiesConfig {
             open_viewer: self.open_viewer,
             exec: self.exec && allow_exec,
             tts: self.tts,
+            coding: self.coding,
         }
     }
 }
@@ -502,6 +505,344 @@ impl Default for CallerConfig {
     }
 }
 
+/// Execution backend for server-side coding sandboxes (`[coding.sandbox]`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackendKind {
+    #[default]
+    RunnerSocket,
+    Bwrap,
+}
+
+/// Git credential scope attached to a sandboxed repository.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialScope {
+    #[default]
+    None,
+    Github,
+    VpnGitlab,
+}
+
+/// Declarative repository entry allowed for server-side coding sandboxes (`[coding.sandbox.repos.<slug>]`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxRepoConfig {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    pub credential_scope: CredentialScope,
+}
+
+/// Server-side coding sandbox configuration (`[coding.sandbox]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub enabled: bool,
+    pub backend: SandboxBackendKind,
+    pub runner_socket: PathBuf,
+    pub caller_socket: PathBuf,
+    pub state_root: PathBuf,
+    pub uid_name: String,
+    pub bwrap_bin: String,
+    pub ro_binds: Vec<PathBuf>,
+    pub memory_high: String,
+    pub memory_max: String,
+    pub cpu_quota_percent: u32,
+    pub tasks_max: u32,
+    pub max_concurrent: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_oauth_token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_state_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_gitlab_key_file: Option<PathBuf>,
+    pub vpn_gitlab_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_gitlab_proxy_socket: Option<PathBuf>,
+    pub allowed_repo_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, SandboxRepoConfig>,
+    pub idle_ttl_secs: u64,
+    pub worktree_keep_hours: u64,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: SandboxBackendKind::RunnerSocket,
+            runner_socket: PathBuf::from("/run/hc-sandbox-runner/runner.sock"),
+            caller_socket: PathBuf::from("/run/hey-computer/caller.sock"),
+            state_root: PathBuf::from("/var/lib/hc-sandboxes"),
+            uid_name: "hc-sandbox".to_string(),
+            bwrap_bin: "bwrap".to_string(),
+            ro_binds: vec![
+                PathBuf::from("/nix/store"),
+                PathBuf::from("/etc/ssl/certs"),
+                PathBuf::from("/etc/resolv.conf"),
+            ],
+            memory_high: "3G".to_string(),
+            memory_max: "4.5G".to_string(),
+            cpu_quota_percent: 150,
+            tasks_max: 512,
+            max_concurrent: 1,
+            claude_oauth_token_file: None,
+            agy_state_dir: None,
+            github_key_file: None,
+            vpn_gitlab_key_file: None,
+            vpn_gitlab_host: String::new(),
+            vpn_gitlab_proxy_socket: None,
+            allowed_repo_hosts: vec!["github.com".to_string()],
+            repos: BTreeMap::new(),
+            idle_ttl_secs: 3600,
+            worktree_keep_hours: 24,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Fail-closed validation of `[coding.sandbox]` invariants (`SEC-6`, `SEC-7`, `SEC-8`).
+    pub fn validate(&self, daemon_state_dir: &Path) -> Result<()> {
+        if self.allowed_repo_hosts.is_empty() {
+            bail!("coding.sandbox.allowed_repo_hosts must not be empty");
+        }
+        for host in &self.allowed_repo_hosts {
+            validate_sandbox_hostname("coding.sandbox.allowed_repo_hosts", host)?;
+        }
+        if !self.vpn_gitlab_host.is_empty() {
+            validate_sandbox_hostname("coding.sandbox.vpn_gitlab_host", &self.vpn_gitlab_host)?;
+        }
+        if self.max_concurrent == 0 || self.max_concurrent > 16 {
+            bail!(
+                "coding.sandbox.max_concurrent must be between 1 and 16, got {}",
+                self.max_concurrent
+            );
+        }
+        if !(10..=1600).contains(&self.cpu_quota_percent) {
+            bail!(
+                "coding.sandbox.cpu_quota_percent must be between 10 and 1600, got {}",
+                self.cpu_quota_percent
+            );
+        }
+        if !(16..=65_536).contains(&self.tasks_max) {
+            bail!(
+                "coding.sandbox.tasks_max must be between 16 and 65536, got {}",
+                self.tasks_max
+            );
+        }
+        for (key, val) in [
+            ("coding.sandbox.memory_high", self.memory_high.as_str()),
+            ("coding.sandbox.memory_max", self.memory_max.as_str()),
+        ] {
+            validate_cgroup_memory_spec(key, val)?;
+        }
+        if self.uid_name.is_empty()
+            || !self
+                .uid_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            bail!("coding.sandbox.uid_name must contain only ASCII [A-Za-z0-9._-]");
+        }
+        if self.bwrap_bin.trim().is_empty() || self.bwrap_bin.chars().any(char::is_control) {
+            bail!("coding.sandbox.bwrap_bin must be a non-empty string without control characters");
+        }
+        for (key, path) in [
+            ("coding.sandbox.runner_socket", &self.runner_socket),
+            ("coding.sandbox.caller_socket", &self.caller_socket),
+            ("coding.sandbox.state_root", &self.state_root),
+        ] {
+            validate_absolute_clean_path(key, path)?;
+        }
+        let norm_state_root = normalize_lexical(&self.state_root);
+        if is_forbidden_sandbox_root(&norm_state_root) {
+            bail!(
+                "coding.sandbox.state_root must be a dedicated directory, not {}",
+                norm_state_root.display()
+            );
+        }
+        let norm_daemon_state = if daemon_state_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(normalize_lexical(daemon_state_dir))
+        };
+        if let Some(ref daemon_dir) = norm_daemon_state
+            && paths_overlap(&norm_state_root, daemon_dir)
+        {
+            bail!(
+                "coding.sandbox.state_root ({}) must not overlap daemon state_dir ({})",
+                norm_state_root.display(),
+                daemon_dir.display()
+            );
+        }
+        if paths_overlap(&norm_state_root, Path::new("/var/lib/hey-computer")) {
+            bail!("coding.sandbox.state_root must not overlap /var/lib/hey-computer");
+        }
+        for (key, maybe_path) in [
+            (
+                "coding.sandbox.claude_oauth_token_file",
+                &self.claude_oauth_token_file,
+            ),
+            ("coding.sandbox.agy_state_dir", &self.agy_state_dir),
+            ("coding.sandbox.github_key_file", &self.github_key_file),
+            (
+                "coding.sandbox.vpn_gitlab_key_file",
+                &self.vpn_gitlab_key_file,
+            ),
+            (
+                "coding.sandbox.vpn_gitlab_proxy_socket",
+                &self.vpn_gitlab_proxy_socket,
+            ),
+        ] {
+            if let Some(p) = maybe_path {
+                validate_absolute_clean_path(key, p)?;
+            }
+        }
+        if let Some(ref agy_dir) = self.agy_state_dir {
+            let norm_agy = normalize_lexical(agy_dir);
+            if is_forbidden_sandbox_root(&norm_agy) {
+                bail!(
+                    "coding.sandbox.agy_state_dir must be a dedicated directory, not {}",
+                    norm_agy.display()
+                );
+            }
+            if let Some(ref daemon_dir) = norm_daemon_state
+                && paths_overlap(&norm_agy, daemon_dir)
+            {
+                bail!(
+                    "coding.sandbox.agy_state_dir ({}) must not overlap daemon state_dir ({})",
+                    norm_agy.display(),
+                    daemon_dir.display()
+                );
+            }
+            if paths_overlap(&norm_agy, Path::new("/var/lib/hey-computer")) {
+                bail!("coding.sandbox.agy_state_dir must not overlap /var/lib/hey-computer");
+            }
+        }
+        for bind in &self.ro_binds {
+            validate_absolute_clean_path("coding.sandbox.ro_binds", bind)?;
+            let norm_bind = normalize_lexical(bind);
+            if norm_bind == Path::new("/") {
+                bail!("coding.sandbox.ro_binds must not mount /");
+            }
+            if let Some(ref daemon_dir) = norm_daemon_state
+                && paths_overlap(&norm_bind, daemon_dir)
+            {
+                bail!(
+                    "coding.sandbox.ro_binds entry {} must not overlap daemon state_dir",
+                    norm_bind.display()
+                );
+            }
+            if paths_overlap(&norm_bind, &norm_state_root) {
+                bail!(
+                    "coding.sandbox.ro_binds entry {} must not overlap coding.sandbox.state_root",
+                    norm_bind.display()
+                );
+            }
+            for forbidden in [
+                "/var/lib/hey-computer",
+                "/run/hey-computer",
+                "/run/user",
+                "/run/dbus",
+                "/root",
+                "/home",
+            ] {
+                if paths_overlap(&norm_bind, Path::new(forbidden)) {
+                    bail!(
+                        "coding.sandbox.ro_binds entry {} overlaps forbidden sensitive path {forbidden}",
+                        norm_bind.display()
+                    );
+                }
+            }
+        }
+        if self.idle_ttl_secs == 0 || self.idle_ttl_secs > 30 * 86_400 {
+            bail!(
+                "coding.sandbox.idle_ttl_secs must be between 1 and 2592000, got {}",
+                self.idle_ttl_secs
+            );
+        }
+        if self.worktree_keep_hours > 24 * 365 {
+            bail!(
+                "coding.sandbox.worktree_keep_hours must be at most 8760, got {}",
+                self.worktree_keep_hours
+            );
+        }
+        for (slug, repo) in &self.repos {
+            if slug.trim().is_empty()
+                || slug.chars().any(char::is_control)
+                || slug.contains('/')
+                || slug.contains("..")
+            {
+                bail!("invalid coding.sandbox.repos key `{slug}`");
+            }
+            if repo.credential_scope == CredentialScope::VpnGitlab
+                && self.vpn_gitlab_host.trim().is_empty()
+            {
+                bail!(
+                    "coding.sandbox.repos.{slug} uses vpn_gitlab credential_scope but coding.sandbox.vpn_gitlab_host is empty"
+                );
+            }
+            let (host, inferred_scope) = crate::coding::sandbox::validate_repo_url(
+                &repo.url,
+                &self.allowed_repo_hosts,
+                &self.vpn_gitlab_host,
+            )
+            .with_context(|| format!("coding.sandbox.repos.{slug}.url"))?;
+            if repo.credential_scope == CredentialScope::VpnGitlab
+                && inferred_scope != CredentialScope::VpnGitlab
+            {
+                bail!(
+                    "coding.sandbox.repos.{slug} uses vpn_gitlab credential_scope but host `{host}` does not match vpn_gitlab_host"
+                );
+            }
+            if repo.credential_scope == CredentialScope::Github && host != "github.com" {
+                bail!(
+                    "coding.sandbox.repos.{slug} uses github credential_scope but host `{host}` is not github.com"
+                );
+            }
+            if let Some(ref branch) = repo.default_branch
+                && (branch.trim().is_empty()
+                    || branch.starts_with('-')
+                    || branch.chars().any(|c| c.is_control() || c.is_whitespace()))
+            {
+                bail!(
+                    "coding.sandbox.repos.{slug}.default_branch must be a valid git ref without whitespace, control chars, or leading `-`"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Default execution target for dual-mode coding orchestration (`[coding.routing]`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingTargetDefault {
+    #[default]
+    Auto,
+    Sandbox,
+}
+
+/// Routing defaults for dual-mode local vs server-sandbox coding (`[coding.routing]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodingRoutingConfig {
+    pub default_target: CodingTargetDefault,
+    pub prefer_local_when_repo_exists: bool,
+}
+
+impl Default for CodingRoutingConfig {
+    fn default() -> Self {
+        Self {
+            default_target: CodingTargetDefault::Auto,
+            prefer_local_when_repo_exists: true,
+        }
+    }
+}
+
 /// Configuration for coding-CLI orchestration (`[coding]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -529,6 +870,12 @@ pub struct CodingConfig {
     /// Optional default model override for orchestrated `agy` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_model: Option<String>,
+    /// Server-side coding sandbox configuration (`[coding.sandbox]`).
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+    /// Dual-mode local vs sandbox routing configuration (`[coding.routing]`).
+    #[serde(default)]
+    pub routing: CodingRoutingConfig,
 }
 
 impl Default for CodingConfig {
@@ -545,6 +892,8 @@ impl Default for CodingConfig {
             direnv: true,
             claude_bg_wait_ceiling_ms: 5_000,
             agy_model: None,
+            sandbox: SandboxConfig::default(),
+            routing: CodingRoutingConfig::default(),
         }
     }
 }
@@ -2066,6 +2415,10 @@ impl Config {
         {
             bail!("coding.agy_model must be non-empty without control characters when set");
         }
+        if c.sandbox.enabled {
+            let daemon_state_dir = self.state_dir().unwrap_or_else(|_| self.state_dir.clone());
+            c.sandbox.validate(&daemon_state_dir)?;
+        }
         Ok(())
     }
 
@@ -2129,6 +2482,84 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_forbidden_sandbox_root(norm: &Path) -> bool {
+    matches!(
+        norm.to_str(),
+        Some(
+            "/" | "/var"
+                | "/var/lib"
+                | "/etc"
+                | "/home"
+                | "/root"
+                | "/run"
+                | "/proc"
+                | "/sys"
+                | "/dev"
+        )
+    )
+}
+
+fn validate_absolute_clean_path(key: &str, path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        bail!("{key} must be an absolute path");
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("{key} must not contain `..` path traversal components");
+    }
+    if let Some(s) = path.to_str()
+        && s.chars().any(char::is_control)
+    {
+        bail!("{key} must not contain control characters");
+    }
+    Ok(())
+}
+
+fn validate_sandbox_hostname(key: &str, host: &str) -> Result<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed != host
+        || trimmed.len() > 253
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        bail!("{key} contains invalid hostname `{host}`");
+    }
+    Ok(())
+}
+
+fn validate_cgroup_memory_spec(key: &str, raw: &str) -> Result<()> {
+    let s = raw.trim();
+    if s.is_empty() || s != raw || s.chars().any(char::is_control) {
+        bail!("{key} must be a non-empty cgroup memory specification");
+    }
+    let (num_part, suffix) = match s.as_bytes().last().copied() {
+        Some(b'K' | b'M' | b'G' | b'T' | b'k' | b'm' | b'g' | b't' | b'%') => {
+            (&s[..s.len() - 1], true)
+        }
+        _ => (s, false),
+    };
+    let val: f64 = num_part.parse().with_context(|| {
+        format!("{key} must be a positive memory size (e.g. \"3G\"), got `{raw}`")
+    })?;
+    if !val.is_finite() || val <= 0.0 || (suffix && s.ends_with('%') && val > 100.0) {
+        bail!("{key} must be a positive memory size, got `{raw}`");
+    }
+    Ok(())
 }
 
 fn validate_icon_value(key_path: &str, raw: &str) -> Result<()> {
@@ -3102,5 +3533,93 @@ mod tests {
         )
         .unwrap();
         assert!(reserved_mcp.validate().is_err());
+    }
+
+    #[test]
+    fn coding_sandbox_and_routing_config_validation() {
+        let defaults = SandboxConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.backend, SandboxBackendKind::RunnerSocket);
+        assert_eq!(defaults.max_concurrent, 1);
+        assert_eq!(defaults.allowed_repo_hosts, vec!["github.com"]);
+        defaults
+            .validate(Path::new("/var/lib/hey-computer"))
+            .unwrap();
+
+        let parsed: Config = toml::from_str(
+            r#"
+            state_dir = "/tmp/hc-test-daemon-state"
+
+            [coding.routing]
+            default_target = "sandbox"
+            prefer_local_when_repo_exists = false
+
+            [coding.sandbox]
+            enabled = true
+            backend = "bwrap"
+            state_root = "/tmp/hc-test-sandboxes"
+            caller_socket = "/tmp/hc-test-run/caller.sock"
+            runner_socket = "/tmp/hc-test-run/runner.sock"
+            agy_state_dir = "/tmp/hc-test-agy-sandbox"
+            vpn_gitlab_host = "git.internal.example"
+            vpn_gitlab_proxy_socket = "/tmp/hc-test-run/vpn-git.sock"
+            allowed_repo_hosts = ["github.com", "git.internal.example"]
+
+            [coding.sandbox.repos.demo]
+            url = "https://github.com/org/demo.git"
+            default_branch = "main"
+            credential_scope = "github"
+
+            [coding.sandbox.repos.internal]
+            url = "git@git.internal.example:team/service.git"
+            credential_scope = "vpn_gitlab"
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.coding.routing.default_target,
+            CodingTargetDefault::Sandbox
+        );
+        assert!(!parsed.coding.routing.prefer_local_when_repo_exists);
+        assert_eq!(parsed.coding.sandbox.backend, SandboxBackendKind::Bwrap);
+
+        // Unknown field rejected.
+        assert!(toml::from_str::<Config>("[coding.sandbox]\nunknown_flag = true\n").is_err());
+        assert!(toml::from_str::<Config>("[coding.routing]\nunknown_flag = true\n").is_err());
+
+        let daemon_dir = Path::new("/tmp/hc-test-daemon-state");
+
+        // Empty allowed_repo_hosts rejected.
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.allowed_repo_hosts.clear();
+        assert!(bad.validate(daemon_dir).is_err());
+
+        // max_concurrent == 0 rejected.
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.max_concurrent = 0;
+        assert!(bad.validate(daemon_dir).is_err());
+
+        // state_root overlapping daemon_state_dir rejected (both directions).
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.state_root = daemon_dir.join("sandboxes");
+        assert!(bad.validate(daemon_dir).is_err());
+        bad.state_root = PathBuf::from("/tmp");
+        assert!(bad.validate(daemon_dir).is_err());
+
+        // agy_state_dir overlapping daemon_state_dir rejected.
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.agy_state_dir = Some(daemon_dir.join("agy"));
+        assert!(bad.validate(daemon_dir).is_err());
+
+        // VpnGitlab repo with empty vpn_gitlab_host rejected.
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.vpn_gitlab_host.clear();
+        assert!(bad.validate(daemon_dir).is_err());
+
+        // Sensitive ro_bind rejected.
+        let mut bad = parsed.coding.sandbox.clone();
+        bad.ro_binds.push(PathBuf::from("/var/lib/hey-computer"));
+        assert!(bad.validate(daemon_dir).is_err());
     }
 }

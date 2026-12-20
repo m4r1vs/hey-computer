@@ -341,8 +341,8 @@ fn proc_stat_field_22_handles_spaces_and_parentheses_in_comm() {
 #[test]
 fn file_uri_percent_decoding_and_pbtxt_title_unescaping() {
     assert_eq!(
-        decode_file_uri("file:///home/mn/Documents/Marius'%20Remote%20Vault"),
-        "/home/mn/Documents/Marius' Remote Vault"
+        decode_file_uri("file:///home/user/Documents/User'%20Remote%20Vault"),
+        "/home/user/Documents/User' Remote Vault"
     );
     assert_eq!(
         decode_file_uri("file://localhost/tmp/caf%C3%A9%20dir"),
@@ -362,7 +362,7 @@ fn file_uri_percent_decoding_and_pbtxt_title_unescaping() {
 
 #[test]
 fn tmux_parsing_and_benign_no_current_client_handling() {
-    let raw = "$0\x1fmain:work\x1f1\x1f@11\x1f2\x1fdev.api:1\x1f%11\x1f4567\x1f.claude-wrapped\x1f/home/mn/Projects/meetovo\x1f✳ Review MR !98\n";
+    let raw = "$0\x1fmain:work\x1f1\x1f@11\x1f2\x1fdev.api:1\x1f%11\x1f4567\x1f.claude-wrapped\x1f/home/user/Projects/demo\x1f✳ Review MR !98\n";
     let panes = parse_tmux_panes_output(raw);
     assert_eq!(panes.len(), 1);
     assert_eq!(panes[0].session_id, "$0");
@@ -547,7 +547,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
             id: "cs-managed01".to_string(),
             cli: "claude".to_string(),
             conv_id: Some("aaaa1111-1111-1111-1111-111111111111".to_string()),
-            project_slug: Some("meetovo-mcp".to_string()),
+            project_slug: Some("demo-mcp".to_string()),
             cwd: "/home/mn/repo".to_string(),
             title: "Main Claude Task".to_string(),
             model: String::new(),
@@ -607,7 +607,7 @@ fn discovery_filters_subagents_corroborates_agy_locks_and_merges_managed_state()
     );
     assert!(results[0].is_live);
     assert_eq!(results[0].status, DiscoveredSessionStatus::Running);
-    assert_eq!(results[0].project_slug.as_deref(), Some("meetovo-mcp"));
+    assert_eq!(results[0].project_slug.as_deref(), Some("demo-mcp"));
     assert_eq!(
         results[0].managed.as_ref().map(|m| m.id.as_str()),
         Some("cs-managed01")
@@ -917,6 +917,9 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
         updated_at_ms: 1_700_000_000_000,
         project_slug: None,
         managed: None,
+        target_host: "local".to_string(),
+        target_host_name: None,
+        sandbox_id: None,
     }];
 
     let managed = vec![
@@ -1008,6 +1011,9 @@ fn merge_managed_sessions_downgrades_running_when_driver_not_attached() {
         updated_at_ms: 1_700_000_000_000,
         project_slug: None,
         managed: None,
+        target_host: "local".to_string(),
+        target_host_name: None,
+        sandbox_id: None,
     }];
     merge_managed_sessions(&mut sessions_live, &managed[..1], &one_live);
     assert!(sessions_live[0].is_live);

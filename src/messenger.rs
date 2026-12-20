@@ -515,6 +515,7 @@ async fn handle_event(
                 interrupt: false,
                 thread_hop: 0,
                 origin: None,
+                sandbox_caller: false,
             };
             match conductor.ask(params, Sink::Present) {
                 Ok(id) => {
@@ -696,6 +697,7 @@ async fn handle_event(
                         interrupt: false,
                         thread_hop: 0,
                         origin: None,
+                        sandbox_caller: false,
                     },
                     Sink::Client(tx),
                 ) {

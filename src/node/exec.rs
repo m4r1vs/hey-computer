@@ -66,8 +66,13 @@ pub async fn execute_node_command(
     }
 
     // Node-side SEC-4 enforcement: never execute unless explicitly bound to an
-    // interactive human Thread turn.
-    if !(auth.actor == Actor::Human && auth.lane == Lane::Thread && auth.turn_id > 0) {
+    // interactive human Thread turn (and never accept the synthetic direct-coding
+    // sentinel turn ID for arbitrary shell execution).
+    if !(auth.actor == Actor::Human
+        && auth.lane == Lane::Thread
+        && auth.turn_id > 0
+        && auth.turn_id != crate::protocol::DIRECT_HUMAN_CODING_TURN_ID)
+    {
         emit_exec_audit(
             device_id,
             auth,

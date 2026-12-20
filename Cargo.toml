@@ -19,6 +19,10 @@ path = "src/bin/hey-computer-viewer.rs"
 name = "hey-computer-bridge"
 path = "src/bin/hey-computer-bridge.rs"
 
+[[bin]]
+name = "hc-sandbox-runner"
+path = "src/bin/hc-sandbox-runner.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 axum = { version = "0.8", features = ["ws", "json", "macros"] }

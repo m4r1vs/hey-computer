@@ -1096,6 +1096,7 @@ async fn run_agent_job(
             interrupt: false,
             thread_hop: 0,
             origin: None,
+            sandbox_caller: false,
         },
         Sink::Client(tx),
     ) {

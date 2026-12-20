@@ -3626,6 +3626,7 @@ fi
                     open_viewer: true,
                     exec: true,
                     tts: true,
+                    coding: true,
                 },
                 last_seen_at_ms: 1_700_000_000_000,
             })

@@ -97,6 +97,7 @@ impl MockPlatform {
                     open_viewer: true,
                     exec: true,
                     tts: true,
+                    coding: true,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),

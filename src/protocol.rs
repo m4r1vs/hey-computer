@@ -44,8 +44,10 @@
 //!
 //! A line the daemon cannot use gets `{"type":"error","message":"…"}`.
 
+use std::fmt;
 use std::path::PathBuf;
 
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// The longest request line the daemon reads. Allows up to 16 MiB of raw
@@ -391,6 +393,95 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Reserved non-zero `turn_id` used exclusively by the server for direct
+/// human-authenticated CLI/Web/mTLS coding RPCs when no LLM turn is active.
+/// Never accepted for `NodeRpc::Exec` (which always requires an active human
+/// ACP tool-call turn), and omitted from `audit_log.turn_id`.
+pub const DIRECT_HUMAN_CODING_TURN_ID: u64 = 1u64 << 62;
+
+/// Execution target for dual-mode coding orchestration (`auto`, `local`,
+/// `local:<device_id_or_name>`, or `sandbox`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingTarget {
+    #[default]
+    Auto,
+    /// Local execution: empty string = local daemon; non-empty = host node name or device ID.
+    Local(String),
+    Sandbox,
+}
+
+impl CodingTarget {
+    /// Parse a user- or wire-supplied target specification:
+    /// `"auto"`, `"local"`, `"local:<host_or_device_id>"`, or `"sandbox"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("sandbox") {
+            return Ok(Self::Sandbox);
+        }
+        if trimmed.eq_ignore_ascii_case("local") {
+            return Ok(Self::Local(String::new()));
+        }
+        if let Some((prefix, rest)) = trimmed.split_once(':')
+            && prefix.eq_ignore_ascii_case("local")
+        {
+            let host = rest.trim();
+            if host.is_empty() || host.len() > 128 {
+                bail!("invalid coding target `{raw}`: host after `local:` must be 1..=128 bytes");
+            }
+            if host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+            {
+                bail!(
+                    "invalid coding target `{raw}`: host must not contain whitespace, `/`, or control characters"
+                );
+            }
+            return Ok(Self::Local(host.to_string()));
+        }
+        bail!(
+            "invalid coding target `{raw}` (expected `auto`, `local`, `local:<host>`, or `sandbox`)"
+        )
+    }
+
+    /// Format as a canonical `target_host` string (`"auto"`, `"local"`, `"local:<host>"`, `"sandbox"`).
+    pub fn as_target_host(&self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Local(host) if host.is_empty() => "local".to_string(),
+            Self::Local(host) => format!("local:{host}"),
+            Self::Sandbox => "sandbox".to_string(),
+        }
+    }
+
+    /// Return the explicit host/device identifier for `Local("<host>")`, if non-empty.
+    pub fn local_host(&self) -> Option<&str> {
+        match self {
+            Self::Local(host) if !host.is_empty() => Some(host.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Format a persisted `target_host` for a specific connected Host Node `device_id`.
+    pub fn format_local_device(device_id: &str) -> String {
+        format!("local:{device_id}")
+    }
+
+    /// Extract the Host Node `device_id` from a persisted `"local:<device_id>"` value.
+    pub fn parse_local_device_id(target_host: &str) -> Option<&str> {
+        target_host.strip_prefix("local:").filter(|s| !s.is_empty())
+    }
+}
+
+impl fmt::Display for CodingTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_target_host())
+    }
+}
+
 fn default_coding_answer_action() -> String {
     "accept".to_string()
 }
@@ -624,7 +715,8 @@ pub enum Request {
     CodingStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cli: Option<String>,
-        cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_slug: Option<String>,
@@ -632,6 +724,10 @@ pub enum Request {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
         /// Optional spawning assistant turn ID (used for cancel cascade).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_turn_id: Option<u64>,
@@ -640,6 +736,25 @@ pub enum Request {
         /// parent association when `parent_turn_id` is omitted.
         #[serde(default, skip_serializing_if = "is_false")]
         from_agent_turn: bool,
+    },
+    /// Unified listing of coding sessions across server SQLite, connected host
+    /// nodes, and server sandboxes.
+    CodingList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default)]
+        include_terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+    /// Fetch the clean final output report for an orchestrated coding session
+    /// across local, remote host node, or sandbox targets.
+    CodingOutput {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<usize>,
     },
     /// Send a follow-up prompt to an idle orchestrated coding-CLI session.
     CodingSend {
@@ -907,6 +1022,76 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// Static metadata-only snake_case variant name for security auditing (`SEC-10`).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Ask { .. } => "ask",
+            Self::Attach { .. } => "attach",
+            Self::AnswerQuestion { .. } => "answer_question",
+            Self::ThreadNotify { .. } => "thread_notify",
+            Self::ThreadList { .. } => "thread_list",
+            Self::ThreadRead { .. } => "thread_read",
+            Self::ThreadAttach { .. } => "thread_attach",
+            Self::ThreadSendMessage { .. } => "thread_send_message",
+            Self::ThreadCheckInbox { .. } => "thread_check_inbox",
+            Self::ThreadCancel { .. } => "thread_cancel",
+            Self::ThreadWaitCoding { .. } => "thread_wait_coding",
+            Self::Cancel { .. } => "cancel",
+            Self::Status => "status",
+            Self::Speak { .. } => "speak",
+            Self::ReadAloud { .. } => "read_aloud",
+            Self::ScheduleReload => "schedule_reload",
+            Self::ScheduleRun { .. } => "schedule_run",
+            Self::MemoryReload => "memory_reload",
+            Self::NotifyHold { .. } => "notify_hold",
+            Self::DraftResume { .. } => "draft_resume",
+            Self::TagConversationProject { .. } => "tag_conversation_project",
+            Self::ProjectsReload => "projects_reload",
+            Self::CodingStart { .. } => "coding_start",
+            Self::CodingList { .. } => "coding_list",
+            Self::CodingOutput { .. } => "coding_output",
+            Self::CodingSend { .. } => "coding_send",
+            Self::CodingAnswer { .. } => "coding_answer",
+            Self::CodingStatus { .. } => "coding_status",
+            Self::CodingWait { .. } => "coding_wait",
+            Self::CodingTakeover { .. } => "coding_takeover",
+            Self::CodingHandback { .. } => "coding_handback",
+            Self::CodingStop { .. } => "coding_stop",
+            Self::HistoryFeed { .. } => "history_feed",
+            Self::TurnGet { .. } => "turn_get",
+            Self::ConversationGet { .. } => "conversation_get",
+            Self::LastGet { .. } => "last_get",
+            Self::RecallSearch { .. } => "recall_search",
+            Self::ScheduleList { .. } => "schedule_list",
+            Self::ScheduleGet { .. } => "schedule_get",
+            Self::ScheduleAdd { .. } => "schedule_add",
+            Self::ScheduleSetEnabled { .. } => "schedule_set_enabled",
+            Self::ScheduleRemove { .. } => "schedule_remove",
+            Self::DraftList { .. } => "draft_list",
+            Self::DraftGet { .. } => "draft_get",
+            Self::MemoryInspect => "memory_inspect",
+            Self::MemoryWrite { .. } => "memory_write",
+            Self::MemoryAppend { .. } => "memory_append",
+            Self::ProjectsList { .. } => "projects_list",
+            Self::ProjectGet { .. } => "project_get",
+            Self::ProjectMemoryWrite { .. } => "project_memory_write",
+            Self::DeviceList => "device_list",
+            Self::DeviceCreateEnrollToken { .. } => "device_create_enroll_token",
+            Self::DeviceRevoke { .. } => "device_revoke",
+            Self::PasskeyBootstrapCreate { .. } => "passkey_bootstrap_create",
+            Self::ServerCaInfo => "server_ca_info",
+            Self::AuditList { .. } => "audit_list",
+            Self::HostList { .. } => "host_list",
+            Self::HostProbeContext { .. } => "host_probe_context",
+            Self::HostExec { .. } => "host_exec",
+            Self::HostPresent { .. } => "host_present",
+            Self::HostClipboardCopy { .. } => "host_clipboard_copy",
+            Self::HostOpenUrl { .. } => "host_open_url",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -1092,6 +1277,20 @@ pub enum Reply {
     CodingResult {
         payload: serde_json::Value,
     },
+    /// Unified coding session list across local, host-node, and sandbox targets.
+    CodingList {
+        sessions: Vec<crate::coding::DiscoveredCodingSession>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
+    /// Output artifact text for one orchestrated coding session.
+    CodingOutput {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_output_path: Option<String>,
+        #[serde(default)]
+        truncated: bool,
+    },
     HistoryFeed {
         now_ms: i64,
         items: Vec<crate::store::HistoryItem>,
@@ -1203,6 +1402,8 @@ pub struct NodeCapabilities {
     pub open_viewer: bool,
     pub exec: bool,
     pub tts: bool,
+    #[serde(default)]
+    pub coding: bool,
 }
 
 impl NodeCapabilities {
@@ -1218,6 +1419,7 @@ impl NodeCapabilities {
             (self.open_viewer, "open_viewer"),
             (self.exec, "exec"),
             (self.tts, "tts"),
+            (self.coding, "coding"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1244,6 +1446,7 @@ impl NodeCapabilities {
                 "open_viewer" => caps.open_viewer = true,
                 "exec" => caps.exec = true,
                 "tts" => caps.tts = true,
+                "coding" => caps.coding = true,
                 _ => {}
             }
         }
@@ -1261,6 +1464,7 @@ impl NodeCapabilities {
             open_viewer: self.open_viewer && other.open_viewer,
             exec: self.exec && other.exec,
             tts: self.tts && other.tts,
+            coding: self.coding && other.coding,
         }
     }
 }
@@ -1277,8 +1481,9 @@ pub struct NodePresence {
     pub capabilities: NodeCapabilities,
 }
 
-/// Execution provenance carried by privileged [`NodeRpc::Exec`] calls so both
-/// the server and host node can independently enforce `SEC-4`.
+/// Execution provenance carried by privileged [`NodeRpc::Exec`] and mutating
+/// `NodeRpc::Coding*` calls so both the server and host node can independently
+/// enforce `SEC-4`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeExecAuth {
@@ -1286,6 +1491,19 @@ pub struct NodeExecAuth {
     pub conversation_id: u64,
     pub actor: Actor,
     pub lane: crate::store::Lane,
+}
+
+impl NodeExecAuth {
+    /// Construct server-side provenance for a direct human-authenticated
+    /// interactive coding CLI/Web/mTLS request (when no LLM turn is active).
+    pub fn direct_human_coding() -> Self {
+        Self {
+            turn_id: DIRECT_HUMAN_CODING_TURN_ID,
+            conversation_id: 0,
+            actor: Actor::Human,
+            lane: crate::store::Lane::Thread,
+        }
+    }
 }
 
 /// Notification urgency level for remote [`NodePresentation`] payloads.
@@ -1376,6 +1594,80 @@ pub enum NodeRpc {
         timeout_secs: Option<u64>,
         auth: NodeExecAuth,
     },
+    CodingStart {
+        session_id: String,
+        cli: String,
+        cwd: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_conv_id: Option<String>,
+        auth: NodeExecAuth,
+    },
+    CodingSend {
+        session_id: String,
+        prompt: String,
+        auth: NodeExecAuth,
+    },
+    CodingAnswer {
+        session_id: String,
+        #[serde(default = "default_coding_answer_action")]
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        auth: NodeExecAuth,
+    },
+    CodingTakeover {
+        session_id: String,
+        conv_id: String,
+        cli: String,
+        cwd: String,
+        auth: NodeExecAuth,
+    },
+    CodingHandback {
+        session_id: String,
+        conv_id: String,
+        cli: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmux_pane: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        followup_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handed_off_at_ms: Option<i64>,
+        auth: NodeExecAuth,
+    },
+    CodingStop {
+        session_id: String,
+        auth: NodeExecAuth,
+    },
+    CodingOutput {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<usize>,
+        auth: NodeExecAuth,
+    },
+    CodingDiscover {
+        #[serde(default)]
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    CodingCheckRepo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_slug: Option<String>,
+    },
 }
 
 /// Typed result returned by a host node for a [`NodeRpc`].
@@ -1394,9 +1686,81 @@ pub enum NodeRpcResult {
         truncated: bool,
         duration_ms: u64,
     },
+    CodingStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    CodingTakeoverWindow {
+        tmux_session_id: String,
+        tmux_window_id: String,
+        tmux_pane_id: String,
+        resolved_cwd: String,
+        #[serde(default)]
+        cwd_fell_back: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused_window: Option<String>,
+    },
+    CodingHandbackOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_turn_summary: Option<String>,
+    },
+    CodingOutput {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_output_path: Option<String>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    CodingSessions {
+        sessions: Vec<crate::coding::DiscoveredCodingSession>,
+    },
+    CodingRepoCheck {
+        exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_cwd: Option<String>,
+    },
     Error {
         code: NodeErrorCode,
         message: String,
+    },
+}
+
+/// Asynchronous lifecycle event emitted by a Host Node's coding driver pool
+/// back to the central server over `/v1/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeCodingEvent {
+    ConvIdLearned {
+        conv_id: String,
+    },
+    NeedsAttention {
+        question: crate::store::CodingPendingQuestion,
+    },
+    TurnRunning,
+    TurnCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        final_text: String,
+        #[serde(default)]
+        truncated: bool,
+    },
+    TurnFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        error: String,
+    },
+    Stopped {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_id: Option<String>,
     },
 }
 
@@ -1475,6 +1839,10 @@ pub enum WsClientFrame {
         turn_id: Option<u64>,
         #[serde(default)]
         reason: String,
+    },
+    CodingEvent {
+        session_id: String,
+        event: Box<NodeCodingEvent>,
     },
 }
 
@@ -1762,7 +2130,7 @@ mod tests {
                 distill: false,
                 schedule_id: Some(7),
                 automated: false,
-                project: Some("meetovo-mcp".to_string()),
+                project: Some("demo-mcp".to_string()),
                 caller: Some(CallerKind::Claude),
                 caller_cwd: Some(PathBuf::from("/home/user/repo")),
                 depth: 1,
@@ -1868,7 +2236,7 @@ mod tests {
             },
             Request::TagConversationProject {
                 conversation_id: Some(12),
-                project_slug: Some("meetovo-mcp".to_string()),
+                project_slug: Some("demo-mcp".to_string()),
             },
             Request::TagConversationProject {
                 conversation_id: Some(12),
@@ -1876,7 +2244,7 @@ mod tests {
             },
             Request::TagConversationProject {
                 conversation_id: None,
-                project_slug: Some("meetovo-mcp".to_string()),
+                project_slug: Some("demo-mcp".to_string()),
             },
             Request::TagConversationProject {
                 conversation_id: None,
@@ -1885,13 +2253,25 @@ mod tests {
             Request::ProjectsReload,
             Request::CodingStart {
                 cli: Some("claude".to_string()),
-                cwd: PathBuf::from("/tmp/repo"),
+                cwd: Some(PathBuf::from("/tmp/repo")),
                 prompt: "Fix test".to_string(),
-                project_slug: Some("meetovo-mcp".to_string()),
+                project_slug: Some("demo-mcp".to_string()),
                 title: Some("Fix test".to_string()),
                 model: None,
+                target: Some("local:workstation-a".to_string()),
+                repo: Some("demo".to_string()),
                 parent_turn_id: Some(42),
                 from_agent_turn: true,
+            },
+            Request::CodingList {
+                limit: Some(25),
+                query: Some("demo".to_string()),
+                include_terminal: true,
+                target: Some("sandbox".to_string()),
+            },
+            Request::CodingOutput {
+                id: "cs-1".to_string(),
+                tail: Some(50),
             },
             Request::CodingSend {
                 id: "cs-1".to_string(),
@@ -2015,7 +2395,7 @@ mod tests {
             turn_id: 14,
             status: ThreadRunState::NeedsAttention,
             profile: Some("deep".to_string()),
-            project_slug: Some("meetovo-mcp".to_string()),
+            project_slug: Some("demo-mcp".to_string()),
             title: "Deploy release".to_string(),
             latest_status: Some("Waiting on approval".to_string()),
             pending_question: Some(sample_question.clone()),
@@ -2075,7 +2455,7 @@ mod tests {
                 conversation_id: None,
                 profile: Some("deep".to_string()),
                 tool_icons: vec!["\u{e8a4}".to_string()],
-                project_slug: Some("meetovo-mcp".to_string()),
+                project_slug: Some("demo-mcp".to_string()),
                 status_notes: vec![sample_note.clone()],
             },
             Reply::ThreadSnapshot {
@@ -2084,7 +2464,7 @@ mod tests {
                 status: ThreadRunState::NeedsAttention,
                 request: "Deploy release".to_string(),
                 profile: Some("deep".to_string()),
-                project_slug: Some("meetovo-mcp".to_string()),
+                project_slug: Some("demo-mcp".to_string()),
                 text_so_far: "Checking tests...".to_string(),
                 progress: Some("Waiting on confirmation".to_string()),
                 status_notes: vec![sample_note.clone()],
@@ -2205,6 +2585,15 @@ mod tests {
             },
             Reply::CodingResult {
                 payload: serde_json::json!({"id": "cs-1", "status": "idle"}),
+            },
+            Reply::CodingList {
+                sessions: vec![],
+                warnings: vec!["node offline".to_string()],
+            },
+            Reply::CodingOutput {
+                text: "done".to_string(),
+                last_output_path: Some("/var/lib/hc/artifacts/coding-cs-1.md".to_string()),
+                truncated: false,
             },
             Reply::Error {
                 message: "bad".to_string(),
@@ -2534,13 +2923,23 @@ mod tests {
     fn node_types_and_v2_frames_round_trip() {
         assert_eq!(WS_PROTOCOL_VERSION, 2);
 
-        let caps = NodeCapabilities::from_names(["gather_context", "present", "exec", "unknown"]);
-        assert_eq!(caps.to_names(), vec!["gather_context", "present", "exec"]);
+        let caps = NodeCapabilities::from_names([
+            "gather_context",
+            "present",
+            "exec",
+            "coding",
+            "unknown",
+        ]);
+        assert_eq!(
+            caps.to_names(),
+            vec!["gather_context", "present", "exec", "coding"]
+        );
+        assert!(caps.coding);
         assert!(!caps.clipboard_copy);
         assert_eq!(NodeCapabilities::from_names(caps.to_names()), caps);
         assert_eq!(
-            caps.intersect(NodeCapabilities::from_names(["present", "tts"])),
-            NodeCapabilities::from_names(["present"])
+            caps.intersect(NodeCapabilities::from_names(["present", "tts", "coding"])),
+            NodeCapabilities::from_names(["present", "coding"])
         );
 
         let presence = NodePresence {
@@ -2785,6 +3184,232 @@ mod tests {
         for rep in &host_replies {
             let encoded = serde_json::to_string(rep).unwrap();
             assert_eq!(&serde_json::from_str::<Reply>(&encoded).unwrap(), rep);
+        }
+    }
+
+    #[test]
+    fn coding_target_and_node_coding_protocol_round_trip() {
+        assert_eq!(CodingTarget::parse("auto").unwrap(), CodingTarget::Auto);
+        assert_eq!(CodingTarget::parse("AUTO").unwrap(), CodingTarget::Auto);
+        assert_eq!(
+            CodingTarget::parse("local").unwrap(),
+            CodingTarget::Local(String::new())
+        );
+        assert_eq!(
+            CodingTarget::parse("local:workstation-a").unwrap(),
+            CodingTarget::Local("workstation-a".to_string())
+        );
+        assert_eq!(
+            CodingTarget::parse("sandbox").unwrap(),
+            CodingTarget::Sandbox
+        );
+        assert_eq!(CodingTarget::Auto.to_string(), "auto");
+        assert_eq!(CodingTarget::Local(String::new()).to_string(), "local");
+        assert_eq!(
+            CodingTarget::Local("dev-1".to_string()).to_string(),
+            "local:dev-1"
+        );
+        assert_eq!(CodingTarget::Sandbox.to_string(), "sandbox");
+        assert_eq!(CodingTarget::format_local_device("dev-1"), "local:dev-1");
+        assert_eq!(
+            CodingTarget::parse_local_device_id("local:dev-1"),
+            Some("dev-1")
+        );
+        assert_eq!(CodingTarget::parse_local_device_id("local"), None);
+        assert_eq!(CodingTarget::parse_local_device_id("sandbox"), None);
+
+        for bad in [
+            "local:",
+            "local:bad/host",
+            "local:a b",
+            "remote:foo",
+            "other",
+        ] {
+            assert!(CodingTarget::parse(bad).is_err(), "expected err for {bad}");
+        }
+
+        // Backward-compatible CodingStart JSON with string `cwd` and omitted `target`/`repo`.
+        let legacy: Request = serde_json::from_str(
+            r#"{"type":"coding_start","cwd":"/tmp/demo","prompt":"run tests"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            Request::CodingStart {
+                cwd: Some(ref p),
+                target: None,
+                repo: None,
+                ..
+            } if p == &PathBuf::from("/tmp/demo")
+        ));
+
+        // New CodingStart JSON with omitted `cwd` and explicit `target`/`repo`.
+        let sandbox_start: Request = serde_json::from_str(
+            r#"{"type":"coding_start","target":"sandbox","repo":"demo","prompt":"run tests"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            sandbox_start,
+            Request::CodingStart {
+                cwd: None,
+                target: Some(ref t),
+                repo: Some(ref r),
+                ..
+            } if t == "sandbox" && r == "demo"
+        ));
+
+        let auth = NodeExecAuth {
+            turn_id: 42,
+            conversation_id: 7,
+            actor: Actor::Human,
+            lane: crate::store::Lane::Thread,
+        };
+        let coding_rpcs = [
+            NodeRpc::CodingStart {
+                session_id: "cs-1".to_string(),
+                cli: "claude".to_string(),
+                cwd: "/tmp/repo".to_string(),
+                prompt: "fix tests".to_string(),
+                project_slug: Some("demo".to_string()),
+                title: Some("Fix tests".to_string()),
+                model: None,
+                resume_conv_id: None,
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingSend {
+                session_id: "cs-1".to_string(),
+                prompt: "next".to_string(),
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingAnswer {
+                session_id: "cs-1".to_string(),
+                action: "accept".to_string(),
+                answers: Some(serde_json::json!({"question_0": "Yes"})),
+                text: None,
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingTakeover {
+                session_id: "cs-1".to_string(),
+                conv_id: "11111111-2222-3333-4444-555555555555".to_string(),
+                cli: "claude".to_string(),
+                cwd: "/tmp/repo".to_string(),
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingHandback {
+                session_id: "cs-1".to_string(),
+                conv_id: "11111111-2222-3333-4444-555555555555".to_string(),
+                cli: "claude".to_string(),
+                cwd: "/tmp/repo".to_string(),
+                tmux_pane: Some("%11".to_string()),
+                model: None,
+                followup_prompt: Some("finish up".to_string()),
+                handed_off_at_ms: Some(1_700_000_000_000),
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingStop {
+                session_id: "cs-1".to_string(),
+                auth: auth.clone(),
+            },
+            NodeRpc::CodingOutput {
+                session_id: "cs-1".to_string(),
+                tail: Some(20),
+                auth,
+            },
+            NodeRpc::CodingDiscover {
+                limit: 30,
+                query: Some("demo".to_string()),
+            },
+            NodeRpc::CodingCheckRepo {
+                path: Some("/tmp/repo".to_string()),
+                repo_slug: Some("demo".to_string()),
+            },
+        ];
+        for rpc in &coding_rpcs {
+            let encoded = serde_json::to_string(rpc).unwrap();
+            assert_eq!(&serde_json::from_str::<NodeRpc>(&encoded).unwrap(), rpc);
+        }
+
+        // Verify deny_unknown_fields on new NodeRpc variants.
+        assert!(
+            serde_json::from_str::<NodeRpc>(
+                r#"{"kind":"coding_check_repo","path":"/tmp","extra":1}"#
+            )
+            .is_err()
+        );
+
+        let coding_results = [
+            NodeRpcResult::CodingStarted {
+                conv_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+                title: Some("Fix tests".to_string()),
+            },
+            NodeRpcResult::CodingTakeoverWindow {
+                tmux_session_id: "$1".to_string(),
+                tmux_window_id: "@2".to_string(),
+                tmux_pane_id: "%3".to_string(),
+                resolved_cwd: "/tmp/repo".to_string(),
+                cwd_fell_back: false,
+                focused_window: Some("0x1234".to_string()),
+            },
+            NodeRpcResult::CodingHandbackOk {
+                user_turn_summary: Some("ran cargo test".to_string()),
+            },
+            NodeRpcResult::CodingOutput {
+                text: "all green".to_string(),
+                last_output_path: None,
+                truncated: false,
+            },
+            NodeRpcResult::CodingSessions { sessions: vec![] },
+            NodeRpcResult::CodingRepoCheck {
+                exists: true,
+                resolved_cwd: Some("/tmp/repo".to_string()),
+            },
+        ];
+        for res in &coding_results {
+            let encoded = serde_json::to_string(res).unwrap();
+            assert_eq!(
+                &serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
+                res
+            );
+        }
+
+        let coding_events = [
+            NodeCodingEvent::ConvIdLearned {
+                conv_id: "11111111-2222-3333-4444-555555555555".to_string(),
+            },
+            NodeCodingEvent::NeedsAttention {
+                question: crate::store::CodingPendingQuestion {
+                    message: "Proceed?".to_string(),
+                    mode: "form".to_string(),
+                    tool_call_id: None,
+                    questions: vec![],
+                    requested_schema: None,
+                },
+            },
+            NodeCodingEvent::TurnRunning,
+            NodeCodingEvent::TurnCompleted {
+                conv_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+                title: Some("Done".to_string()),
+                summary: "All tests passed".to_string(),
+                final_text: "All tests passed.".to_string(),
+                truncated: false,
+            },
+            NodeCodingEvent::TurnFailed {
+                conv_id: None,
+                title: None,
+                error: "exit 1".to_string(),
+            },
+            NodeCodingEvent::Stopped { conv_id: None },
+        ];
+        for ev in coding_events {
+            let frame = WsClientFrame::CodingEvent {
+                session_id: "cs-1".to_string(),
+                event: Box::new(ev),
+            };
+            let encoded = serde_json::to_string(&frame).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WsClientFrame>(&encoded).unwrap(),
+                frame
+            );
         }
     }
 }

@@ -362,7 +362,7 @@ enum Command {
         #[arg(long)]
         url: Option<String>,
         /// Single-use bootstrap token issued by the server.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         token: String,
         /// Directory to store client mTLS credentials (defaults to [client].cert_dir).
         #[arg(long)]
@@ -708,14 +708,20 @@ enum ProjectMemoryCommand {
 
 #[derive(Debug, Subcommand)]
 enum CodingCommand {
-    /// Fast discovery of live and recent Claude Code and Antigravity sessions (works offline).
+    /// Unified discovery of live and recent coding sessions across local, host nodes, and sandboxes.
     List {
         /// Maximum sessions to return.
         #[arg(short = 'n', long, default_value_t = 30)]
         limit: usize,
-        /// Substring filter over title, cwd, project, tmux window, or session ID.
+        /// Substring filter over title, cwd, project, target host, tmux window, or session ID.
         #[arg(short = 'q', long, value_name = "QUERY")]
         query: Option<String>,
+        /// Include exited/failed terminal managed sessions.
+        #[arg(long)]
+        include_terminal: bool,
+        /// Filter by target (`auto`, `local`, `local:<host>`, or `sandbox`).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
         /// Emit structured JSON.
         #[arg(long)]
         json: bool,
@@ -746,9 +752,15 @@ enum CodingCommand {
     },
     /// Start a new daemon-orchestrated coding session.
     Start {
-        /// Working directory for the coding session.
+        /// Working directory for the coding session (optional when targeting a sandbox with `--repo` / `--project`).
         #[arg(long, value_name = "PATH")]
-        cwd: PathBuf,
+        cwd: Option<PathBuf>,
+        /// Execution target (`auto`, `local`, `local:<host>`, or `sandbox`).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+        /// Repository URL or configured `[coding.sandbox.repos.<slug>]` key.
+        #[arg(long, value_name = "URL_OR_SLUG")]
+        repo: Option<String>,
         /// Explicit coding CLI (`claude` or `agy`); defaults from project/CWD/config.
         #[arg(long, value_enum)]
         cli: Option<CodingCliArg>,
@@ -827,6 +839,11 @@ enum CodingCommand {
         /// Emit structured JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Attach an interactive terminal over mTLS WSS PTY to a server sandbox coding session.
+    Attach {
+        /// Managed coding session ID.
+        id: String,
     },
     /// Hand an interactive takeover tmux pane back to the daemon orchestrator.
     Handback {
@@ -1640,8 +1657,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             projects_cmd(&config, &transport, action).await
         }
         Command::Coding { action } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            coding_cmd(&config, &socket, action).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            coding_cmd(&config, &transport, action).await
         }
         Command::Enroll {
             url,
@@ -4841,21 +4859,54 @@ fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()
 
 async fn coding_cmd(
     config: &Config,
-    socket: &Path,
+    transport: &transport::Transport,
     action: Option<CodingCommand>,
 ) -> Result<ExitCode> {
     let action = action.unwrap_or(CodingCommand::List {
         limit: 30,
         query: None,
+        include_terminal: false,
+        target: None,
         json: false,
     });
     let state_dir = config.state_dir()?;
     match action {
-        CodingCommand::List { limit, query, json } => {
-            let sessions = coding::discover_coding_sessions(&state_dir, limit, query.as_deref())?;
+        CodingCommand::List {
+            limit,
+            query,
+            include_terminal,
+            target,
+            json,
+        } => {
+            let (sessions, warnings) = match transport
+                .request(&Request::CodingList {
+                    limit: Some(limit),
+                    query: query.clone(),
+                    include_terminal,
+                    target: target.clone(),
+                })
+                .await
+            {
+                Ok(Reply::CodingList { sessions, warnings }) => (sessions, warnings),
+                Ok(other) => return unexpected(other),
+                Err(e) if e.downcast_ref::<NotRunning>().is_some() => (
+                    coding::discover_coding_sessions(&state_dir, limit, query.as_deref())?,
+                    Vec::new(),
+                ),
+                Err(e) => return Err(e),
+            };
             if json {
-                println!("{}", serde_json::to_string(&sessions)?);
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "sessions": sessions,
+                        "warnings": warnings,
+                    }))?
+                );
                 return Ok(ExitCode::SUCCESS);
+            }
+            for w in &warnings {
+                eprintln!("warning: {w}");
             }
             if sessions.is_empty() {
                 println!("no coding sessions found");
@@ -4873,6 +4924,18 @@ async fn coding_cmd(
                     .as_deref()
                     .map(|p| format!(" [{p}]"))
                     .unwrap_or_default();
+                let target_label = if let Some(ref name) = s.target_host_name {
+                    format!(" @{name}")
+                } else if !s.target_host.is_empty() && s.target_host != "local" {
+                    format!(" @{}", s.target_host)
+                } else {
+                    String::new()
+                };
+                let sb_label = s
+                    .sandbox_id
+                    .as_deref()
+                    .map(|sb| format!(" ({sb})"))
+                    .unwrap_or_default();
                 let status = match s.status {
                     coding::DiscoveredSessionStatus::Running => "running",
                     coding::DiscoveredSessionStatus::Idle => "idle",
@@ -4883,7 +4946,7 @@ async fn coding_cmd(
                     coding::DiscoveredSessionStatus::Failed => "failed",
                 };
                 println!(
-                    "{live} {:<6} {:<15} {}{pane}{proj}  {}  ({})",
+                    "{live} {:<6} {:<15} {}{target_label}{sb_label}{pane}{proj}  {}  ({})",
                     s.cli.as_str(),
                     status,
                     s.session_id,
@@ -4948,6 +5011,9 @@ async fn coding_cmd(
                     updated_at_ms: store::unix_timestamp_ms(),
                     project_slug: None,
                     managed: None,
+                    target_host: "local".to_string(),
+                    target_host_name: None,
+                    sandbox_id: None,
                 }
             };
             if let Some(p) = pane {
@@ -4975,6 +5041,8 @@ async fn coding_cmd(
         }
         CodingCommand::Start {
             cwd,
+            target,
+            repo,
             cli,
             project,
             title,
@@ -4983,6 +5051,14 @@ async fn coding_cmd(
             json,
             prompt,
         } => {
+            if cwd.is_none() && repo.is_none() && project.is_none() {
+                anyhow::bail!(
+                    "coding start requires --cwd <PATH>, --repo <URL_OR_SLUG>, or --project <SLUG>"
+                );
+            }
+            if let Some(ref t) = target {
+                protocol::CodingTarget::parse(t)?;
+            }
             let prompt_text = text_or_stdin(prompt).await?;
             if prompt_text.trim().is_empty() {
                 anyhow::bail!("coding session prompt must not be empty");
@@ -4996,10 +5072,12 @@ async fn coding_cmd(
                 project_slug: project,
                 title,
                 model,
+                target,
+                repo,
                 parent_turn_id: turn_id,
                 from_agent_turn,
             };
-            match ipc::request(socket, &req).await? {
+            match transport.request(&req).await? {
                 Reply::CodingResult { payload } => {
                     print_coding_payload(&payload, json)?;
                     Ok(ExitCode::SUCCESS)
@@ -5012,14 +5090,12 @@ async fn coding_cmd(
             if prompt_text.trim().is_empty() {
                 anyhow::bail!("coding turn prompt must not be empty");
             }
-            match ipc::request(
-                socket,
-                &Request::CodingSend {
+            match transport
+                .request(&Request::CodingSend {
                     id,
                     prompt: prompt_text,
-                },
-            )
-            .await?
+                })
+                .await?
             {
                 Reply::CodingResult { payload } => {
                     print_coding_payload(&payload, json)?;
@@ -5061,16 +5137,14 @@ async fn coding_cmd(
             if action == "accept" && answers.is_none() && text_opt.is_none() {
                 anyhow::bail!("provide answer text, --answers-json, --decline, or --cancel");
             }
-            match ipc::request(
-                socket,
-                &Request::CodingAnswer {
+            match transport
+                .request(&Request::CodingAnswer {
                     id,
                     action: action.to_string(),
                     answers,
                     text: text_opt,
-                },
-            )
-            .await?
+                })
+                .await?
             {
                 Reply::CodingResult { payload } => {
                     print_coding_payload(&payload, json)?;
@@ -5080,7 +5154,10 @@ async fn coding_cmd(
             }
         }
         CodingCommand::Status { id, json } => {
-            match ipc::request(socket, &Request::CodingStatus { id: id.clone() }).await {
+            match transport
+                .request(&Request::CodingStatus { id: id.clone() })
+                .await
+            {
                 Ok(Reply::CodingResult { payload }) => {
                     print_coding_payload(&payload, json)?;
                     Ok(ExitCode::SUCCESS)
@@ -5118,15 +5195,13 @@ async fn coding_cmd(
             poll_secs,
             json,
         } => {
-            match ipc::request(
-                socket,
-                &Request::CodingWait {
+            match transport
+                .request(&Request::CodingWait {
                     ids: ids.clone(),
                     timeout_ms: None,
                     caller_turn_id: None,
-                },
-            )
-            .await
+                })
+                .await
             {
                 Ok(Reply::CodingResult { payload }) => {
                     let matched: Vec<serde_json::Value> = payload
@@ -5212,7 +5287,7 @@ async fn coding_cmd(
             }
         }
         CodingCommand::Takeover { id, json } => {
-            match ipc::request(socket, &Request::CodingTakeover { id }).await? {
+            match transport.request(&Request::CodingTakeover { id }).await? {
                 Reply::CodingResult { payload } => {
                     print_coding_payload(&payload, json)?;
                     Ok(ExitCode::SUCCESS)
@@ -5220,6 +5295,7 @@ async fn coding_cmd(
                 other => unexpected(other),
             }
         }
+        CodingCommand::Attach { id } => coding_attach_cmd(config, transport, &id).await,
         CodingCommand::Handback {
             id,
             pane,
@@ -5230,19 +5306,41 @@ async fn coding_cmd(
             let final_prompt = prompt_flag
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!prompt.is_empty()).then(|| prompt.join(" ")));
-            let payload = coding::handback_pane(
-                &state_dir,
-                socket,
-                pane.as_deref(),
-                id.as_deref(),
-                final_prompt,
-            )
-            .await?;
-            print_coding_payload(&payload, json)?;
-            Ok(ExitCode::SUCCESS)
+            let is_remote_or_node =
+                transport.is_remote() || !transport::effective_api_url(config).is_empty();
+            if is_remote_or_node {
+                let session_id = resolve_handback_id_without_db(id.as_deref(), pane.as_deref())?;
+                match transport
+                    .request(&Request::CodingHandback {
+                        id: session_id,
+                        prompt: final_prompt,
+                    })
+                    .await?
+                {
+                    Reply::CodingResult { payload } => {
+                        print_coding_payload(&payload, json)?;
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    other => unexpected(other),
+                }
+            } else {
+                let local_socket = transport
+                    .local_socket()
+                    .ok_or_else(|| anyhow::anyhow!("local socket unavailable for handback"))?;
+                let payload = coding::handback_pane(
+                    &state_dir,
+                    local_socket,
+                    pane.as_deref(),
+                    id.as_deref(),
+                    final_prompt,
+                )
+                .await?;
+                print_coding_payload(&payload, json)?;
+                Ok(ExitCode::SUCCESS)
+            }
         }
         CodingCommand::Stop { id, json } => {
-            match ipc::request(socket, &Request::CodingStop { id }).await? {
+            match transport.request(&Request::CodingStop { id }).await? {
                 Reply::CodingResult { payload } => {
                     print_coding_payload(&payload, json)?;
                     Ok(ExitCode::SUCCESS)
@@ -5256,17 +5354,281 @@ async fn coding_cmd(
             path,
             json,
         } => {
-            let output = coding::read_coding_output_artifact(&state_dir, &id, tail)?;
-            if json {
-                println!("{}", serde_json::to_string(&output)?);
-            } else if path {
-                println!("{}", output.last_output_path);
-            } else if !output.text.is_empty() {
-                println!("{}", output.text);
+            match transport
+                .request(&Request::CodingOutput {
+                    id: id.clone(),
+                    tail,
+                })
+                .await
+            {
+                Ok(Reply::CodingOutput {
+                    text,
+                    last_output_path,
+                    truncated,
+                }) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "id": id,
+                                "text": text,
+                                "last_output_path": last_output_path,
+                                "truncated": truncated,
+                            }))?
+                        );
+                    } else if path {
+                        if let Some(p) = last_output_path {
+                            println!("{p}");
+                        } else {
+                            anyhow::bail!(
+                                "coding session `{id}` output is served remotely without a local artifact path"
+                            );
+                        }
+                    } else if !text.is_empty() {
+                        println!("{text}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Ok(other) => unexpected(other),
+                Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                    let output = coding::read_coding_output_artifact(&state_dir, &id, tail)?;
+                    if json {
+                        println!("{}", serde_json::to_string(&output)?);
+                    } else if path {
+                        println!("{}", output.last_output_path);
+                    } else if !output.text.is_empty() {
+                        println!("{}", output.text);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => Err(e),
             }
-            Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn resolve_handback_id_without_db(
+    explicit_id: Option<&str>,
+    pane_id: Option<&str>,
+) -> Result<String> {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(id.to_string());
+    }
+    if let Some(pane) = pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut cmd = std::process::Command::new("tmux");
+        if let Some(tmpdir) = coding::resolve_tmux_tmpdir() {
+            cmd.env("TMUX_TMPDIR", tmpdir);
+        }
+        if let Ok(output) = cmd
+            .args(["display-message", "-p", "-t", pane, "#{@hc_session_id}"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            && output.status.success()
+        {
+            let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !tag.is_empty() {
+                return Ok(tag);
+            }
+        }
+    }
+    if let Ok(env_id) = std::env::var("HC_SESSION_ID")
+        && !env_id.trim().is_empty()
+    {
+        return Ok(env_id.trim().to_string());
+    }
+    anyhow::bail!(
+        "could not resolve managed coding session id (pass --id, --pane, or run inside a managed tmux pane)"
+    )
+}
+
+struct TermiosGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+impl TermiosGuard {
+    fn enter_raw(fd: libc::c_int) -> Result<Option<Self>> {
+        // SAFETY: `isatty` inspects an integer fd without dereferencing memory.
+        if unsafe { libc::isatty(fd) } != 1 {
+            return Ok(None);
+        }
+        // SAFETY: zeroed `termios` immediately populated by `tcgetattr`.
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("tcgetattr failed");
+        }
+        let mut raw = original;
+        // SAFETY: `cfmakeraw` mutates only the local `termios` copy.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("tcsetattr(raw) failed");
+        }
+        Ok(Some(Self { fd, original }))
+    }
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the original `termios` captured from the same fd.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+fn current_terminal_size() -> (u16, u16) {
+    // SAFETY: zeroed `winsize` populated by `ioctl(TIOCGWINSZ)`.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO] {
+        // SAFETY: `TIOCGWINSZ` writes into `&mut ws` for a valid TTY fd.
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return coding::pty::clamp_pty_size(ws.ws_col, ws.ws_row);
+        }
+    }
+    (80, 24)
+}
+
+async fn coding_attach_cmd(
+    config: &Config,
+    transport: &transport::Transport,
+    session_id: &str,
+) -> Result<ExitCode> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::Connector;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    coding::validate_managed_session_id(session_id)?;
+    let remote = match transport {
+        transport::Transport::Remote(r) => std::sync::Arc::clone(r),
+        transport::Transport::LocalSocket(_) => {
+            std::sync::Arc::new(transport::RemoteClient::from_config(config).context(
+                "coding attach requires [client].api_url (or HEY_COMPUTER_API_URL) and enrolled mTLS credentials",
+            )?)
+        }
+    };
+
+    let (init_cols, init_rows) = current_terminal_size();
+    let url = remote.coding_pty_ws_url(session_id, init_cols, init_rows)?;
+    let ws_req = url
+        .as_str()
+        .into_client_request()
+        .with_context(|| format!("building PTY WebSocket request for {url}"))?;
+    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        ws_req,
+        None,
+        false,
+        Some(Connector::Rustls(remote.tls_config())),
+    )
+    .await
+    .with_context(|| format!("connecting to coding PTY endpoint {url}"))?;
+
+    let _raw_guard = TermiosGuard::enter_raw(libc::STDIN_FILENO)?;
+    let mut sigwinch =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            .context("installing SIGWINCH handler")?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing SIGTERM handler")?;
+
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut in_buf = vec![0u8; 16 * 1024];
+    let mut exit_code = ExitCode::SUCCESS;
+
+    loop {
+        tokio::select! {
+            _ = sigterm.recv() => {
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                exit_code = ExitCode::from(143);
+                break;
+            }
+            _ = sigwinch.recv() => {
+                let (cols, rows) = current_terminal_size();
+                let ctrl = serde_json::json!({
+                    "op": "resize",
+                    "cols": cols,
+                    "rows": rows,
+                })
+                .to_string();
+                if ws_tx.send(WsMessage::Text(ctrl.into())).await.is_err() {
+                    break;
+                }
+            }
+            read_res = stdin.read(&mut in_buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let _ = ws_tx.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if ws_tx
+                            .send(WsMessage::Binary(in_buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(msg_res) = maybe_msg else {
+                    break;
+                };
+                match msg_res {
+                    Ok(WsMessage::Binary(data)) => {
+                        if stdout.write_all(&data).await.is_err() || stdout.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WsMessage::Text(text)) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                            match val.get("op").and_then(serde_json::Value::as_str) {
+                                Some("exit") => {
+                                    let code = val
+                                        .get("code")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    exit_code = if code == 0 {
+                                        ExitCode::SUCCESS
+                                    } else {
+                                        ExitCode::from(u8::try_from(code).unwrap_or(1))
+                                    };
+                                    break;
+                                }
+                                Some("error") => {
+                                    drop(_raw_guard);
+                                    let msg = val
+                                        .get("message")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("PTY error");
+                                    eprintln!("hey-computer: {msg}");
+                                    return Ok(ExitCode::FAILURE);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(WsMessage::Ping(payload)) => {
+                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                    Ok(WsMessage::Pong(_) | WsMessage::Frame(_)) => {}
+                }
+            }
+        }
+    }
+
+    Ok(exit_code)
 }
 
 /// Refuse a request the daemon would refuse, before connecting: its line,

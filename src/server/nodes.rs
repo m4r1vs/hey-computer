@@ -3,6 +3,8 @@
 //! metadata-only audit logging.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,11 +14,19 @@ use uuid::Uuid;
 
 use crate::policy::Policy;
 use crate::protocol::{
-    Actor, HostSummary, NodeCapabilities, NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc,
-    NodeRpcResult, PushEvent, WsServerFrame,
+    Actor, DIRECT_HUMAN_CODING_TURN_ID, HostSummary, NodeCapabilities, NodeCodingEvent,
+    NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc, NodeRpcResult, PushEvent, WsServerFrame,
 };
 use crate::server::auth::AuthenticatedDevice;
 use crate::store::{self, AuditOutcome, Lane, NewAuditEvent, Store};
+
+/// Async callback receiving authenticated `(device_id, session_id, event)`
+/// updates emitted by connected Host Nodes over `/v1/ws`.
+pub type CodingEventSink = Arc<
+    dyn Fn(String, String, NodeCodingEvent) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 const MAX_LOCATION_TAG_CHARS: usize = 64;
 const MAX_WINDOW_HINT_CHARS: usize = 160;
@@ -141,6 +151,7 @@ pub struct NodeRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     store: Store,
     deny_policy: Arc<Policy>,
+    coding_event_sink: Arc<Mutex<Option<CodingEventSink>>>,
 }
 
 impl NodeRegistry {
@@ -149,6 +160,35 @@ impl NodeRegistry {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
             store,
             deny_policy: Arc::new(deny_policy.with_mandatory_node_exec_deny()),
+            coding_event_sink: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Register the server-side sink that consumes authenticated Host Node
+    /// coding lifecycle events (`WsClientFrame::CodingEvent`).
+    pub fn set_coding_event_sink(&self, sink: CodingEventSink) {
+        let mut guard = self
+            .coding_event_sink
+            .lock()
+            .expect("coding event sink mutex poisoned");
+        *guard = Some(sink);
+    }
+
+    /// Dispatch a Host Node coding lifecycle event using the server's
+    /// mTLS-authenticated `device_id` (never trusting any client-supplied ID).
+    pub async fn dispatch_coding_event(
+        &self,
+        device_id: &str,
+        session_id: String,
+        event: NodeCodingEvent,
+    ) {
+        let sink = self
+            .coding_event_sink
+            .lock()
+            .expect("coding event sink mutex poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            sink(device_id.to_string(), session_id, event).await;
         }
     }
 
@@ -333,14 +373,22 @@ impl NodeRegistry {
         let event_type = rpc_event_type(&rpc);
 
         // Server-side SEC-4: privileged host capabilities require an interactive
-        // human Thread turn with a valid turn_id.
+        // human Thread turn with a valid turn_id (and Exec never accepts direct
+        // non-turn CLI coding auth).
         if rpc_requires_human_thread(&rpc) {
-            let ctx_ok = auth_context.is_some_and(is_human_thread_auth);
-            let embedded_ok = match &rpc {
-                NodeRpc::Exec { auth, .. } => {
-                    is_human_thread_auth(auth) && auth_context.is_some_and(|ctx| ctx == auth)
+            let ctx_ok = match &rpc {
+                NodeRpc::Exec { .. } => auth_context.is_some_and(is_human_exec_auth),
+                _ => auth_context.is_some_and(is_human_thread_auth),
+            };
+            let embedded_ok = match rpc_embedded_auth(&rpc) {
+                Some(auth) => {
+                    let valid = match &rpc {
+                        NodeRpc::Exec { .. } => is_human_exec_auth(auth),
+                        _ => is_human_thread_auth(auth),
+                    };
+                    valid && auth_context.is_some_and(|ctx| ctx == auth)
                 }
-                _ => true,
+                None => true,
             };
             if !ctx_ok || !embedded_ok {
                 let target_device_id = self.resolve_host(target).ok().map(|h| h.device_id);
@@ -354,7 +402,7 @@ impl NodeRegistry {
                     now_ms,
                     auth_context.map_or("unknown", |a| actor_label(a.actor)),
                     target_device_id,
-                    auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+                    audit_turn_id(auth_context),
                     event_type,
                     format!("{event_type} denied (unauthorized_lane)"),
                     AuditOutcome::Denied,
@@ -378,7 +426,7 @@ impl NodeRegistry {
                 now_ms,
                 auth_context.map_or("unknown", |a| actor_label(a.actor)),
                 target_device_id,
-                auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+                audit_turn_id(auth_context),
                 event_type,
                 format!("{event_type} denied (policy)"),
                 AuditOutcome::Denied,
@@ -438,6 +486,9 @@ impl NodeRegistry {
         drop(pending_guard);
 
         let mut meta = meta_base;
+        if auth_context.is_some_and(|a| a.turn_id == DIRECT_HUMAN_CODING_TURN_ID) {
+            meta["direct_human"] = serde_json::json!(true);
+        }
         let (audit_outcome, summary) = match &result {
             Ok(NodeRpcResult::ExecOutput {
                 exit_code,
@@ -451,6 +502,25 @@ impl NodeRegistry {
                 meta["stdout_bytes"] = serde_json::json!(stdout.len());
                 meta["stderr_bytes"] = serde_json::json!(stderr.len());
                 meta["truncated"] = serde_json::json!(truncated);
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::CodingStarted { conv_id, .. }) => {
+                meta["has_conv_id"] = serde_json::json!(conv_id.is_some());
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::CodingOutput {
+                text, truncated, ..
+            }) => {
+                meta["output_bytes"] = serde_json::json!(text.len());
+                meta["truncated"] = serde_json::json!(truncated);
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::CodingSessions { sessions }) => {
+                meta["count"] = serde_json::json!(sessions.len());
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::CodingRepoCheck { exists, .. }) => {
+                meta["exists"] = serde_json::json!(exists);
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
             Ok(NodeRpcResult::Error { code, .. }) => {
@@ -477,7 +547,7 @@ impl NodeRegistry {
             store::unix_timestamp_ms(),
             auth_context.map_or("system", |a| actor_label(a.actor)),
             Some(device_id),
-            auth_context.map(|a| a.turn_id).filter(|&t| t > 0),
+            audit_turn_id(auth_context),
             event_type,
             summary,
             audit_outcome,
@@ -589,6 +659,31 @@ impl NodeRegistry {
             .map(LiveNode::summary)
     }
 
+    /// Select the most active unlocked connected desktop capable of `coding`
+    /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
+    pub fn active_unlocked_coding_desktop(
+        &self,
+        exclude_device_id: Option<&str>,
+    ) -> Option<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard
+            .by_id
+            .values()
+            .filter(|n| {
+                !n.presence.locked
+                    && n.presence.capabilities.coding
+                    && exclude_device_id.is_none_or(|ex| n.device_id != ex)
+            })
+            .min_by(|a, b| {
+                a.presence
+                    .idle_secs
+                    .cmp(&b.presence.idle_secs)
+                    .then_with(|| b.last_seen_at_ms.cmp(&a.last_seen_at_ms))
+                    .then_with(|| a.device_id.cmp(&b.device_id))
+            })
+            .map(LiveNode::summary)
+    }
+
     /// Immediately drop a revoked device from the registry, fail any pending
     /// RPCs, notify its socket to close, and mark `online = false`.
     pub async fn disconnect_revoked(&self, device_id: &str) {
@@ -683,6 +778,29 @@ fn is_human_thread_auth(auth: &NodeExecAuth) -> bool {
     auth.actor == Actor::Human && auth.lane == Lane::Thread && auth.turn_id > 0
 }
 
+fn is_human_exec_auth(auth: &NodeExecAuth) -> bool {
+    is_human_thread_auth(auth) && auth.turn_id != DIRECT_HUMAN_CODING_TURN_ID
+}
+
+fn audit_turn_id(auth: Option<&NodeExecAuth>) -> Option<u64> {
+    auth.map(|a| a.turn_id)
+        .filter(|&t| t > 0 && t != DIRECT_HUMAN_CODING_TURN_ID)
+}
+
+fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
+    match rpc {
+        NodeRpc::Exec { auth, .. }
+        | NodeRpc::CodingStart { auth, .. }
+        | NodeRpc::CodingSend { auth, .. }
+        | NodeRpc::CodingAnswer { auth, .. }
+        | NodeRpc::CodingTakeover { auth, .. }
+        | NodeRpc::CodingHandback { auth, .. }
+        | NodeRpc::CodingStop { auth, .. }
+        | NodeRpc::CodingOutput { auth, .. } => Some(auth),
+        _ => None,
+    }
+}
+
 fn actor_label(actor: Actor) -> &'static str {
     match actor {
         Actor::Human => "human",
@@ -697,6 +815,13 @@ fn rpc_requires_human_thread(rpc: &NodeRpc) -> bool {
             | NodeRpc::ClipboardCopy { .. }
             | NodeRpc::OpenUrl { .. }
             | NodeRpc::OpenViewer { .. }
+            | NodeRpc::CodingStart { .. }
+            | NodeRpc::CodingSend { .. }
+            | NodeRpc::CodingAnswer { .. }
+            | NodeRpc::CodingTakeover { .. }
+            | NodeRpc::CodingHandback { .. }
+            | NodeRpc::CodingStop { .. }
+            | NodeRpc::CodingOutput { .. }
     )
 }
 
@@ -709,6 +834,15 @@ fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
         NodeRpc::OpenUrl { .. } => "node.open_url",
         NodeRpc::OpenViewer { .. } => "node.open_viewer",
         NodeRpc::Exec { .. } => "node.exec",
+        NodeRpc::CodingStart { .. } => "node.coding_start",
+        NodeRpc::CodingSend { .. } => "node.coding_send",
+        NodeRpc::CodingAnswer { .. } => "node.coding_answer",
+        NodeRpc::CodingTakeover { .. } => "node.coding_takeover",
+        NodeRpc::CodingHandback { .. } => "node.coding_handback",
+        NodeRpc::CodingStop { .. } => "node.coding_stop",
+        NodeRpc::CodingOutput { .. } => "node.coding_output",
+        NodeRpc::CodingDiscover { .. } => "node.coding_discover",
+        NodeRpc::CodingCheckRepo { .. } => "node.coding_check_repo",
     }
 }
 
@@ -721,11 +855,21 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
         NodeRpc::OpenUrl { .. } => caps.open_url,
         NodeRpc::OpenViewer { .. } => caps.open_viewer,
         NodeRpc::Exec { .. } => caps.exec,
+        NodeRpc::CodingStart { .. }
+        | NodeRpc::CodingSend { .. }
+        | NodeRpc::CodingAnswer { .. }
+        | NodeRpc::CodingTakeover { .. }
+        | NodeRpc::CodingHandback { .. }
+        | NodeRpc::CodingStop { .. }
+        | NodeRpc::CodingOutput { .. }
+        | NodeRpc::CodingDiscover { .. }
+        | NodeRpc::CodingCheckRepo { .. } => caps.coding,
     }
 }
 
 /// Metadata-only JSON summary for `audit_log` (never contains command args,
-/// stdout/stderr, clipboard text, viewer markdown, URL queries, or prompts).
+/// stdout/stderr, clipboard text, viewer markdown, URL queries, prompts,
+/// answers, or coding outputs).
 fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
     match rpc {
         NodeRpc::Exec { command, .. } => {
@@ -758,6 +902,63 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
         } => serde_json::json!({
             "conversation_id": conversation_id,
             "turn_id": turn_id,
+        }),
+        NodeRpc::CodingStart {
+            session_id,
+            cli,
+            prompt,
+            resume_conv_id,
+            ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "cli": cli,
+            "prompt_bytes": prompt.len(),
+            "resume": resume_conv_id.is_some(),
+        }),
+        NodeRpc::CodingSend {
+            session_id, prompt, ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "prompt_bytes": prompt.len(),
+        }),
+        NodeRpc::CodingAnswer {
+            session_id, action, ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "action": action,
+        }),
+        NodeRpc::CodingTakeover {
+            session_id, cli, ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "cli": cli,
+        }),
+        NodeRpc::CodingHandback {
+            session_id,
+            cli,
+            followup_prompt,
+            ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "cli": cli,
+            "has_followup": followup_prompt.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        }),
+        NodeRpc::CodingStop { session_id, .. } => serde_json::json!({
+            "session_id": session_id,
+        }),
+        NodeRpc::CodingOutput {
+            session_id, tail, ..
+        } => serde_json::json!({
+            "session_id": session_id,
+            "tail": tail,
+        }),
+        NodeRpc::CodingDiscover { limit, query } => serde_json::json!({
+            "limit": limit,
+            "has_query": query.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        }),
+        NodeRpc::CodingCheckRepo { path, repo_slug } => serde_json::json!({
+            "has_path": path.is_some(),
+            "has_repo_slug": repo_slug.is_some(),
         }),
     }
 }
@@ -818,6 +1019,7 @@ mod tests {
             open_viewer: true,
             exec: true,
             tts: true,
+            coding: true,
         }
     }
 

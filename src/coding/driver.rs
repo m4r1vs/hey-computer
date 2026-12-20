@@ -158,6 +158,39 @@ impl CodingDriver {
         Ok(Self(AcpCodingDriver::spawn(cli, cfg).await?))
     }
 
+    /// Spawn a new or resumed ACP driver with `PR_SET_NO_NEW_PRIVS` enforced
+    /// on the child process (`SEC-5` for Host Node coding sessions).
+    pub async fn spawn_no_new_privs(cli: CodingCli, cfg: DriverSpawnConfig) -> Result<Self> {
+        Ok(Self(
+            AcpCodingDriver::spawn_with_no_new_privs(cli, cfg, true).await?,
+        ))
+    }
+
+    /// Spawn an ACP driver from an explicit isolated [`crate::coding::sandbox::SandboxSpawnPlan`].
+    pub async fn spawn_from_plan(
+        cli: CodingCli,
+        plan: &crate::coding::sandbox::SandboxSpawnPlan,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self> {
+        Ok(Self(
+            AcpCodingDriver::spawn_from_plan(cli, plan, cfg).await?,
+        ))
+    }
+
+    /// Adopt an ACP driver already spawned inside `hc-sandbox-runner`, communicating over
+    /// dedicated `SCM_RIGHTS` stdin/stdout Unix streams (`SEC-7`).
+    pub async fn spawn_from_streams(
+        cli: CodingCli,
+        stdin: tokio::net::UnixStream,
+        stdout: tokio::net::UnixStream,
+        cancel: Box<dyn FnOnce() + Send>,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self> {
+        Ok(Self(
+            AcpCodingDriver::spawn_from_streams(cli, stdin, stdout, cancel, cfg).await?,
+        ))
+    }
+
     pub fn cli(&self) -> CodingCli {
         self.0.cli()
     }
@@ -603,12 +636,34 @@ enum CodingSessionEvent {
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CallError>>>>>;
 type SessionSubMap = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<CodingSessionEvent>)>>>;
 
+enum AcpChildBacking {
+    Local {
+        child: Child,
+        pgid: Option<i32>,
+    },
+    Remote {
+        cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    },
+}
+
+impl AcpChildBacking {
+    fn try_check_exited(&mut self) -> Option<String> {
+        match self {
+            Self::Local { child, .. } => match child.try_wait() {
+                Ok(Some(status)) => Some(format!("{status}")),
+                Ok(None) => None,
+                Err(_) => None,
+            },
+            Self::Remote { .. } => None,
+        }
+    }
+}
+
 /// Unified ACP v1 coding driver supporting both `agy acp --process-per-session`
 /// and `claude-agent-acp`.
 pub struct AcpCodingDriver {
     cli: CodingCli,
-    child: Child,
-    pgid: Option<i32>,
+    backing: AcpChildBacking,
     out: Option<mpsc::UnboundedSender<String>>,
     pending: PendingMap,
     sessions: SessionSubMap,
@@ -626,6 +681,16 @@ impl AcpCodingDriver {
     /// perform the `initialize` → `session/new` (or `session/resume`) handshake,
     /// and apply permission mode / model overrides.
     pub async fn spawn(cli: CodingCli, cfg: DriverSpawnConfig) -> Result<Self> {
+        Self::spawn_with_no_new_privs(cli, cfg, false).await
+    }
+
+    /// Same as [`Self::spawn`], optionally enforcing Linux `PR_SET_NO_NEW_PRIVS`
+    /// in the forked child before `exec` (`SEC-5`).
+    pub async fn spawn_with_no_new_privs(
+        cli: CodingCli,
+        cfg: DriverSpawnConfig,
+        no_new_privs: bool,
+    ) -> Result<Self> {
         let direnv_env = if cfg.coding_config.direnv {
             resolve_direnv_env(&cfg.cwd, DIRENV_EXPORT_TIMEOUT).await
         } else {
@@ -644,7 +709,92 @@ impl AcpCodingDriver {
                 "coding-claude",
             ),
         };
+        if no_new_privs {
+            #[cfg(target_os = "linux")]
+            // SAFETY: `apply_no_new_privs` only invokes async-signal-safe `prctl`.
+            unsafe {
+                cmd.pre_exec(crate::node::exec::apply_no_new_privs);
+            }
+        }
+        let cwd_str = cfg.cwd.to_string_lossy().into_owned();
+        Self::spawn_prepared_command(cli, cmd, &bin_label, log_tag, cwd_str, cfg).await
+    }
 
+    /// Spawn an ACP driver from a pre-validated [`crate::coding::sandbox::SandboxSpawnPlan`].
+    pub async fn spawn_from_plan(
+        cli: CodingCli,
+        plan: &crate::coding::sandbox::SandboxSpawnPlan,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
+            .env_clear()
+            .envs(&plan.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        if cfg.cwd.is_dir() {
+            cmd.current_dir(&cfg.cwd);
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: `apply_no_new_privs` only invokes async-signal-safe `prctl`.
+        unsafe {
+            cmd.pre_exec(crate::node::exec::apply_no_new_privs);
+        }
+        let log_tag = match cli {
+            CodingCli::Agy => "coding-sandbox-agy",
+            CodingCli::Claude => "coding-sandbox-claude",
+        };
+        Self::spawn_prepared_command(
+            cli,
+            cmd,
+            &plan.program,
+            log_tag,
+            "/workspace".to_string(),
+            cfg,
+        )
+        .await
+    }
+
+    /// Adopt a sandboxed ACP subprocess already spawned inside `hc-sandbox-runner`
+    /// over dedicated `SCM_RIGHTS` Unix streams (`SEC-7`).
+    pub async fn spawn_from_streams(
+        cli: CodingCli,
+        stdin: tokio::net::UnixStream,
+        stdout: tokio::net::UnixStream,
+        cancel: Box<dyn FnOnce() + Send>,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self> {
+        let log_tag = match cli {
+            CodingCli::Agy => "coding-runner-agy",
+            CodingCli::Claude => "coding-runner-claude",
+        };
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        Self::init_from_io(
+            cli,
+            stdin,
+            stdout,
+            stderr_tail,
+            AcpChildBacking::Remote {
+                cancel: Mutex::new(Some(cancel)),
+            },
+            log_tag,
+            "/workspace".to_string(),
+            cfg,
+        )
+        .await
+    }
+
+    async fn spawn_prepared_command(
+        cli: CodingCli,
+        mut cmd: Command,
+        bin_label: &str,
+        log_tag: &'static str,
+        cwd_str: String,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self> {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning `{bin_label}` ({cli} ACP)"))?;
@@ -663,9 +813,43 @@ impl AcpCodingDriver {
             .take()
             .with_context(|| format!("{cli} ACP missing stderr"))?;
 
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        tokio::spawn(drain_stderr_lossy(
+            BufReader::new(stderr),
+            Arc::clone(&stderr_tail),
+            log_tag,
+        ));
+
+        Self::init_from_io(
+            cli,
+            stdin,
+            stdout,
+            stderr_tail,
+            AcpChildBacking::Local { child, pgid },
+            log_tag,
+            cwd_str,
+            cfg,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn init_from_io<W, R>(
+        cli: CodingCli,
+        mut stdin: W,
+        stdout: R,
+        stderr_tail: Arc<Mutex<String>>,
+        backing: AcpChildBacking,
+        log_tag: &'static str,
+        cwd_str: String,
+        cfg: DriverSpawnConfig,
+    ) -> Result<Self>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {
-            let mut stdin = stdin;
             while let Some(line) = out_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err()
                     || stdin.write_all(b"\n").await.is_err()
@@ -675,13 +859,6 @@ impl AcpCodingDriver {
                 }
             }
         });
-
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        tokio::spawn(drain_stderr_lossy(
-            BufReader::new(stderr),
-            Arc::clone(&stderr_tail),
-            log_tag,
-        ));
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let sessions: SessionSubMap = Arc::new(Mutex::new(HashMap::new()));
@@ -695,8 +872,7 @@ impl AcpCodingDriver {
 
         let mut driver = Self {
             cli,
-            child,
-            pgid,
+            backing,
             out: Some(out_tx),
             pending,
             sessions,
@@ -740,8 +916,6 @@ impl AcpCodingDriver {
             .call("initialize", init_params, ACP_RPC_TIMEOUT)
             .await
             .map_err(|e| driver.annotate_error(&format!("{cli} initialize failed"), e))?;
-
-        let cwd_str = cfg.cwd.to_string_lossy().into_owned();
 
         // 2. session/new or session/resume
         let (session_res, conv_id) = if let Some(sid) = cfg
@@ -1086,7 +1260,7 @@ impl AcpCodingDriver {
                                         break;
                                     }
                                     _ = watchdog.tick() => {
-                                        if let Ok(Some(status)) = self.child.try_wait() {
+                                        if let Some(status) = self.backing.try_check_exited() {
                                             break 'turn match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
                                                 Ok(Ok(inner)) => inner,
                                                 Ok(Err(_)) => Err(CallError::Closed),
@@ -1136,24 +1310,18 @@ impl AcpCodingDriver {
                     break 'turn Err(CallError::Closed);
                 }
                 _ = watchdog.tick() => {
-                    match self.child.try_wait() {
-                        Ok(Some(status)) => {
-                            // Child exited: give prompt_rx a tiny window in case the final reply raced with exit.
-                            break 'turn match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
-                                Ok(Ok(inner)) => inner,
-                                Ok(Err(_)) => Err(CallError::Closed),
-                                Err(_) => {
-                                    tracing::warn!(
-                                        "{cli} child exited ({status}) without replying to session/prompt"
-                                    );
-                                    Err(CallError::Closed)
-                                }
-                            };
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::debug!("{cli} try_wait error: {e}");
-                        }
+                    if let Some(status) = self.backing.try_check_exited() {
+                        // Child exited: give prompt_rx a tiny window in case the final reply raced with exit.
+                        break 'turn match tokio::time::timeout(Duration::from_millis(100), &mut prompt_rx).await {
+                            Ok(Ok(inner)) => inner,
+                            Ok(Err(_)) => Err(CallError::Closed),
+                            Err(_) => {
+                                tracing::warn!(
+                                    "{cli} child exited ({status}) without replying to session/prompt"
+                                );
+                                Err(CallError::Closed)
+                            }
+                        };
                     }
                 }
             }
@@ -1244,17 +1412,28 @@ impl AcpCodingDriver {
         }
         // Drop outbound writer so child stdin sees EOF.
         self.out.take();
-        if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
-            .await
-            .is_err()
-        {
-            kill_pgid(self.pgid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-                .await
-                .is_err()
-            {
-                kill_pgid(self.pgid, libc::SIGKILL);
-                let _ = self.child.wait().await;
+        match &mut self.backing {
+            AcpChildBacking::Local { child, pgid } => {
+                if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                    .await
+                    .is_err()
+                {
+                    kill_pgid(*pgid, libc::SIGTERM);
+                    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        kill_pgid(*pgid, libc::SIGKILL);
+                        let _ = child.wait().await;
+                    }
+                }
+            }
+            AcpChildBacking::Remote { cancel } => {
+                if let Ok(slot) = cancel.get_mut()
+                    && let Some(f) = slot.take()
+                {
+                    f();
+                }
             }
         }
     }
@@ -1341,8 +1520,19 @@ impl AcpCodingDriver {
 
 impl Drop for AcpCodingDriver {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            kill_pgid(self.pgid, libc::SIGKILL);
+        match &mut self.backing {
+            AcpChildBacking::Local { child, pgid } => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    kill_pgid(*pgid, libc::SIGKILL);
+                }
+            }
+            AcpChildBacking::Remote { cancel } => {
+                if let Ok(slot) = cancel.get_mut()
+                    && let Some(f) = slot.take()
+                {
+                    f();
+                }
+            }
         }
     }
 }
@@ -1597,7 +1787,8 @@ async fn drain_stderr_lossy<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 fn push_stderr_line(stderr_tail: &Arc<Mutex<String>>, text: &str, tag: &'static str) {
-    tracing::debug!("{tag} stderr: {text}");
+    // SEC-10: never log raw subprocess stderr bodies (may contain prompt/code excerpts or tokens).
+    tracing::debug!(tag, bytes = text.len(), "coding driver stderr line");
     if let Ok(mut tail) = stderr_tail.lock() {
         tail.push_str(text);
         tail.push('\n');

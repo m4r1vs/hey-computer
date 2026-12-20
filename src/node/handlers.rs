@@ -4,14 +4,17 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use url::Url;
 
-use crate::config::{ClientConfig, Config, Context as ContextConfig, NodeConfig};
+use crate::coding::{CodingCli, DiscoveredCodingSession, TakeoverWindowTarget, discovery, jump};
+use crate::config::{ClientConfig, CodingConfig, Config, Context as ContextConfig, NodeConfig};
 use crate::context;
+use crate::node::coding::{NodeCodingPool, discover_node_sessions_blocking};
 use crate::node::{exec, presence};
 use crate::policy::Policy;
 use crate::protocol::{
@@ -132,12 +135,97 @@ pub trait NodePlatform: Send + Sync {
             }
         })
     }
+
+    /// Open a local interactive takeover window (tmux + Ghostty/Hyprland) on this host node.
+    fn coding_open_takeover<'a>(
+        &'a self,
+        session_id: &'a str,
+        cli: CodingCli,
+        conv_id: &'a str,
+        cwd: &'a str,
+        coding_cfg: &'a CodingConfig,
+    ) -> BoxFuture<'a, Result<TakeoverWindowTarget, String>> {
+        let session_id = session_id.to_string();
+        let conv_id = conv_id.to_string();
+        let cwd = cwd.to_string();
+        let coding_cfg = coding_cfg.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                jump::open_takeover_window(&session_id, cli, &conv_id, &cwd, &coding_cfg)
+            })
+            .await
+            .map_err(|e| format!("takeover task panicked: {e}"))?
+            .map_err(|e| format!("{e:#}"))
+        })
+    }
+
+    /// Cleanly close an interactive coding CLI inside a tmux pane during handback.
+    fn coding_close_takeover_pane<'a>(
+        &'a self,
+        pane_id: &'a str,
+        cli: CodingCli,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let pane_id = pane_id.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || jump::close_interactive_pane_cli(&pane_id, cli))
+                .await
+                .map_err(|e| format!("pane close task panicked: {e}"))?
+                .map_err(|e| format!("{e:#}"))
+        })
+    }
+
+    /// Extract a short summary of user turns during interactive takeover.
+    fn coding_takeover_tail_summary<'a>(
+        &'a self,
+        cli: CodingCli,
+        conv_id: &'a str,
+        handed_off_at_ms: Option<i64>,
+    ) -> BoxFuture<'a, Option<String>> {
+        let conv_id = conv_id.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                discovery::extract_takeover_tail_summary(cli, &conv_id, handed_off_at_ms)
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
+    /// Discover native CLI coding sessions on this host node (no local `history.db`).
+    fn coding_discover<'a>(
+        &'a self,
+        limit: usize,
+        query: Option<String>,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveredCodingSession>, String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                discover_node_sessions_blocking(limit, query.as_deref())
+            })
+            .await
+            .map_err(|e| format!("coding discovery task panicked: {e}"))?
+            .map_err(|e| format!("{e:#}"))
+        })
+    }
 }
 
-/// Dispatch one server-issued [`NodeRpc`] against `platform`, enforcing
-/// configured capability flags, URL validation, and metadata-only audit logs.
+/// Dispatch one server-issued [`NodeRpc`] against `platform` (without a coding pool).
 pub async fn dispatch_node_rpc(
     platform: &dyn NodePlatform,
+    rpc: NodeRpc,
+    config: &Config,
+    policy: &Policy,
+    device_id: &str,
+) -> NodeRpcResult {
+    dispatch_node_rpc_with_coding(platform, None, rpc, config, policy, device_id).await
+}
+
+/// Dispatch one server-issued [`NodeRpc`] against `platform` and an optional
+/// [`NodeCodingPool`], enforcing configured capability flags, `SEC-4`/`SEC-5`,
+/// URL validation, and metadata-only audit logs.
+pub async fn dispatch_node_rpc_with_coding(
+    platform: &dyn NodePlatform,
+    coding: Option<&Arc<NodeCodingPool>>,
     rpc: NodeRpc,
     config: &Config,
     policy: &Policy,
@@ -285,6 +373,154 @@ pub async fn dispatch_node_rpc(
                     device_id,
                 )
                 .await
+        }
+        NodeRpc::CodingStart {
+            session_id,
+            cli,
+            cwd,
+            prompt,
+            project_slug,
+            title,
+            model,
+            resume_conv_id,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.start(
+                session_id,
+                cli,
+                cwd,
+                prompt,
+                project_slug,
+                title,
+                model,
+                resume_conv_id,
+                auth,
+                device_id,
+            )
+            .await
+        }
+        NodeRpc::CodingSend {
+            session_id,
+            prompt,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.send(session_id, prompt, auth, device_id).await
+        }
+        NodeRpc::CodingAnswer {
+            session_id,
+            action,
+            answers,
+            text,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.answer(session_id, action, answers, text, auth, device_id)
+                .await
+        }
+        NodeRpc::CodingTakeover {
+            session_id,
+            conv_id,
+            cli,
+            cwd,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.takeover(platform, session_id, conv_id, cli, cwd, auth, device_id)
+                .await
+        }
+        NodeRpc::CodingHandback {
+            session_id,
+            conv_id,
+            cli,
+            cwd,
+            tmux_pane,
+            model,
+            followup_prompt,
+            handed_off_at_ms,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.handback(
+                platform,
+                session_id,
+                conv_id,
+                cli,
+                cwd,
+                tmux_pane,
+                model,
+                followup_prompt,
+                handed_off_at_ms,
+                auth,
+                device_id,
+            )
+            .await
+        }
+        NodeRpc::CodingStop { session_id, auth } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.stop(session_id, auth, device_id).await
+        }
+        NodeRpc::CodingOutput {
+            session_id,
+            tail,
+            auth,
+        } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.output(session_id, tail, auth, device_id)
+        }
+        NodeRpc::CodingDiscover { limit, query } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.discover(platform, limit, query, device_id).await
+        }
+        NodeRpc::CodingCheckRepo { path, repo_slug } => {
+            if !caps.coding {
+                return unsupported("coding");
+            }
+            let Some(pool) = coding else {
+                return unsupported("coding");
+            };
+            pool.check_repo(path, repo_slug)
         }
     }
 }

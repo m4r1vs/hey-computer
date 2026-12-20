@@ -24,7 +24,7 @@ use crate::server::auth::{
     self, AuthenticatedDevice, PeerClientCertDer, PendingChallenge, RateLimiter, WebAuthnState,
 };
 use crate::server::ca::PrivateCa;
-use crate::server::ws;
+use crate::server::{pty_ws, ws};
 use crate::store::{
     self, AuditOutcome, DeviceRole, NewAuditEvent, NewDevice, NewEnrollmentToken,
     WebAuthnCredentialRecord, WebSessionRecord,
@@ -52,6 +52,7 @@ pub fn api_router(state: ApiState) -> Router {
         .route("/v1/rpc", post(api_rpc))
         .route("/v1/rpc/ndjson", post(api_rpc_ndjson))
         .route("/v1/ws", get(api_ws))
+        .route("/v1/coding/{id}/pty", get(api_coding_pty))
         .route("/v1/cert/renew", post(api_cert_renew))
         .route("/v1/whoami", get(api_whoami))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_LINE))
@@ -74,6 +75,7 @@ pub fn dashboard_router(state: DashboardState) -> Router {
         .route("/api/v1/rpc", post(dashboard_rpc))
         .route("/api/v1/rpc/ndjson", post(dashboard_rpc_ndjson))
         .route("/api/v1/ws", get(dashboard_ws))
+        .route("/api/v1/coding/{id}/pty", get(dashboard_coding_pty))
         .route("/api/v1/devices", get(dashboard_devices))
         .route(
             "/api/v1/devices/enroll-token",
@@ -237,6 +239,61 @@ async fn api_ws(
     ws_upgrade
         .max_message_size(MAX_REQUEST_LINE)
         .on_upgrade(move |socket| ws::handle_socket(socket, svc, CallerTrust::MtlsDevice(dev)))
+}
+
+#[derive(Debug, Deserialize)]
+struct PtyQuery {
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn api_coding_pty(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    peer_cert: Option<Extension<PeerClientCertDer>>,
+    Path(id): Path<String>,
+    Query(query): Query<PtyQuery>,
+    ws_upgrade: WebSocketUpgrade,
+) -> Response {
+    let dev = match require_mtls(&state, &headers, peer_cert.as_ref().map(|e| &e.0)).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Err(e) = crate::coding::validate_managed_session_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    let Some(backend) = state.svc.pty_backend.as_ref() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "coding PTY backend is not configured",
+        );
+    };
+    let (cols, rows) =
+        crate::coding::pty::clamp_pty_size(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
+    let reservation = match backend.reserve_pty(&id).await {
+        Ok(res) => res,
+        Err(err) => return json_error(err.status_code(), err.message),
+    };
+    let backend_c = Arc::clone(backend);
+    let svc = state.svc.clone();
+    let device_id = dev.id;
+    ws_upgrade
+        .max_message_size(pty_ws::MAX_PTY_FRAME_BYTES * 2)
+        .on_upgrade(move |socket| {
+            pty_ws::handle_reserved_pty_socket(
+                socket,
+                backend_c,
+                reservation,
+                id,
+                svc,
+                "mtls",
+                Some(device_id),
+                cols,
+                rows,
+            )
+        })
 }
 
 async fn api_whoami(
@@ -1200,6 +1257,85 @@ async fn dashboard_ws(
     ws_upgrade
         .max_message_size(MAX_REQUEST_LINE)
         .on_upgrade(move |socket| ws::handle_socket(socket, svc, trust))
+}
+
+async fn dashboard_coding_pty(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<PtyQuery>,
+    ws_upgrade: WebSocketUpgrade,
+) -> Response {
+    let (_, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if !auth::verify_origin_header(&headers, &state.webauthn.rp_origin) {
+        let _ = state
+            .svc
+            .store
+            .append_audit_event(NewAuditEvent {
+                created_at: store::unix_timestamp_ms(),
+                actor: "webauthn".to_string(),
+                device_id: None,
+                turn_id: None,
+                event_type: "coding_pty_denied".to_string(),
+                summary: "dashboard PTY rejected due to invalid Origin".to_string(),
+                outcome: AuditOutcome::Denied,
+                meta: serde_json::json!({ "reason": "invalid_origin" }),
+            })
+            .await;
+        return json_error(StatusCode::FORBIDDEN, "invalid WebSocket origin");
+    }
+    if let Err(r) = require_step_up(&sess) {
+        let _ = state
+            .svc
+            .store
+            .append_audit_event(NewAuditEvent {
+                created_at: store::unix_timestamp_ms(),
+                actor: "webauthn".to_string(),
+                device_id: None,
+                turn_id: None,
+                event_type: "coding_pty_denied".to_string(),
+                summary: "dashboard PTY rejected without fresh passkey step-up".to_string(),
+                outcome: AuditOutcome::Denied,
+                meta: serde_json::json!({ "reason": "step_up_required" }),
+            })
+            .await;
+        return r;
+    }
+    if let Err(e) = crate::coding::validate_managed_session_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    let Some(backend) = state.svc.pty_backend.as_ref() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "coding PTY backend is not configured",
+        );
+    };
+    let (cols, rows) =
+        crate::coding::pty::clamp_pty_size(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
+    let reservation = match backend.reserve_pty(&id).await {
+        Ok(res) => res,
+        Err(err) => return json_error(err.status_code(), err.message),
+    };
+    let backend_c = Arc::clone(backend);
+    let svc = state.svc.clone();
+    ws_upgrade
+        .max_message_size(pty_ws::MAX_PTY_FRAME_BYTES * 2)
+        .on_upgrade(move |socket| {
+            pty_ws::handle_reserved_pty_socket(
+                socket,
+                backend_c,
+                reservation,
+                id,
+                svc,
+                "webauthn",
+                None,
+                cols,
+                rows,
+            )
+        })
 }
 
 async fn dashboard_devices(State(state): State<DashboardState>, headers: HeaderMap) -> Response {

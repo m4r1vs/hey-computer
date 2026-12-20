@@ -3,12 +3,15 @@
 
 pub mod auth;
 pub mod ca;
+pub mod caller_auth;
 pub mod http;
 pub mod nodes;
+pub mod pty_ws;
 pub mod routing;
 pub mod ws;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -31,8 +34,10 @@ use crate::server::http::{ApiState, DashboardState, api_router, dashboard_router
 pub struct ServerHandles {
     pub api_addr: Option<SocketAddr>,
     pub dashboard_addr: Option<SocketAddr>,
+    pub caller_socket: Option<PathBuf>,
     pub ca: Arc<PrivateCa>,
     nodes: Arc<nodes::NodeRegistry>,
+    caller_tokens: Arc<caller_auth::CallerTokenRegistry>,
 }
 
 impl std::fmt::Debug for ServerHandles {
@@ -40,6 +45,7 @@ impl std::fmt::Debug for ServerHandles {
         f.debug_struct("ServerHandles")
             .field("api_addr", &self.api_addr)
             .field("dashboard_addr", &self.dashboard_addr)
+            .field("caller_socket", &self.caller_socket)
             .finish_non_exhaustive()
     }
 }
@@ -49,6 +55,11 @@ impl ServerHandles {
     #[doc(hidden)]
     pub fn node_registry(&self) -> Arc<nodes::NodeRegistry> {
         Arc::clone(&self.nodes)
+    }
+
+    /// Access the live server-side [`caller_auth::CallerTokenRegistry`].
+    pub fn caller_tokens(&self) -> Arc<caller_auth::CallerTokenRegistry> {
+        Arc::clone(&self.caller_tokens)
     }
 }
 
@@ -64,6 +75,7 @@ pub(crate) async fn spawn(
     let mut tasks = tokio::task::JoinSet::new();
     let mut api_addr = None;
     let mut dashboard_addr = None;
+    let mut caller_socket = None;
 
     let api_listen = cfg.api_listen.trim();
     if !api_listen.is_empty() {
@@ -122,6 +134,17 @@ pub(crate) async fn spawn(
         }
     }
 
+    if svc.config.coding.sandbox.enabled {
+        let sock_path = svc.config.coding.sandbox.caller_socket.clone();
+        let (bound_path, caller_task) =
+            caller_auth::spawn_caller_socket_server(sock_path, svc.clone(), shutdown.clone())
+                .await?;
+        caller_socket = Some(bound_path);
+        tasks.spawn(async move {
+            let _ = caller_task.await;
+        });
+    }
+
     let supervisor = tokio::spawn(async move {
         while let Some(res) = tasks.join_next().await {
             if let Err(e) = res {
@@ -134,8 +157,10 @@ pub(crate) async fn spawn(
         ServerHandles {
             api_addr,
             dashboard_addr,
+            caller_socket,
             ca,
             nodes: Arc::clone(&svc.nodes),
+            caller_tokens: Arc::clone(&svc.caller_tokens),
         },
         supervisor,
     ))
