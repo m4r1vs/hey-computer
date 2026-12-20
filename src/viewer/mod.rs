@@ -8868,6 +8868,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.mark_running(
             1,
@@ -8905,6 +8909,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_suppressed(2, "HEARTBEAT_OK".to_string(), 1_764_070_000_500);
 
@@ -8923,6 +8931,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_failed(
             3,
@@ -9237,6 +9249,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed(
             10,
@@ -9259,6 +9275,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed(
             20,
@@ -9597,6 +9617,10 @@ mod tests {
                 caller: None,
                 project_slug: None,
                 thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
             });
             let init_widget = WidgetSpec {
                 id: "aotd-1".to_string(),
@@ -9855,6 +9879,10 @@ mod tests {
                 caller: None,
                 project_slug: Some("meetovo-mcp".to_string()),
                 thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
             });
             s.finish_completed(1, "Auth looks good.".to_string(), vec![], now + 50);
 
@@ -9873,6 +9901,10 @@ mod tests {
                 caller: Some("claude".to_string()),
                 project_slug: Some("meetovo-mcp".to_string()),
                 thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
             });
             s.finish_completed(2, "Hidden answer.".to_string(), vec![], now + 150);
             s.flush().await;
@@ -9902,6 +9934,8 @@ mod tests {
                 parent_turn_id: None,
                 pending_question: None,
                 last_output_path: None,
+                target_host: String::new(),
+                sandbox_id: None,
             },
         )
         .unwrap();

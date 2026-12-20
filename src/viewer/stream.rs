@@ -479,6 +479,7 @@ pub fn spawn_ask_stream(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
 
         let started = Instant::now();
@@ -727,6 +728,7 @@ pub fn send_queue_prompt(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
         let res = ipc::ask_request(&socket, &req).await.map(|(id, _)| id);
         let _ = tx.send(res);

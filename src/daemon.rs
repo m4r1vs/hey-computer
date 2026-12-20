@@ -24,8 +24,8 @@ use crate::notify_filter::{
 };
 use crate::present::{self, Desktop, Presentation, Presenter};
 use crate::protocol::{
-    self, Actor, DraftAction, FailReason, InputSource, MAX_REQUEST_LINE, NotifyReleaseAction,
-    Reply, Request,
+    self, Actor, DraftAction, FailReason, InputSource, MAX_PROMPT_TEXT_BYTES, MAX_REQUEST_LINE,
+    NotifyReleaseAction, Reply, Request,
 };
 use crate::scheduler::{self, SchedulerHandle};
 use crate::store::{self, CheckpointClaim, DraftStatus, NewDraftCheckpoint, Store};
@@ -467,7 +467,22 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             caller_cwd,
             depth,
             orchestrated_session_id,
+            origin,
         } => {
+            let encoded_text_len = serde_json::to_string(&text)
+                .map(|s| s.len())
+                .unwrap_or(text.len());
+            if encoded_text_len > MAX_PROMPT_TEXT_BYTES {
+                return send(
+                    &mut write,
+                    &Reply::Error {
+                        message: format!(
+                            "the request text is {encoded_text_len} bytes, more than the {MAX_PROMPT_TEXT_BYTES} allowed"
+                        ),
+                    },
+                )
+                .await;
+            }
             if caller.is_some() && !wait && !stream {
                 return send(
                     &mut write,
@@ -574,6 +589,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 orchestrated_session_id,
                 interrupt,
                 thread_hop,
+                origin,
             };
             if stream {
                 // Interactive streaming clients (such as `hey-computer-viewer`)
@@ -1254,6 +1270,492 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .await
             }
         },
+        Request::HistoryFeed {
+            limit,
+            lane,
+            no_threads,
+            include_failed,
+            include_suppressed,
+            include_hidden,
+            project_slug,
+            since_ms,
+            query,
+        } => {
+            let sd = svc.state_dir.clone();
+            let opts = store::HistoryFeedOptions {
+                query,
+                lane,
+                since_ms,
+                limit: limit.unwrap_or(60).clamp(1, 200),
+                no_threads,
+                include_failed,
+                include_suppressed,
+                include_hidden,
+                project: project_slug,
+            };
+            let reply =
+                match tokio::task::spawn_blocking(move || store::history_feed(&sd, &opts)).await {
+                    Ok(Ok(feed)) => Reply::HistoryFeed {
+                        now_ms: feed.now_ms,
+                        items: feed.items,
+                        active_threads: feed.active_threads,
+                    },
+                    Ok(Err(e)) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                    Err(e) => Reply::Error {
+                        message: format!("history feed task failed: {e}"),
+                    },
+                };
+            send(&mut write, &reply).await
+        }
+        Request::TurnGet { id } => {
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || store::get_turn(&sd, id)).await {
+                Ok(Ok(turn)) => Reply::Turn {
+                    turn: turn.map(Box::new),
+                },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("turn lookup task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ConversationGet {
+            id,
+            include_hidden,
+            limit,
+        } => {
+            let sd = svc.state_dir.clone();
+            let max_turns = limit.unwrap_or(0);
+            let reply = match tokio::task::spawn_blocking(move || {
+                store::conversation_turns(&sd, id, include_hidden, max_turns)
+            })
+            .await
+            {
+                Ok(Ok(turns)) => Reply::Conversation { turns },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("conversation lookup task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::LastGet { lane } => {
+            let sd = svc.state_dir.clone();
+            let reply =
+                match tokio::task::spawn_blocking(move || store::load_last_for_lane(&sd, lane))
+                    .await
+                {
+                    Ok(Ok(answer)) => Reply::LastAnswer { answer },
+                    Ok(Err(e)) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                    Err(e) => Reply::Error {
+                        message: format!("last answer task failed: {e}"),
+                    },
+                };
+            send(&mut write, &reply).await
+        }
+        Request::RecallSearch {
+            query,
+            since_ms,
+            until_ms,
+            user_only,
+            project_slug,
+            lane,
+            sort,
+            match_any,
+            full: _,
+            max_chars: _,
+            raw_fts,
+            limit,
+        } => {
+            let sd = svc.state_dir.clone();
+            let opts = store::RecallOptions {
+                query,
+                lane,
+                since_ms,
+                until_ms,
+                limit: limit.unwrap_or(5).clamp(1, 50),
+                sort: sort.unwrap_or(store::RecallSort::Relevance),
+                match_any,
+                raw_fts,
+                user_only,
+                project: project_slug,
+            };
+            let reply = match tokio::task::spawn_blocking(move || store::recall(&sd, &opts)).await {
+                Ok(Ok(hits)) => Reply::RecallHits { hits },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("recall search task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ScheduleList { include_disabled } => {
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                store::list_schedules(&sd, include_disabled)
+            })
+            .await
+            {
+                Ok(Ok(schedules)) => Reply::ScheduleList { schedules },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("schedule list task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ScheduleGet {
+            target,
+            recent_turns_limit,
+        } => {
+            let sd = svc.state_dir.clone();
+            let limit = recent_turns_limit.unwrap_or(10).clamp(0, 100);
+            let reply = match tokio::task::spawn_blocking(move || -> Result<_> {
+                let Some(job) = store::get_schedule(&sd, &target)? else {
+                    return Ok((None, Vec::new()));
+                };
+                let turns = if limit == 0 {
+                    Vec::new()
+                } else {
+                    store::list_turns_for_schedule_job(&sd, &job, limit)?
+                };
+                Ok((Some(job), turns))
+            })
+            .await
+            {
+                Ok(Ok((schedule, recent_turns))) => Reply::ScheduleDetail {
+                    schedule,
+                    recent_turns,
+                },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("schedule lookup task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ScheduleAdd {
+            name,
+            schedule_spec,
+            prompt,
+            profile,
+            script,
+            no_agent,
+            suppress_token,
+            failure_deliver,
+            max_runs,
+            expires_at,
+        } => {
+            let sd = svc.state_dir.clone();
+            let deny = svc.config.permissions.deny.clone();
+            let max_jobs = svc.config.scheduler.max_jobs;
+            let result = tokio::task::spawn_blocking(move || -> Result<store::ScheduleRecord> {
+                scheduler::validate_script(&script, &deny)?;
+                let parsed = scheduler::ScheduleSpec::parse(&schedule_spec)?;
+                let now_ms = store::unix_timestamp_ms();
+                let next_run_at = parsed.next_after(now_ms).ok_or_else(|| {
+                    anyhow::anyhow!("schedule `{schedule_spec}` has no future run")
+                })?;
+                store::create_schedule(
+                    &sd,
+                    &store::NewSchedule {
+                        name,
+                        schedule_spec,
+                        prompt,
+                        profile,
+                        script,
+                        no_agent,
+                        suppress_token,
+                        failure_deliver,
+                        max_runs,
+                        expires_at,
+                        next_run_at,
+                    },
+                    max_jobs,
+                )
+            })
+            .await;
+            let reply = match result {
+                Ok(Ok(schedule)) => {
+                    svc.scheduler.reload();
+                    Reply::Schedule { schedule }
+                }
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("schedule create task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ScheduleSetEnabled { target, enabled } => {
+            let sd = svc.state_dir.clone();
+            let result = tokio::task::spawn_blocking(move || -> Result<store::ScheduleRecord> {
+                let next_run_at = if enabled {
+                    let Some(existing) = store::get_schedule(&sd, &target)? else {
+                        bail!("schedule `{target}` not found");
+                    };
+                    let parsed = scheduler::ScheduleSpec::parse(&existing.schedule_spec)?;
+                    parsed.next_after(store::unix_timestamp_ms())
+                } else {
+                    None
+                };
+                store::set_schedule_enabled(&sd, &target, enabled, next_run_at)
+            })
+            .await;
+            let reply = match result {
+                Ok(Ok(schedule)) => {
+                    svc.scheduler.reload();
+                    Reply::Schedule { schedule }
+                }
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("schedule toggle task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ScheduleRemove { target } => {
+            let sd = svc.state_dir.clone();
+            let result =
+                tokio::task::spawn_blocking(move || store::delete_schedule(&sd, &target)).await;
+            let reply = match result {
+                Ok(Ok(Some(removed))) => {
+                    svc.scheduler.reload();
+                    Reply::Ok {
+                        message: format!("removed schedule `{}`", removed.name),
+                    }
+                }
+                Ok(Ok(None)) => Reply::Error {
+                    message: "schedule not found".to_string(),
+                },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("schedule remove task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::DraftList { include_all, limit } => {
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                store::list_draft_checkpoints(&sd, include_all, limit.unwrap_or(50).clamp(1, 200))
+            })
+            .await
+            {
+                Ok(Ok(drafts)) => Reply::DraftList { drafts },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("draft list task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::DraftGet { target } => {
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                store::get_draft_checkpoint(&sd, &target)
+            })
+            .await
+            {
+                Ok(Ok(draft)) => Reply::Draft { draft },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("draft lookup task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::MemoryInspect => {
+            let cfg = Arc::clone(&svc.config);
+            let reply = match tokio::task::spawn_blocking(move || {
+                crate::memory::inspect_memory(&cfg)
+            })
+            .await
+            {
+                Ok(Ok(snapshot)) => Reply::MemorySnapshot { snapshot },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("memory inspect task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::MemoryWrite { content } => {
+            let cfg = Arc::clone(&svc.config);
+            let result = tokio::task::spawn_blocking(move || {
+                crate::memory::write_mutable_memory(&cfg, &content, true)
+            })
+            .await;
+            let reply = match result {
+                Ok(Ok(outcome)) => {
+                    svc.handle.reload_memory().await;
+                    Reply::MemoryWritten {
+                        bytes_written: outcome.target_content.len(),
+                        total_chars: outcome.combined_used_chars,
+                        max_chars: outcome.max_chars,
+                    }
+                }
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("memory write task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::MemoryAppend { section, text } => {
+            let cfg = Arc::clone(&svc.config);
+            let result = tokio::task::spawn_blocking(move || {
+                crate::memory::append_memory_entry(&cfg, section.as_deref(), &text)
+            })
+            .await;
+            let reply = match result {
+                Ok(Ok(outcome)) => {
+                    if outcome.changed {
+                        svc.handle.reload_memory().await;
+                    }
+                    Reply::MemoryWritten {
+                        bytes_written: outcome.target_content.len(),
+                        total_chars: outcome.combined_used_chars,
+                        max_chars: outcome.max_chars,
+                    }
+                }
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("memory append task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ProjectsList { include_all } => {
+            let cfg = Arc::clone(&svc.config);
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                let mut list = crate::projects::list_projects(&cfg, &sd)?;
+                if !include_all {
+                    let today = crate::projects::local_today_ymd();
+                    let days = cfg.projects.done_visible_days;
+                    list.retain(|p| p.is_visible_in_default_context(&today, days));
+                }
+                Ok::<_, anyhow::Error>(list)
+            })
+            .await
+            {
+                Ok(Ok(projects)) => Reply::ProjectsList { projects },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("projects list task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ProjectGet { slug } => {
+            let cfg = Arc::clone(&svc.config);
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                if crate::projects::get_project(&cfg, &sd, &slug)?.is_none() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                crate::projects::load_project_detail(&cfg, &sd, &slug).map(Some)
+            })
+            .await
+            {
+                Ok(Ok(detail)) => Reply::ProjectDetail {
+                    detail: detail.map(Box::new),
+                },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("project lookup task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::ProjectMemoryWrite { slug, content } => {
+            let cfg = Arc::clone(&svc.config);
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || {
+                crate::projects::write_project_memory(&cfg, &sd, &slug, &content, true)
+            })
+            .await
+            {
+                Ok(Ok(outcome)) => Reply::MemoryWritten {
+                    bytes_written: outcome.target_content.len(),
+                    total_chars: outcome.combined_used_chars,
+                    max_chars: outcome.max_chars,
+                },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("project memory write task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::DeviceList => {
+            let sd = svc.state_dir.clone();
+            let reply = match tokio::task::spawn_blocking(move || store::list_devices(&sd)).await {
+                Ok(Ok(devices)) => Reply::DeviceList { devices },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("device list task failed: {e}"),
+                },
+            };
+            send(&mut write, &reply).await
+        }
+        Request::AuditList { limit } => {
+            let sd = svc.state_dir.clone();
+            let capped = limit.unwrap_or(100).clamp(1, 500);
+            let reply =
+                match tokio::task::spawn_blocking(move || store::list_audit_events(&sd, capped))
+                    .await
+                {
+                    Ok(Ok(events)) => Reply::AuditList { events },
+                    Ok(Err(e)) => Reply::Error {
+                        message: format!("{e:#}"),
+                    },
+                    Err(e) => Reply::Error {
+                        message: format!("audit list task failed: {e}"),
+                    },
+                };
+            send(&mut write, &reply).await
+        }
     }
 }
 
@@ -1482,6 +1984,7 @@ async fn handle_notify_hold(
             orchestrated_session_id: None,
             interrupt: false,
             thread_hop: 0,
+            origin: None,
         },
         Sink::Client(tx),
     ) {
@@ -1911,6 +2414,7 @@ done
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             },
         )
         .await
@@ -1975,6 +2479,7 @@ done
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             },
         )
         .await
@@ -2016,6 +2521,7 @@ done
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             },
         )
         .await
@@ -2063,6 +2569,7 @@ done
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             },
         )
         .await
@@ -2106,6 +2613,7 @@ done
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             },
         )
         .await

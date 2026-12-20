@@ -48,9 +48,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The longest request line the daemon reads. A spoken request is a few
-/// hundred bytes; this only bounds a broken or hostile client.
-pub const MAX_REQUEST_LINE: usize = 256 * 1024;
+/// The longest request line the daemon reads. Allows up to 16 MiB of raw
+/// inline attachments encoded as base64 JSON alongside a bounded prompt.
+pub const MAX_REQUEST_LINE: usize = 24 * 1024 * 1024;
+
+/// Maximum JSON-encoded byte length of `Request::Ask.text` (and stdin text
+/// prompts), keeping plain text prompts bounded even though
+/// [`MAX_REQUEST_LINE`] permits larger inline binary attachments.
+pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,11 +64,39 @@ pub enum AttachmentKind {
     Image,
 }
 
+fn path_is_empty(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attachment {
     pub kind: AttachmentKind,
+    #[serde(default, skip_serializing_if = "path_is_empty")]
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Multi-host invocation provenance and optional remote ambient context pushed
+/// alongside `Request::Ask`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OriginContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_context: Option<String>,
 }
 
 /// Structured widget card or custom interactive HTML/SVG surface captured from
@@ -437,6 +470,9 @@ pub enum Request {
         /// Optional orchestrated coding-session ID for callback correlation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orchestrated_session_id: Option<String>,
+        /// Optional multi-host invocation provenance and pushed ambient context.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<OriginContext>,
     },
     /// Attach a live streaming client (such as `hey-computer-viewer`) to an
     /// active, `needs_attention`, or `waiting_coding` conversation without
@@ -645,6 +681,156 @@ pub enum Request {
     CodingStop {
         id: String,
     },
+    /// Query the history feed over the daemon protocol.
+    HistoryFeed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<crate::store::Lane>,
+        #[serde(default)]
+        no_threads: bool,
+        #[serde(default)]
+        include_failed: bool,
+        #[serde(default)]
+        include_suppressed: bool,
+        #[serde(default)]
+        include_hidden: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// Fetch one turn record by numeric ID.
+    TurnGet {
+        id: u64,
+    },
+    /// Fetch chronological turns for a conversation ID.
+    ConversationGet {
+        id: u64,
+        #[serde(default)]
+        include_hidden: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Fetch the newest completed visible answer in `lane` (`None` = any lane).
+    LastGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<crate::store::Lane>,
+    },
+    /// Search completed turns using the daemon's SQLite FTS5 index.
+    RecallSearch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<i64>,
+        #[serde(default)]
+        user_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<crate::store::Lane>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<crate::store::RecallSort>,
+        #[serde(default)]
+        match_any: bool,
+        #[serde(default)]
+        full: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_chars: Option<usize>,
+        #[serde(default)]
+        raw_fts: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// List persisted schedules.
+    ScheduleList {
+        #[serde(default)]
+        include_disabled: bool,
+    },
+    /// Inspect one schedule together with its recent turns.
+    ScheduleGet {
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recent_turns_limit: Option<usize>,
+    },
+    /// Create a new persisted scheduled job and wake the scheduler.
+    ScheduleAdd {
+        name: String,
+        schedule_spec: String,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        profile: String,
+        #[serde(default)]
+        script: String,
+        #[serde(default)]
+        no_agent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppress_token: Option<String>,
+        #[serde(default)]
+        failure_deliver: crate::store::FailureDeliver,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_runs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+    },
+    /// Enable or disable a persisted scheduled job and wake the scheduler.
+    ScheduleSetEnabled {
+        target: String,
+        enabled: bool,
+    },
+    /// Remove a persisted scheduled job and wake the scheduler.
+    ScheduleRemove {
+        target: String,
+    },
+    /// List persisted notification draft checkpoints.
+    DraftList {
+        #[serde(default)]
+        include_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Look up one draft checkpoint by token or numeric ID.
+    DraftGet {
+        target: String,
+    },
+    /// Inspect global durable memory sources and mutable target budget.
+    MemoryInspect,
+    /// Atomically replace global mutable memory and reload the daemon.
+    MemoryWrite {
+        content: String,
+    },
+    /// Append a deduplicated bullet entry to global mutable memory and reload.
+    MemoryAppend {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<String>,
+        text: String,
+    },
+    /// List discovered dual-store projects.
+    ProjectsList {
+        #[serde(default)]
+        include_all: bool,
+    },
+    /// Load full dual-store details for one project slug.
+    ProjectGet {
+        slug: String,
+    },
+    /// Atomically replace a project's private `memory.md`.
+    ProjectMemoryWrite {
+        slug: String,
+        content: String,
+    },
+    /// List enrolled devices and host nodes.
+    DeviceList,
+    /// List recent metadata-only security/execution audit entries.
+    AuditList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -831,6 +1017,60 @@ pub enum Reply {
     /// Structured result payload for orchestrated coding-CLI control requests.
     CodingResult {
         payload: serde_json::Value,
+    },
+    HistoryFeed {
+        now_ms: i64,
+        items: Vec<crate::store::HistoryItem>,
+        active_threads: Vec<crate::store::HistoryActiveThread>,
+    },
+    Turn {
+        turn: Option<Box<crate::store::TurnRecord>>,
+    },
+    Conversation {
+        turns: Vec<crate::store::TurnRecord>,
+    },
+    LastAnswer {
+        answer: Option<crate::store::LastAnswer>,
+    },
+    RecallHits {
+        hits: Vec<crate::store::RecallHit>,
+    },
+    ScheduleList {
+        schedules: Vec<crate::store::ScheduleRecord>,
+    },
+    ScheduleDetail {
+        schedule: Option<crate::store::ScheduleRecord>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent_turns: Vec<crate::store::TurnRecord>,
+    },
+    Schedule {
+        schedule: crate::store::ScheduleRecord,
+    },
+    DraftList {
+        drafts: Vec<crate::store::DraftCheckpoint>,
+    },
+    Draft {
+        draft: Option<crate::store::DraftCheckpoint>,
+    },
+    MemorySnapshot {
+        snapshot: crate::memory::MemorySnapshot,
+    },
+    MemoryWritten {
+        bytes_written: usize,
+        total_chars: usize,
+        max_chars: usize,
+    },
+    ProjectsList {
+        projects: Vec<crate::projects::ProjectSummary>,
+    },
+    ProjectDetail {
+        detail: Option<Box<crate::projects::ProjectDetail>>,
+    },
+    DeviceList {
+        devices: Vec<crate::store::DeviceRecord>,
+    },
+    AuditList {
+        events: Vec<crate::store::AuditEvent>,
     },
     Error {
         message: String,
@@ -1030,6 +1270,7 @@ mod tests {
                 caller_cwd: None,
                 depth: 0,
                 orchestrated_session_id: None,
+                origin: None,
             }
         );
         let cancel: Request = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
@@ -1072,6 +1313,9 @@ mod tests {
                 attachments: vec![Attachment {
                     kind: AttachmentKind::Image,
                     path: PathBuf::from("/tmp/shot.png"),
+                    name: None,
+                    data_base64: None,
+                    text: None,
                 }],
                 source: InputSource::Voice,
                 reply_to: Some(42),
@@ -1086,6 +1330,7 @@ mod tests {
                 caller_cwd: Some(PathBuf::from("/home/user/repo")),
                 depth: 1,
                 orchestrated_session_id: Some("hc-sess-1".to_string()),
+                origin: None,
             },
             Request::Attach { conversation_id: 7 },
             Request::AnswerQuestion {

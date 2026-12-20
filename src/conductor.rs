@@ -232,6 +232,8 @@ pub struct AskParams {
     pub interrupt: bool,
     /// Cross-thread wakeup hop depth (capped at `<= 1`).
     pub thread_hop: u8,
+    /// Optional multi-host invocation provenance and remote ambient context.
+    pub origin: Option<crate::protocol::OriginContext>,
 }
 
 /// Bounded settle wait right after `initialize` so remote HTTP/SSE MCP servers
@@ -1704,6 +1706,18 @@ impl Handle {
         } else {
             store::TurnOrigin::from_input_source(params.source)
         };
+        let (origin_device_id, origin_host, origin_platform, origin_location, pre_captured_ambient) =
+            match params.origin {
+                Some(ctx) => {
+                    let ambient = ctx
+                        .ambient_context
+                        .as_deref()
+                        .and_then(context::format_remote_desktop_context)
+                        .map(Some);
+                    (ctx.device_id, ctx.host, ctx.platform, ctx.location, ambient)
+                }
+                None => (None, None, None, None, None),
+            };
         if let Some(store) = &self.store {
             store.create_turn(NewTurn {
                 id,
@@ -1724,6 +1738,10 @@ impl Handle {
                 caller: params.caller.map(|c| c.as_str().to_string()),
                 project_slug: effective_project.clone(),
                 thread_hop: params.thread_hop,
+                origin_device_id,
+                origin_host,
+                origin_platform,
+                origin_location,
             });
         }
         let ask = Ask {
@@ -1749,7 +1767,7 @@ impl Handle {
             orchestrated_session_id,
             hidden: effective_hidden,
             auto_routed_fast: false,
-            captured_ambient: None,
+            captured_ambient: pre_captured_ambient,
             escalated_once: false,
             initial_icons: params.initial_icons,
             accepted_at: Instant::now(),
@@ -5490,6 +5508,10 @@ impl Conductor {
                 caller: None,
                 project_slug: project_slug.clone(),
                 thread_hop,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
             });
         }
 
@@ -10922,6 +10944,7 @@ pub async fn ask_once(
                 orchestrated_session_id: None,
                 interrupt: false,
                 thread_hop: 0,
+                origin: None,
             },
             Sink::Client(tx),
         )
@@ -11377,6 +11400,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.mark_running(
             1,
@@ -11421,6 +11448,7 @@ mod tests {
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Present,
             )
@@ -11451,6 +11479,7 @@ mod tests {
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Present,
             )
@@ -11478,6 +11507,7 @@ mod tests {
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Present,
             )
@@ -11505,6 +11535,7 @@ mod tests {
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Present,
             )
@@ -11770,6 +11801,7 @@ mod tests {
             orchestrated_session_id: None,
             interrupt: false,
             thread_hop: 0,
+            origin: None,
         };
 
         // Saturate regular thread queue (limit 1).
@@ -11982,6 +12014,7 @@ done
                 orchestrated_session_id: None,
                 interrupt: false,
                 thread_hop: 0,
+                origin: None,
             };
 
         // 1. Voice ask routes to `fast`, captures desktop=true, exposes active_threads,
@@ -12291,6 +12324,7 @@ done
             orchestrated_session_id: None,
             interrupt: false,
             thread_hop: 0,
+            origin: None,
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -12468,6 +12502,7 @@ done
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Client(tx1),
             )
@@ -12693,6 +12728,7 @@ done
             orchestrated_session_id: None,
             interrupt,
             thread_hop: 0,
+            origin: None,
         };
 
         // 1. Pre-tool Narration (AC-2.3) + Queue-Next (AC-3.2) + attach_to_thread (AC-4.3..4.4).
@@ -12981,6 +13017,7 @@ done
                     orchestrated_session_id: None,
                     interrupt: false,
                     thread_hop: 0,
+                    origin: None,
                 },
                 Sink::Client(tx),
             )
@@ -13337,6 +13374,8 @@ done
                 parent_turn_id: Some(42),
                 pending_question: None,
                 last_output_path: Some("/tmp/artifacts/coding-cs-1.md".to_string()),
+                target_host: String::new(),
+                sandbox_id: None,
             },
             driver_attached: true,
         };
@@ -13414,6 +13453,8 @@ done
                     requested_schema: None,
                 }),
                 last_output_path: None,
+                target_host: String::new(),
+                sandbox_id: None,
             },
             driver_attached: true,
         };

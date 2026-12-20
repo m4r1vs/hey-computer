@@ -237,6 +237,10 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(
         42,
@@ -259,6 +263,10 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(
         43,
@@ -416,6 +424,10 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(
         1,
@@ -438,6 +450,10 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(
         2,
@@ -741,6 +757,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.mark_running(
         10,
@@ -772,6 +792,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(
         11,
@@ -795,6 +819,10 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         caller: None,
         project_slug: None,
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.shutdown().await;
 
@@ -1330,6 +1358,8 @@ fn projects_and_coding_cli_smoke() {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         },
     )
     .unwrap();
@@ -1393,6 +1423,8 @@ fn projects_and_coding_cli_smoke() {
                 requested_schema: None,
             }),
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         },
     )
     .unwrap();
@@ -1456,6 +1488,8 @@ fn projects_and_coding_cli_smoke() {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: Some(saved_path.clone()),
+            target_host: String::new(),
+            sandbox_id: None,
         },
     )
     .unwrap();
@@ -1517,6 +1551,8 @@ fn projects_and_coding_cli_smoke() {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: Some(outside_file.to_string_lossy().into_owned()),
+            target_host: String::new(),
+            sandbox_id: None,
         },
     )
     .unwrap();
@@ -1554,6 +1590,8 @@ fn projects_and_coding_cli_smoke() {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: Some(symlink_art.to_string_lossy().into_owned()),
+            target_host: String::new(),
+            sandbox_id: None,
         },
     )
     .unwrap();

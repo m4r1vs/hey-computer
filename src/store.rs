@@ -27,7 +27,7 @@ use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 10;
+pub const DB_SCHEMA_VERSION: i32 = 11;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -235,6 +235,14 @@ pub struct TurnRecord {
     pub tool_icons: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub thread_hop: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_location: Option<String>,
 }
 
 /// The most recent successful answer, returned by `load_last`.
@@ -316,6 +324,10 @@ pub struct NewTurn {
     pub caller: Option<String>,
     pub project_slug: Option<String>,
     pub thread_hop: u8,
+    pub origin_device_id: Option<String>,
+    pub origin_host: Option<String>,
+    pub origin_platform: Option<String>,
+    pub origin_location: Option<String>,
 }
 
 enum StoreCmd {
@@ -417,6 +429,55 @@ enum StoreCmd {
     },
     DeleteCodingSession {
         id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    UpsertDevice {
+        device: NewDevice,
+        reply: oneshot::Sender<Result<DeviceRecord>>,
+    },
+    UpdateDevicePresence {
+        id: String,
+        online: bool,
+        locked: bool,
+        location_tag: String,
+        last_seen_at: i64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    RevokeDevice {
+        id: String,
+        revoked_at: i64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CreateEnrollmentToken {
+        token: NewEnrollmentToken,
+        reply: oneshot::Sender<Result<EnrollmentTokenRecord>>,
+    },
+    ClaimEnrollmentToken {
+        token_hash: String,
+        device_id: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Option<EnrollmentTokenRecord>>>,
+    },
+    AppendAuditEvent {
+        event: NewAuditEvent,
+        reply: oneshot::Sender<Result<AuditEvent>>,
+    },
+    SaveWebAuthnCredential {
+        cred: WebAuthnCredentialRecord,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    CreateWebSession {
+        session: WebSessionRecord,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    BumpWebSessionStepUp {
+        session_hash: String,
+        step_up_until: i64,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    RevokeWebSession {
+        session_hash: String,
+        revoked_at: i64,
         reply: oneshot::Sender<Result<bool>>,
     },
     Flush(oneshot::Sender<()>),
@@ -771,6 +832,80 @@ impl Store {
                         StoreCmd::DeleteCodingSession { id, reply } => {
                             let _ = reply.send(delete_coding_session_conn(&conn, &id));
                         }
+                        StoreCmd::UpsertDevice { device, reply } => {
+                            let _ = reply.send(upsert_device_conn(&conn, &device));
+                        }
+                        StoreCmd::UpdateDevicePresence {
+                            id,
+                            online,
+                            locked,
+                            location_tag,
+                            last_seen_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(update_device_presence_conn(
+                                &conn,
+                                &id,
+                                online,
+                                locked,
+                                &location_tag,
+                                last_seen_at,
+                            ));
+                        }
+                        StoreCmd::RevokeDevice {
+                            id,
+                            revoked_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(revoke_device_conn(&conn, &id, revoked_at));
+                        }
+                        StoreCmd::CreateEnrollmentToken { token, reply } => {
+                            let _ = reply.send(create_enrollment_token_conn(&conn, &token));
+                        }
+                        StoreCmd::ClaimEnrollmentToken {
+                            token_hash,
+                            device_id,
+                            now_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(claim_enrollment_token_conn(
+                                &mut conn,
+                                &token_hash,
+                                &device_id,
+                                now_ms,
+                            ));
+                        }
+                        StoreCmd::AppendAuditEvent { event, reply } => {
+                            let _ = reply.send(append_audit_event_conn(&conn, &event));
+                        }
+                        StoreCmd::SaveWebAuthnCredential { cred, reply } => {
+                            let _ = reply.send(save_webauthn_credential_conn(&conn, &cred));
+                        }
+                        StoreCmd::CreateWebSession { session, reply } => {
+                            let _ = reply.send(create_web_session_conn(&conn, &session));
+                        }
+                        StoreCmd::BumpWebSessionStepUp {
+                            session_hash,
+                            step_up_until,
+                            reply,
+                        } => {
+                            let _ = reply.send(bump_web_session_step_up_conn(
+                                &conn,
+                                &session_hash,
+                                step_up_until,
+                            ));
+                        }
+                        StoreCmd::RevokeWebSession {
+                            session_hash,
+                            revoked_at,
+                            reply,
+                        } => {
+                            let _ = reply.send(revoke_web_session_conn(
+                                &conn,
+                                &session_hash,
+                                revoked_at,
+                            ));
+                        }
                         StoreCmd::Flush(ack) => {
                             let _ = ack.send(());
                         }
@@ -1100,6 +1235,139 @@ impl Store {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::DeleteCodingSession { id, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn upsert_device(&self, device: NewDevice) -> Result<DeviceRecord> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpsertDevice { device, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn update_device_presence(
+        &self,
+        id: String,
+        online: bool,
+        locked: bool,
+        location_tag: String,
+        last_seen_at: i64,
+    ) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateDevicePresence {
+                id,
+                online,
+                locked,
+                location_tag,
+                last_seen_at,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn revoke_device(&self, id: String, revoked_at: i64) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::RevokeDevice {
+                id,
+                revoked_at,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn create_enrollment_token(
+        &self,
+        token: NewEnrollmentToken,
+    ) -> Result<EnrollmentTokenRecord> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::CreateEnrollmentToken { token, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn claim_enrollment_token(
+        &self,
+        token_hash: String,
+        device_id: String,
+        now_ms: i64,
+    ) -> Result<Option<EnrollmentTokenRecord>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::ClaimEnrollmentToken {
+                token_hash,
+                device_id,
+                now_ms,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn append_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::AppendAuditEvent { event, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn save_webauthn_credential(&self, cred: WebAuthnCredentialRecord) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::SaveWebAuthnCredential { cred, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn create_web_session(&self, session: WebSessionRecord) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::CreateWebSession { session, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn bump_web_session_step_up(
+        &self,
+        session_hash: String,
+        step_up_until: i64,
+    ) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::BumpWebSessionStepUp {
+                session_hash,
+                step_up_until,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    pub async fn revoke_web_session(&self, session_hash: String, revoked_at: i64) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::RevokeWebSession {
+                session_hash,
+                revoked_at,
+                reply,
+            })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
@@ -1559,6 +1827,64 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 .context("adding last_output_path column to coding_sessions for schema v10")?;
         }
     }
+    if version < 11 {
+        // Safe additive v10 -> v11 migration: multi-host origin provenance on
+        // `turns`, target/sandbox tracking on `coding_sessions`, and central
+        // device registry, enrollment tokens, audit log, and WebAuthn tables.
+        for (col, ddl) in [
+            (
+                "origin_device_id",
+                "ALTER TABLE turns ADD COLUMN origin_device_id TEXT;",
+            ),
+            (
+                "origin_host",
+                "ALTER TABLE turns ADD COLUMN origin_host TEXT;",
+            ),
+            (
+                "origin_platform",
+                "ALTER TABLE turns ADD COLUMN origin_platform TEXT;",
+            ),
+            (
+                "origin_location",
+                "ALTER TABLE turns ADD COLUMN origin_location TEXT;",
+            ),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name = ?1)",
+                params![col],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(ddl)
+                    .with_context(|| format!("adding {col} column to turns for schema v11"))?;
+            }
+        }
+        tx.execute_batch(SCHEMA_CODING_SESSIONS)
+            .context("ensuring coding_sessions table for schema v11")?;
+        for (col, ddl) in [
+            (
+                "target_host",
+                "ALTER TABLE coding_sessions ADD COLUMN target_host TEXT NOT NULL DEFAULT 'local';",
+            ),
+            (
+                "sandbox_id",
+                "ALTER TABLE coding_sessions ADD COLUMN sandbox_id TEXT;",
+            ),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('coding_sessions') WHERE name = ?1)",
+                params![col],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(ddl).with_context(|| {
+                    format!("adding {col} column to coding_sessions for schema v11")
+                })?;
+            }
+        }
+        tx.execute_batch(SCHEMA_V11)
+            .context("creating centralized multi-host tables for schema v11")?;
+    }
     tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1792,8 +2118,9 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
         "INSERT INTO turns (
             id, lane, status, profile, conversation_id, created_at, started_at,
             request, attachments_json, origin, schedule_id, hidden, caller,
-            project_slug, thread_hop
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            project_slug, thread_hop, origin_device_id, origin_host,
+            origin_platform, origin_location
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             turn.id as i64,
             turn.lane.as_str(),
@@ -1810,6 +2137,10 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             turn.caller,
             turn.project_slug,
             i64::from(turn.thread_hop),
+            turn.origin_device_id,
+            turn.origin_host,
+            turn.origin_platform,
+            turn.origin_location,
         ],
     )?;
     Ok(())
@@ -1935,6 +2266,10 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let pending_question_json: Option<String> = row.get(23)?;
     let tool_icons_json: String = row.get(24)?;
     let thread_hop: i64 = row.get(25)?;
+    let origin_device_id: Option<String> = row.get(26)?;
+    let origin_host: Option<String> = row.get(27)?;
+    let origin_platform: Option<String> = row.get(28)?;
+    let origin_location: Option<String> = row.get(29)?;
 
     Ok(TurnRecord {
         id: id.max(0) as u64,
@@ -1965,6 +2300,10 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
             .and_then(|s| serde_json::from_str(s).ok()),
         tool_icons: serde_json::from_str(&tool_icons_json).unwrap_or_default(),
         thread_hop: u8::try_from(thread_hop.max(0)).unwrap_or(u8::MAX),
+        origin_device_id,
+        origin_host,
+        origin_platform,
+        origin_location,
     })
 }
 
@@ -1972,7 +2311,7 @@ const TURN_COLUMNS: &str = "id, lane, status, profile, session_id, conversation_
     created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
     fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
     hidden, caller, project_slug, status_notes_json, pending_question_json, \
-    tool_icons_json, thread_hop";
+    tool_icons_json, thread_hop, origin_device_id, origin_host, origin_platform, origin_location";
 
 /// Load the newest completed visible answer in `lane` (`None` searches across
 /// all lanes).
@@ -2502,7 +2841,8 @@ pub fn local_today_ymd() -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecallSort {
     Relevance,
     Recent,
@@ -5397,7 +5737,11 @@ pub struct CodingPendingQuestion {
     pub requested_schema: Option<serde_json::Value>,
 }
 
-/// One row from the `coding_sessions` table (schema v10).
+fn default_target_host() -> String {
+    "local".to_string()
+}
+
+/// One row from the `coding_sessions` table (schema v11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodingSessionRecord {
     pub id: String,
@@ -5433,6 +5777,10 @@ pub struct CodingSessionRecord {
     pub pending_question: Option<CodingPendingQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_output_path: Option<String>,
+    #[serde(default = "default_target_host")]
+    pub target_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
 }
 
 /// Partial state update for an existing row in `coding_sessions`.
@@ -5453,12 +5801,15 @@ pub struct CodingSessionStateUpdate {
     pub parent_turn_id: Option<Option<u64>>,
     pub pending_question: Option<Option<CodingPendingQuestion>>,
     pub last_output_path: Option<Option<String>>,
+    pub target_host: Option<String>,
+    pub sandbox_id: Option<Option<String>>,
     pub updated_at_ms: i64,
 }
 
 const CODING_SESSION_COLUMNS: &str = "id, cli, conv_id, project_slug, cwd, title, model, \
     owner, status, tmux_pane, tmux_window, handback_requested, created_at, updated_at, \
-    handed_off_at, last_summary, last_error, parent_turn_id, pending_question_json, last_output_path";
+    handed_off_at, last_summary, last_error, parent_turn_id, pending_question_json, \
+    last_output_path, target_host, sandbox_id";
 
 fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSessionRecord> {
     let id: String = row.get(0)?;
@@ -5481,6 +5832,8 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
     let parent_turn_id: Option<i64> = row.get(17)?;
     let pending_question_json: Option<String> = row.get(18)?;
     let last_output_path: Option<String> = row.get(19)?;
+    let target_host: String = row.get(20)?;
+    let sandbox_id: Option<String> = row.get(21)?;
     let pending_question = pending_question_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<CodingPendingQuestion>(raw).ok());
@@ -5506,6 +5859,8 @@ fn row_to_coding_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingSess
         parent_turn_id: parent_turn_id.and_then(|v| u64::try_from(v).ok()),
         pending_question,
         last_output_path,
+        target_host,
+        sandbox_id,
     })
 }
 
@@ -5517,13 +5872,19 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
         .map(serde_json::to_string)
         .transpose()
         .context("serializing coding session pending_question")?;
+    let target_host = if rec.target_host.trim().is_empty() {
+        "local"
+    } else {
+        rec.target_host.as_str()
+    };
     conn.execute(
         "INSERT INTO coding_sessions (
             id, cli, conv_id, project_slug, cwd, title, model,
             owner, status, tmux_pane, tmux_window, handback_requested,
             created_at, updated_at, handed_off_at, last_summary, last_error,
-            parent_turn_id, pending_question_json, last_output_path
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            parent_turn_id, pending_question_json, last_output_path,
+            target_host, sandbox_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(id) DO UPDATE SET
             cli = excluded.cli,
             conv_id = excluded.conv_id,
@@ -5542,7 +5903,9 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             last_error = excluded.last_error,
             parent_turn_id = excluded.parent_turn_id,
             pending_question_json = excluded.pending_question_json,
-            last_output_path = excluded.last_output_path",
+            last_output_path = excluded.last_output_path,
+            target_host = excluded.target_host,
+            sandbox_id = excluded.sandbox_id",
         params![
             rec.id,
             rec.cli,
@@ -5564,6 +5927,8 @@ fn upsert_coding_session_conn(conn: &Connection, rec: &CodingSessionRecord) -> R
             parent_turn_id_i64,
             pending_question_json,
             rec.last_output_path,
+            target_host,
+            rec.sandbox_id,
         ],
     )
     .with_context(|| format!("upserting coding session `{}`", rec.id))?;
@@ -5634,6 +5999,12 @@ fn update_coding_session_state_conn(
     if let Some(last_output_path) = &update.last_output_path {
         rec.last_output_path = last_output_path.clone();
     }
+    if let Some(target_host) = &update.target_host {
+        rec.target_host = target_host.clone();
+    }
+    if let Some(sandbox_id) = &update.sandbox_id {
+        rec.sandbox_id = sandbox_id.clone();
+    }
     rec.updated_at_ms = if update.updated_at_ms > 0 {
         update.updated_at_ms
     } else {
@@ -5663,7 +6034,9 @@ fn update_coding_session_state_conn(
              last_error = ?14,
              parent_turn_id = ?15,
              pending_question_json = ?16,
-             last_output_path = ?17
+             last_output_path = ?17,
+             target_host = ?18,
+             sandbox_id = ?19
          WHERE id = ?1",
         params![
             rec.id,
@@ -5683,6 +6056,8 @@ fn update_coding_session_state_conn(
             parent_turn_id_i64,
             pending_question_json,
             rec.last_output_path,
+            rec.target_host,
+            rec.sandbox_id,
         ],
     )?;
     Ok(changed > 0)
@@ -5840,6 +6215,629 @@ pub fn find_coding_session_by_conv(
     Ok(row)
 }
 
+const SCHEMA_V11: &str = r#"
+CREATE TABLE IF NOT EXISTS devices (
+    id                TEXT PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE,
+    role              TEXT NOT NULL CHECK (role IN ('host_node', 'mobile', 'cli', 'web')),
+    platform          TEXT NOT NULL DEFAULT '',
+    cert_serial       TEXT UNIQUE,
+    cert_fingerprint  TEXT,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    online            INTEGER NOT NULL DEFAULT 0 CHECK (online IN (0, 1)),
+    locked            INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+    location_tag      TEXT NOT NULL DEFAULT '',
+    last_seen_at      INTEGER,
+    created_at        INTEGER NOT NULL,
+    revoked_at        INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+    token_hash        TEXT PRIMARY KEY,
+    device_name       TEXT NOT NULL,
+    role              TEXT NOT NULL CHECK (role IN ('host_node', 'mobile', 'cli', 'web')),
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    created_at        INTEGER NOT NULL,
+    expires_at        INTEGER NOT NULL,
+    used_at           INTEGER,
+    used_by_device_id TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    actor      TEXT NOT NULL,
+    device_id  TEXT,
+    turn_id    INTEGER,
+    event_type TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    outcome    TEXT NOT NULL CHECK (outcome IN ('ok', 'denied', 'error')),
+    meta_json  TEXT NOT NULL DEFAULT '{}'
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created_at
+    ON audit_log(created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    credential_id   TEXT PRIMARY KEY,
+    label           TEXT NOT NULL,
+    credential_json TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    last_used_at    INTEGER
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    session_hash  TEXT PRIMARY KEY,
+    credential_id TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL,
+    step_up_until INTEGER NOT NULL DEFAULT 0,
+    revoked_at    INTEGER
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
+    ON web_sessions(expires_at ASC);
+"#;
+
+/// Role assigned to an enrolled client or host node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceRole {
+    HostNode,
+    Mobile,
+    Cli,
+    Web,
+}
+
+impl DeviceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HostNode => "host_node",
+            Self::Mobile => "mobile",
+            Self::Cli => "cli",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "host_node" => Some(Self::HostNode),
+            "mobile" => Some(Self::Mobile),
+            "cli" => Some(Self::Cli),
+            "web" => Some(Self::Web),
+            _ => None,
+        }
+    }
+}
+
+/// Enrolled device or host node row from `devices` (schema v11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    pub id: String,
+    pub name: String,
+    pub role: DeviceRole,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    pub online: bool,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+/// Fields needed to create or update a device row.
+#[derive(Debug, Clone)]
+pub struct NewDevice {
+    pub id: String,
+    pub name: String,
+    pub role: DeviceRole,
+    pub platform: String,
+    pub cert_serial: Option<String>,
+    pub cert_fingerprint: Option<String>,
+    pub capabilities: Vec<String>,
+    pub created_at: i64,
+}
+
+/// Single-use enrollment token record (stores only the hash, never raw token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollmentTokenRecord {
+    pub token_hash: String,
+    pub device_name: String,
+    pub role: DeviceRole,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by_device_id: Option<String>,
+}
+
+/// Fields needed to store a hashed single-use enrollment token.
+#[derive(Debug, Clone)]
+pub struct NewEnrollmentToken {
+    pub token_hash: String,
+    pub device_name: String,
+    pub role: DeviceRole,
+    pub capabilities: Vec<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Outcome recorded on an `audit_log` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    Ok,
+    Denied,
+    Error,
+}
+
+impl AuditOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Denied => "denied",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(Self::Ok),
+            "denied" => Some(Self::Denied),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Metadata-only security and execution audit entry from `audit_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub id: u64,
+    pub created_at: i64,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    pub event_type: String,
+    pub summary: String,
+    pub outcome: AuditOutcome,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+}
+
+/// Fields needed to append a metadata-only audit entry.
+#[derive(Debug, Clone)]
+pub struct NewAuditEvent {
+    pub created_at: i64,
+    pub actor: String,
+    pub device_id: Option<String>,
+    pub turn_id: Option<u64>,
+    pub event_type: String,
+    pub summary: String,
+    pub outcome: AuditOutcome,
+    pub meta: serde_json::Value,
+}
+
+/// Stored WebAuthn/Passkey credential record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAuthnCredentialRecord {
+    pub credential_id: String,
+    pub label: String,
+    pub credential_json: String,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+}
+
+/// Stored dashboard session record (stores only the hash of the session token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSessionRecord {
+    pub session_hash: String,
+    pub credential_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub step_up_until: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+const DEVICE_COLUMNS: &str = "id, name, role, platform, cert_serial, cert_fingerprint, \
+    capabilities_json, online, locked, location_tag, last_seen_at, created_at, revoked_at";
+
+fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
+    let caps_json: String = row.get(6)?;
+    let role_str: String = row.get(2)?;
+    Ok(DeviceRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role: DeviceRole::parse(&role_str).unwrap_or(DeviceRole::Cli),
+        platform: row.get(3)?,
+        cert_serial: row.get(4)?,
+        cert_fingerprint: row.get(5)?,
+        capabilities: serde_json::from_str(&caps_json).unwrap_or_default(),
+        online: row.get::<_, i64>(7)? != 0,
+        locked: row.get::<_, i64>(8)? != 0,
+        location_tag: row.get(9)?,
+        last_seen_at: row.get(10)?,
+        created_at: row.get(11)?,
+        revoked_at: row.get(12)?,
+    })
+}
+
+fn upsert_device_conn(conn: &Connection, dev: &NewDevice) -> Result<DeviceRecord> {
+    let caps_json = serde_json::to_string(&dev.capabilities).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO devices (
+            id, name, role, platform, cert_serial, cert_fingerprint,
+            capabilities_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            role = excluded.role,
+            platform = excluded.platform,
+            cert_serial = excluded.cert_serial,
+            cert_fingerprint = excluded.cert_fingerprint,
+            capabilities_json = excluded.capabilities_json",
+        params![
+            dev.id,
+            dev.name,
+            dev.role.as_str(),
+            dev.platform,
+            dev.cert_serial,
+            dev.cert_fingerprint,
+            caps_json,
+            dev.created_at,
+        ],
+    )?;
+    conn.query_row(
+        &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+        params![dev.id],
+        row_to_device,
+    )
+    .context("reading back upserted device")
+}
+
+fn update_device_presence_conn(
+    conn: &Connection,
+    id: &str,
+    online: bool,
+    locked: bool,
+    location_tag: &str,
+    last_seen_at: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE devices
+         SET online = ?2, locked = ?3, location_tag = ?4, last_seen_at = ?5
+         WHERE id = ?1",
+        params![
+            id,
+            i64::from(online),
+            i64::from(locked),
+            location_tag,
+            last_seen_at
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+fn revoke_device_conn(conn: &Connection, id: &str, revoked_at: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?2), online = 0 WHERE id = ?1",
+        params![id, revoked_at],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn list_devices(state_dir: &Path) -> Result<Vec<DeviceRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEVICE_COLUMNS} FROM devices ORDER BY name ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_device)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn get_device(state_dir: &Path, id: &str) -> Result<Option<DeviceRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+        params![id],
+        row_to_device,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn get_device_by_cert_serial(state_dir: &Path, serial: &str) -> Result<Option<DeviceRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE cert_serial = ?1"),
+        params![serial],
+        row_to_device,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+const ENROLLMENT_TOKEN_COLUMNS: &str = "token_hash, device_name, role, capabilities_json, \
+    created_at, expires_at, used_at, used_by_device_id";
+
+fn row_to_enrollment_token(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnrollmentTokenRecord> {
+    let role_str: String = row.get(2)?;
+    let caps_json: String = row.get(3)?;
+    Ok(EnrollmentTokenRecord {
+        token_hash: row.get(0)?,
+        device_name: row.get(1)?,
+        role: DeviceRole::parse(&role_str).unwrap_or(DeviceRole::Cli),
+        capabilities: serde_json::from_str(&caps_json).unwrap_or_default(),
+        created_at: row.get(4)?,
+        expires_at: row.get(5)?,
+        used_at: row.get(6)?,
+        used_by_device_id: row.get(7)?,
+    })
+}
+
+fn create_enrollment_token_conn(
+    conn: &Connection,
+    tok: &NewEnrollmentToken,
+) -> Result<EnrollmentTokenRecord> {
+    let caps_json = serde_json::to_string(&tok.capabilities).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO enrollment_tokens (
+            token_hash, device_name, role, capabilities_json, created_at, expires_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            tok.token_hash,
+            tok.device_name,
+            tok.role.as_str(),
+            caps_json,
+            tok.created_at,
+            tok.expires_at,
+        ],
+    )?;
+    conn.query_row(
+        &format!("SELECT {ENROLLMENT_TOKEN_COLUMNS} FROM enrollment_tokens WHERE token_hash = ?1"),
+        params![tok.token_hash],
+        row_to_enrollment_token,
+    )
+    .context("reading back enrollment token")
+}
+
+fn claim_enrollment_token_conn(
+    conn: &mut Connection,
+    token_hash: &str,
+    device_id: &str,
+    now_ms: i64,
+) -> Result<Option<EnrollmentTokenRecord>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE enrollment_tokens
+         SET used_at = ?2, used_by_device_id = ?3
+         WHERE token_hash = ?1
+           AND used_at IS NULL
+           AND expires_at > ?2",
+        params![token_hash, now_ms, device_id],
+    )?;
+    let result = if changed == 1 {
+        tx.query_row(
+            &format!(
+                "SELECT {ENROLLMENT_TOKEN_COLUMNS} FROM enrollment_tokens WHERE token_hash = ?1"
+            ),
+            params![token_hash],
+            row_to_enrollment_token,
+        )
+        .optional()?
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(result)
+}
+
+const AUDIT_COLUMNS: &str =
+    "id, created_at, actor, device_id, turn_id, event_type, summary, outcome, meta_json";
+
+fn row_to_audit_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
+    let id: i64 = row.get(0)?;
+    let turn_id: Option<i64> = row.get(4)?;
+    let outcome_str: String = row.get(7)?;
+    let meta_json: String = row.get(8)?;
+    Ok(AuditEvent {
+        id: id.max(0) as u64,
+        created_at: row.get(1)?,
+        actor: row.get(2)?,
+        device_id: row.get(3)?,
+        turn_id: turn_id.and_then(|v| u64::try_from(v).ok()),
+        event_type: row.get(5)?,
+        summary: row.get(6)?,
+        outcome: AuditOutcome::parse(&outcome_str).unwrap_or(AuditOutcome::Error),
+        meta: serde_json::from_str(&meta_json).unwrap_or_else(|_| serde_json::json!({})),
+    })
+}
+
+fn append_audit_event_conn(conn: &Connection, event: &NewAuditEvent) -> Result<AuditEvent> {
+    let meta_json = serde_json::to_string(&event.meta).unwrap_or_else(|_| "{}".to_string());
+    let turn_id_i64 = event.turn_id.and_then(|v| i64::try_from(v).ok());
+    conn.execute(
+        "INSERT INTO audit_log (
+            created_at, actor, device_id, turn_id, event_type, summary, outcome, meta_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            event.created_at,
+            event.actor,
+            event.device_id,
+            turn_id_i64,
+            event.event_type,
+            event.summary,
+            event.outcome.as_str(),
+            meta_json,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.query_row(
+        &format!("SELECT {AUDIT_COLUMNS} FROM audit_log WHERE id = ?1"),
+        params![id],
+        row_to_audit_event,
+    )
+    .context("reading back appended audit event")
+}
+
+pub fn list_audit_events(state_dir: &Path, limit: usize) -> Result<Vec<AuditEvent>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let capped = limit.clamp(1, 500) as i64;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {AUDIT_COLUMNS} FROM audit_log ORDER BY created_at DESC, id DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(params![capped], row_to_audit_event)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn save_webauthn_credential_conn(conn: &Connection, cred: &WebAuthnCredentialRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO webauthn_credentials (
+            credential_id, label, credential_json, created_at, last_used_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(credential_id) DO UPDATE SET
+            label = excluded.label,
+            credential_json = excluded.credential_json,
+            last_used_at = excluded.last_used_at",
+        params![
+            cred.credential_id,
+            cred.label,
+            cred.credential_json,
+            cred.created_at,
+            cred.last_used_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_webauthn_credentials(state_dir: &Path) -> Result<Vec<WebAuthnCredentialRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT credential_id, label, credential_json, created_at, last_used_at
+         FROM webauthn_credentials ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(WebAuthnCredentialRecord {
+            credential_id: row.get(0)?,
+            label: row.get(1)?,
+            credential_json: row.get(2)?,
+            created_at: row.get(3)?,
+            last_used_at: row.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn create_web_session_conn(conn: &Connection, session: &WebSessionRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO web_sessions (
+            session_hash, credential_id, created_at, expires_at, step_up_until, revoked_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session.session_hash,
+            session.credential_id,
+            session.created_at,
+            session.expires_at,
+            session.step_up_until,
+            session.revoked_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_valid_web_session(
+    state_dir: &Path,
+    session_hash: &str,
+    now_ms: i64,
+) -> Result<Option<WebSessionRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT session_hash, credential_id, created_at, expires_at, step_up_until, revoked_at
+         FROM web_sessions
+         WHERE session_hash = ?1
+           AND revoked_at IS NULL
+           AND expires_at > ?2",
+        params![session_hash, now_ms],
+        |row| {
+            Ok(WebSessionRecord {
+                session_hash: row.get(0)?,
+                credential_id: row.get(1)?,
+                created_at: row.get(2)?,
+                expires_at: row.get(3)?,
+                step_up_until: row.get(4)?,
+                revoked_at: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn bump_web_session_step_up_conn(
+    conn: &Connection,
+    session_hash: &str,
+    step_up_until: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE web_sessions
+         SET step_up_until = MAX(step_up_until, ?2)
+         WHERE session_hash = ?1 AND revoked_at IS NULL",
+        params![session_hash, step_up_until],
+    )?;
+    Ok(changed > 0)
+}
+
+fn revoke_web_session_conn(conn: &Connection, session_hash: &str, revoked_at: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE web_sessions
+         SET revoked_at = COALESCE(revoked_at, ?2)
+         WHERE session_hash = ?1",
+        params![session_hash, revoked_at],
+    )?;
+    Ok(changed > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5875,6 +6873,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         }
     }
 
@@ -8296,6 +9298,8 @@ mod tests {
             parent_turn_id: Some(77),
             pending_question: None,
             last_output_path: None,
+            target_host: "local".to_string(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(rec.clone()).await.unwrap();
 
@@ -8343,6 +9347,8 @@ mod tests {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         let handing_back_orphan = CodingSessionRecord {
             id: "cs-handback".to_string(),
@@ -8665,6 +9671,8 @@ mod tests {
             parent_turn_id: Some(10),
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(child.clone()).await.unwrap();
         store.shutdown().await;
@@ -8884,6 +9892,230 @@ mod tests {
 
         // Verify `FailReason::NetworkError` maps to `"network_error"`.
         assert_eq!(fail_reason_str(FailReason::NetworkError), "network_error");
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migrates_v10_to_v11_and_exercises_device_enrollment_audit_and_webauthn() {
+        let dir = scratch("v10-v11");
+        let now = unix_timestamp_ms();
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            conn.execute_batch(SCHEMA_META).unwrap();
+            conn.execute_batch(SCHEMA_SCHEDULES).unwrap();
+            conn.execute_batch(SCHEMA_V7).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE coding_sessions (
+                    id                  TEXT PRIMARY KEY,
+                    cli                 TEXT NOT NULL CHECK (cli IN ('claude', 'agy')),
+                    conv_id             TEXT,
+                    project_slug        TEXT,
+                    cwd                 TEXT NOT NULL,
+                    title               TEXT NOT NULL DEFAULT '',
+                    model               TEXT NOT NULL DEFAULT '',
+                    owner               TEXT NOT NULL DEFAULT 'orchestrator',
+                    status              TEXT NOT NULL DEFAULT 'spawning',
+                    tmux_pane           TEXT,
+                    tmux_window         TEXT,
+                    handback_requested  INTEGER NOT NULL DEFAULT 0,
+                    created_at          INTEGER NOT NULL,
+                    updated_at          INTEGER NOT NULL,
+                    handed_off_at       INTEGER,
+                    last_summary        TEXT NOT NULL DEFAULT '',
+                    last_error          TEXT,
+                    parent_turn_id      INTEGER,
+                    pending_question_json TEXT,
+                    last_output_path    TEXT
+                ) STRICT;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
+                 VALUES (40, 'thread', 'completed', 'fast', 40, ?1, 'v10 req', 'v10 ans')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO coding_sessions (id, cli, cwd, owner, status, created_at, updated_at)
+                 VALUES ('cs-v10', 'agy', '/tmp', 'orchestrator', 'idle', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 10).unwrap();
+        }
+
+        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        assert_eq!(last_id, 40);
+
+        let t40 = get_turn(&dir, 40).unwrap().unwrap();
+        assert_eq!(t40.origin_host, None);
+        let cs = get_coding_session(&dir, "cs-v10").unwrap().unwrap();
+        assert_eq!(cs.target_host, "local");
+        assert_eq!(cs.sandbox_id, None);
+
+        // Device upsert, lookup by cert serial, presence, and revoke.
+        let dev = store
+            .upsert_device(NewDevice {
+                id: "dev-1".to_string(),
+                name: "laptop-a".to_string(),
+                role: DeviceRole::HostNode,
+                platform: "linux".to_string(),
+                cert_serial: Some("SERIAL-1".to_string()),
+                cert_fingerprint: Some("SHA256:abc".to_string()),
+                capabilities: vec!["desktop.context".to_string(), "exec".to_string()],
+                created_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dev.name, "laptop-a");
+        assert!(
+            store
+                .update_device_presence(
+                    "dev-1".to_string(),
+                    true,
+                    false,
+                    "home".to_string(),
+                    now + 5
+                )
+                .await
+                .unwrap()
+        );
+        let by_serial = get_device_by_cert_serial(&dir, "SERIAL-1")
+            .unwrap()
+            .unwrap();
+        assert!(by_serial.online);
+        assert_eq!(by_serial.location_tag, "home");
+        assert!(
+            store
+                .revoke_device("dev-1".to_string(), now + 10)
+                .await
+                .unwrap()
+        );
+        let revoked = get_device(&dir, "dev-1").unwrap().unwrap();
+        assert!(!revoked.online);
+        assert_eq!(revoked.revoked_at, Some(now + 10));
+
+        // Enrollment token: valid claim succeeds once, double-claim and expired fail.
+        store
+            .create_enrollment_token(NewEnrollmentToken {
+                token_hash: "hash-valid".to_string(),
+                device_name: "phone-a".to_string(),
+                role: DeviceRole::Mobile,
+                capabilities: vec!["ask".to_string()],
+                created_at: now,
+                expires_at: now + 60_000,
+            })
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_enrollment_token("hash-valid".to_string(), "dev-2".to_string(), now + 1)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+        let double_claimed = store
+            .claim_enrollment_token("hash-valid".to_string(), "dev-3".to_string(), now + 2)
+            .await
+            .unwrap();
+        assert!(double_claimed.is_none());
+
+        store
+            .create_enrollment_token(NewEnrollmentToken {
+                token_hash: "hash-expired".to_string(),
+                device_name: "phone-b".to_string(),
+                role: DeviceRole::Mobile,
+                capabilities: Vec::new(),
+                created_at: now - 10_000,
+                expires_at: now - 1,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_enrollment_token("hash-expired".to_string(), "dev-4".to_string(), now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Audit ordering (newest first).
+        store
+            .append_audit_event(NewAuditEvent {
+                created_at: now + 1,
+                actor: "human".to_string(),
+                device_id: Some("dev-1".to_string()),
+                turn_id: Some(40),
+                event_type: "host.exec".to_string(),
+                summary: "first".to_string(),
+                outcome: AuditOutcome::Ok,
+                meta: serde_json::json!({"exit": 0}),
+            })
+            .await
+            .unwrap();
+        store
+            .append_audit_event(NewAuditEvent {
+                created_at: now + 2,
+                actor: "automated".to_string(),
+                device_id: Some("dev-1".to_string()),
+                turn_id: None,
+                event_type: "host.exec".to_string(),
+                summary: "blocked".to_string(),
+                outcome: AuditOutcome::Denied,
+                meta: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        let events = list_audit_events(&dir, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].summary, "blocked");
+        assert_eq!(events[0].outcome, AuditOutcome::Denied);
+        assert_eq!(events[1].summary, "first");
+
+        // WebAuthn credentials & session step-up / revoke.
+        store
+            .save_webauthn_credential(WebAuthnCredentialRecord {
+                credential_id: "cred-1".to_string(),
+                label: "primary passkey".to_string(),
+                credential_json: "{}".to_string(),
+                created_at: now,
+                last_used_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(list_webauthn_credentials(&dir).unwrap().len(), 1);
+        store
+            .create_web_session(WebSessionRecord {
+                session_hash: "sess-1".to_string(),
+                credential_id: "cred-1".to_string(),
+                created_at: now,
+                expires_at: now + 60_000,
+                step_up_until: 0,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .bump_web_session_step_up("sess-1".to_string(), now + 30_000)
+                .await
+                .unwrap()
+        );
+        let sess = get_valid_web_session(&dir, "sess-1", now + 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.step_up_until, now + 30_000);
+        assert!(
+            store
+                .revoke_web_session("sess-1".to_string(), now + 200)
+                .await
+                .unwrap()
+        );
+        assert!(
+            get_valid_web_session(&dir, "sess-1", now + 300)
+                .unwrap()
+                .is_none()
+        );
 
         store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

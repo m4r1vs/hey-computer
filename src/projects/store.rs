@@ -70,7 +70,7 @@ pub struct ProjectSubpage {
 
 /// Complete view of a project combining vault metadata, private agent state,
 /// scoped memory snapshot, hub body, sub-pages, and reference docs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectDetail {
     pub summary: ProjectSummary,
     pub agent: AgentProjectConfig,

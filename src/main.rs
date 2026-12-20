@@ -23,8 +23,8 @@ use hey_computer::distill::{self, DistillOptions};
 use hey_computer::ipc::{self, NotRunning};
 use hey_computer::present::{self, Urgency};
 use hey_computer::protocol::{
-    self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_REQUEST_LINE,
-    NotifyReleaseAction, Reply, Request, SpeakAction,
+    self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_PROMPT_TEXT_BYTES,
+    MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request, SpeakAction,
 };
 use hey_computer::{coding, daemon, debug, mcp, memory, mock, projects, scheduler, store};
 
@@ -1951,12 +1951,18 @@ fn resolve_attachments(files: Vec<PathBuf>, images: Vec<PathBuf>) -> Result<Vec<
         out.push(Attachment {
             kind: AttachmentKind::File,
             path: attachments::resolve_client_path(&path)?,
+            name: None,
+            data_base64: None,
+            text: None,
         });
     }
     for path in images {
         out.push(Attachment {
             kind: AttachmentKind::Image,
             path: attachments::resolve_client_path(&path)?,
+            name: None,
+            data_base64: None,
+            text: None,
         });
     }
     Ok(out)
@@ -3363,6 +3369,7 @@ async fn ask(
                 caller_cwd,
                 depth,
                 orchestrated_session_id,
+                origin: None,
             };
             match request_size(&req) {
                 Ok(()) => ipc::ask_request(socket, &req).await,
@@ -4483,6 +4490,16 @@ fn request_size(request: &Request) -> Result<()> {
             line.len()
         );
     }
+    if let Request::Ask { text, .. } = request {
+        let encoded_text_len = serde_json::to_string(text)
+            .map(|s| s.len())
+            .unwrap_or(text.len());
+        if encoded_text_len > MAX_PROMPT_TEXT_BYTES {
+            anyhow::bail!(
+                "the request text is {encoded_text_len} bytes, more than the {MAX_PROMPT_TEXT_BYTES} the daemon takes"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -4494,13 +4511,13 @@ async fn text_or_stdin(words: Vec<String>) -> Result<String> {
     }
     let mut bytes = Vec::new();
     tokio::io::stdin()
-        .take(MAX_REQUEST_LINE as u64 + 1)
+        .take(MAX_PROMPT_TEXT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .context("reading the request from stdin")?;
-    if bytes.len() > MAX_REQUEST_LINE {
+    if bytes.len() > MAX_PROMPT_TEXT_BYTES {
         anyhow::bail!(
-            "the request on stdin is longer than the {MAX_REQUEST_LINE} bytes the daemon takes"
+            "the request on stdin is longer than the {MAX_PROMPT_TEXT_BYTES} bytes the daemon takes"
         );
     }
     String::from_utf8(bytes).context("the request on stdin is not UTF-8")

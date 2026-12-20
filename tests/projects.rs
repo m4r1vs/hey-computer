@@ -681,6 +681,10 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
         caller: None,
         project_slug: Some("meetovo-mcp".to_string()),
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(1, "All green.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;
@@ -804,6 +808,10 @@ async fn partitioned_distill_resolves_independent_project_memory_and_scopes_turn
         caller: None,
         project_slug: Some("demo".to_string()),
         thread_hop: 0,
+        origin_device_id: None,
+        origin_host: None,
+        origin_platform: None,
+        origin_location: None,
     });
     store.finish_completed(1, "Decided X.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;

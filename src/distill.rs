@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::config::{Config, Present as PresentConfig, normalize_lexical};
 use crate::ipc;
 use crate::present;
-use crate::protocol::{InputSource, MAX_REQUEST_LINE, Reply, Request, WidgetSpec};
+use crate::protocol::{InputSource, MAX_PROMPT_TEXT_BYTES, Reply, Request, WidgetSpec};
 use crate::store::{self, DistillCandidates, TurnRecord};
 
 /// Default `--since` window for `hey-computer distill`.
@@ -1154,7 +1154,7 @@ pub async fn run_for_project(
     };
 
     // Shrink the candidate slice only in the extreme case where JSON escaping
-    // pushes the wire request line past `MAX_REQUEST_LINE` (256 KiB).
+    // pushes the wire request line past `MAX_PROMPT_TEXT_BYTES` (256 KiB).
     let mut trimmed_candidates = candidates;
     let request = loop {
         let prompt = match &project_slug {
@@ -1192,12 +1192,13 @@ pub async fn run_for_project(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
         let encoded_len = crate::protocol::encode(&req).len() + 1;
-        if encoded_len <= MAX_REQUEST_LINE || trimmed_candidates.turns.len() <= 1 {
-            if encoded_len > MAX_REQUEST_LINE {
+        if encoded_len <= MAX_PROMPT_TEXT_BYTES || trimmed_candidates.turns.len() <= 1 {
+            if encoded_len > MAX_PROMPT_TEXT_BYTES {
                 bail!(
-                    "distillation prompt is {} bytes, exceeding daemon limit ({MAX_REQUEST_LINE})",
+                    "distillation prompt is {} bytes, exceeding daemon limit ({MAX_PROMPT_TEXT_BYTES})",
                     encoded_len
                 );
             }
@@ -1285,6 +1286,7 @@ pub async fn run_for_project(
 mod tests {
     use super::*;
     use crate::config::{Config, Profile};
+    use crate::protocol::MAX_REQUEST_LINE;
     use crate::store::{Lane, TurnOrigin, TurnStatus};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1327,6 +1329,10 @@ mod tests {
             pending_question: None,
             tool_icons: Vec::new(),
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         }
     }
 
@@ -1547,7 +1553,7 @@ mod tests {
         assert!(prompt.contains("\"distill_diff\""));
         assert!(prompt.contains("\"skippedScheduledTurns\": 12"));
 
-        // Verify full encoded Request::Ask stays comfortably below MAX_REQUEST_LINE (256 KiB).
+        // Verify full encoded Request::Ask stays comfortably below MAX_PROMPT_TEXT_BYTES (256 KiB).
         let req = Request::Ask {
             text: prompt,
             wait: true,
@@ -1568,11 +1574,12 @@ mod tests {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
         let wire_len = crate::protocol::encode(&req).len() + 1;
         assert!(
-            wire_len < MAX_REQUEST_LINE,
-            "encoded request {wire_len} >= {MAX_REQUEST_LINE}"
+            wire_len < MAX_PROMPT_TEXT_BYTES,
+            "encoded request {wire_len} >= {MAX_PROMPT_TEXT_BYTES}"
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1649,6 +1656,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed(1, "Good morning".to_string(), Vec::new(), now - 500);
         store.create_turn(NewTurn {
@@ -1666,6 +1677,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed(2, "No changes".to_string(), Vec::new(), now - 200);
         store.shutdown().await;
@@ -1728,6 +1743,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed(1, "Noted.".to_string(), Vec::new(), now - 1_000);
         store.shutdown().await;

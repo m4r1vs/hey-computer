@@ -1095,6 +1095,7 @@ async fn run_agent_job(
             orchestrated_session_id: None,
             interrupt: false,
             thread_hop: 0,
+            origin: None,
         },
         Sink::Client(tx),
     ) {

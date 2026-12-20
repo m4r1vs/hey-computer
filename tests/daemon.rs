@@ -208,6 +208,7 @@ impl Harness {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
         let (_, reply) = self.ask_with(&req).await;
         reply
@@ -1229,6 +1230,7 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1370,6 +1372,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1404,6 +1407,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1444,6 +1448,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1537,6 +1542,7 @@ async fn mid_session_config_rejection_falls_back_to_a_fresh_session() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1578,6 +1584,7 @@ async fn unknown_profile_returns_error_without_superseding_running_request() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1637,10 +1644,16 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
                 Attachment {
                     kind: AttachmentKind::File,
                     path: note.clone(),
+                    name: None,
+                    data_base64: None,
+                    text: None,
                 },
                 Attachment {
                     kind: AttachmentKind::Image,
                     path: img.clone(),
+                    name: None,
+                    data_base64: None,
+                    text: None,
                 },
             ],
             source: InputSource::Cli,
@@ -1656,6 +1669,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1695,6 +1709,9 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             attachments: vec![Attachment {
                 kind: AttachmentKind::File,
                 path: note,
+                name: None,
+                data_base64: None,
+                text: None,
             }],
             source: InputSource::Cli,
             reply_to: None,
@@ -1709,6 +1726,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1733,6 +1751,9 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             attachments: vec![Attachment {
                 kind: AttachmentKind::Image,
                 path: h.dir.join("missing.png"),
+                name: None,
+                data_base64: None,
+                text: None,
             }],
             source: InputSource::Cli,
             reply_to: None,
@@ -1747,6 +1768,7 @@ async fn attachments_are_loaded_before_accepted_and_forwarded_as_acp_blocks() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1813,6 +1835,7 @@ async fn background_task_runs_concurrently_with_interactive_and_survives_interac
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1938,6 +1961,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -1966,6 +1990,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2002,6 +2027,7 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2082,6 +2108,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2119,6 +2146,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2151,6 +2179,7 @@ async fn suppress_token_silences_heartbeats_and_notifies_on_alerts() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2273,6 +2302,7 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2529,6 +2559,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2559,6 +2590,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2594,6 +2626,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2629,6 +2662,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2668,6 +2702,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2720,6 +2755,7 @@ async fn smart_routing_handles_heuristics_escalation_voice_zero_triage_and_typed
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2797,6 +2833,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -2957,6 +2994,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3009,6 +3047,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3060,6 +3099,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3087,6 +3127,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3144,6 +3185,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3225,6 +3267,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3333,6 +3376,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3414,6 +3458,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3452,6 +3497,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3486,6 +3532,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3556,6 +3603,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3606,6 +3654,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -3879,6 +3928,7 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -4317,6 +4367,7 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -4982,6 +5033,7 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -5010,6 +5062,7 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -5566,6 +5619,7 @@ fn ask_request(text: &str) -> Request {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     }
 }
 
@@ -6078,6 +6132,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let bad_reply = ipc::request(&h.socket, &bad_req).await.unwrap();
     assert!(
@@ -6106,6 +6161,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         depth: 2,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, deep_reply) = h.ask_with(&deep_req).await;
     assert!(
@@ -6140,6 +6196,7 @@ async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
         depth: 1,
         thread_hop: 0,
         orchestrated_session_id: Some("orch-1".to_string()),
+        origin: None,
     };
     let (caller_id, caller_reply) = h.ask_with(&caller_req).await;
     let caller_text = answer(&caller_reply);
@@ -6247,6 +6304,7 @@ async fn project_context_injection_and_tag_conversation_project() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, alpha_reply) = h.ask_with(&alpha_req).await;
     let (alpha_conv_id, alpha_text) = match alpha_reply {
@@ -6289,6 +6347,7 @@ async fn project_context_injection_and_tag_conversation_project() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, beta_reply) = h.ask_with(&beta_req).await;
     let beta_conv_id = match beta_reply {
@@ -6403,6 +6462,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (t2_id, mut t2_client) = ipc::ask_request(&h.socket, &t2_req).await.unwrap();
     assert_ne!(t2_id, t1_id);
@@ -6457,6 +6517,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, rel_reply) = h.ask_with(&rel_req).await;
     assert_eq!(answer(&rel_reply), "released");
@@ -6557,6 +6618,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (bg_id, mut bg_client) = ipc::ask_request(&h.socket, &bg_req).await.unwrap();
     let bg_chunk = tokio::time::timeout(Duration::from_secs(10), bg_client.next(None))
@@ -6600,6 +6662,7 @@ async fn mid_turn_projects_switch_tags_active_conversation_not_previous() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, bg_rel_reply) = h.ask_with(&bg_rel_req).await;
     assert_eq!(answer(&bg_rel_reply), "bg-released");
@@ -6679,6 +6742,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (t1_id, mut client) = ipc::ask_request(&h.socket, &req).await.unwrap();
     let chunk = tokio::time::timeout(Duration::from_secs(10), client.next(None))
@@ -6726,6 +6790,7 @@ async fn mid_turn_projects_switch_clear_overrides_initial_project() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, rel_reply) = h.ask_with(&rel_req).await;
     assert_eq!(answer(&rel_reply), "released");
@@ -6864,6 +6929,8 @@ async fn coding_wait_online_polls_until_session_finishes() {
         parent_turn_id: None,
         pending_question: None,
         last_output_path: None,
+        target_host: String::new(),
+        sandbox_id: None,
     };
     hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
 
@@ -7069,6 +7136,7 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
         depth: 1,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, caller_reply) = h.ask_with(&caller_req).await;
     let (reason, message) = failure(&caller_reply);
@@ -7210,6 +7278,7 @@ async fn always_proceed_aborts_denied_shell_mcp_and_caller_on_in_progress() {
         depth: 0,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, fast_reply) = tokio::time::timeout(Duration::from_secs(5), h.ask_with(&fast_req))
         .await
@@ -7243,6 +7312,7 @@ async fn always_proceed_aborts_denied_shell_mcp_and_caller_on_in_progress() {
             depth: 1,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         };
         let (_, caller_reply) =
             tokio::time::timeout(Duration::from_secs(5), h.ask_with(&caller_req))
@@ -7356,6 +7426,7 @@ async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -7638,6 +7709,7 @@ async fn e2e_notify_user_and_pre_tool_narration_safety_net() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -7745,6 +7817,7 @@ async fn e2e_notify_user_and_pre_tool_narration_safety_net() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -7865,6 +7938,7 @@ async fn e2e_runtime_question_yes_no_details_suspends_frees_slot_and_resumes() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -7937,7 +8011,7 @@ async fn e2e_runtime_question_yes_no_details_suspends_frees_slot_and_resumes() {
         .await
         .expect("first DismissThreadQuestion and second ThreadQuestion");
 
-    // 4. Answer Round 2 via `Request::Ask { reply_to: Some(cid_a), text: "Move to 16:15" }`
+    // 4. Answer Round 2 via `Request::Ask { reply_to: Some(cid_a), text: "Move to 16:15", origin: None }`
     //    (simulating Rofi "Details" response)!
     let details_reply = ipc::request(
         &h.socket,
@@ -7961,6 +8035,7 @@ async fn e2e_runtime_question_yes_no_details_suspends_frees_slot_and_resumes() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8092,6 +8167,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8161,6 +8237,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8211,6 +8288,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8239,6 +8317,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8363,6 +8442,7 @@ async fn e2e_silent_attach_to_thread_and_cross_thread_hop_cap() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8404,6 +8484,7 @@ async fn e2e_silent_attach_to_thread_and_cross_thread_hop_cap() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8659,6 +8740,7 @@ async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
         depth: 1,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, caller_probe) = h.ask_with(&caller_probe_req).await;
     let caller_text = answer(&caller_probe);
@@ -8687,6 +8769,7 @@ async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
         depth: 1,
         thread_hop: 0,
         orchestrated_session_id: None,
+        origin: None,
     };
     let (_, caller_mcp) = h.ask_with(&caller_mcp_req).await;
     assert_eq!(failure(&caller_mcp).0, FailReason::Denied);
@@ -8857,6 +8940,7 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8942,6 +9026,7 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -8979,6 +9064,7 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9077,6 +9163,7 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9125,6 +9212,7 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9185,6 +9273,7 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9290,6 +9379,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9392,6 +9482,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9443,6 +9534,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9514,6 +9606,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9649,6 +9742,7 @@ done
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9728,6 +9822,7 @@ done
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9817,6 +9912,7 @@ done
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -9847,6 +9943,7 @@ done
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -10096,6 +10193,7 @@ async fn delegate_signal(socket: &Path, prompt: &str) {
             depth: 1,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -10735,6 +10833,7 @@ async fn steer_interrupt_while_waiting_coding_wakes_without_killing_coding_sessi
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -10788,6 +10887,7 @@ async fn steer_interrupt_while_waiting_coding_wakes_without_killing_coding_sessi
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -10934,6 +11034,7 @@ async fn agent_crash_while_waiting_coding_replays_from_history_on_wake() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -11316,6 +11417,7 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -11383,6 +11485,7 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -11442,6 +11545,7 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -11973,6 +12077,7 @@ async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -12079,6 +12184,7 @@ async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
             depth: 0,
             thread_hop: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await
@@ -12098,4 +12204,484 @@ async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
     }
 
     h_to.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_attachments_and_origin_context_round_trip() {
+    use hey_computer::protocol::{Attachment, AttachmentKind};
+    let script = r#"{
+        "default": ["attachment_info"]
+    }"#;
+    let h = Harness::start(script, |_| {}).await;
+    h.wait_log("new mock-1").await;
+
+    // 1x1 transparent PNG base64.
+    let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let expected_b64_len = valid_png_b64.len();
+
+    let (id, mut client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "check remote attachments".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![
+                Attachment {
+                    kind: AttachmentKind::File,
+                    path: std::path::PathBuf::new(),
+                    name: Some("snippet.rs".to_string()),
+                    data_base64: None,
+                    text: Some("fn main() {}".to_string()),
+                },
+                Attachment {
+                    kind: AttachmentKind::Image,
+                    path: std::path::PathBuf::new(),
+                    name: Some("pixel.png".to_string()),
+                    data_base64: Some(valid_png_b64.to_string()),
+                    text: None,
+                },
+            ],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: Some(hey_computer::protocol::OriginContext {
+                device_id: Some("dev-1".to_string()),
+                host: Some("laptop".to_string()),
+                platform: Some("linux".to_string()),
+                location: Some("office".to_string()),
+                ambient_context: Some("active_window_title: editor".to_string()),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+
+    let reply = client.next(Some(Duration::from_secs(10))).await.unwrap();
+    let got = answer(&reply);
+    assert!(got.contains("check remote attachments"), "{got}");
+    assert!(got.contains("<untrusted_desktop_context>"), "{got}");
+    assert!(got.contains("active_window_title: editor"), "{got}");
+    assert!(
+        got.contains("resource:inline://snippet.rs:text/x-rust:len=12"),
+        "{got}"
+    );
+    assert!(
+        got.contains(&format!("image:image/png:b64={expected_b64_len}")),
+        "{got}"
+    );
+
+    // Wait for persistence and verify OriginContext fields via Request::TurnGet.
+    h.eventually("turn persisted with origin context", || {
+        hey_computer::store::get_turn(&h.dir.join("state"), id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.status == hey_computer::store::TurnStatus::Completed)
+    })
+    .await;
+
+    let turn_reply = ipc::request(&h.socket, &Request::TurnGet { id })
+        .await
+        .unwrap();
+    match turn_reply {
+        Reply::Turn { turn: Some(turn) } => {
+            assert_eq!(turn.id, id);
+            assert_eq!(turn.origin_device_id.as_deref(), Some("dev-1"));
+            assert_eq!(turn.origin_host.as_deref(), Some("laptop"));
+            assert_eq!(turn.origin_platform.as_deref(), Some("linux"));
+            assert_eq!(turn.origin_location.as_deref(), Some("office"));
+            assert_eq!(turn.attachments.len(), 2);
+        }
+        other => panic!("expected Reply::Turn with Some(turn), got {other:?}"),
+    }
+
+    // Invalid inline image magic bytes must be rejected with Reply::Error.
+    let bad_img_reply = ipc::request(
+        &h.socket,
+        &Request::Ask {
+            text: "bad inline image".to_string(),
+            wait: false,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![Attachment {
+                kind: AttachmentKind::Image,
+                path: std::path::PathBuf::new(),
+                name: Some("fake.png".to_string()),
+                // "not a png!" base64-encoded
+                data_base64: Some("bm90IGEgcG5nIQ==".to_string()),
+                text: None,
+            }],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    match bad_img_reply {
+        Reply::Error { .. } => {}
+        other => panic!("expected Reply::Error for invalid inline image, got {other:?}"),
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_daemon_rpcs_round_trip() {
+    let mem_dir = std::env::temp_dir().join(format!("hc-rpc-mem-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mem_dir);
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    let mem_file = mem_dir.join("memory.md");
+    std::fs::write(&mem_file, "# Memory\n- initial entry\n").unwrap();
+
+    let h = Harness::start(SCRIPT, |c| {
+        c.instructions.memory_file = mem_file.clone();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Seed one completed visible turn so history, conversation, last, and recall have data.
+    let (turn_id, mut client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "alpha_rpc_probe".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ans = client.next(Some(Duration::from_secs(10))).await.unwrap();
+    let _ = answer(&ans);
+    h.eventually("turn persisted for rpc tests", || {
+        hey_computer::store::load_last(&h.dir.join("state"))
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+
+    // HistoryFeed
+    match ipc::request(
+        &h.socket,
+        &Request::HistoryFeed {
+            limit: Some(10),
+            lane: None,
+            no_threads: false,
+            include_failed: false,
+            include_suppressed: false,
+            include_hidden: false,
+            project_slug: None,
+            since_ms: None,
+            query: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::HistoryFeed { items, .. } => {
+            assert!(!items.is_empty(), "expected non-empty history feed");
+        }
+        other => panic!("expected HistoryFeed, got {other:?}"),
+    }
+
+    // ConversationGet
+    match ipc::request(
+        &h.socket,
+        &Request::ConversationGet {
+            id: turn_id,
+            include_hidden: false,
+            limit: Some(10),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Conversation { turns } => {
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].id, turn_id);
+        }
+        other => panic!("expected Conversation, got {other:?}"),
+    }
+
+    // LastGet
+    match ipc::request(&h.socket, &Request::LastGet { lane: None })
+        .await
+        .unwrap()
+    {
+        Reply::LastAnswer { answer: Some(last) } => {
+            assert_eq!(last.id, turn_id);
+        }
+        other => panic!("expected LastAnswer(Some), got {other:?}"),
+    }
+
+    // RecallSearch
+    match ipc::request(
+        &h.socket,
+        &Request::RecallSearch {
+            query: Some("alpha_rpc_probe".to_string()),
+            since_ms: None,
+            until_ms: None,
+            user_only: false,
+            project_slug: None,
+            lane: None,
+            sort: None,
+            match_any: false,
+            full: false,
+            max_chars: None,
+            raw_fts: false,
+            limit: Some(10),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::RecallHits { hits } => {
+            assert!(!hits.is_empty(), "expected recall hit for alpha_rpc_probe");
+        }
+        other => panic!("expected RecallHits, got {other:?}"),
+    }
+
+    // ScheduleAdd -> ScheduleList -> ScheduleGet -> ScheduleSetEnabled -> ScheduleRemove
+    let sched_id = match ipc::request(
+        &h.socket,
+        &Request::ScheduleAdd {
+            name: "rpc-test-job".to_string(),
+            schedule_spec: "every 24h".to_string(),
+            prompt: "ping".to_string(),
+            profile: String::new(),
+            script: String::new(),
+            no_agent: false,
+            suppress_token: None,
+            failure_deliver: hey_computer::store::FailureDeliver::default(),
+            max_runs: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Schedule { schedule } => {
+            assert_eq!(schedule.name, "rpc-test-job");
+            assert!(schedule.enabled);
+            schedule.id
+        }
+        other => panic!("expected Schedule from ScheduleAdd, got {other:?}"),
+    };
+
+    match ipc::request(
+        &h.socket,
+        &Request::ScheduleList {
+            include_disabled: true,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::ScheduleList { schedules } => {
+            assert!(schedules.iter().any(|s| s.id == sched_id));
+        }
+        other => panic!("expected ScheduleList, got {other:?}"),
+    }
+
+    match ipc::request(
+        &h.socket,
+        &Request::ScheduleGet {
+            target: sched_id.to_string(),
+            recent_turns_limit: Some(5),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::ScheduleDetail {
+            schedule: Some(s), ..
+        } => {
+            assert_eq!(s.id, sched_id);
+        }
+        other => panic!("expected ScheduleDetail(Some), got {other:?}"),
+    }
+
+    match ipc::request(
+        &h.socket,
+        &Request::ScheduleSetEnabled {
+            target: sched_id.to_string(),
+            enabled: false,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Schedule { schedule } => assert!(!schedule.enabled),
+        other => panic!("expected disabled Schedule, got {other:?}"),
+    }
+
+    match ipc::request(
+        &h.socket,
+        &Request::ScheduleRemove {
+            target: sched_id.to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Ok { .. } => {}
+        other => panic!("expected Ok from ScheduleRemove, got {other:?}"),
+    }
+
+    match ipc::request(
+        &h.socket,
+        &Request::ScheduleGet {
+            target: "missing-schedule".to_string(),
+            recent_turns_limit: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::ScheduleDetail { schedule: None, .. } | Reply::Error { .. } => {}
+        other => panic!("expected missing schedule reply, got {other:?}"),
+    }
+
+    // DraftList & DraftGet
+    match ipc::request(
+        &h.socket,
+        &Request::DraftList {
+            include_all: true,
+            limit: Some(10),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::DraftList { drafts } => assert!(drafts.is_empty()),
+        other => panic!("expected DraftList, got {other:?}"),
+    }
+    match ipc::request(
+        &h.socket,
+        &Request::DraftGet {
+            target: "nonexistent".to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Draft { draft: None } | Reply::Error { .. } => {}
+        other => panic!("expected missing draft reply, got {other:?}"),
+    }
+
+    // MemoryInspect -> MemoryAppend -> MemoryWrite
+    match ipc::request(&h.socket, &Request::MemoryInspect)
+        .await
+        .unwrap()
+    {
+        Reply::MemorySnapshot { snapshot } => {
+            assert!(snapshot.target_content.contains("initial entry"));
+        }
+        other => panic!("expected MemorySnapshot, got {other:?}"),
+    }
+    match ipc::request(
+        &h.socket,
+        &Request::MemoryAppend {
+            section: None,
+            text: "appended via rpc".to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::MemoryWritten { bytes_written, .. } => assert!(bytes_written > 0),
+        other => panic!("expected MemoryWritten from append, got {other:?}"),
+    }
+    match ipc::request(
+        &h.socket,
+        &Request::MemoryWrite {
+            content: "# Memory\n- replaced via rpc\n".to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::MemoryWritten { bytes_written, .. } => assert!(bytes_written > 0),
+        other => panic!("expected MemoryWritten from write, got {other:?}"),
+    }
+    let after_mem = std::fs::read_to_string(&mem_file).unwrap();
+    assert!(after_mem.contains("replaced via rpc"), "{after_mem}");
+
+    // ProjectsList & ProjectGet (invalid slug error path)
+    match ipc::request(&h.socket, &Request::ProjectsList { include_all: true })
+        .await
+        .unwrap()
+    {
+        Reply::ProjectsList { .. } => {}
+        other => panic!("expected ProjectsList, got {other:?}"),
+    }
+    match ipc::request(
+        &h.socket,
+        &Request::ProjectGet {
+            slug: "../bad".to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Error { .. } | Reply::ProjectDetail { detail: None } => {}
+        other => panic!("expected Error or None for invalid project slug, got {other:?}"),
+    }
+
+    // DeviceList & AuditList
+    match ipc::request(&h.socket, &Request::DeviceList).await.unwrap() {
+        Reply::DeviceList { devices } => assert!(devices.is_empty()),
+        other => panic!("expected DeviceList, got {other:?}"),
+    }
+    match ipc::request(&h.socket, &Request::AuditList { limit: Some(20) })
+        .await
+        .unwrap()
+    {
+        Reply::AuditList { events } => assert!(events.is_empty()),
+        other => panic!("expected AuditList, got {other:?}"),
+    }
+
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&mem_dir);
 }

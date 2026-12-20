@@ -1,9 +1,11 @@
 //! File and image attachment loading, validation, and ACP block encoding.
 //!
-//! Clients send absolute file paths over the Unix socket (`protocol::Attachment`)
-//! so `MAX_REQUEST_LINE` stays bounded. The daemon reads and validates each file
-//! inside `spawn_blocking` before replying `Accepted`, eliminating temp-file
-//! races and ensuring bad paths fail fast without superseding a running turn.
+//! Local clients send absolute file paths over the Unix socket
+//! (`protocol::Attachment`), while remote clients may send bounded inline text
+//! or base64-encoded raster images within `MAX_REQUEST_LINE`. The daemon loads
+//! and validates each attachment inside `spawn_blocking` before replying
+//! `Accepted`, eliminating temp-file races and ensuring bad inputs fail fast
+//! without superseding a running turn.
 
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -150,7 +152,133 @@ pub fn load_all(specs: &[Attachment]) -> Result<Vec<LoadedAttachment>> {
     Ok(loaded)
 }
 
+/// Convert a path-based attachment into a self-contained inline payload so a
+/// remote client can send it over HTTPS/WSS without sharing a filesystem.
+pub fn inline_from_path(spec: &Attachment) -> Result<Attachment> {
+    if spec.text.is_some() || spec.data_base64.is_some() {
+        return Ok(spec.clone());
+    }
+    let mut total = 0usize;
+    match load_one(spec, &mut total)? {
+        LoadedAttachment::File { name, text, .. } => Ok(Attachment {
+            kind: AttachmentKind::File,
+            path: PathBuf::new(),
+            name: Some(name),
+            data_base64: None,
+            text: Some(text),
+        }),
+        LoadedAttachment::Image { name, base64, .. } => Ok(Attachment {
+            kind: AttachmentKind::Image,
+            path: PathBuf::new(),
+            name: Some(name),
+            data_base64: Some(base64),
+            text: None,
+        }),
+    }
+}
+
+fn sanitize_attachment_name(raw: Option<&str>, fallback: &str) -> String {
+    let candidate = raw
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    candidate.chars().take(128).collect()
+}
+
+fn load_inline(spec: &Attachment, total_bytes: &mut usize) -> Result<LoadedAttachment> {
+    let limit = match spec.kind {
+        AttachmentKind::File => MAX_FILE_BYTES,
+        AttachmentKind::Image => MAX_IMAGE_BYTES,
+    };
+    let name = sanitize_attachment_name(spec.name.as_deref(), "attachment");
+    match spec.kind {
+        AttachmentKind::Image => {
+            let Some(b64) = spec.data_base64.as_deref() else {
+                bail!("inline image attachment `{name}` is missing data_base64");
+            };
+            let bytes = crate::browser::base64_decode(b64)
+                .with_context(|| format!("decoding inline image attachment `{name}`"))?;
+            if bytes.is_empty() {
+                bail!("inline image attachment `{name}` is empty");
+            }
+            if bytes.len() > limit {
+                bail!(
+                    "inline image attachment `{name}` exceeds the {} KiB limit",
+                    limit / 1024
+                );
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > MAX_TOTAL_RAW_BYTES {
+                bail!(
+                    "attachments exceed the {} MiB combined size limit",
+                    MAX_TOTAL_RAW_BYTES / (1024 * 1024)
+                );
+            }
+            let Some(mime_type) = detect_image_mime(&bytes) else {
+                bail!(
+                    "inline image attachment `{name}` is not a supported image format (supported: PNG, JPEG, WebP, GIF)"
+                );
+            };
+            let len = bytes.len();
+            let base64 = base64_encode(&bytes);
+            Ok(LoadedAttachment::Image {
+                name,
+                mime_type,
+                bytes: len,
+                base64,
+            })
+        }
+        AttachmentKind::File => {
+            let bytes = if let Some(text) = spec.text.as_deref() {
+                text.as_bytes().to_vec()
+            } else if let Some(b64) = spec.data_base64.as_deref() {
+                crate::browser::base64_decode(b64)
+                    .with_context(|| format!("decoding inline file attachment `{name}`"))?
+            } else {
+                bail!("inline file attachment `{name}` is missing text or data_base64");
+            };
+            if bytes.is_empty() {
+                bail!("inline file attachment `{name}` is empty");
+            }
+            if bytes.len() > limit {
+                bail!(
+                    "inline file attachment `{name}` exceeds the {} KiB limit",
+                    limit / 1024
+                );
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > MAX_TOTAL_RAW_BYTES {
+                bail!(
+                    "attachments exceed the {} MiB combined size limit",
+                    MAX_TOTAL_RAW_BYTES / (1024 * 1024)
+                );
+            }
+            if bytes.contains(&0) {
+                bail!("inline file attachment `{name}` appears to be binary, not UTF-8 text");
+            }
+            let len = bytes.len();
+            let text = String::from_utf8(bytes).map_err(|_| {
+                anyhow::anyhow!("inline file attachment `{name}` is not valid UTF-8 text")
+            })?;
+            let mime_type = text_mime_for_path(Path::new(&name));
+            let uri = format!("inline://{}", name);
+            Ok(LoadedAttachment::File {
+                name,
+                uri,
+                mime_type,
+                bytes: len,
+                text,
+            })
+        }
+    }
+}
+
 fn load_one(spec: &Attachment, total_bytes: &mut usize) -> Result<LoadedAttachment> {
+    if spec.text.is_some() || spec.data_base64.is_some() {
+        return load_inline(spec, total_bytes);
+    }
     if spec.path.as_os_str().is_empty() || !spec.path.is_absolute() {
         bail!("attachment path must be absolute: {}", spec.path.display());
     }
@@ -463,10 +591,16 @@ mod tests {
             Attachment {
                 kind: AttachmentKind::File,
                 path: txt.clone(),
+                name: None,
+                data_base64: None,
+                text: None,
             },
             Attachment {
                 kind: AttachmentKind::Image,
                 path: png.clone(),
+                name: None,
+                data_base64: None,
+                text: None,
             },
         ])
         .unwrap();
@@ -485,22 +619,37 @@ mod tests {
             Attachment {
                 kind: AttachmentKind::File,
                 path: PathBuf::from("relative.txt"),
+                name: None,
+                data_base64: None,
+                text: None,
             },
             Attachment {
                 kind: AttachmentKind::File,
                 path: dir.clone(),
+                name: None,
+                data_base64: None,
+                text: None,
             },
             Attachment {
                 kind: AttachmentKind::File,
                 path: empty,
+                name: None,
+                data_base64: None,
+                text: None,
             },
             Attachment {
                 kind: AttachmentKind::File,
                 path: binary,
+                name: None,
+                data_base64: None,
+                text: None,
             },
             Attachment {
                 kind: AttachmentKind::Image,
                 path: svg,
+                name: None,
+                data_base64: None,
+                text: None,
             },
         ] {
             assert!(load_all(&[bad]).is_err());
@@ -511,9 +660,95 @@ mod tests {
             .map(|_| Attachment {
                 kind: AttachmentKind::File,
                 path: txt.clone(),
+                name: None,
+                data_base64: None,
+                text: None,
             })
             .collect();
         assert!(load_all(&many).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn inline_attachments_and_roundtrip_validation() {
+        let dir = scratch("inline");
+        let txt = dir.join("note.md");
+        std::fs::write(&txt, "remote note\n").unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00";
+        let png = dir.join("cap.png");
+        std::fs::write(&png, png_bytes).unwrap();
+
+        let inlined_txt = inline_from_path(&Attachment {
+            kind: AttachmentKind::File,
+            path: txt,
+            name: None,
+            data_base64: None,
+            text: None,
+        })
+        .unwrap();
+        assert!(inlined_txt.path.as_os_str().is_empty());
+        assert_eq!(inlined_txt.name.as_deref(), Some("note.md"));
+        assert_eq!(inlined_txt.text.as_deref(), Some("remote note\n"));
+
+        let inlined_png = inline_from_path(&Attachment {
+            kind: AttachmentKind::Image,
+            path: png,
+            name: None,
+            data_base64: None,
+            text: None,
+        })
+        .unwrap();
+        assert!(inlined_png.path.as_os_str().is_empty());
+        assert_eq!(inlined_png.name.as_deref(), Some("cap.png"));
+        assert!(inlined_png.data_base64.is_some());
+
+        let loaded = load_all(&[inlined_txt, inlined_png]).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].meta().mime_type, "text/markdown");
+        assert_eq!(loaded[1].meta().mime_type, "image/png");
+
+        // Invalid base64, fake PNG magic bytes, empty inline text, and oversized text fail.
+        assert!(
+            load_all(&[Attachment {
+                kind: AttachmentKind::Image,
+                path: PathBuf::new(),
+                name: Some("bad.png".to_string()),
+                data_base64: Some("not-valid-base64!!!".to_string()),
+                text: None,
+            }])
+            .is_err()
+        );
+        assert!(
+            load_all(&[Attachment {
+                kind: AttachmentKind::Image,
+                path: PathBuf::new(),
+                name: Some("fake.png".to_string()),
+                data_base64: Some(base64_encode(b"<svg></svg>")),
+                text: None,
+            }])
+            .is_err()
+        );
+        assert!(
+            load_all(&[Attachment {
+                kind: AttachmentKind::File,
+                path: PathBuf::new(),
+                name: Some("empty.txt".to_string()),
+                data_base64: None,
+                text: Some(String::new()),
+            }])
+            .is_err()
+        );
+        assert!(
+            load_all(&[Attachment {
+                kind: AttachmentKind::File,
+                path: PathBuf::new(),
+                name: Some("huge.txt".to_string()),
+                data_base64: None,
+                text: Some("a".repeat(MAX_FILE_BYTES + 1)),
+            }])
+            .is_err()
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

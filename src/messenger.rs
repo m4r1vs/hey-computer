@@ -514,6 +514,7 @@ async fn handle_event(
                 orchestrated_session_id: None,
                 interrupt: false,
                 thread_hop: 0,
+                origin: None,
             };
             match conductor.ask(params, Sink::Present) {
                 Ok(id) => {
@@ -694,6 +695,7 @@ async fn handle_event(
                         orchestrated_session_id: None,
                         interrupt: false,
                         thread_hop: 0,
+                        origin: None,
                     },
                     Sink::Client(tx),
                 ) {

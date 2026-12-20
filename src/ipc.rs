@@ -165,6 +165,7 @@ pub async fn ask(path: &Path, text: &str, wait: bool, new: bool) -> Result<(u64,
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
+            origin: None,
         },
     )
     .await

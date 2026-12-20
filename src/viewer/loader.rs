@@ -974,6 +974,10 @@ pub fn resolve_initial_thread(
                 pending_question: None,
                 tool_icons: Vec::new(),
                 thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
             };
             let latest_id = (rec.id > 0).then_some(rec.id);
             let (thread, _) = build_thread_from_turns(vec![rec], drop_cap_flag, &HashMap::new());
@@ -1705,6 +1709,10 @@ mod tests {
             pending_question: None,
             tool_icons: vec![],
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         };
         let mut sched_names = HashMap::new();
         sched_names.insert(2, "pre-daily".to_string());
@@ -1743,6 +1751,10 @@ mod tests {
             pending_question: None,
             tool_icons: vec![],
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         };
         let followup = TurnRecord {
             id: 21,
@@ -1771,6 +1783,10 @@ mod tests {
             pending_question: None,
             tool_icons: vec![],
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         };
         let (notif_thread, _) =
             build_thread_from_turns(vec![root_notif, followup], false, &sched_names);
@@ -1831,6 +1847,10 @@ mod tests {
             pending_question: None,
             tool_icons: vec![],
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         }
     }
 
@@ -2103,6 +2123,10 @@ mod tests {
             caller: None,
             project_slug: Some("infra".to_string()),
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.finish_completed_with_details(
             1,
@@ -2135,6 +2159,10 @@ mod tests {
             caller: None,
             project_slug: Some("infra".to_string()),
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
         store.append_status_note(
             2,
@@ -2170,6 +2198,10 @@ mod tests {
             caller: None,
             project_slug: None,
             thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
         });
 
         store.flush().await;

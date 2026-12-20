@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::distill::{
@@ -29,7 +29,7 @@ pub const MAX_MEMORY_WRITE_BYTES: usize = 256 * 1024;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// One read-only memory source inspected alongside the mutable target file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOnlyMemoryFile {
     pub path: PathBuf,
     pub content: String,
@@ -37,7 +37,7 @@ pub struct ReadOnlyMemoryFile {
 }
 
 /// Resolved read-only sources, mutable target file, and exact character budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemorySnapshot {
     pub read_only: Vec<ReadOnlyMemoryFile>,
     pub target_file: PathBuf,
@@ -49,7 +49,7 @@ pub struct MemorySnapshot {
 }
 
 /// Result of writing or appending to the mutable memory file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryWriteOutcome {
     pub target_file: PathBuf,
     pub target_content: String,

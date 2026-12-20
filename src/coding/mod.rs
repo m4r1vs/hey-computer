@@ -330,6 +330,8 @@ impl CodingManager {
             parent_turn_id: params.parent_turn_id,
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         self.store.upsert_coding_session(rec.clone()).await?;
 
@@ -2198,6 +2200,8 @@ mod tests {
             parent_turn_id: None,
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(rec).await.unwrap();
 
@@ -2296,6 +2300,8 @@ mod tests {
                 parent_turn_id,
                 pending_question: None,
                 last_output_path: None,
+                target_host: String::new(),
+                sandbox_id: None,
             }
         };
 
@@ -2583,6 +2589,8 @@ done
             parent_turn_id: Some(12),
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(rec_no_conv).await.unwrap();
         assert!(mgr.takeover("cs-takeover-noconv").await.is_err());
@@ -2616,6 +2624,8 @@ done
             parent_turn_id: Some(12),
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(rec_bad_launch).await.unwrap();
         assert!(mgr.takeover("cs-takeover-badlaunch").await.is_err());
@@ -2649,6 +2659,8 @@ done
             parent_turn_id: Some(12),
             pending_question: None,
             last_output_path: None,
+            target_host: String::new(),
+            sandbox_id: None,
         };
         store.upsert_coding_session(rec_hb).await.unwrap();
         assert!(mgr.handback("cs-handback-fail", None).await.is_err());
