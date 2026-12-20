@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::config::{Config, normalize_lexical};
+use crate::config::{AutomationRoute, Config, normalize_lexical};
 use crate::protocol::Actor;
 
 /// Name of the managed custom agent written to
@@ -680,12 +680,15 @@ fn link_mcp_oauth_tokens(settings_dir: &Path, source: &Path) -> Result<()> {
 ///
 /// - `agentMode` empty is agy's "default" mode (agy's own default `auto` uses
 ///   an internal classifier).
-/// - `toolPermission`: `"always-proceed"` on the interactive OAuth agent so
-///   parallel MCP calls and native subagents run without `request-review`
-///   serialization, paired with native `permissions.deny` rules (`command(<w>)`,
-///   honored by `agy acp` since v1.5.30). The automated API-key agent keeps
-///   `"request-review"` so `LanePolicy::restricted` isolates untrusted
-///   notifications from scheduled jobs sharing that process.
+/// - `toolPermission`: `"always-proceed"` on the interactive OAuth agent when
+///   restricted notification lanes are isolated on the API-key agent (or
+///   notifications are disabled) so parallel MCP calls and native subagents run
+///   without `request-review` serialization, paired with native
+///   `permissions.deny` rules (`command(<w>)`, honored by `agy acp` since
+///   v1.5.30). Both the automated API-key agent and an OAuth agent sharing
+///   restricted notification lanes (`SameAsOAuth` with `notifications.enabled`)
+///   enforce `"request-review"` (re-asserted after `agent.settings` merge) so
+///   `LanePolicy::restricted` gates untrusted notifications before execution.
 /// - `enableTerminalSandbox = false`. Where agy's sandbox cannot run (seen on
 ///   NixOS with agy 1.5.13: "connecting to sandbox server … connection reset
 ///   by peer"), a shell command first fails inside it, is retried outside, and
@@ -707,13 +710,50 @@ fn native_deny_rules(config: &Config) -> Vec<String> {
     seen
 }
 
-/// `settings` for the agent signed in with `credential`. The API-key agent
-/// always gets `modelProvider = "gemini"`, after every merge: without it agy
-/// ignores `GEMINI_API_KEY`.
+/// Whether the agent signed in with `credential` must enforce `"request-review"`
+/// so ACP `session/request_permission` gates restricted notification lanes
+/// before tool execution.
+pub fn requires_request_review(config: &Config, credential: Credential) -> bool {
+    match credential {
+        Credential::ApiKey => true,
+        Credential::OAuth => {
+            config.automation_route() == AutomationRoute::SameAsOAuth
+                && config.notifications.enabled
+        }
+    }
+}
+
+/// Whether the agent signed in with `credential` runs with
+/// `toolPermission = "always-proceed"` (no pre-execution
+/// `session/request_permission` expected).
+pub fn uses_always_proceed(config: &Config, credential: Credential) -> bool {
+    if requires_request_review(config, credential) {
+        return false;
+    }
+    match config.agent.settings.get("toolPermission") {
+        Some(toml::Value::String(s)) => s == "always-proceed",
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// `settings` for the agent signed in with `credential`.
+///
+/// After merging `config.agent.settings`:
+/// - `config.permissions.deny` (`native_deny_rules`) is unioned into
+///   `permissions.deny` (deduplicated, preserving user entries) so a user
+///   `agent.settings.permissions.deny` array cannot silently drop configured
+///   deny rules.
+/// - `"toolPermission": "request-review"` is re-asserted whenever
+///   [`requires_request_review`] is true.
+/// - `"modelProvider": "gemini"` is re-asserted for `Credential::ApiKey`
+///   (without it agy ignores `GEMINI_API_KEY`).
 fn settings_for(config: &Config, credential: Credential) -> Result<Value> {
-    let tool_permission = match credential {
-        Credential::OAuth => "always-proceed",
-        Credential::ApiKey => "request-review",
+    let request_review_required = requires_request_review(config, credential);
+    let tool_permission = if request_review_required {
+        "request-review"
+    } else {
+        "always-proceed"
     };
     let mut settings = json!({
         "agentMode": "",
@@ -723,15 +763,37 @@ fn settings_for(config: &Config, credential: Credential) -> Result<Value> {
         "showTips": false,
         "showFeedbackSurvey": false,
     });
+    let extra = serde_json::to_value(&config.agent.settings)
+        .context("agent.settings cannot be written as JSON")?;
+    merge(&mut settings, extra);
     let deny_rules = native_deny_rules(config);
     if !deny_rules.is_empty()
         && let Value::Object(map) = &mut settings
     {
-        map.insert("permissions".to_string(), json!({ "deny": deny_rules }));
+        if !matches!(map.get("permissions"), Some(Value::Object(_))) {
+            map.insert("permissions".to_string(), json!({}));
+        }
+        if let Some(Value::Object(perms)) = map.get_mut("permissions") {
+            let mut merged_deny: Vec<Value> = Vec::new();
+            if let Some(Value::Array(existing)) = perms.get("deny") {
+                for entry in existing {
+                    if !merged_deny.contains(entry) {
+                        merged_deny.push(entry.clone());
+                    }
+                }
+            }
+            for rule in deny_rules {
+                let val = Value::String(rule);
+                if !merged_deny.contains(&val) {
+                    merged_deny.push(val);
+                }
+            }
+            perms.insert("deny".to_string(), Value::Array(merged_deny));
+        }
     }
-    let extra = serde_json::to_value(&config.agent.settings)
-        .context("agent.settings cannot be written as JSON")?;
-    merge(&mut settings, extra);
+    if request_review_required && let Value::Object(map) = &mut settings {
+        map.insert("toolPermission".to_string(), json!("request-review"));
+    }
     if credential == Credential::ApiKey
         && let Value::Object(map) = &mut settings
     {
@@ -1681,6 +1743,86 @@ mod tests {
         let api_settings = settings_for(&config, Credential::ApiKey).unwrap();
         assert_eq!(api_settings["toolPermission"], "request-review");
         assert_eq!(api_settings["modelProvider"], "gemini");
+    }
+
+    #[test]
+    fn settings_union_permissions_deny_and_enforce_request_review_isolation() {
+        use crate::config::AutomationAuth;
+
+        // 1. User-supplied `agent.settings.permissions.deny` unions with
+        //    `config.permissions.deny` (deduplicated, preserving user entries).
+        let mut config = Config::default();
+        config.agent.settings = toml::from_str(
+            "[permissions]\nallow = [\"read_url(example.org)\"]\ndeny = [\"read_url(evil.test)\", \"command(sudo)\", \"read_url(evil.test)\"]\n",
+        )
+        .unwrap();
+        let merged = settings_for(&config, Credential::OAuth).unwrap();
+        assert_eq!(merged["permissions"]["allow"][0], "read_url(example.org)");
+        let deny = merged["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v == "read_url(evil.test)"));
+        assert!(deny.iter().any(|v| v == "command(sudo)"));
+        assert!(deny.iter().any(|v| v == "command(su)"));
+        assert_eq!(
+            deny.iter().filter(|v| *v == "command(sudo)").count(),
+            1,
+            "duplicate command(sudo) must be deduplicated"
+        );
+        assert_eq!(
+            deny.iter().filter(|v| *v == "read_url(evil.test)").count(),
+            1,
+            "duplicate user deny entries must be deduplicated"
+        );
+
+        // 2. `agent.settings.toolPermission = "always-proceed"` cannot override
+        //    `"request-review"` on Credential::ApiKey.
+        let mut override_cfg = Config::default();
+        override_cfg.agent.settings =
+            toml::from_str("toolPermission = \"always-proceed\"\n").unwrap();
+        let api_settings = settings_for(&override_cfg, Credential::ApiKey).unwrap();
+        assert_eq!(api_settings["toolPermission"], "request-review");
+        assert!(!uses_always_proceed(&override_cfg, Credential::ApiKey));
+
+        // 3. `SameAsOAuth` + `notifications.enabled = true` keeps `"request-review"`
+        //    on OAuth (and ignores a user attempt to force `"always-proceed"`).
+        let mut shared_notif = Config::default();
+        shared_notif.automation.auth = AutomationAuth::Oauth;
+        shared_notif.notifications.enabled = true;
+        shared_notif.agent.settings =
+            toml::from_str("toolPermission = \"always-proceed\"\n").unwrap();
+        let oauth_shared = settings_for(&shared_notif, Credential::OAuth).unwrap();
+        assert_eq!(oauth_shared["toolPermission"], "request-review");
+        assert!(requires_request_review(&shared_notif, Credential::OAuth));
+        assert!(!uses_always_proceed(&shared_notif, Credential::OAuth));
+
+        // 4. OAuth switches to `"always-proceed"` when notifications are disabled
+        //    under `SameAsOAuth`, or when restricted lanes are isolated on ApiKey.
+        let mut shared_disabled = Config::default();
+        shared_disabled.automation.auth = AutomationAuth::Oauth;
+        shared_disabled.notifications.enabled = false;
+        let oauth_no_notif = settings_for(&shared_disabled, Credential::OAuth).unwrap();
+        assert_eq!(oauth_no_notif["toolPermission"], "always-proceed");
+        assert!(!requires_request_review(
+            &shared_disabled,
+            Credential::OAuth
+        ));
+        assert!(uses_always_proceed(&shared_disabled, Credential::OAuth));
+
+        let mut isolated_api = Config::default();
+        isolated_api.automation.auth = AutomationAuth::ApiKey;
+        isolated_api.automation.base_url = "http://127.0.0.1:9999".to_string();
+        isolated_api.notifications.enabled = true;
+        let oauth_isolated = settings_for(&isolated_api, Credential::OAuth).unwrap();
+        assert_eq!(oauth_isolated["toolPermission"], "always-proceed");
+        assert!(!requires_request_review(&isolated_api, Credential::OAuth));
+        assert!(uses_always_proceed(&isolated_api, Credential::OAuth));
+
+        // 5. On an OAuth agent that does NOT require request-review, a user can
+        //    still explicitly opt into `"request-review"` via `agent.settings`.
+        let mut opt_in_rr = Config::default();
+        opt_in_rr.agent.settings = toml::from_str("toolPermission = \"request-review\"\n").unwrap();
+        let oauth_opt_in = settings_for(&opt_in_rr, Credential::OAuth).unwrap();
+        assert_eq!(oauth_opt_in["toolPermission"], "request-review");
+        assert!(!uses_always_proceed(&opt_in_rr, Credential::OAuth));
     }
 
     #[test]

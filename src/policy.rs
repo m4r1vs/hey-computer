@@ -167,13 +167,17 @@ pub struct DeniedUpdate {
     /// Whether `status == "in_progress"` must abort the turn immediately
     /// instead of waiting for `session/request_permission`.
     ///
-    /// True on restricted lanes (strict prompt-injection containment) and for
+    /// True on restricted lanes (strict prompt-injection containment), for
     /// `deny_tool_names` matches (built-in orchestration tools such as
-    /// `invoke_subagent` / `swarm` that `agy acp` auto-executes without
-    /// sending `session/request_permission`). False on non-restricted lanes
-    /// for shell deny-list and MCP denials so `agy acp`'s subsequent
-    /// `session/request_permission` receives `reject_once` and the assistant
-    /// can recover; a bypassed `status == "completed"` still aborts immediately.
+    /// `ask_question` / `schedule` that `agy acp` auto-executes without
+    /// sending `session/request_permission`), and for `DenySource::ShellCommand`
+    /// / `DenySource::Mcp` when `always_proceed` is true (on an
+    /// `"always-proceed"` agent where no pre-execution
+    /// `session/request_permission` arrives). False on `request-review`
+    /// non-restricted lanes for shell deny-list and MCP denials so `agy acp`'s
+    /// subsequent `session/request_permission` receives `reject_once` and the
+    /// assistant can recover; a bypassed `status == "completed"` still aborts
+    /// immediately.
     pub abort_on_in_progress: bool,
     /// True when the denial was solely because a read tool call lacked any
     /// file path (e.g., an argument-less `pending` stub whose path arrives in a
@@ -184,7 +188,7 @@ pub struct DeniedUpdate {
 /// Tool kinds unconditionally denied in [`LanePolicy::restricted`].
 ///
 /// Only `"read"` and `"think"` remain permitted by kind (further gated by
-/// [`RESTRICTED_DENY_NAMES`] and per-turn `max_tool_calls`).
+/// [`RESTRICTED_DENY_NAMES`] and canonical read-path allowlists).
 pub const RESTRICTED_DENY_KINDS: &[&str] = &[
     "execute", "edit", "delete", "move", "fetch", "search", "other",
 ];
@@ -262,9 +266,13 @@ pub struct LanePolicy {
     /// relative, or unresolvable paths are denied.
     pub allowed_read_paths: Option<Vec<PathBuf>>,
     /// Optional `<agent_dir>` root whose `<agent_dir>/.../mcp/` lazy schema
-    /// files may be read on a restricted lane when `max_tool_calls != Some(0)`
-    /// and `allowed_mcp_tools` is non-empty.
+    /// files may be read on a restricted lane when `allowed_mcp_tools` is
+    /// non-empty.
     pub allowed_mcp_schema_agent_dir: Option<PathBuf>,
+    /// Whether the backing agent runs with `toolPermission = "always-proceed"`
+    /// (so pre-execution `session/request_permission` will not arrive and
+    /// denied shell/MCP calls must abort immediately on `in_progress`).
+    pub always_proceed: bool,
 }
 
 impl LanePolicy {
@@ -285,6 +293,7 @@ impl LanePolicy {
             known_mcp_servers: Vec::new(),
             allowed_read_paths: None,
             allowed_mcp_schema_agent_dir: None,
+            always_proceed: false,
         }
     }
 
@@ -316,6 +325,7 @@ impl LanePolicy {
             known_mcp_servers: Vec::new(),
             allowed_read_paths: Some(Vec::new()),
             allowed_mcp_schema_agent_dir: None,
+            always_proceed: false,
         }
     }
 
@@ -359,6 +369,7 @@ impl LanePolicy {
             known_mcp_servers,
             allowed_read_paths: None,
             allowed_mcp_schema_agent_dir: None,
+            always_proceed: false,
         }
     }
 
@@ -370,6 +381,13 @@ impl LanePolicy {
     /// Whether this policy governs a restricted lane.
     pub fn is_restricted(&self) -> bool {
         self.lane == PolicyLane::Restricted
+    }
+
+    /// Control whether this lane runs on an `always-proceed` agent where
+    /// denied shell/MCP calls must abort immediately on `in_progress`.
+    pub fn with_always_proceed(mut self, always_proceed: bool) -> Self {
+        self.always_proceed = always_proceed;
+        self
     }
 
     /// Control whether this lane may call the internal `threads` MCP server.
@@ -416,8 +434,7 @@ impl LanePolicy {
     }
 
     /// Permit reading lazy MCP tool schema files under `<agent_dir>/.../mcp/`
-    /// in a restricted lane (only set when `max_tool_calls != Some(0)` and
-    /// `allowed_mcp_tools` is non-empty).
+    /// in a restricted lane (only set when `allowed_mcp_tools` is non-empty).
     pub fn with_allowed_mcp_schema_agent_dir(mut self, agent_dir: Option<PathBuf>) -> Self {
         self.allowed_mcp_schema_agent_dir = agent_dir;
         self
@@ -450,7 +467,9 @@ impl LanePolicy {
                 tag,
                 detail,
                 abort_on_in_progress: self.is_restricted()
-                    || matches!(source, DenySource::ToolName),
+                    || matches!(source, DenySource::ToolName)
+                    || (self.always_proceed
+                        && matches!(source, DenySource::ShellCommand | DenySource::Mcp)),
                 missing_read_path: matches!(source, DenySource::ReadPath { missing: true }),
             }),
             ToolDecision::Allow => None,
@@ -2115,7 +2134,7 @@ mod tests {
             json!({"toolCall": {
                 "kind": "execute",
                 "name": "call_mcp_tool",
-                "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}
+                "rawInput": {"ServerName": "threads", "ToolName": "notify_user"}
             }}),
             json!({"toolCall": {
                 "kind": "read",
@@ -2369,6 +2388,52 @@ EOF
         assert!(restricted.is_restricted());
         let info = restricted.denied_update_info(&sudo_update).unwrap();
         assert!(info.abort_on_in_progress);
+
+        // On an `always-proceed` agent, denied ShellCommand and MCP calls on
+        // Standard and Caller lanes abort immediately on `in_progress`.
+        let std_ap = LanePolicy::standard(&["sudo".to_string()])
+            .with_mcp_servers(Some(vec!["allowed-srv".to_string()]))
+            .with_always_proceed(true);
+        let wrapper_sudo = json!({
+            "kind": "execute",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "env sudo -n true"}
+        });
+        let info = std_ap.denied_update_info(&wrapper_sudo).unwrap();
+        assert_eq!(info.tag, "sudo");
+        assert!(info.abort_on_in_progress);
+
+        let disallowed_mcp = json!({
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "slack", "ToolName": "post_message"}
+        });
+        let info = std_ap.denied_update_info(&disallowed_mcp).unwrap();
+        assert_eq!(info.tag, "mcp");
+        assert!(info.abort_on_in_progress);
+        // Same disallowed MCP on a `request-review` lane defers to `reject_once`.
+        let std_rr = LanePolicy::standard(&["sudo".to_string()])
+            .with_mcp_servers(Some(vec!["allowed-srv".to_string()]));
+        let info_rr = std_rr.denied_update_info(&disallowed_mcp).unwrap();
+        assert!(!info_rr.abort_on_in_progress);
+
+        let caller_ap = LanePolicy::caller(&cfg).with_always_proceed(true);
+        let caller_info = caller_ap.denied_update_info(&caller_shell).unwrap();
+        assert!(caller_info.abort_on_in_progress);
+        let caller_ui = json!({
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}
+        });
+        let caller_ui_info = caller_ap.denied_update_info(&caller_ui).unwrap();
+        assert!(caller_ui_info.abort_on_in_progress);
+        let caller_threads = json!({
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": "threads", "ToolName": "notify_user"}
+        });
+        let caller_threads_info = caller_ap.denied_update_info(&caller_threads).unwrap();
+        assert!(caller_threads_info.abort_on_in_progress);
     }
 
     #[test]
@@ -2582,12 +2647,10 @@ EOF
             }
         }
 
-        // Standard lane still permits `threads/ask_user` and `subagents/delegate`.
+        // Standard lane still permits `threads/ask_user`.
         for std_only in [
             json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "threads", "ToolName": "ask_user"}}}),
             json!({"toolCall": {"kind": "other", "name": "mcp_threads_ask_user"}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}}}),
-            json!({"toolCall": {"kind": "other", "name": "mcp_subagents_delegate"}}),
         ] {
             assert_eq!(
                 standard.evaluate_permission(&std_only),
@@ -2657,7 +2720,7 @@ EOF
         let evil_mcp_config_link = agent_dir.join("antigravity-cli/mcp/google-workspace/cfg.json");
         symlink(&mcp_config, &evil_mcp_config_link).unwrap();
 
-        // Stage 2 notify-enrich policy: vault + MCP schemas (since max_tool_calls > 0 & allowed_mcp_tools non-empty).
+        // Stage 2 notify-enrich policy: vault + MCP schemas (when `allowed_mcp_tools` is non-empty).
         let enrich_policy = LanePolicy::restricted()
             .with_allowed_mcp_tools(vec!["google-workspace/get_events".to_string()])
             .with_allowed_read_paths(vec![vault.clone()])
@@ -2736,7 +2799,7 @@ EOF
             .unwrap();
         assert!(!concrete_info.missing_read_path);
 
-        // When no MCP schema dir is configured (e.g. allowed_mcp_tools empty or max_tool_calls == 0),
+        // When no MCP schema dir is configured (e.g. `allowed_mcp_tools` is empty),
         // even legitimate MCP schema files are denied.
         let no_mcp_policy = LanePolicy::restricted().with_allowed_read_paths(vec![vault.clone()]);
         assert!(matches!(

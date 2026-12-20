@@ -80,7 +80,7 @@ pub struct WidgetSpec {
 /// Who a turn is for, which decides the agent process and so the credential
 /// it runs with: a person's own request uses the OAuth login, automated work
 /// (scheduled jobs, notification and messenger enrichment, phone self-chat,
-/// distill, and their subagents) uses the API-key agent from `[automation]`.
+/// and distill) uses the API-key agent from `[automation]`.
 /// There is deliberately no `Default`: every caller has to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,8 +104,8 @@ impl Actor {
 }
 
 /// Set by the daemon on each agent process, and so inherited by everything the
-/// agent runs (shell tools, `hey-computer mcp-subagent`): `human` for the OAuth
-/// agent, `automated` for the API-key agent.
+/// agent runs (shell tools, MCP servers): `human` for the OAuth agent,
+/// `automated` for the API-key agent.
 pub const ACTOR_ENV: &str = "HEY_COMPUTER_ACTOR";
 
 /// The `ACTOR_ENV` value for `actor`.
@@ -843,10 +843,9 @@ pub enum Reply {
 pub enum FailReason {
     /// `cancel`, or the waiting client went away.
     Cancelled,
-    /// The agent went quiet for longer than the inactivity timeout, or
-    /// exceeded the turn wall-clock limit.
+    /// A latency-SLA turn exceeded its wall-clock deadline.
     Timeout,
-    /// The agent exceeded a per-turn budget (such as `agent.max_tool_calls`).
+    /// A per-turn limit was reached.
     LimitReached,
     /// The agent could not be started, or exited mid-request.
     AgentDown,

@@ -144,8 +144,10 @@ subcommand is a client.
   and per-lane MCP/threads boundaries are enforced on `call_mcp_tool` / `mcp_*` permission
   requests in `policy.rs`.
 - `environment`: the agent's private `--gemini-dir` (`settings.json` with credential-split
-  `toolPermission` — `"always-proceed"` for `OAuth`, `"request-review"` for `ApiKey` — plus
-  native `"permissions": { "deny": ["command(<w>)"] }`, managed custom agent
+  `toolPermission` — `"always-proceed"` for `OAuth` when isolated from restricted notification
+  lanes, `"request-review"` for `ApiKey` and for `OAuth` under `SameAsOAuth` with
+  `notifications.enabled` — plus native `"permissions": { "deny": ["command(<w>)"] }` unioned
+  after `agent.settings` merge, managed custom agent
   `config/agents/hey-computer.md` enabling native subagents/workflows alongside managed
   `config/agents/research.md`, linked skills, and optional `mcp_oauth_tokens.json` symlink
   shared across both OAuth and ApiKey agents; the API-key agent's under
@@ -223,7 +225,7 @@ subcommand is a client.
   `TierChoice::{Fast, Deep}`, `InputSource` `--voice`/`--source`): zero-latency heuristics
   (including follow-up correction escalation), Tier 2 retry-on-failure escalation to
   `deep_profile`, and Tier 3 restricted LLM triage strictly for non-voice unsure new turns.
-- `policy`: `LanePolicy` (`standard`, `restricted`, `subagent`, `caller` — with `allow_threads`
+- `policy`: `LanePolicy` (`standard`, `restricted`, `caller` — with `allow_threads`
   enabled only on visible human `standard` turns) + deny list matched as command words through
   wrappers, `sh -c`, pipes and `$(…)`, and behind `systemd-run`. A courtesy, not a boundary.
 - `present`: `Presenter` trait; `Desktop` manages per-thread `replaces_id` notification slots
@@ -310,9 +312,11 @@ subcommand is a client.
   (`notifications.max_turn_secs`, `notifications.triage_timeout_secs`, `routing.triage_timeout_secs`).
 - agy's terminal sandbox fails on some NixOS hosts; with it on, a `hyprctl version` turn took
   16.6 s, off 6.4 s. `enableTerminalSandbox = false` is always set; `toolPermission` is
-  `"always-proceed"` for `Credential::OAuth` and `"request-review"` for `Credential::ApiKey`,
-  and `permissions.deny` is emitted natively as `settings.json` `"permissions": { "deny": ["command(<w>)"] }`
-  (honored natively by `agy >= 1.5.30`; `1.5.29` ignores `permissions.deny` under `always-proceed`).
+  `"always-proceed"` for `Credential::OAuth` (unless `SameAsOAuth` shares restricted
+  notification lanes) and `"request-review"` for `Credential::ApiKey` (re-asserted after
+  `agent.settings` merge), and `permissions.deny` is unioned natively into `settings.json`
+  `"permissions": { "deny": ["command(<w>)"] }` (honored natively by `agy >= 1.5.30`; `1.5.29`
+  ignores `permissions.deny` under `always-proceed`).
 - Under `NoNewPrivileges=yes` agy starts and answers normally, and `sudo -n true` run by the
   agent prints `The "no new privileges" flag is set, which prevents sudo from running as
   root.` (checked in a transient user unit with the module's PATH and properties). It is
@@ -354,7 +358,7 @@ subcommand is a client.
   `session/new` or prompt, so the daemon always passes it as a guard. An
   API error (401) arrives as an `agent_message_chunk` `⚠ agent executor error: …`
   with `stopReason: end_turn`; an unreachable base URL makes the prompt hang
-  (agy retries), ended by the inactivity timeout. The default model is
+  (agy retries) until cancelled or a latency-SLA deadline expires. The default model is
   `gemini-3.1-pro` (`thought_level` low/high); `session/set_config_option`
   accepted `gemini-4-hydrogen` (low/medium/high/xhigh, checked low and
   medium), `gemini-3.8-flash` (low/medium/high) and `gemini-4-neon` (high).
@@ -426,7 +430,7 @@ subcommand is a client.
   completion via `SILENT_OK` (suppressing notifications/TTS, dismissing active progress,
   persisting history, and enforcing denied-command, widget, and config-toggle guards in
   `silent_completion_*`), concurrent threads / `ask_user` / inbox steering / attach / lane
-  isolation (`e2e_*`), crash and restart, inactivity timeout, malformed and oversized agent
+  isolation (`e2e_*`), crash and restart, latency-SLA turn timeouts, malformed and oversized agent
   lines, malformed requests, a second client, a second daemon, a missing login (mock, in
   agy's words), a login that appears later without restarting the daemon, a missing agent,
   cold start, idle stop, a shutdown during a turn and during a hanging start (both must end

@@ -202,6 +202,7 @@ pub async fn serve_with_full_deps(
         paths.state_dir.clone(),
         config.instructions.vault.clone(),
         config.projects.memory_max_chars,
+        crate::policy::Policy::new(&config.permissions.deny),
     ));
     handle.set_coding_manager(Arc::clone(&coding));
     let services = DaemonServices {

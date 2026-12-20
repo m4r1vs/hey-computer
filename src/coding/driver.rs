@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::acp::{self, CallError, MAX_AGENT_LINE, RpcError};
 use crate::config::CodingConfig;
 use crate::lines::{self, Line};
+use crate::policy::Policy;
 use crate::store::{CodingPendingQuestion, CodingQuestionItem, CodingQuestionOption};
 
 /// Env vars stripped from orchestrated `agy` processes so OAuth / `~/.gemini`
@@ -100,6 +101,8 @@ pub struct DriverSpawnConfig {
     pub resume_conv_id: Option<String>,
     /// `[coding]` settings from `config.toml`.
     pub coding_config: CodingConfig,
+    /// Shell deny policy (`permissions.deny`) enforced on ACP `session/request_permission`.
+    pub deny_policy: Policy,
 }
 
 /// Result returned when one orchestrated coding turn finishes.
@@ -614,6 +617,7 @@ pub struct AcpCodingDriver {
     stderr_tail: Arc<Mutex<String>>,
     conv_id: String,
     model: Option<String>,
+    deny_policy: Policy,
     watchdog_interval: Duration,
 }
 
@@ -706,6 +710,7 @@ impl AcpCodingDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            deny_policy: cfg.deny_policy.clone(),
             watchdog_interval: ACP_WATCHDOG_INTERVAL,
         };
 
@@ -1203,7 +1208,18 @@ impl AcpCodingDriver {
     }
 
     fn handle_permission_request(&self, id: Value, params: &Value) {
-        let outcome = acp::permission_outcome(params, &["allow_once", "allow_always", "allow"]);
+        let denied_word =
+            acp::permission_command(params).and_then(|cmd| self.deny_policy.denied_word(&cmd));
+        let outcome = if let Some(word) = denied_word {
+            tracing::warn!(
+                "{} coding session {}: refused permission request for denied command `{word}`",
+                self.cli,
+                self.conv_id
+            );
+            acp::permission_outcome(params, &["reject_once", "reject_always", "reject"])
+        } else {
+            acp::permission_outcome(params, &["allow_once", "allow_always", "allow"])
+        };
         self.respond(id, outcome);
     }
 

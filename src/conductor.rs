@@ -1,6 +1,6 @@
 //! The conductor: unified concurrent thread pool coordinator that owns the ACP
 //! agent process and runs concurrent human/automated threads alongside isolated
-//! restricted, delegated subagent, and external caller lanes.
+//! restricted, and external caller lanes.
 //!
 //! All concurrent turns share one warm `acp::Connection` through cloneable
 //! `acp::Client` handles and per-`sessionId` subscriptions, while lifecycle
@@ -1855,7 +1855,7 @@ impl Handle {
     }
 
     /// Cancel ongoing TTS playback (`only == None`, never cancelling running threads)
-    /// or cancel a specific thread / turn / subagent / caller (`only == Some(id)`).
+    /// or cancel a specific thread / turn / restricted / caller task (`only == Some(id)`).
     pub fn cancel(&self, only: Option<u64>, reason: FailReason) -> Option<u64> {
         self.cancel_with_turn_ids(only, reason).0
     }
@@ -1954,9 +1954,8 @@ impl Handle {
     }
 
     /// Attach the daemon's [`crate::coding::CodingManager`] so conductor
-    /// terminal aborts (`TurnTimeout`, `ToolLimit`, `Quiet`, `DeniedTool`,
-    /// `FabricatedProtocolTag`, etc.) cascade-stop orchestrator-owned child
-    /// coding sessions.
+    /// terminal aborts (`TurnTimeout`, `DeniedTool`, `Cancelled`, etc.)
+    /// cascade-stop orchestrator-owned child coding sessions.
     pub fn set_coding_manager(&self, coding: Arc<crate::coding::CodingManager>) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.coding_manager = Some(coding);
@@ -2094,7 +2093,7 @@ pub fn spawn_with_deps(
 }
 
 /// Start the conductor task with injectable store, keyring watcher, and daemon
-/// socket path (propagated into `mcp_config.json` for `hey-computer mcp-subagent`).
+/// socket path (propagated into `mcp_config.json` for internal MCP servers).
 pub fn spawn_with_deps_and_socket(
     config: Arc<Config>,
     presenter: Arc<dyn Presenter>,
@@ -2271,13 +2270,15 @@ impl Conductor {
                 known_mcp_servers.push(internal.to_string());
             }
         }
+        let always_proceed = environment::uses_always_proceed(&config, credential);
         let conductor = Self {
             credential,
             serves_restricted,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
                     .with_allow_threads(credential != Credential::ApiKey)
-                    .with_known_mcp_servers(known_mcp_servers),
+                    .with_known_mcp_servers(known_mcp_servers)
+                    .with_always_proceed(always_proceed),
             ),
             config,
             presenter: Arc::clone(&deps.presenter),
@@ -4128,7 +4129,9 @@ impl Conductor {
             .clone()
             .or_else(|| self.config.state_dir().ok());
         let policy = if ask.is_caller() {
-            Arc::new(LanePolicy::caller(&self.config))
+            Arc::new(
+                LanePolicy::caller(&self.config).with_always_proceed(self.policy.always_proceed),
+            )
         } else if ask.restricted {
             let mut allowed_read_paths = Vec::new();
             if !self.config.instructions.vault.as_os_str().is_empty() {
@@ -8843,7 +8846,7 @@ impl Conductor {
         // lane-specific instructions per session via `systemPrompt.append`.
         // Single-process `agy acp` accumulates every `session/new` `cwd`
         // globally across sessions, so switching `cwd` across multiple
-        // `AGENTS.md` directories leaks triage/subagent rules into main turns.
+        // `AGENTS.md` directories leaks triage/restricted rules into main turns.
         let params = if live.supports_system_prompt_append {
             let append = match lane {
                 SessionLane::Main => &paths.lane_instructions.main,

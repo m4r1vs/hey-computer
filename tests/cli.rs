@@ -12,6 +12,16 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Build a `hey-computer` CLI command stripped of recursion-guard env vars so
+/// non-recursion tests pass even when `cargo test` runs inside an active
+/// assistant turn.
+fn hc_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hey-computer"));
+    cmd.env_remove("HEY_COMPUTER_AGENT_TURN")
+        .env_remove("HEY_COMPUTER_DEPTH");
+    cmd
+}
+
 /// Runs `hey-computer ask ARGS` with `stdin`, a notifier that records its
 /// calls, and a socket nobody listens on. Returns the exit code, stderr and
 /// the recorded notifications.
@@ -27,7 +37,7 @@ fn ask(name: &str, args: &[&str], stdin: &[u8]) -> (Option<i32>, String, String)
         ),
     )
     .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let mut child = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -106,7 +116,7 @@ fn a_viewer_outlives_the_daemon_even_when_it_writes_to_stderr() {
         ),
     )
     .unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let status = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["debug", "present", "# A long answer"])
@@ -149,7 +159,7 @@ fn last_reports_missing_answer_and_notifies_only_for_copy_and_open() {
     .unwrap();
 
     // Plain `last` exits 1 without popping up a notification.
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("last")
@@ -171,7 +181,7 @@ fn last_reports_missing_answer_and_notifies_only_for_copy_and_open() {
     // `--copy` and `--open` exit 1 and notify the user.
     for flag in ["--copy", "--open"] {
         let _ = std::fs::remove_file(&calls);
-        let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        let out = hc_command()
             .arg("--config")
             .arg(&config)
             .args(["last", flag])
@@ -188,7 +198,7 @@ fn last_reports_missing_answer_and_notifies_only_for_copy_and_open() {
     }
 
     // `--copy` and `--open` together are refused by clap (exit 2).
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["last", "--copy", "--open"])
@@ -276,7 +286,7 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
 
     // Stdout mode defaults to `Lane::Thread` (ignoring newer Automated turn #43)
     // and works without XDG_RUNTIME_DIR.
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("last")
@@ -289,7 +299,7 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
         "hi <script>alert(1)</script>\n"
     );
 
-    let out_auto = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out_auto = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["last", "--lane", "automated"])
@@ -304,7 +314,7 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
 
     // `--copy` writes exact raw bytes without hanging on forked child.
     let started = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["last", "--copy"])
@@ -328,7 +338,7 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
     );
 
     // `--open` disarms HTML and opens the viewer even for a short answer.
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["last", "--open"])
@@ -379,7 +389,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         ),
     )
     .unwrap();
-    let empty_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let empty_out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["recall", "anything"])
@@ -438,7 +448,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     store.shutdown().await;
 
     // `recall` works via HEY_COMPUTER_STATE_DIR and wraps/escapes untrusted text.
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .arg("--config")
         .arg(dir.join("missing-not-used.toml")) // wait: test with default config + HEY_COMPUTER_STATE_DIR
         .env("HEY_COMPUTER_STATE_DIR", &state)
@@ -448,7 +458,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     // Explicit missing --config fails; verify with --config omitted + XDG_CONFIG_HOME empty.
     assert!(!out.status.success());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let out = hc_command()
         .env("XDG_CONFIG_HOME", dir.join("empty-cfg"))
         .env("HEY_COMPUTER_STATE_DIR", &state)
         .args(["recall", "--since", "24h", "uberraschung"])
@@ -466,7 +476,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
 
     // `tasks list` defaults to all non-hidden lanes, supports `--lane thread|automated`,
     // and `tasks open 2` disarms HTML.
-    let list_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let list_out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["tasks", "list", "--json"])
@@ -478,7 +488,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     assert_eq!(rows[0]["id"], 2);
     assert_eq!(rows[1]["id"], 1);
 
-    let list_thread = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let list_thread = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["tasks", "list", "--lane", "thread", "--json"])
@@ -489,7 +499,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     assert_eq!(thread_rows.as_array().unwrap().len(), 1);
     assert_eq!(thread_rows[0]["id"], 1);
 
-    let list_auto = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let list_auto = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["tasks", "list", "--lane", "automated", "--json"])
@@ -500,7 +510,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     assert_eq!(auto_rows.as_array().unwrap().len(), 1);
     assert_eq!(auto_rows[0]["id"], 2);
 
-    let open_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let open_out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["tasks", "open", "2"])
@@ -515,7 +525,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
     );
 
     // `schedule add` + `schedule edit --no-agent` + validation against clearing both prompt & script.
-    let sched_add = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let sched_add = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -536,7 +546,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         "{}",
         String::from_utf8_lossy(&sched_add.stderr)
     );
-    let sched_edit = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let sched_edit = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -549,7 +559,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         "{}",
         String::from_utf8_lossy(&sched_edit.stderr)
     );
-    let sched_bad = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let sched_bad = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -568,7 +578,7 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         "future_unknown_key = true\n",
     )
     .unwrap();
-    let cancel_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let cancel_out = hc_command()
         .env("XDG_CONFIG_HOME", &future_cfg_dir)
         .arg("--socket")
         .arg(dir.join("offline.sock"))
@@ -595,7 +605,7 @@ fn mcp_ui_stdio_speak_and_distill_cli_round_trip() {
     std::fs::write(&config, format!("state_dir = {:?}\n", state)).unwrap();
 
     // 1. `hey-computer mcp-ui` speaks clean JSON-RPC 2.0 MCP over stdio.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let mut child = hc_command()
         .arg("mcp-ui")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -638,7 +648,7 @@ fn mcp_ui_stdio_speak_and_distill_cli_round_trip() {
     );
 
     // 2. `hey-computer speak` toggles offline `<state_dir>/speak_enabled` and emits JSON.
-    let speak_toggle = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let speak_toggle = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -651,7 +661,7 @@ fn mcp_ui_stdio_speak_and_distill_cli_round_trip() {
     assert_eq!(speak_json["enabled"], true);
 
     // 3. `hey-computer distill` exits 0 cleanly when no user candidate turns exist.
-    let distill_empty = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let distill_empty = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -789,7 +799,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     store.shutdown().await;
 
     // 1. `hey-computer history --json` returns active_threads + items.
-    let hist = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let hist = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["history", "--include-failed", "--json"])
@@ -805,7 +815,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     assert!(feed["items"].as_array().unwrap().len() >= 2);
 
     // 2. `hey-computer recall --on today --user-only` excludes scheduled turn #11.
-    let rec = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let rec = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["recall", "--on", "today", "--user-only", "--json"])
@@ -821,7 +831,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     assert_eq!(hits[0]["id"], 10);
 
     // 3. `hey-computer recall --thread 10` wraps turn in `<untrusted_recall>`.
-    let thr = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let thr = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["recall", "--thread", "10"])
@@ -833,7 +843,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     assert!(thr_out.contains("PipeWire quantum"), "{thr_out}");
 
     // 4. `hey-computer schedule list --json` & `show morning-digest --json` emit enriched fields.
-    let slist = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let slist = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -852,7 +862,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     assert_eq!(sjson[0]["human_schedule"], "every 5m (05:00–14:59)");
     assert_eq!(sjson[0]["latest_turn_id"], 11);
 
-    let sshow = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let sshow = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -893,7 +903,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
     );
 
     // 6. Detached view on missing turn or empty failed turn exits 1 cleanly.
-    let view_missing = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let view_missing = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["view", "--detach", "--turn-id", "999"])
@@ -901,7 +911,7 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         .unwrap();
     assert_eq!(view_missing.status.code(), Some(1));
 
-    let view_empty = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let view_empty = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["view", "--detach", "--turn-id", "12"])
@@ -955,7 +965,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     .unwrap();
 
     // 1. `memory path` prints the writable target path.
-    let path_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let path_out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["memory", "path"])
@@ -972,7 +982,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     );
 
     // 2. `memory add` writes to the target file and ignores daemon NotRunning.
-    let add_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let add_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -989,7 +999,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     assert!(add_stdout.contains("added to"), "{add_stdout}");
 
     // 3. Re-adding deduplicates cleanly across tiers.
-    let dup_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let dup_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -1005,7 +1015,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     );
 
     // 4. `memory show --json` emits read-only + mutable split and exact counts.
-    let show_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let show_out = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["memory", "show", "--json"])
@@ -1026,7 +1036,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     );
 
     // Text `memory show` also runs cleanly.
-    let show_text = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let show_text = hc_command()
         .arg("--config")
         .arg(&config)
         .args(["memory", "show"])
@@ -1044,7 +1054,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     )
     .unwrap();
     std::fs::set_permissions(&editor_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let edit_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let edit_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -1070,7 +1080,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     );
 
     // 6. `view --memory --detach` forwards `--memory` to hey-computer-viewer.
-    let view_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let view_out = hc_command()
         .arg("--config")
         .arg(&config)
         .env("XDG_RUNTIME_DIR", &dir)
@@ -1152,7 +1162,7 @@ fn projects_and_coding_cli_smoke() {
     .unwrap();
 
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+        hc_command()
             .arg("--config")
             .arg(&config)
             .arg("--socket")
@@ -1588,7 +1598,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
     let offline_sock = dir.join("offline.sock");
     std::fs::write(&config, format!("state_dir = {state:?}\n")).unwrap();
 
-    let on_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let on_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -1600,7 +1610,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
     let on_json: serde_json::Value = serde_json::from_slice(&on_out.stdout).unwrap();
     assert_eq!(on_json["enabled"], true);
 
-    let stop_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let stop_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -1613,7 +1623,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
     assert_eq!(stop_json["enabled"], true);
     assert_eq!(stop_json["speaking"], false);
 
-    let status_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let status_out = hc_command()
         .arg("--config")
         .arg(&config)
         .arg("--socket")
@@ -1650,7 +1660,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
         let sock_clone = live_sock.clone();
         let args_owned: Vec<String> = args.into_iter().map(String::from).collect();
         let out = tokio::task::spawn_blocking(move || {
-            Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+            hc_command()
                 .arg("--socket")
                 .arg(&sock_clone)
                 .args(&args_owned)
@@ -1684,7 +1694,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
         ]
     );
 
-    let conflict_out = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
+    let conflict_out = hc_command()
         .arg("--socket")
         .arg(&offline_sock)
         .args(["cancel", "42", "--id", "42"])

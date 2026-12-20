@@ -23,6 +23,7 @@ use hey_computer::coding::jump::{
 };
 use hey_computer::coding::{CodingManager, DiscoveredSessionStatus, StartCodingSessionParams};
 use hey_computer::config::{CodingConfig, History as HistoryConfig};
+use hey_computer::policy::Policy;
 use hey_computer::store::{
     CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, Store, get_coding_session,
 };
@@ -154,6 +155,7 @@ fn driver_commands_enforce_flags_direnv_precedence_and_env_hygiene() {
             claude_acp_bin: "custom-claude-acp".to_string(),
             ..CodingConfig::default()
         },
+        deny_policy: Policy::default(),
     };
 
     // Malicious/overriding direnv map attempting to re-introduce stripped vars & override depth.
@@ -709,6 +711,7 @@ done
             model: Some("gemini-3-pro".to_string()),
             resume_conv_id: None,
             coding_config: coding_cfg.clone(),
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -730,6 +733,7 @@ done
             model: Some("gemini-3-pro".to_string()),
             resume_conv_id: Some("aaaa1111-2222-3333-4444-555555555555".to_string()),
             coding_config: coding_cfg,
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -811,6 +815,7 @@ done
             model: None,
             resume_conv_id: None,
             coding_config: coding_cfg.clone(),
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -833,6 +838,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let started = mgr
@@ -1094,6 +1100,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let agy_started = mgr
@@ -1208,6 +1215,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
     let resumed = mgr2
         .send_turn(&agy_started.id, "Continue work".to_string())
@@ -1270,6 +1278,7 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -1289,7 +1298,7 @@ done
 }
 
 #[tokio::test]
-async fn claude_acp_driver_capabilities_chrome_mode_model_fallback_and_auto_approve() {
+async fn claude_acp_driver_capabilities_chrome_mode_model_fallback_and_deny_policy() {
     let dir = temp_dir("claude-acp-full");
     let rpc_log = dir.join("rpc.jsonl");
     let env_log = dir.join("env.log");
@@ -1372,6 +1381,7 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
+            deny_policy: Policy::new(&["sudo".to_string()]),
         },
     )
     .await
@@ -1402,6 +1412,7 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -1477,14 +1488,14 @@ done
     assert_eq!(set_cfg_count, 2);
     assert_eq!(set_model_count, 2);
 
-    // Verify permission requests are auto-approved.
+    // Verify permission decisions: sudo rejected ("deny"), cargo test approved ("allow").
     let p501 = msgs
         .iter()
         .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(501))
         .unwrap();
     assert_eq!(
         p501.pointer("/result/outcome/optionId"),
-        Some(&serde_json::json!("allow"))
+        Some(&serde_json::json!("deny"))
     );
     let p502 = msgs
         .iter()
@@ -1568,6 +1579,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let started = mgr
@@ -1771,6 +1783,7 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
+        Policy::default(),
     ));
 
     let started = mgr
@@ -1968,6 +1981,7 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
+            deny_policy: Policy::default(),
         },
     )
     .await
@@ -2030,6 +2044,7 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
+            deny_policy: Policy::default(),
         },
     )
     .await

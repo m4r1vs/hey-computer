@@ -97,8 +97,8 @@ and runs the correction next. During a turn, if the agent needs clarification
 or destructive confirmation it can invoke `threads` `ask_user` (`yes_no` →
 **Yes** / **No** / **Details** notification buttons; `open` → **Reply** /
 **Open**). While awaiting your reply (`needs_attention`), the thread **releases
-its compute slot** (`threads.max_concurrent`) and pauses inactivity/turn-duration
-timers up to `threads.question_timeout_secs = 3600`; answering via notification
+its compute slot** (`threads.max_concurrent`) up to
+`threads.question_timeout_secs = 3600`; answering via notification
 button, `hey-computer-viewer`, or `ask --reply-to <ID>` wakes the blocked tool
 call directly. `hey-computer-viewer` can also connect to any active,
 `waiting_coding`, or `needs_attention` thread live (`attach`) to stream output,
@@ -212,11 +212,13 @@ $XDG_STATE_HOME/hey-computer/          (default ~/.local/state/hey-computer)
 ```
 
 `settings.json` puts the interactive OAuth agent in `toolPermission = "always-proceed"`
-and the automated API-key agent in `toolPermission = "request-review"`, with the
-terminal sandbox off and plan review off. Configured `permissions.deny` entries
-are also written natively as `"permissions": { "deny": ["command(<w>)"] }`
-(enforced natively by `agy >= 1.5.30`). `agent.settings` in the configuration is
-merged over it.
+(unless `automation.auth = "oauth"` with `notifications.enabled = true` shares restricted
+notification lanes on OAuth) and the automated API-key agent in
+`toolPermission = "request-review"`, with the terminal sandbox off and plan review off.
+`agent.settings` in the configuration is merged over it, after which configured
+`permissions.deny` entries are unioned natively into `"permissions": { "deny": ["command(<w>)"] }`
+(enforced natively by `agy >= 1.5.30`) and `"request-review"` is re-asserted wherever
+isolation requires it.
 
 `AGENTS.md` holds the built-in instructions (handling spoken `<modality source="voice">`
 transcripts—which may have STT mishearings—as well as typed/CLI requests in German or

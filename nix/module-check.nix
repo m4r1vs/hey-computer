@@ -776,6 +776,10 @@ in
         test -e "$skills/$skill/SKILL.md" || { echo "missing skill $skill" >&2; exit 1; }
       done
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }
+      settings_json="$XDG_STATE_HOME/hey-computer/agy/antigravity-cli/settings.json"
+      test -f "$settings_json" || { echo "missing agy settings.json" >&2; exit 1; }
+      ${pkgs.jq}/bin/jq -e '.toolPermission == "always-proceed"' "$settings_json" > /dev/null
+      ${pkgs.jq}/bin/jq -e '.permissions.deny | index("command(sudo)") != null' "$settings_json" > /dev/null
       test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md" || { echo "missing managed agent definition" >&2; exit 1; }
       grep -q "name: hey-computer" "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md"
       test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/research.md" || { echo "missing managed research agent definition" >&2; exit 1; }

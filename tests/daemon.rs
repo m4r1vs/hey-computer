@@ -773,8 +773,7 @@ async fn a_config_out_of_range_is_refused_at_start() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_cancels_the_running_request_at_once() {
-    // The harness's inactivity timeout is 5 s; the shutdown must not wait
-    // for it, nor for an agent that keeps working.
+    // Shutdown must cancel an active turn promptly instead of waiting for it.
     let mut h = Harness::warm().await;
     let (id, mut waiting) = h.ask_waiting("slow").await;
     h.wait_log("prompt mock-1 slow").await;
@@ -1378,7 +1377,7 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
     let r1 = client.next(Some(Duration::from_secs(10))).await.unwrap();
     assert_eq!(answer(&r1), "model=mock-deep thought=high turn=1 in mock-2");
 
-    // Follow-up without --profile inherits `deep` (including its max_tool_calls=1 budget).
+    // Follow-up without --profile inherits `deep`.
     let r2 = h.ask_reply_to("cfg", id1).await;
     assert_eq!(answer(&r2), "model=mock-deep thought=high turn=2 in mock-2");
 
@@ -3173,7 +3172,7 @@ async fn section3_ux_and_conductor_quirks_regression() {
     );
 
     // 5. Updating `memory.md` refreshes `AGENTS.md` automatically in the background while idle
-    //    and internal `<agent_dir>/mcp/...` `read_file` calls do NOT trip `max_tool_calls = 1`!
+    //    and internal `<agent_dir>/mcp/...` `read_file` calls do not pollute user tool icons.
     let agents_md_path = h.dir.join("state/workspace/AGENTS.md");
     assert!(
         std::fs::read_to_string(&agents_md_path)
@@ -4671,7 +4670,7 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         vec![(Some(Platform::Signal), "Hiking Crew".to_string())]
     );
 
-    // 2. WhatsApp SelfChat interactive turn fails on `fast` (`max_tool_calls = 0`),
+    // 2. WhatsApp SelfChat interactive turn fails on `fast`,
     //    escalates via Tier 2 to `deep`, runs `gh pr list`, and preserves initial `` icon!
     sub_tx
         .send(BridgeEvent::Message {
@@ -5743,7 +5742,7 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
         h.log_lines()
     );
     // Sessions: the OAuth agent's are `mock-N`, the API-key agent's `key-N`;
-    // enrichment and the subagent ran on the latter only.
+    // automated and restricted enrichment turns ran on the latter only.
     assert!(h.log_count("new key-") >= 4, "{:?}", h.log_lines());
     for line in h.log_lines() {
         if line.contains("cwd=restricted") {
@@ -5753,7 +5752,7 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
             );
         }
     }
-    // The API-key agent's directory has its provider set and its own subagent marker.
+    // The API-key agent's directory has its provider and request-review policy set.
     let settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
             h.dir
@@ -6990,6 +6989,12 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
     let h = Harness::start(&script, |cfg| {
         cfg.permissions.deny.push("nixos-rebuild".to_string());
         cfg.permissions.deny.push("rebuild".to_string());
+        // Explicitly exercise the `request-review` flow (`in_progress` -> `session/request_permission`
+        // -> `reject_once` recovery, while a bypassed `completed` still aborts).
+        cfg.agent.settings.insert(
+            "toolPermission".to_string(),
+            toml::Value::String("request-review".to_string()),
+        );
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -7076,6 +7081,231 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
         !message.contains("restricted lane"),
         "caller lane must not claim 'restricted lane': {message}"
     );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_proceed_aborts_denied_shell_mcp_and_caller_on_in_progress() {
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "wrapper_sudo_in_progress",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-wrap-1",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"CommandLine": "env sudo -n true"}
+                        }
+                    },
+                    "hang"
+                ]
+            },
+            {
+                "match": "fast_disallowed_mcp_in_progress",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-mcp-1",
+                            "name": "call_mcp_tool",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"ServerName": "slack", "ToolName": "post_message", "Arguments": {}}
+                        }
+                    },
+                    "hang"
+                ]
+            },
+            {
+                "match": "caller_mcp_ui_in_progress",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-ui-1",
+                            "name": "call_mcp_tool",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget", "Arguments": {}}
+                        }
+                    },
+                    "hang"
+                ]
+            },
+            {
+                "match": "caller_recursive_ask_in_progress",
+                "steps": [
+                    {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-ask-1",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "status": "in_progress",
+                            "rawInput": {"CommandLine": "hey-computer ask hello"}
+                        }
+                    },
+                    "hang"
+                ]
+            }
+        ],
+        "default": [{"chunk": "ok"}]
+    })
+    .to_string();
+
+    let h = Harness::start(&script, |cfg| {
+        cfg.profiles.insert(
+            "fast".to_string(),
+            hey_computer::config::Profile {
+                mcp_servers: Some(vec![]),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Verify the OAuth agent wrote `toolPermission = "always-proceed"`.
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(h.dir.join("state/agy/antigravity-cli/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["toolPermission"], "always-proceed");
+
+    // 1. Shell-wrapper bypass (`env sudo -n true`) aborts immediately on `in_progress`
+    //    without ever waiting for `completed` (mock hangs after `in_progress`).
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.ask("wrapper_sudo_in_progress", true),
+    )
+    .await
+    .expect("always-proceed must abort on in_progress rather than hanging");
+    let (reason, message) = failure(&reply);
+    assert_eq!(reason, FailReason::Denied);
+    assert!(message.contains("env sudo -n true"), "{message}");
+
+    // 2. Disallowed profile `mcp_servers` call on `fast` aborts immediately on `in_progress`.
+    let fast_req = Request::Ask {
+        text: "fast_disallowed_mcp_in_progress".to_string(),
+        wait: true,
+        new: true,
+        profile: Some("fast".to_string()),
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Cli,
+        reply_to: None,
+        interrupt: false,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        thread_hop: 0,
+        orchestrated_session_id: None,
+    };
+    let (_, fast_reply) = tokio::time::timeout(Duration::from_secs(5), h.ask_with(&fast_req))
+        .await
+        .expect("always-proceed must abort disallowed profile MCP on in_progress");
+    let (reason, message) = failure(&fast_reply);
+    assert_eq!(reason, FailReason::Denied);
+    assert!(message.contains("mcp:slack/post_message"), "{message}");
+
+    // 3. Caller lane denials (`mcp-ui` and `hey-computer ask`) abort immediately on `in_progress`.
+    for prompt in [
+        "caller_mcp_ui_in_progress",
+        "caller_recursive_ask_in_progress",
+    ] {
+        let caller_req = Request::Ask {
+            text: prompt.to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: Some(CallerKind::Agy),
+            caller_cwd: Some(h.dir.clone()),
+            depth: 1,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+        };
+        let (_, caller_reply) =
+            tokio::time::timeout(Duration::from_secs(5), h.ask_with(&caller_req))
+                .await
+                .expect("always-proceed must abort caller denial on in_progress");
+        let (reason, message) = failure(&caller_reply);
+        assert_eq!(reason, FailReason::Denied);
+        assert!(
+            message.contains("in a caller lane"),
+            "{prompt}: expected caller lane message, got: {message}"
+        );
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_as_oauth_with_notifications_keeps_request_review_and_reject_once_recovery() {
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "recover_on_shared_oauth",
+                "steps": [
+                    {
+                        "permission": {
+                            "command": "sudo -n true",
+                            "initial_status": "in_progress",
+                            "continue_on_deny": true
+                        }
+                    },
+                    {"chunk": "Recovered via request-review."}
+                ]
+            }
+        ],
+        "default": [{"chunk": "ok"}]
+    })
+    .to_string();
+
+    let h = Harness::start(&script, |cfg| {
+        cfg.automation.auth = hey_computer::config::AutomationAuth::Oauth;
+        cfg.notifications.enabled = true;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    // Shared OAuth serving restricted notifications must write `"request-review"`.
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(h.dir.join("state/agy/antigravity-cli/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["toolPermission"], "request-review");
+
+    // Because OAuth runs in `request-review`, `in_progress` + `session/request_permission`
+    // gets `reject_once` and lets the assistant recover instead of aborting early.
+    let reply = h.ask("recover_on_shared_oauth", true).await;
+    match reply {
+        Reply::Answer { text, denied, .. } => {
+            assert_eq!(text, "Recovered via request-review.");
+            assert_eq!(denied, vec!["sudo -n true".to_string()]);
+        }
+        other => panic!("expected recovery answer, got {other:?}"),
+    }
+    assert_eq!(h.log_count("permission reject_once sudo -n true"), 1);
 
     h.stop().await;
 }
@@ -9684,10 +9914,6 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
             {
                 "match": "outline of the quarterly roadmap",
                 "steps": [{"chunk": "main turn ok"}]
-            },
-            {
-                "match": "subagent_probe",
-                "steps": [{"chunk": "subagent ok"}]
             }
         ],
         "default": [{"chunk": "fallback"}]
@@ -9736,7 +9962,7 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
         "expected main and triage sessions in mock log: {new_lines:?}"
     );
     // Every session must stay on the single empty `session` directory (never switching
-    // `cwd` to `workspace`, `triage-workspace`, or `subagent-workspace`).
+    // `cwd` to `workspace`, `triage-workspace`, or `restricted-workspace`).
     for line in &new_lines {
         assert!(
             line.contains(" cwd=session "),
