@@ -96,7 +96,6 @@ impl Harness {
             "--gemini-dir".to_string(),
             "{agent_dir}".to_string(),
         ];
-        config.agent.inactivity_timeout_secs = 5.0;
         config.agent.restart_delay_secs = 0.1;
         tweak(&mut config);
 
@@ -528,50 +527,9 @@ async fn a_crashed_agent_is_reported_and_restarted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_that_goes_quiet_is_timed_out() {
-    let h = Harness::start(SCRIPT, |c| c.agent.inactivity_timeout_secs = 0.5).await;
-    h.wait_log("new mock-1").await;
-    let r1 = h.ask("turn", false).await;
-    let conv1 = match r1 {
-        Reply::Answer {
-            id,
-            conversation_id,
-            ref text,
-            ..
-        } => {
-            assert_eq!(text, "turn 1 in mock-1");
-            conversation_id.unwrap_or(id)
-        }
-        other => panic!("{other:?}"),
-    };
-
-    let started = Instant::now();
-    let reply = h.ask_reply_to("slow", conv1).await;
-    let (reason, message) = failure(&reply);
-    assert_eq!(reason, FailReason::Timeout);
-    assert!(message.contains("sent nothing"), "{message}");
-    assert!(started.elapsed() < Duration::from_secs(3));
-    assert_eq!(h.log_count("cancel mock-1"), 1);
-    // The timed-out session is closed cleanly and cleared from active_threads.
-    assert!(h.status().await.active_threads.is_empty());
-    h.wait_log("close mock-1").await;
-    // The agent answered the cancel, so it stays up and opens a fresh session.
-    assert_eq!(
-        answer(&h.ask_reply_to("turn", conv1).await),
-        "turn 1 in mock-2"
-    );
-    assert_eq!(h.log_count("start"), 1);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zero_inactivity_and_max_turn_allow_silent_sleep() {
+async fn standard_turn_survives_silent_sleep_without_timeout() {
     let script = r#"{"turns":[{"match":"nap","steps":[{"sleep_ms":600},{"chunk":"awake"}]}]}"#;
-    let h = Harness::start(script, |c| {
-        c.agent.inactivity_timeout_secs = 0.0;
-        c.agent.max_turn_secs = 0.0;
-    })
-    .await;
+    let h = Harness::start(script, |_| {}).await;
     h.wait_log("new mock-1").await;
     assert_eq!(answer(&h.ask("nap", false).await), "awake");
     assert_eq!(h.log_count("cancel mock-1"), 0);
@@ -1032,146 +990,6 @@ async fn memory_reload_defers_while_active_then_refreshes_agents_md() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_turn_exceeding_max_tool_calls_is_stopped() {
-    let script = r##"{
-      "turns": [
-        {
-          "match": "within_limit",
-          "steps": [
-            {"update": {"sessionUpdate": "tool_call", "toolCallId": "read_1", "kind": "read", "title": "Read file"}},
-            {"update": {"sessionUpdate": "tool_call", "toolCallId": "read_1", "kind": "read", "title": "Read file"}},
-            {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "read_1", "status": "in_progress"}},
-            {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "read_1", "status": "completed"}},
-            {"permission": {"command": "hyprctl version"}},
-            {"chunk": "done"}
-          ]
-        },
-        {
-          "match": "too_many",
-          "steps": [
-            {"permission": {"command": "echo one"}},
-            {"permission": {"command": "echo two"}},
-            {"permission": {"command": "echo three"}},
-            {"chunk": "never reached"}
-          ]
-        },
-        {"match": "turn", "steps": ["turn_info"]}
-      ],
-      "default": ["echo"]
-    }"##;
-
-    let h = Harness::start(script, |c| c.agent.max_tool_calls = 2).await;
-    h.wait_log("new mock-1").await;
-
-    // Two distinct tool calls (with duplicate updates) stay within the limit.
-    let r1 = h.ask("within_limit", false).await;
-    assert_eq!(answer(&r1), "done");
-    let conv1 = match r1 {
-        Reply::Answer {
-            id,
-            conversation_id,
-            ..
-        } => conversation_id.unwrap_or(id),
-        other => panic!("{other:?}"),
-    };
-
-    // Three distinct tool calls trip the limit before the 3rd is allowed.
-    let reply = h.ask_reply_to("too_many", conv1).await;
-    let (reason, message) = failure(&reply);
-    assert_eq!(reason, FailReason::LimitReached);
-    assert!(message.contains("2 tool calls"), "{message}");
-    assert_eq!(h.log_count("permission allow_once echo "), 2);
-    assert_eq!(h.log_count("permission allow_once echo three"), 0);
-    assert_eq!(h.log_count("cancel mock-1"), 1);
-    assert!(h.status().await.active_threads.is_empty());
-
-    // The broken session is closed and the next turn gets a fresh session on the same warm agent.
-    assert_eq!(
-        answer(&h.ask_reply_to("turn", conv1).await),
-        "turn 1 in mock-2"
-    );
-    h.wait_log("close mock-1").await;
-    assert_eq!(h.log_count("start"), 1);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_turn_exceeding_max_turn_secs_is_stopped_despite_updates() {
-    let script = r##"{
-      "turns": [
-        {
-          "match": "chatter",
-          "steps": [
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150},
-            {"chunk": "."}, {"sleep_ms": 150}
-          ]
-        },
-        {"match": "turn", "steps": ["turn_info"]}
-      ],
-      "default": ["echo"]
-    }"##;
-
-    let h = Harness::start(script, |c| {
-        c.agent.inactivity_timeout_secs = 0.5;
-        c.agent.max_turn_secs = 0.9;
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-
-    let started = Instant::now();
-    let reply = h.ask("chatter", false).await;
-    let elapsed = started.elapsed();
-    let (reason, message) = failure(&reply);
-    assert_eq!(reason, FailReason::Timeout);
-    assert!(message.contains("ran for more than"), "{message}");
-    assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
-    assert_eq!(h.log_count("cancel mock-1"), 1);
-    assert!(h.status().await.active_threads.is_empty());
-
-    assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
-    h.wait_log("close mock-1").await;
-    assert_eq!(h.log_count("start"), 1);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zero_budgets_disable_turn_and_tool_call_limits() {
-    let script = r##"{
-      "turns": [
-        {
-          "match": "three",
-          "steps": [
-            {"permission": {"command": "echo one"}},
-            {"permission": {"command": "echo two"}},
-            {"permission": {"command": "echo three"}},
-            {"chunk": "all ran"}
-          ]
-        }
-      ],
-      "default": ["echo"]
-    }"##;
-
-    let h = Harness::start(script, |c| {
-        c.agent.max_tool_calls = 0;
-        c.agent.max_turn_secs = 0.0;
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-    assert_eq!(answer(&h.ask("three", false).await), "all ran");
-    assert_eq!(h.log_count("permission allow_once echo "), 3);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_wait_tool_calls_emit_thread_status() {
     let script = r##"{
       "turns": [
@@ -1297,8 +1115,6 @@ async fn ambient_time_context_is_prepended_without_altering_progress_text() {
         } => {
             assert_eq!(*conversation_id, id);
             assert_eq!(*turn_id, id);
-            assert!(text.contains("<budget>"), "{text}");
-            assert!(text.contains("max_tool_calls: 30"), "{text}");
             assert!(text.contains("<untrusted_desktop_context>"), "{text}");
             assert!(text.contains("local_time:"), "{text}");
             assert!(text.ends_with("what day is it"), "{text}");
@@ -1523,7 +1339,6 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
             Profile {
                 model: Some("mock-deep".to_string()),
                 thought_level: Some("high".to_string()),
-                max_tool_calls: Some(1),
                 thinking_label: Some("Pondering Hard…".to_string()),
                 ..Profile::default()
             },
@@ -1606,37 +1421,6 @@ async fn profiles_preserve_spare_inherit_on_follow_up_and_switch_in_place() {
         answer(&r4),
         "model=gemini-helium thought=low turn=1 in mock-1"
     );
-
-    // Profile-specific budget (`deep`: max_tool_calls = 1) is enforced.
-    let (_, mut client) = ipc::ask_request(
-        &h.socket,
-        &Request::Ask {
-            text: "two_tools".to_string(),
-            wait: true,
-            new: true,
-            profile: Some("deep".to_string()),
-            suppress_token: None,
-            attachments: vec![],
-            source: InputSource::Cli,
-            reply_to: None,
-            interrupt: false,
-            stream: false,
-            distill: false,
-            schedule_id: None,
-            automated: false,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            thread_hop: 0,
-            orchestrated_session_id: None,
-        },
-    )
-    .await
-    .unwrap();
-    let r5 = client.next(Some(Duration::from_secs(10))).await.unwrap();
-    let (reason, _) = failure(&r5);
-    assert_eq!(reason, FailReason::LimitReached);
 
     // Non-waiting ask starts silently (no Progress) and carries the profile name in ThreadComplete.
     let (id, _) = ipc::ask_request(
@@ -2504,35 +2288,6 @@ async fn mcp_config_is_written_privately_and_profile_mcp_allowlist_is_enforced()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeat_tool_call_guard_aborts_wedged_retry_loops() {
-    let script = r#"{
-        "turns": [
-            {
-                "match": "looping",
-                "steps": [
-                    {"permission": {"command": "echo stuck"}},
-                    {"permission": {"command": "echo stuck"}},
-                    {"permission": {"command": "echo stuck"}},
-                    {"chunk": "should not reach here"}
-                ]
-            }
-        ],
-        "default": ["echo"]
-    }"#;
-    let h = Harness::start(script, |c| {
-        c.agent.max_repeat_tool_calls = 3;
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-
-    let reply = h.ask("looping", false).await;
-    let (reason, msg) = failure(&reply);
-    assert_eq!(reason, FailReason::LimitReached);
-    assert!(msg.contains("repeated the same tool call 3 times"), "{msg}");
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheduler_runs_no_agent_pre_collector_and_split_failure_routing() {
     use hey_computer::store::{self, FailureDeliver, NewSchedule};
 
@@ -3005,7 +2760,6 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             Profile {
                 model: Some("mock-deep".to_string()),
                 thought_level: Some("high".to_string()),
-                max_tool_calls: Some(123),
                 ..Profile::default()
             },
         );
@@ -3019,40 +2773,7 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
     .await;
     h.wait_log("new mock-1").await;
 
-    // 1. Named profile receives `<budget>` even when `[context]` is disabled.
-    let (_, mut c) = ipc::ask_request(
-        &h.socket,
-        &Request::Ask {
-            text: "profile_budget_probe".to_string(),
-            wait: true,
-            new: true,
-            profile: Some("deep".to_string()),
-            suppress_token: None,
-            attachments: vec![],
-            source: InputSource::Cli,
-            reply_to: None,
-            interrupt: false,
-            stream: false,
-            distill: false,
-            schedule_id: None,
-            automated: false,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            thread_hop: 0,
-            orchestrated_session_id: None,
-        },
-    )
-    .await
-    .unwrap();
-    let budget_reply = c.next(Some(Duration::from_secs(10))).await.unwrap();
-    let body = answer(&budget_reply);
-    assert!(body.contains("<budget>"), "{body}");
-    assert!(body.contains("profile: deep"), "{body}");
-    assert!(body.contains("max_tool_calls: 123"), "{body}");
-
-    // 2. Tier 3 triage routing an unsure typed turn to `deep` clears `active_threads`
+    // 1. Tier 3 triage routing an unsure typed turn to `deep` clears `active_threads`
     //    after completion and records `Lane::Thread`.
     let (promoted_id, _) = ipc::ask_request(
         &h.socket,
@@ -3194,7 +2915,6 @@ async fn section3_ux_and_conductor_quirks_regression() {
             Profile {
                 model: Some("mock-fast".to_string()),
                 thought_level: Some("low".to_string()),
-                max_tool_calls: Some(1),
                 ..Profile::default()
             },
         );
@@ -4458,7 +4178,6 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
         cfg.notifications.enabled = true;
         cfg.notifications.max_hold_secs = 30.0;
         cfg.notifications.max_turn_secs = 20.0;
-        cfg.notifications.max_tool_calls = 0;
         cfg.notifications.per_sender_cooldown_secs = 0.0;
         cfg.notifications.dedupe_window_secs = 0.0;
         cfg.present.clipboard = Vec::new();
@@ -4865,7 +4584,6 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
             "fast".to_string(),
             Profile {
                 thought_level: Some("low".to_string()),
-                max_tool_calls: Some(1),
                 ..Profile::default()
             },
         );
@@ -4873,7 +4591,6 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
             "deep".to_string(),
             Profile {
                 thought_level: Some("high".to_string()),
-                max_tool_calls: Some(5),
                 ..Profile::default()
             },
         );
@@ -5222,14 +4939,12 @@ async fn notify_hold_bypasses_saturated_background_task_pool() {
     }"##;
 
     let h = Harness::start(script, |c| {
-        c.agent.inactivity_timeout_secs = 15.0;
         c.threads.max_concurrent = 1;
         c.threads.max_queued = 2;
         c.notifications.enabled = true;
         c.notifications.max_concurrent = 4;
         c.notifications.max_hold_secs = 30.0;
         c.notifications.max_turn_secs = 20.0;
-        c.notifications.max_tool_calls = 0;
         c.notifications.per_sender_cooldown_secs = 0.0;
         c.notifications.dedupe_window_secs = 0.0;
         c.present.clipboard = Vec::new();
@@ -5458,7 +5173,6 @@ async fn notify_hold_two_stage_triage_skips_banter_and_enriches_date_questions_w
         cfg.notifications.enabled = true;
         cfg.notifications.triage_profile = Some("notify-triage".to_string());
         cfg.notifications.profile = Some("notify-enrich".to_string());
-        cfg.notifications.max_tool_calls = 4;
         cfg.notifications.allowed_mcp_tools = vec!["google-workspace/get_events".to_string()];
         cfg.notifications.per_sender_cooldown_secs = 0.0;
         cfg.notifications.dedupe_window_secs = 0.0;
@@ -5653,7 +5367,6 @@ async fn notify_hold_stage2_failure_releases_raw_and_emits_persistent_error_noti
         cfg.notifications.triage_profile = Some("notify-triage".to_string());
         cfg.notifications.triage_timeout_secs = 0.25;
         cfg.notifications.profile = Some("notify-enrich".to_string());
-        cfg.notifications.max_tool_calls = 4;
         cfg.notifications.per_sender_cooldown_secs = 0.0;
         cfg.notifications.dedupe_window_secs = 0.0;
         cfg.notifications.apps.insert(
@@ -5814,522 +5527,6 @@ async fn notify_hold_stage2_failure_releases_raw_and_emits_persistent_error_noti
     h.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_delegation_runs_concurrently_without_deadlock_or_history_pollution() {
-    let script = r#"{
-      "turns": [
-        {
-          "match": "bg_blocker",
-          "steps": [
-            {"signal": "bg_started"},
-            {"wait_for": "bg_release"},
-            {"chunk": "bg done"}
-          ]
-        },
-        {
-          "match": "worker_one",
-          "steps": [
-            {"wait_for": "w2_started"},
-            {"signal": "w1_ready"},
-            {"permission": {"command": "get_events", "server": "google-workspace", "arguments": {}}},
-            {"chunk": "w1 ok"}
-          ]
-        },
-        {
-          "match": "worker_two",
-          "steps": [
-            {"signal": "w2_started"},
-            {"wait_for": "w1_ready"},
-            {"chunk": "w2 ok"}
-          ]
-        },
-        {
-          "match": "try_slack",
-          "steps": [
-            {"permission": {"command": "conversations_history", "server": "slack", "arguments": {}}},
-            {"chunk": "should not reach"}
-          ]
-        },
-        {
-          "match": "try_mcp_ui",
-          "steps": [
-            {"permission": {"command": "show_widget", "server": "mcp-ui", "arguments": {"kind": "transit_board", "title": "T", "data": {}}}},
-            {"chunk": "should not reach"}
-          ]
-        },
-        {
-          "match": "try_nested_delegate",
-          "steps": [
-            {"permission": {"command": "delegate", "server": "subagents", "arguments": {"role": "Nested", "prompt": "boom"}}},
-            {"chunk": "should not reach"}
-          ]
-        },
-        {
-          "match": "release_all",
-          "steps": [
-            {"signal": "bg_release"},
-            {"chunk": "released"}
-          ]
-        }
-      ],
-      "default": ["config_info"]
-    }"#;
-
-    let h = Harness::start(script, |cfg| {
-        cfg.threads.max_concurrent = 1;
-        cfg.subagents.enabled = true;
-        cfg.subagents.max_concurrent = 4;
-        cfg.subagents.max_turn_secs = 30.0;
-        cfg.profiles.insert(
-            "fast".to_string(),
-            hey_computer::config::Profile {
-                model: Some("fast-sub-model".to_string()),
-                thought_level: Some("low".to_string()),
-                ..hey_computer::config::Profile::default()
-            },
-        );
-        cfg.subagents.profile = Some("fast".to_string());
-        for srv in ["google-workspace", "slack"] {
-            cfg.mcp.insert(
-                srv.to_string(),
-                hey_computer::config::McpServer {
-                    command: "/bin/true".to_string(),
-                    ..hey_computer::config::McpServer::default()
-                },
-            );
-        }
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-
-    // 1. Verify `mcp_config.json` propagated the daemon's custom socket path to `subagents`,
-    //    and `<state_dir>/subagent-workspace/AGENTS.md` was prepared.
-    let mcp_cfg: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(h.dir.join("state/agy/config/mcp_config.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        mcp_cfg["mcpServers"]["subagents"]["args"],
-        serde_json::json!(["mcp-subagent"])
-    );
-    assert_eq!(
-        mcp_cfg["mcpServers"]["subagents"]["env"]["HEY_COMPUTER_SOCKET"],
-        h.socket.to_string_lossy().as_ref()
-    );
-    assert!(h.dir.join("state/subagent-workspace/AGENTS.md").is_file());
-
-    // 2. Saturate `threads.max_concurrent = 1` with a blocking turn.
-    let (_bg_id, mut bg_client) = ipc::ask_request(
-        &h.socket,
-        &Request::Ask {
-            text: "bg_blocker".to_string(),
-            wait: true,
-            new: true,
-            profile: None,
-            suppress_token: None,
-            attachments: vec![],
-            source: InputSource::Cli,
-            reply_to: None,
-            interrupt: false,
-            stream: false,
-            distill: false,
-            schedule_id: None,
-            automated: false,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            thread_hop: 0,
-            orchestrated_session_id: None,
-        },
-    )
-    .await
-    .unwrap();
-    h.wait_log("bg_blocker").await;
-
-    // 3. Fire two concurrent `Request::Delegate` calls that require simultaneous
-    //    execution (via WaitFor/Signal handshake) while `threads.max_concurrent = 1` is saturated!
-    let sock1 = h.socket.clone();
-    let sock2 = h.socket.clone();
-    let t1 = tokio::spawn(async move {
-        let mut c = Client::send(
-            &sock1,
-            &Request::Delegate {
-                role: "Personal".to_string(),
-                prompt: "worker_one".to_string(),
-                profile: None,
-                allowed_mcp_servers: Some(vec!["google-workspace".to_string()]),
-                parent_session: None,
-                automated: false,
-            },
-        )
-        .await
-        .unwrap();
-        c.next(Some(Duration::from_secs(10))).await.unwrap()
-    });
-    let t2 = tokio::spawn(async move {
-        let mut c = Client::send(
-            &sock2,
-            &Request::Delegate {
-                role: "Work".to_string(),
-                prompt: "worker_two".to_string(),
-                profile: None,
-                allowed_mcp_servers: None,
-                parent_session: None,
-                automated: false,
-            },
-        )
-        .await
-        .unwrap();
-        c.next(Some(Duration::from_secs(10))).await.unwrap()
-    });
-    let (r1, r2) = tokio::join!(t1, t2);
-    assert_eq!(answer(&r1.unwrap()), "w1 ok");
-    assert_eq!(answer(&r2.unwrap()), "w2 ok");
-
-    // 4. Verify `subagents.profile` (`fast` -> `fast-sub-model`) is applied by default.
-    let mut prof_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "ProfileCheck".to_string(),
-            prompt: "profile_check".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let prof_reply = prof_client
-        .next(Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    assert!(
-        answer(&prof_reply).contains("model=fast-sub-model"),
-        "expected fast-sub-model, got {prof_reply:?}"
-    );
-
-    // 5. Verify policy enforcement in subagent lane:
-    //    disallowed MCP (`slack` when scoped to `google-workspace`), `mcp-ui`, and nested `subagents`.
-    for (prompt, allowed_mcp) in [
-        ("try_slack", Some(vec!["google-workspace".to_string()])),
-        ("try_mcp_ui", None),
-        ("try_nested_delegate", None),
-    ] {
-        let mut c = Client::send(
-            &h.socket,
-            &Request::Delegate {
-                role: "PolicyCheck".to_string(),
-                prompt: prompt.to_string(),
-                profile: None,
-                allowed_mcp_servers: allowed_mcp,
-                parent_session: None,
-                automated: false,
-            },
-        )
-        .await
-        .unwrap();
-        let reply = c.next(Some(Duration::from_secs(10))).await.unwrap();
-        let (reason, _) = failure(&reply);
-        assert_eq!(
-            reason,
-            FailReason::Denied,
-            "{prompt} must be denied in subagent lane, got {reply:?}"
-        );
-    }
-
-    // 6. Release the saturated thread via a subagent delegate (which bypasses threads.max_concurrent).
-    let mut rel_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Releaser".to_string(),
-            prompt: "release_all".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let rel = rel_client
-        .next(Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    assert_eq!(answer(&rel), "released");
-    let bg_reply = bg_client.next(Some(Duration::from_secs(10))).await.unwrap();
-    assert_eq!(answer(&bg_reply), "bg done");
-
-    // 7. Zero desktop presentations from subagents, and zero subagent rows in history.db.
-    assert!(
-        h.recorder.items().is_empty(),
-        "subagents must never present desktop UI: {:?}",
-        h.recorder.items()
-    );
-    let turns = hey_computer::store::list_turns(
-        &h.dir.join("state"),
-        &hey_computer::store::ListFilter {
-            include_suppressed: true,
-            limit: 50,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        turns.iter().all(|t| !t.request.contains("worker_one")
-            && !t.request.contains("worker_two")
-            && !t.request.contains("profile_check")
-            && !t.request.contains("try_slack")
-            && !t.request.contains("release_all")),
-        "subagents must never write rows to history.db: {turns:?}"
-    );
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_never_writes_history_db_and_handles_hangup_inactivity_hold_and_parent_cancel() {
-    let script = r#"{
-      "turns": [
-        {
-          "match": "hang_sub",
-          "steps": [
-            {"signal": "hang_sub_running"},
-            "hang"
-          ]
-        },
-        {
-          "match": "parent_hold_test",
-          "steps": [
-            {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc_sub_hold", "name": "call_mcp_tool", "kind": "execute", "status": "in_progress", "rawInput": {"ServerName": "subagents", "ToolName": "delegate", "Arguments": {"role": "Long Worker", "prompt": "long_child"}}}},
-            {"signal": "parent_hold_ready"},
-            {"wait_for": "child_finished"},
-            {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc_sub_hold", "status": "completed"}},
-            {"chunk": "parent survived inactivity"}
-          ]
-        },
-        {
-          "match": "long_child",
-          "steps": [
-            {"sleep_ms": 180},
-            {"chunk": "child "},
-            {"sleep_ms": 180},
-            {"chunk": "finished "},
-            {"sleep_ms": 220},
-            {"signal": "child_finished"},
-            {"chunk": "slowly"}
-          ]
-        },
-        {
-          "match": "parent_cancel_test",
-          "steps": [
-            {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc_sub_cancel", "name": "call_mcp_tool", "kind": "execute", "status": "in_progress", "rawInput": {"ServerName": "subagents", "ToolName": "delegate", "Arguments": {"role": "Cancel Worker", "prompt": "cancel_child"}}}},
-            {"signal": "parent_cancel_ready"},
-            "hang"
-          ]
-        },
-        {
-          "match": "cancel_child",
-          "steps": [
-            {"signal": "cancel_child_running"},
-            "hang"
-          ]
-        }
-      ],
-      "default": ["echo"]
-    }"#;
-
-    let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.3;
-        cfg.agent.max_turn_secs = 15.0;
-        cfg.subagents.enabled = true;
-        cfg.subagents.max_turn_secs = 10.0;
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-
-    // 1. Standalone `Request::Delegate` writes ZERO rows to `history.db`.
-    let mut quick = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Quick".to_string(),
-            prompt: "hello_only_delegate".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let quick_reply = quick.next(Some(Duration::from_secs(10))).await.unwrap();
-    assert!(answer(&quick_reply).contains("hello_only_delegate"));
-    let turns = hey_computer::store::list_turns(
-        &h.dir.join("state"),
-        &hey_computer::store::ListFilter {
-            include_suppressed: true,
-            limit: 50,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        turns.is_empty(),
-        "subagent delegates must never write turns to history.db: {turns:?}"
-    );
-
-    // 2. Client socket hangup cancels the running child session immediately.
-    let hang_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Hang".to_string(),
-            prompt: "hang_sub".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    h.wait_log("hang_sub").await;
-    let cancels_before = h.log_count("turn cancelled");
-    drop(hang_client);
-    h.eventually("child cancelled on hangup", || {
-        h.log_count("turn cancelled") > cancels_before
-    })
-    .await;
-
-    // 3. Parent inactivity deadline is held open while correlated child runs (> 2x parent inactivity timeout).
-    let (_p_id, mut parent_client) = h.ask_waiting("parent_hold_test").await;
-    h.wait_log("parent_hold_test").await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let mut child_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Long Worker".to_string(),
-            prompt: "long_child".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let child_reply = child_client
-        .next(Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    assert_eq!(answer(&child_reply), "child finished slowly");
-    let parent_reply = parent_client
-        .next(Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    assert!(
-        matches!(parent_reply, Reply::Answer { ref text, .. } if text == "parent survived inactivity"),
-        "expected parent answer, got {parent_reply:?}; mock log:\n{}",
-        h.log_lines().join("\n")
-    );
-
-    // 4. Cancelling the parent turn immediately cancels both an MCP-correlated child
-    //    (`parent_session: None`) and an explicitly session-correlated child (`parent_session: Some(...)`).
-    let (p2_id, mut parent2_client) = h.ask_waiting("parent_cancel_test").await;
-    h.wait_log("parent_cancel_test").await;
-    let parent2_session = h
-        .log_lines()
-        .into_iter()
-        .rev()
-        .find_map(|line| {
-            let rest = line.strip_prefix("prompt ")?;
-            let (sess, prompt) = rest.split_once(' ')?;
-            prompt
-                .contains("parent_cancel_test")
-                .then(|| sess.to_string())
-        })
-        .expect("parent_cancel_test session in log");
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    let mut child2_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Cancel Worker".to_string(),
-            prompt: "cancel_child".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let mut child3_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Explicit Session Worker".to_string(),
-            prompt: "cancel_child".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: Some(parent2_session),
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    h.eventually("both cancel children running", || {
-        h.log_count("cancel_child") >= 2
-    })
-    .await;
-
-    let cancel_reply = ipc::request(
-        &h.socket,
-        &Request::Cancel {
-            id: Some(p2_id),
-            keep_coding: false,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(cancel_reply, Reply::Cancelled { id: Some(p2_id) });
-
-    let child2_outcome = child2_client
-        .next(Some(Duration::from_secs(5)))
-        .await
-        .unwrap();
-    assert_eq!(failure(&child2_outcome).0, FailReason::Cancelled);
-    let child3_outcome = child3_client
-        .next(Some(Duration::from_secs(5)))
-        .await
-        .unwrap();
-    assert_eq!(failure(&child3_outcome).0, FailReason::Cancelled);
-    let parent2_outcome = parent2_client
-        .next(Some(Duration::from_secs(5)))
-        .await
-        .unwrap();
-    assert_eq!(failure(&parent2_outcome).0, FailReason::Cancelled);
-
-    // Final check: history.db only has the two parent asks, zero subagent turns.
-    let final_turns = hey_computer::store::list_turns(
-        &h.dir.join("state"),
-        &hey_computer::store::ListFilter {
-            include_suppressed: true,
-            limit: 50,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        final_turns
-            .iter()
-            .all(|t| !t.request.contains("hello_only_delegate")
-                && !t.request.contains("long_child")
-                && !t.request.contains("cancel_child")
-                && !t.request.contains("hang_sub")),
-        "history.db must not contain any delegated subagent turns: {final_turns:?}"
-    );
-
-    h.stop().await;
-}
-
 // ---- Automated work on the API-key agent (`[automation]`) ----
 
 const CRED_SCRIPT: &str = r##"{
@@ -6425,7 +5622,6 @@ fn enable_signal_notifications(c: &mut Config) {
     c.notifications.enabled = true;
     c.notifications.max_hold_secs = 30.0;
     c.notifications.max_turn_secs = 20.0;
-    c.notifications.max_tool_calls = 0;
     c.notifications.per_sender_cooldown_secs = 0.0;
     c.notifications.dedupe_window_secs = 0.0;
     c.present.clipboard = Vec::new();
@@ -6444,7 +5640,6 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     let h = Harness::start(CRED_SCRIPT, |c| {
         with_proxy(c);
         enable_signal_notifications(c);
-        c.subagents.enabled = true;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -6517,23 +5712,6 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     let (_, reply) = h.ask_with(&reply_req).await;
     assert_eq!(answer(&reply), api);
 
-    // A subagent of automated work (marked by its MCP server's environment).
-    let mut sub = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Worker".to_string(),
-            prompt: "whoami".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: true,
-        },
-    )
-    .await
-    .unwrap();
-    let reply = sub.next(Some(Duration::from_secs(10))).await.unwrap();
-    assert_eq!(answer(&reply), api);
-
     // Notification enrichment, on the API-key agent's restricted workspace.
     let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
         .await
@@ -6566,9 +5744,9 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     );
     // Sessions: the OAuth agent's are `mock-N`, the API-key agent's `key-N`;
     // enrichment and the subagent ran on the latter only.
-    assert!(h.log_count("new key-") >= 5, "{:?}", h.log_lines());
+    assert!(h.log_count("new key-") >= 4, "{:?}", h.log_lines());
     for line in h.log_lines() {
-        if line.contains("cwd=restricted") || line.contains("cwd=subagent-workspace") {
+        if line.contains("cwd=restricted") {
             assert!(
                 line.starts_with("new key-"),
                 "automated session on OAuth: {line}"
@@ -6590,14 +5768,6 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
     )
     .unwrap();
     assert!(oauth_settings.get("modelProvider").is_none());
-    let mcp_cfg: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(h.dir.join("state/automated/agy/config/mcp_config.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        mcp_cfg["mcpServers"]["subagents"]["env"]["HEY_COMPUTER_ACTOR"],
-        "automated"
-    );
     h.stop().await;
 }
 
@@ -6640,7 +5810,6 @@ async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oaut
     let h = Harness::start(CRED_SCRIPT, |c| {
         c.automation.auth = AutomationAuth::ApiKey;
         enable_signal_notifications(c);
-        c.subagents.enabled = true;
     })
     .await;
     h.wait_log("new mock-1").await;
@@ -6684,24 +5853,6 @@ async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oaut
             })
     })
     .await;
-
-    let mut sub = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Worker".to_string(),
-            prompt: "whoami".to_string(),
-            profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: true,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        failure(&sub.next(Some(Duration::from_secs(10))).await.unwrap()).0,
-        FailReason::Unconfigured
-    );
 
     // A held notification is shown as it came, not enriched.
     let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
@@ -7822,10 +6973,10 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
                         "update": {
                             "sessionUpdate": "tool_call",
                             "toolCallId": "tc-sub-1",
-                            "name": "invoke_subagent",
+                            "name": "ask_question",
                             "kind": "other",
                             "status": "in_progress",
-                            "title": "invoke_subagent"
+                            "title": "ask_question"
                         }
                     },
                     {"chunk": "should never reach"}
@@ -7891,7 +7042,7 @@ async fn agy_in_progress_permission_flow_recovers_while_true_bypass_and_heredoc_
         "long denied command should be truncated with ellipsis: {message}"
     );
 
-    // 4. Caller lane built-in `SUBAGENT_DENY_NAMES` (`invoke_subagent` with
+    // 4. Caller lane built-in `UNSUPPORTED_BUILTIN_DENY_NAMES` (`ask_question` with
     //    `status: "in_progress"`) aborts immediately and names "caller lane".
     let caller_req = Request::Ask {
         text: "caller_builtin_aborts".to_string(),
@@ -10188,13 +9339,10 @@ async fn coding_cancel_cascade_runs_on_disconnect_and_conductor_abort_and_warns_
 
     let mut mock_agy_path = PathBuf::new();
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.max_concurrent = 4;
         cfg.profiles.insert(
             "short-timeout".to_string(),
             hey_computer::config::Profile {
-                max_turn_secs: Some(0.35),
                 ..hey_computer::config::Profile::default()
             },
         );
@@ -10381,6 +9529,19 @@ done
         Reply::CodingResult { payload } => payload["id"].as_str().unwrap().to_string(),
         other => panic!("expected CodingResult, got {other:?}"),
     };
+    let cancel_reply = ipc::request(
+        &h.socket,
+        &Request::Cancel {
+            id: Some(abort_turn_id),
+            keep_coding: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(cancel_reply, Reply::Cancelled { .. }),
+        "expected Cancelled reply, got {cancel_reply:?}"
+    );
     match abort_client
         .next(Some(Duration::from_secs(5)))
         .await
@@ -10388,12 +9549,12 @@ done
     {
         Reply::Failed { id, reason, .. } => {
             assert_eq!(id, abort_turn_id);
-            assert_eq!(reason, FailReason::Timeout);
+            assert_eq!(reason, FailReason::Cancelled);
         }
-        other => panic!("expected Timeout failure for abort_parent, got {other:?}"),
+        other => panic!("expected Cancelled failure for abort_parent, got {other:?}"),
     }
     h.eventually(
-        "child coding session cascade-stopped on conductor TurnTimeout abort",
+        "child coding session cascade-stopped on conductor cancel abort",
         || {
             hey_computer::store::get_coding_session(&state_dir, &coding_id_2)
                 .ok()
@@ -10565,34 +9726,14 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
         .await;
     assert_eq!(answer(&reply), "main turn ok");
 
-    // 2. Delegated subagent turn runs in the Subagent lane on the same ACP process.
-    let mut sub_client = Client::send(
-        &h.socket,
-        &Request::Delegate {
-            role: "Researcher".to_string(),
-            prompt: "subagent_probe".to_string(),
-            profile: Some("fast".to_string()),
-            allowed_mcp_servers: None,
-            parent_session: None,
-            automated: false,
-        },
-    )
-    .await
-    .unwrap();
-    let sub_reply = sub_client
-        .next(Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-    assert_eq!(answer(&sub_reply), "subagent ok");
-
     let new_lines: Vec<String> = h
         .log_lines()
         .into_iter()
         .filter(|line| line.starts_with("new "))
         .collect();
     assert!(
-        new_lines.len() >= 3,
-        "expected main, triage, and subagent sessions in mock log: {new_lines:?}"
+        new_lines.len() >= 2,
+        "expected main and triage sessions in mock log: {new_lines:?}"
     );
     // Every session must stay on the single empty `session` directory (never switching
     // `cwd` to `workspace`, `triage-workspace`, or `subagent-workspace`).
@@ -10614,13 +9755,6 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
             .any(|l| l.contains("append=# Routing Triage Classifier")),
         "missing triage lane systemPrompt.append in {new_lines:?}"
     );
-    assert!(
-        new_lines
-            .iter()
-            .any(|l| l.contains("append=# Subagent Worker")),
-        "missing subagent lane systemPrompt.append in {new_lines:?}"
-    );
-
     h.stop().await;
 }
 
@@ -10710,19 +9844,32 @@ cleanup_watcher
     mock_agy
 }
 
-/// Signal a mock-agent barrier via the Subagent lane (does not consume a human
+/// Signal a mock-agent barrier via the hidden Caller lane (does not consume a human
 /// `threads.max_concurrent` slot, does not write to `history.db`, and does not
 /// touch the desktop presenter).
 async fn delegate_signal(socket: &Path, prompt: &str) {
-    let mut client = Client::send(
+    let (_id, mut client) = ipc::ask_request(
         socket,
-        &Request::Delegate {
-            role: "Gate".to_string(),
-            prompt: prompt.to_string(),
+        &Request::Ask {
+            text: prompt.to_string(),
+            wait: true,
+            new: true,
             profile: None,
-            allowed_mcp_servers: None,
-            parent_session: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
             automated: false,
+            project: None,
+            caller: Some(CallerKind::Agy),
+            caller_cwd: Some(std::env::temp_dir()),
+            depth: 1,
+            thread_hop: 0,
+            orchestrated_session_id: None,
         },
     )
     .await
@@ -10811,8 +9958,6 @@ async fn wait_coding_sessions_yields_releases_slot_and_wakes_on_completion() {
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.max_concurrent = 1;
         cfg.threads.warm_sessions = 1;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
@@ -11040,8 +10185,6 @@ async fn wait_coding_sessions_inline_completion_skips_yield() {
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
     })
@@ -11149,8 +10292,6 @@ async fn cancel_while_waiting_coding_aborts_watcher_and_cascade_stops() {
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
     })
@@ -11337,8 +10478,6 @@ async fn steer_interrupt_while_waiting_coding_wakes_without_killing_coding_sessi
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
     })
@@ -11516,8 +10655,6 @@ async fn agent_crash_while_waiting_coding_replays_from_history_on_wake() {
     }"##;
 
     let h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
     })
@@ -11699,8 +10836,6 @@ async fn daemon_shutdown_while_waiting_coding_exits_within_grace() {
     }"##;
 
     let mut h = Harness::start(script, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
     })
@@ -12138,8 +11273,6 @@ async fn waiting_coding_defers_wakeup_when_child_fails_with_eai_again_and_resume
 
     let probe = MockConnectivityProbe::new(false);
     let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.network_recovery_timeout_secs = 30.0;
         let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
@@ -12266,8 +11399,6 @@ async fn waiting_coding_warm_network_recovery_resuspends_and_dedupes_continuatio
 
     let probe = MockConnectivityProbe::new(false);
     let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.network_recovery_timeout_secs = 30.0;
         let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
@@ -12381,8 +11512,6 @@ async fn waiting_coding_cold_restart_network_recovery_replays_full_continuation(
 
     let probe = MockConnectivityProbe::new(false);
     let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.network_recovery_timeout_secs = 30.0;
         let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
@@ -12501,8 +11630,6 @@ async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
     // Part A + B: Cancel and Steer while parked in offline network-recovery wait.
     let probe = MockConnectivityProbe::new(false);
     let h = Harness::start_with_probe(script, probe.clone(), |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.network_recovery_timeout_secs = 30.0;
         let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
@@ -12645,8 +11772,6 @@ async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
     // preserves warm session, and does NOT cascade-stop live sibling coding children!
     let probe_to = MockConnectivityProbe::new(false);
     let h_to = Harness::start_with_probe(script, probe_to, |cfg| {
-        cfg.agent.inactivity_timeout_secs = 0.0;
-        cfg.agent.max_turn_secs = 0.0;
         cfg.threads.network_recovery_timeout_secs = 0.12;
         let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
         cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();

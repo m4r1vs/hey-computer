@@ -74,8 +74,6 @@ pub struct NotificationsConfig {
     pub max_hold_secs: f64,
     /// Hard wall-clock cap per restricted drafting turn (seconds).
     pub max_turn_secs: f64,
-    /// Max tool calls per restricted drafting turn (`0` = notification text only).
-    pub max_tool_calls: usize,
     /// Time-to-live in seconds for persisted `draft_checkpoints` rows.
     pub draft_ttl_secs: f64,
     /// Suppress notifications containing 4–8 digit 2FA/OTP verification codes.
@@ -126,7 +124,6 @@ impl Default for NotificationsConfig {
             max_queued: default_max_queued(),
             max_hold_secs: 60.0,
             max_turn_secs: 45.0,
-            max_tool_calls: 0,
             draft_ttl_secs: 43_200.0,
             drop_2fa_codes: true,
             respect_dnd: true,

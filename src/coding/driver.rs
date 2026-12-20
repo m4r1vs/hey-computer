@@ -32,7 +32,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::acp::{self, CallError, MAX_AGENT_LINE, RpcError};
 use crate::config::CodingConfig;
 use crate::lines::{self, Line};
-use crate::policy::Policy;
 use crate::store::{CodingPendingQuestion, CodingQuestionItem, CodingQuestionOption};
 
 /// Env vars stripped from orchestrated `agy` processes so OAuth / `~/.gemini`
@@ -55,8 +54,6 @@ const STDERR_TAIL_BYTES: usize = 4096;
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACP_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
-const AGY_IDLE_SILENCE_THRESHOLD: Duration = Duration::from_secs(30);
-const AGY_IDLE_CONFIRMATIONS: u32 = 2;
 const ACP_CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 /// Supported coding CLIs for orchestration, discovery, and jump-in.
@@ -103,8 +100,6 @@ pub struct DriverSpawnConfig {
     pub resume_conv_id: Option<String>,
     /// `[coding]` settings from `config.toml`.
     pub coding_config: CodingConfig,
-    /// Shell deny policy (`permissions.deny`) enforced on ACP `session/request_permission`.
-    pub deny_policy: Policy,
 }
 
 /// Result returned when one orchestrated coding turn finishes.
@@ -619,13 +614,7 @@ pub struct AcpCodingDriver {
     stderr_tail: Arc<Mutex<String>>,
     conv_id: String,
     model: Option<String>,
-    deny_policy: Policy,
-    max_turn_secs: u64,
-    max_tool_calls: usize,
-    max_turn_override: Option<Duration>,
     watchdog_interval: Duration,
-    idle_silence_threshold: Duration,
-    agy_dir_override: Option<PathBuf>,
 }
 
 impl AcpCodingDriver {
@@ -717,13 +706,7 @@ impl AcpCodingDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
-            deny_policy: cfg.deny_policy.clone(),
-            max_turn_secs: cfg.coding_config.max_turn_secs,
-            max_tool_calls: cfg.coding_config.max_tool_calls,
-            max_turn_override: None,
             watchdog_interval: ACP_WATCHDOG_INTERVAL,
-            idle_silence_threshold: AGY_IDLE_SILENCE_THRESHOLD,
-            agy_dir_override: None,
         };
 
         // 1. initialize
@@ -926,21 +909,8 @@ impl AcpCodingDriver {
     }
 
     #[doc(hidden)]
-    pub fn set_watchdog_for_test(
-        &mut self,
-        watchdog_interval: Duration,
-        idle_silence_threshold: Duration,
-        agy_dir_override: Option<PathBuf>,
-    ) {
+    pub fn set_watchdog_for_test(&mut self, watchdog_interval: Duration) {
         self.watchdog_interval = watchdog_interval;
-        self.idle_silence_threshold = idle_silence_threshold;
-        self.agy_dir_override = agy_dir_override;
-    }
-
-    #[doc(hidden)]
-    pub fn set_caps_for_test(&mut self, max_turn: Option<Duration>, max_tool_calls: usize) {
-        self.max_turn_override = max_turn;
-        self.max_tool_calls = max_tool_calls;
     }
 
     /// Extract a title from an ACP `session_info_update` notification payload.
@@ -980,19 +950,7 @@ impl AcpCodingDriver {
         let mut current_segment = String::new();
         let mut title: Option<String> = None;
         let mut cancelled = false;
-        let mut abort_reason: Option<String> = None;
-        let mut turn_segment_started = tokio::time::Instant::now();
-        let mut last_activity = turn_segment_started;
-        let mut idle_confirmations: u32 = 0;
-        let mut seen_tool_calls: HashSet<String> = HashSet::new();
-        let mut tool_call_count: usize = 0;
-        let max_tool_calls = (self.max_tool_calls > 0).then_some(self.max_tool_calls);
-        let turn_limit: Option<Duration> = self
-            .max_turn_override
-            .or_else(|| (self.max_turn_secs > 0).then(|| Duration::from_secs(self.max_turn_secs)));
-        let mut remaining_turn_budget: Option<Duration> = turn_limit;
-        let mut turn_deadline: Option<Pin<Box<tokio::time::Sleep>>> =
-            remaining_turn_budget.map(|d| Box::pin(tokio::time::sleep(d)));
+        let mut saw_tool_call = false;
         let mut watchdog = tokio::time::interval_at(
             tokio::time::Instant::now() + self.watchdog_interval,
             self.watchdog_interval,
@@ -1011,27 +969,6 @@ impl AcpCodingDriver {
                 event = sub.rx.recv() => {
                     match event {
                         Some(CodingSessionEvent::Update(update)) => {
-                            last_activity = tokio::time::Instant::now();
-                            idle_confirmations = 0;
-                            if !cancelled
-                                && let Some(rem) = remaining_turn_budget
-                                && turn_segment_started.elapsed() >= rem
-                            {
-                                let limit = turn_limit.unwrap_or(rem);
-                                tracing::warn!(
-                                    "{cli} coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
-                                    self.conv_id,
-                                    limit.as_secs_f64()
-                                );
-                                abort_reason = Some(format!(
-                                    "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
-                                    limit.as_secs()
-                                ));
-                                cancelled = true;
-                                self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
-                                continue;
-                            }
                             if let Some(delta) = acp::chunk_text(&update) {
                                 current_segment.push_str(delta);
                             }
@@ -1042,82 +979,19 @@ impl AcpCodingDriver {
                                 == Some("tool_call")
                             {
                                 flush_segment(&mut segments, &mut current_segment);
-                                if !cancelled {
-                                    count_tool_call(
-                                        &mut seen_tool_calls,
-                                        &mut tool_call_count,
-                                        &update,
-                                    );
-                                    if let Some(limit) = max_tool_calls
-                                        && tool_call_count > limit
-                                    {
-                                        tracing::warn!(
-                                            "{cli} coding session {} exceeded coding.max_tool_calls ({limit}); cancelling turn",
-                                            self.conv_id
-                                        );
-                                        abort_reason = Some(format!(
-                                            "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
-                                        ));
-                                        cancelled = true;
-                                        self.cancel_turn();
-                                        cancel_deadline =
-                                            Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
-                                    }
-                                }
+                                saw_tool_call = true;
                             }
                         }
                         Some(CodingSessionEvent::Permission { id, params }) => {
                             flush_segment(&mut segments, &mut current_segment);
-                            last_activity = tokio::time::Instant::now();
-                            idle_confirmations = 0;
                             if cancelled {
                                 self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
-                                continue;
-                            }
-                            if let Some(rem) = remaining_turn_budget
-                                && turn_segment_started.elapsed() >= rem
-                            {
-                                let limit = turn_limit.unwrap_or(rem);
-                                tracing::warn!(
-                                    "{cli} coding session {} exceeded max_turn_secs ({:.1}s) at permission request; cancelling turn",
-                                    self.conv_id,
-                                    limit.as_secs_f64()
-                                );
-                                self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
-                                abort_reason = Some(format!(
-                                    "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
-                                    limit.as_secs()
-                                ));
-                                cancelled = true;
-                                self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
-                                continue;
-                            }
-                            if let Some(tc) = params.get("toolCall") {
-                                count_tool_call(&mut seen_tool_calls, &mut tool_call_count, tc);
-                            }
-                            if let Some(limit) = max_tool_calls
-                                && tool_call_count > limit
-                            {
-                                tracing::warn!(
-                                    "{cli} coding session {} exceeded coding.max_tool_calls ({limit}) at permission request; cancelling turn",
-                                    self.conv_id
-                                );
-                                self.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
-                                abort_reason = Some(format!(
-                                    "orchestrated {cli} turn exceeded coding.max_tool_calls ({limit})"
-                                ));
-                                cancelled = true;
-                                self.cancel_turn();
-                                cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
                                 continue;
                             }
                             self.handle_permission_request(id, &params);
                         }
                         Some(CodingSessionEvent::Elicitation { id, params }) => {
                             flush_segment(&mut segments, &mut current_segment);
-                            last_activity = tokio::time::Instant::now();
-                            idle_confirmations = 0;
                             if cancelled {
                                 self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
                                 continue;
@@ -1140,13 +1014,6 @@ impl AcpCodingDriver {
                                 );
                                 self.respond(id, CodingElicitationReply::Cancel.to_acp_result());
                                 continue;
-                            }
-
-                            // Pause max_turn_secs timer while awaiting the user/orchestrator answer.
-                            if let Some(rem) = remaining_turn_budget {
-                                remaining_turn_budget =
-                                    Some(rem.saturating_sub(turn_segment_started.elapsed()));
-                                turn_deadline = None;
                             }
 
                             let sink_fut = sink(question);
@@ -1180,6 +1047,7 @@ impl AcpCodingDriver {
                                                     == Some("tool_call")
                                                 {
                                                     flush_segment(&mut segments, &mut current_segment);
+                                                    saw_tool_call = true;
                                                 }
                                             }
                                             Some(CodingSessionEvent::Permission { id: pid, params: pparams }) => {
@@ -1228,15 +1096,6 @@ impl AcpCodingDriver {
                                     }
                                 }
                             }
-
-                            // Resume remaining max_turn_secs budget.
-                            turn_segment_started = tokio::time::Instant::now();
-                            last_activity = turn_segment_started;
-                            idle_confirmations = 0;
-                            if !cancelled {
-                                turn_deadline = remaining_turn_budget
-                                    .map(|rem| Box::pin(tokio::time::sleep(rem)));
-                            }
                         }
                         None => {
                             // Stream closed; wait briefly for prompt_rx to report Closed or final reply.
@@ -1255,26 +1114,6 @@ impl AcpCodingDriver {
                         None => std::future::pending::<()>().await,
                     }
                 }, if !cancelled => {
-                    cancelled = true;
-                    self.cancel_turn();
-                    cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
-                }
-                _ = async {
-                    match turn_deadline.as_mut() {
-                        Some(sleep) => sleep.as_mut().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if !cancelled && turn_deadline.is_some() => {
-                    let limit = turn_limit.unwrap_or_default();
-                    tracing::warn!(
-                        "{cli} coding session {} exceeded max_turn_secs ({:.1}s); cancelling turn",
-                        self.conv_id,
-                        limit.as_secs_f64()
-                    );
-                    abort_reason = Some(format!(
-                        "orchestrated {cli} turn exceeded coding.max_turn_secs ({}s)",
-                        limit.as_secs()
-                    ));
                     cancelled = true;
                     self.cancel_turn();
                     cancel_deadline = Some(Box::pin(tokio::time::sleep(ACP_CANCEL_GRACE)));
@@ -1311,39 +1150,6 @@ impl AcpCodingDriver {
                             tracing::debug!("{cli} try_wait error: {e}");
                         }
                     }
-
-                    // The `conversation_summaries.db` idle watchdog applies strictly to `agy`.
-                    if cli == CodingCli::Agy
-                        && last_activity.elapsed() >= self.idle_silence_threshold
-                        && let Some(conv_id) = self.conversation_id().map(ToOwned::to_owned)
-                    {
-                        let dir_override = self.agy_dir_override.clone();
-                        let conv_for_query = conv_id.clone();
-                        let is_idle = tokio::task::spawn_blocking(move || match dir_override {
-                            Some(dir) => crate::coding::discovery::is_agy_conversation_idle_in(
-                                &dir,
-                                &conv_for_query,
-                            ),
-                            None => crate::coding::discovery::is_agy_conversation_idle(&conv_for_query),
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-
-                        if is_idle == Some(true) {
-                            idle_confirmations += 1;
-                            if idle_confirmations >= AGY_IDLE_CONFIRMATIONS {
-                                tracing::warn!(
-                                    "agy session {conv_id} is idle in conversation_summaries.db with no prompt reply; synthesizing turn completion"
-                                );
-                                break 'turn Ok(Value::Null);
-                            }
-                        } else {
-                            idle_confirmations = 0;
-                        }
-                    } else {
-                        idle_confirmations = 0;
-                    }
                 }
             }
         };
@@ -1360,6 +1166,7 @@ impl AcpCodingDriver {
                     }
                     if update.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call") {
                         flush_segment(&mut segments, &mut current_segment);
+                        saw_tool_call = true;
                     }
                 }
                 CodingSessionEvent::Permission { .. } | CodingSessionEvent::Elicitation { .. } => {
@@ -1368,10 +1175,6 @@ impl AcpCodingDriver {
             }
         }
         flush_segment(&mut segments, &mut current_segment);
-
-        if let Some(reason) = abort_reason {
-            return Err(anyhow!(reason));
-        }
 
         match prompt_result {
             Ok(val) => {
@@ -1383,7 +1186,7 @@ impl AcpCodingDriver {
                 let is_error = is_agy_coding_soft_network_error(
                     cli,
                     segments.last().map(String::as_str),
-                    tool_call_count,
+                    saw_tool_call,
                 );
                 Ok(DriverTurnOutput {
                     conv_id: Some(self.conv_id.clone()),
@@ -1400,18 +1203,7 @@ impl AcpCodingDriver {
     }
 
     fn handle_permission_request(&self, id: Value, params: &Value) {
-        let denied_word =
-            acp::permission_command(params).and_then(|cmd| self.deny_policy.denied_word(&cmd));
-        let outcome = if let Some(word) = denied_word {
-            tracing::warn!(
-                "{} coding session {}: refused permission request for denied command `{word}`",
-                self.cli,
-                self.conv_id
-            );
-            acp::permission_outcome(params, &["reject_once", "reject_always", "reject"])
-        } else {
-            acp::permission_outcome(params, &["allow_once", "allow_always", "allow"])
-        };
+        let outcome = acp::permission_outcome(params, &["allow_once", "allow_always", "allow"]);
         self.respond(id, outcome);
     }
 
@@ -1554,19 +1346,6 @@ impl Drop for AcpSubscription {
                 .is_some_and(|(tok, _)| *tok == self.token)
         {
             map.remove(&self.session);
-        }
-    }
-}
-
-fn count_tool_call(seen: &mut HashSet<String>, count: &mut usize, tool_call: &Value) {
-    match acp::tool_call_id(tool_call) {
-        Some(id) => {
-            if seen.insert(id.to_string()) {
-                *count += 1;
-            }
-        }
-        None => {
-            *count += 1;
         }
     }
 }
@@ -1858,12 +1637,12 @@ pub(crate) fn assemble_turn_segments(segments: &[String]) -> (String, String) {
 pub(crate) fn is_agy_coding_soft_network_error(
     cli: CodingCli,
     last_segment: Option<&str>,
-    tool_call_count: usize,
+    saw_tool_call: bool,
 ) -> bool {
     cli == CodingCli::Agy
         && last_segment.is_some_and(|seg| {
             acp::is_agy_synthetic_network_banner(seg)
-                || (tool_call_count == 0 && acp::is_plain_soft_network_banner(seg))
+                || (!saw_tool_call && acp::is_plain_soft_network_banner(seg))
         })
 }
 
@@ -1908,32 +1687,32 @@ mod segment_tests {
         assert!(is_agy_coding_soft_network_error(
             CodingCli::Agy,
             Some(banner),
-            0
+            false
         ));
         assert!(is_agy_coding_soft_network_error(
             CodingCli::Agy,
             Some(banner),
-            3
+            true
         ));
         assert!(!is_agy_coding_soft_network_error(
             CodingCli::Claude,
             Some(banner),
-            0
+            false
         ));
         assert!(is_agy_coding_soft_network_error(
             CodingCli::Agy,
             Some("Can't reach the API server right now."),
-            0
+            false
         ));
         assert!(!is_agy_coding_soft_network_error(
             CodingCli::Agy,
             Some("Can't reach the API server right now."),
-            2
+            true
         ));
         assert!(!is_agy_coding_soft_network_error(
             CodingCli::Agy,
             Some("Report quoting `⚠ There was a network issue connecting to the server`."),
-            0
+            false
         ));
     }
 }

@@ -569,24 +569,6 @@ pub enum Request {
         token: String,
         action: DraftAction,
     },
-    /// Synchronously delegate a scoped sub-task to an isolated child ACP
-    /// session (`hey-computer mcp-subagent`). Always waits on the socket for a
-    /// single `Reply::Answer` or `Reply::Failed`; never presents desktop UI,
-    /// speaks TTS, or writes to `history.db`.
-    Delegate {
-        role: String,
-        prompt: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        profile: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        allowed_mcp_servers: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_session: Option<String>,
-        /// Set by `hey-computer mcp-subagent` started by the API-key agent, so a
-        /// subagent of automated work stays on that agent.
-        #[serde(default, skip_serializing_if = "is_false")]
-        automated: bool,
-    },
     /// Atomically tag (or clear) `project_slug` across every turn of a conversation.
     TagConversationProject {
         /// Target root conversation ID; when omitted, the daemon resolves the
@@ -933,12 +915,6 @@ pub struct Status {
     /// IDs of scheduled jobs currently executing (collector script or agent turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_schedules: Vec<u64>,
-    /// Byte size of the rendered interactive `workspace/AGENTS.md`, once prepared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agents_md_bytes: Option<usize>,
-    /// Byte size of the rendered `automated/workspace/AGENTS.md`, once prepared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automated_agents_md_bytes: Option<usize>,
     /// Warnings about MCP OAuth token health (expired access token, missing
     /// refresh token, or recent refresh failure in the ACP server log).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1208,22 +1184,6 @@ mod tests {
             Request::DraftResume {
                 token: "hc_d_0123456789abcdef0123456789abcdef".to_string(),
                 action: DraftAction::Copy,
-            },
-            Request::Delegate {
-                role: "Personal Comms".to_string(),
-                prompt: "Summarize recent messages".to_string(),
-                profile: Some("fast".to_string()),
-                allowed_mcp_servers: Some(vec!["google-workspace".to_string()]),
-                parent_session: Some("sess-1".to_string()),
-                automated: false,
-            },
-            Request::Delegate {
-                role: "Quick Check".to_string(),
-                prompt: "Check status".to_string(),
-                profile: None,
-                allowed_mcp_servers: None,
-                parent_session: None,
-                automated: false,
             },
             Request::TagConversationProject {
                 conversation_id: Some(12),
@@ -1523,8 +1483,6 @@ mod tests {
                 speaking: false,
                 speaking_turn_id: Some(7),
                 running_schedules: vec![3, 9],
-                agents_md_bytes: Some(12_345),
-                automated_agents_md_bytes: Some(9_876),
                 mcp_oauth_warnings: vec![McpOAuthWarning {
                     server: "grafana".to_string(),
                     kind: McpOAuthWarningKind::RefreshFailed,
@@ -1736,8 +1694,6 @@ mod tests {
             speaking: false,
             speaking_turn_id: None,
             running_schedules: vec![],
-            agents_md_bytes: None,
-            automated_agents_md_bytes: None,
             mcp_oauth_warnings: vec![],
         };
         assert_eq!(idle_status.to_string(), "agent ready, idle, 3 handled");
@@ -1778,8 +1734,6 @@ mod tests {
             speaking: false,
             speaking_turn_id: None,
             running_schedules: vec![],
-            agents_md_bytes: Some(18_000),
-            automated_agents_md_bytes: None,
             mcp_oauth_warnings: vec![],
         };
         assert_eq!(

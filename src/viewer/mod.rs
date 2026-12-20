@@ -11191,8 +11191,6 @@ date: 2026-12-07
                 speaking: false,
                 speaking_turn_id: None,
                 running_schedules: Vec::new(),
-                agents_md_bytes: None,
-                automated_agents_md_bytes: None,
                 mcp_oauth_warnings: Vec::new(),
             });
             let mut out = hey_computer::protocol::encode(&reply);

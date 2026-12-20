@@ -49,15 +49,9 @@
     openhue.enable = true;
     extraPackages = [pkgs.hello];
     settings = {
-      agent = {
-        max_tool_calls = 15;
-        max_repeat_tool_calls = 3;
-        max_turn_secs = 180;
-      };
       profiles.deep = {
         model = "gemini-4-neon";
         thought_level = "high";
-        max_tool_calls = 40;
         mcp_servers = ["demo"];
         thinking_label = "Pondering Hard…";
       };
@@ -149,7 +143,6 @@
       maxQueued = 16;
       maxHoldSecs = 60;
       maxTurnSecs = 45;
-      maxToolCalls = 0;
       quietStart = "22:00";
       quietEnd = "08:00";
       sendersFile = "/home/alice/.local/state/hey-computer/senders.json";
@@ -299,22 +292,6 @@
     googleWorkspace.enable = true;
   };
 
-  withSubagents = evaluate {
-    subagents = {
-      enable = true;
-      profile = "lean";
-      maxConcurrent = 4;
-      maxQueued = 16;
-      maxTurnSecs = 120;
-      maxToolCalls = 30;
-    };
-    settings.profiles.lean.model = "gemini-3.8-flash-low";
-  };
-
-  withSubagentsDisabled = evaluate {
-    subagents.enable = false;
-  };
-
   withThreads = evaluate {
     threads = {
       maxConcurrent = 6;
@@ -334,24 +311,6 @@
       warmSessions = 4;
     };
     settings.threads.narration_max_chars = 160;
-  };
-
-  withNoTimeouts = evaluate {
-    subagents = {
-      enable = true;
-      maxTurnSecs = 0;
-    };
-    settings = {
-      agent = {
-        inactivity_timeout_secs = 0;
-        max_turn_secs = 0;
-      };
-      profiles.deep = {
-        model = "gemini-3.8-flash-low";
-        inactivity_timeout_secs = 0;
-        max_turn_secs = 0;
-      };
-    };
   };
 
   withProjectsCallerCoding = evaluate {
@@ -381,8 +340,6 @@
       claudeBgWaitCeilingMs = 4000;
       direnv = true;
       agyModel = "gemini-4-hydrogen";
-      maxTurnSecs = 1800;
-      maxToolCalls = 200;
     };
     settings.profiles.fast.model = "gemini-3.8-flash-low";
   };
@@ -668,8 +625,6 @@
     }
   )
   "profiles.carbon forwards model, thought_level, and thinking_label";
-  assert lib.assertMsg (!((settingsOf full) ? subagents))
-  "unset subagents.* options keep settings free of [subagents]";
   assert lib.assertMsg (!((settingsOf full) ? threads))
   "unset threads.* options keep settings free of [threads]";
   assert lib.assertMsg (
@@ -695,20 +650,6 @@
     }
   )
   "threads.* options merge cleanly with freeform settings.threads";
-  assert lib.assertMsg (
-    (settingsOf withSubagents).subagents
-    == {
-      enabled = true;
-      profile = "lean";
-      max_concurrent = 4;
-      max_queued = 16;
-      max_turn_secs = 120;
-      max_tool_calls = 30;
-    }
-  )
-  "subagents.* options lower cleanly into settings.subagents";
-  assert lib.assertMsg ((settingsOf withSubagentsDisabled).subagents == {enabled = false;})
-  "setting only subagents.enable omits unset subagents fields";
   assert lib.assertMsg (!((settingsOf full) ? projects) && !((settingsOf full) ? caller) && !((settingsOf full) ? coding))
   "unset projects.*, caller.*, and coding.* options keep settings free of [projects]/[caller]/[coding]";
   assert lib.assertMsg (
@@ -740,8 +681,6 @@
       claude_bg_wait_ceiling_ms = 4000;
       direnv = true;
       agy_model = "gemini-4-hydrogen";
-      max_turn_secs = 1800;
-      max_tool_calls = 200;
     }
   )
   "projects.*, caller.*, and coding.* options lower cleanly into settings";
@@ -789,8 +728,6 @@
   configFile = full.xdg.configFile."hey-computer/config.toml".source;
   threadsConfig = withThreads.xdg.configFile."hey-computer/config.toml".source;
   threadsMergedConfig = withThreadsMerged.xdg.configFile."hey-computer/config.toml".source;
-  subagentsConfig = withSubagents.xdg.configFile."hey-computer/config.toml".source;
-  noTimeoutsConfig = withNoTimeouts.xdg.configFile."hey-computer/config.toml".source;
   projectsCallerCodingConfig = withProjectsCallerCoding.xdg.configFile."hey-computer/config.toml".source;
   projectsCodingDisabledConfig = withProjectsAndCodingDisabled.xdg.configFile."hey-computer/config.toml".source;
   bridgeConfigFile = full.xdg.configFile."hey-computer/bridge.toml".source;
@@ -817,8 +754,6 @@ in
       $hc --config ${configFile} debug config > /dev/null
       $hc --config ${threadsConfig} debug config > /dev/null
       $hc --config ${threadsMergedConfig} debug config > /dev/null
-      $hc --config ${subagentsConfig} debug config > /dev/null
-      $hc --config ${noTimeoutsConfig} debug config > /dev/null
       $hc --config ${projectsCallerCodingConfig} debug config > /dev/null
       grep -qx 'claude_acp_bin = "claude-agent-acp"' ${projectsCallerCodingConfig}
       grep -qx 'claude_chrome = true' ${projectsCallerCodingConfig}
@@ -843,10 +778,10 @@ in
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }
       test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md" || { echo "missing managed agent definition" >&2; exit 1; }
       grep -q "name: hey-computer" "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md"
+      test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/research.md" || { echo "missing managed research agent definition" >&2; exit 1; }
+      grep -q "name: research" "$XDG_STATE_HOME/hey-computer/agy/config/agents/research.md"
       test -d "$XDG_STATE_HOME/hey-computer/session" || { echo "missing empty session workspace" >&2; exit 1; }
       ! test -e "$XDG_STATE_HOME/hey-computer/session/AGENTS.md" || { echo "session workspace must not contain AGENTS.md" >&2; exit 1; }
-      test -f "$XDG_STATE_HOME/hey-computer/subagent-workspace/AGENTS.md" || { echo "missing subagent-workspace AGENTS.md" >&2; exit 1; }
-      grep -q '"subagents"' "$XDG_STATE_HOME/hey-computer/agy/config/mcp_config.json"
       test -f "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md" || { echo "missing triage-workspace AGENTS.md" >&2; exit 1; }
       grep -q "Routing Triage Classifier" "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md"
       test -f "$XDG_STATE_HOME/hey-computer/restricted-workspace/AGENTS.md" || { echo "missing restricted-workspace AGENTS.md" >&2; exit 1; }

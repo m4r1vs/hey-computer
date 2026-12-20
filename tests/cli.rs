@@ -1024,12 +1024,8 @@ fn memory_cli_path_add_show_json_and_edit() {
     assert!(
         snap["combined_used_chars"].as_u64().unwrap() > snap["target_used_chars"].as_u64().unwrap()
     );
-    assert!(snap["agents_md_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(snap["agents_md_limit_bytes"], 24_000);
-    assert_eq!(snap["agents_md_warn_bytes"], 22_000);
-    assert!(snap.get("agents_md_warning").is_none());
 
-    // Text `memory show` also surfaces AGENTS.md byte usage.
+    // Text `memory show` also runs cleanly.
     let show_text = Command::new(env!("CARGO_BIN_EXE_hey-computer"))
         .arg("--config")
         .arg(&config)
@@ -1038,8 +1034,7 @@ fn memory_cli_path_add_show_json_and_edit() {
         .unwrap();
     assert!(show_text.status.success());
     let show_stdout = String::from_utf8_lossy(&show_text.stdout);
-    assert!(show_stdout.contains("AGENTS.md:"), "{show_stdout}");
-    assert!(show_stdout.contains("/ 24,000 bytes"), "{show_stdout}");
+    assert!(show_stdout.contains("Memory:"), "{show_stdout}");
 
     // 5. `memory edit` invokes $EDITOR, enforces 0600, and reloads cleanly.
     let editor_script = dir.join("edit.sh");

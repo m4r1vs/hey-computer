@@ -36,13 +36,6 @@ use crate::protocol::{
 /// `propose_widget_template` to non-restricted lanes.
 pub const INTERNAL_UI_MCP_SERVER: &str = "mcp-ui";
 
-/// Name of the internal stdio MCP server exposing synchronous `delegate`
-/// subagent execution (`hey-computer mcp-subagent`).
-pub const INTERNAL_SUBAGENT_MCP_SERVER: &str = "subagents";
-
-/// Maximum UTF-8 bytes returned in `delegate`'s `answer` field before truncation.
-pub const MAX_SUBAGENT_ANSWER_BYTES: usize = 32 * 1024;
-
 /// Maximum character length for `threads` `notify_user` status messages.
 pub const MAX_THREADS_NOTIFY_CHARS: usize = 400;
 
@@ -650,107 +643,6 @@ fn resolve_mcp_ui_command() -> String {
 /// Maximum bytes read from a single secret file (`env_files` / `header_files`).
 const MAX_SECRET_BYTES: usize = 16 * 1024;
 
-/// Validated arguments to `subagents`'s `delegate` tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelegateToolArgs {
-    pub role: String,
-    pub prompt: String,
-    pub profile: Option<String>,
-    pub allowed_mcp_servers: Option<Vec<String>>,
-}
-
-/// Validate and normalize arguments to `subagents`'s `delegate` tool.
-pub fn parse_delegate_args(args: &Value) -> std::result::Result<DelegateToolArgs, String> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| "delegate arguments must be a JSON object".to_string())?;
-
-    let role = obj
-        .get("role")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "`role` must be a non-empty string".to_string())?
-        .to_string();
-
-    let prompt = obj
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "`prompt` must be a non-empty string".to_string())?
-        .to_string();
-
-    let profile = match obj.get("profile") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Some(_) => return Err("`profile` must be a string when provided".to_string()),
-    };
-
-    let allowed_mcp_servers = match obj.get("allowed_mcp_servers") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let name = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "every entry in `allowed_mcp_servers` must be a non-empty string"
-                            .to_string()
-                    })?;
-                out.push(name.to_string());
-            }
-            Some(out)
-        }
-        Some(_) => {
-            return Err(
-                "`allowed_mcp_servers` must be an array of strings when provided".to_string(),
-            );
-        }
-    };
-
-    Ok(DelegateToolArgs {
-        role,
-        prompt,
-        profile,
-        allowed_mcp_servers,
-    })
-}
-
-/// Cap a subagent answer at [`MAX_SUBAGENT_ANSWER_BYTES`] on a UTF-8 char boundary.
-pub fn bound_subagent_answer(text: &str) -> String {
-    if text.len() <= MAX_SUBAGENT_ANSWER_BYTES {
-        return text.to_string();
-    }
-    const SUFFIX: &str = "\n\n[Output truncated to 32 KiB]";
-    let budget = MAX_SUBAGENT_ANSWER_BYTES.saturating_sub(SUFFIX.len());
-    let mut end = budget.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = String::with_capacity(end + SUFFIX.len());
-    out.push_str(text[..end].trim_end());
-    out.push_str(SUFFIX);
-    out
-}
-
-/// Run the internal `hey-computer mcp-subagent` async JSON-RPC 2.0 server over stdio.
-///
-/// Spawns one tokio task per `tools/call` so parallel `delegate` calls run
-/// concurrently over separate daemon socket connections, serializes all stdout
-/// responses through a single writer task, and cancels in-flight calls on
-/// `notifications/cancelled` or stdin EOF.
-pub async fn run_stdio_subagent_server(socket: Option<PathBuf>) -> Result<()> {
-    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let stdout = tokio::io::stdout();
-    serve_subagent_stdio(stdin, stdout, socket).await
-}
-
 /// Run the internal `hey-computer mcp-threads` async JSON-RPC 2.0 server over stdio.
 ///
 /// Spawns one tokio task per `tools/call` so a blocking `ask_user` never blocks
@@ -761,28 +653,6 @@ pub async fn run_stdio_threads_server(socket: Option<PathBuf>) -> Result<()> {
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     serve_threads_stdio(stdin, stdout, socket).await
-}
-
-async fn serve_subagent_stdio<R, W>(reader: R, writer: W, socket: Option<PathBuf>) -> Result<()>
-where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    serve_async_stdio_mcp(
-        reader,
-        writer,
-        "hey-computer-mcp-subagent",
-        subagent_tool_schemas(),
-        socket,
-        |tool_name, arguments| {
-            if tool_name != "delegate" {
-                return Err(format!("unknown subagents tool `{tool_name}`"));
-            }
-            parse_delegate_args(arguments)
-        },
-        |sock, args| async move { execute_delegate_call(sock.as_deref(), args).await },
-    )
-    .await
 }
 
 async fn serve_threads_stdio<R, W>(reader: R, writer: W, socket: Option<PathBuf>) -> Result<()>
@@ -1040,108 +910,6 @@ where
     Ok(())
 }
 
-async fn execute_delegate_call(socket: Option<&Path>, args: DelegateToolArgs) -> Value {
-    let role = args.role.clone();
-    let sock_path = match ipc::socket_path(socket) {
-        Ok(path) => path,
-        Err(e) => {
-            let body = json!({
-                "ok": false,
-                "role": role,
-                "error": format!("{e:#}"),
-            });
-            return json!({
-                "content": [{ "type": "text", "text": body.to_string() }],
-                "isError": true,
-            });
-        }
-    };
-    let req = Request::Delegate {
-        role: args.role,
-        prompt: args.prompt,
-        profile: args.profile,
-        allowed_mcp_servers: args.allowed_mcp_servers,
-        parent_session: None,
-        automated: crate::protocol::automated_from_env(),
-    };
-    let mut client = match ipc::Client::send(&sock_path, &req).await {
-        Ok(client) => client,
-        Err(e) => {
-            let body = json!({
-                "ok": false,
-                "role": role,
-                "error": format!("{e:#}"),
-            });
-            return json!({
-                "content": [{ "type": "text", "text": body.to_string() }],
-                "isError": true,
-            });
-        }
-    };
-    match client.next(None).await {
-        Ok(Reply::Answer { text, denied, .. }) => {
-            let mut payload = json!({
-                "ok": true,
-                "role": role,
-                "answer": bound_subagent_answer(&text),
-            });
-            if !denied.is_empty() {
-                payload["denied"] = json!(denied);
-            }
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-            })
-        }
-        Ok(Reply::Failed {
-            reason, message, ..
-        }) => {
-            let payload = json!({
-                "ok": false,
-                "role": role,
-                "reason": reason,
-                "error": message,
-            });
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-                "isError": true,
-            })
-        }
-        Ok(Reply::Error { message }) => {
-            let payload = json!({
-                "ok": false,
-                "role": role,
-                "error": message,
-            });
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-                "isError": true,
-            })
-        }
-        Ok(other) => {
-            let payload = json!({
-                "ok": false,
-                "role": role,
-                "error": format!("unexpected daemon reply: {other:?}"),
-            });
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-                "isError": true,
-            })
-        }
-        Err(e) => {
-            let payload = json!({
-                "ok": false,
-                "role": role,
-                "error": format!("{e:#}"),
-            });
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-                "isError": true,
-            })
-        }
-    }
-}
-
 async fn read_rpc_message_async<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<(String, bool)>> {
@@ -1204,38 +972,6 @@ async fn write_rpc_message_async<W: AsyncWrite + Unpin>(
     }
     writer.flush().await?;
     Ok(())
-}
-
-fn subagent_tool_schemas() -> Value {
-    json!([
-        {
-            "name": "delegate",
-            "description": "Synchronously run a scoped subagent worker in an isolated ACP session and return its concise result. Batch independent delegate calls in parallel when they can run concurrently.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "role": {
-                        "type": "string",
-                        "description": "Short label for the worker's role (e.g. 'Personal Comms & Calendar' or 'Work Triage')."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Self-contained instructions for the worker, including expected output structure and whether it must stay read-only."
-                    },
-                    "profile": {
-                        "type": "string",
-                        "description": "Optional named profile from [profiles.<name>] (defaults to [subagents].profile, routing.fast_profile, or base [agent])."
-                    },
-                    "allowed_mcp_servers": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional allowlist of MCP server names this worker may access (intersected with the child profile's mcp_servers; pass [] to disable external MCP servers)."
-                    }
-                },
-                "required": ["role", "prompt"]
-            }
-        }
-    ])
 }
 
 /// Validated arguments to one of the 9 `threads` internal MCP tools.
@@ -1908,12 +1644,6 @@ fn build_internal_stdio_entry(
 /// `BROWSER` receive `BROWSER=<mcp_browser>` so OAuth browser launches cannot
 /// inherit the MCP server's JSON-RPC `stdout` pipe and crash the connection.
 ///
-/// When `config.subagents.enabled` is true, registers the internal `subagents`
-/// stdio MCP server (`hey-computer mcp-subagent`), propagating `socket` via
-/// `env.HEY_COMPUTER_SOCKET` when provided and always `env.HEY_COMPUTER_ACTOR`,
-/// so a subagent of automated work stays on the API-key agent (agy sends no
-/// parent session id with the tool call to tell them apart otherwise).
-///
 /// When `actor == Actor::Human`, registers the internal `threads` stdio MCP
 /// server (`hey-computer mcp-threads`); `Actor::Automated` strictly omits it.
 ///
@@ -1938,12 +1668,6 @@ pub fn build_mcp_config(
             "enabled": true,
         }),
     );
-    if config.subagents.enabled {
-        servers.insert(
-            INTERNAL_SUBAGENT_MCP_SERVER.to_string(),
-            build_internal_stdio_entry(&internal_cmd, "mcp-subagent", socket, actor),
-        );
-    }
     if actor == Actor::Human {
         servers.insert(
             INTERNAL_THREADS_MCP_SERVER.to_string(),
@@ -2524,26 +2248,15 @@ mod tests {
         );
         config.validate().unwrap();
 
-        let mut empty = Config::default();
+        let empty = Config::default();
         let empty_doc =
             build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")), Actor::Human)
-                .expect("auto-registers mcp-ui, subagents, and threads");
+                .expect("auto-registers mcp-ui and threads");
         let empty_servers = empty_doc["mcpServers"].as_object().unwrap();
-        assert_eq!(empty_servers.len(), 3, "{empty_servers:?}");
+        assert_eq!(empty_servers.len(), 2, "{empty_servers:?}");
         assert_eq!(empty_servers["mcp-ui"]["type"], "stdio");
         assert_eq!(empty_servers["mcp-ui"]["args"], json!(["mcp-ui"]));
         assert_eq!(empty_servers["mcp-ui"]["enabled"], true);
-        assert_eq!(empty_servers["subagents"]["type"], "stdio");
-        assert_eq!(empty_servers["subagents"]["args"], json!(["mcp-subagent"]));
-        assert_eq!(
-            empty_servers["subagents"]["env"]["HEY_COMPUTER_SOCKET"],
-            "/tmp/hc.sock"
-        );
-        assert_eq!(
-            empty_servers["subagents"]["env"]["HEY_COMPUTER_ACTOR"],
-            "human"
-        );
-        assert_eq!(empty_servers["subagents"]["enabled"], true);
         assert_eq!(empty_servers["threads"]["type"], "stdio");
         assert_eq!(empty_servers["threads"]["args"], json!(["mcp-threads"]));
         assert_eq!(
@@ -2556,35 +2269,20 @@ mod tests {
         );
         assert_eq!(empty_servers["threads"]["enabled"], true);
 
-        // The API-key agent's subagents carry the marker that keeps them there,
-        // and `threads` is NEVER registered for `Actor::Automated` (`AC-6.1`).
+        // `threads` is NEVER registered for `Actor::Automated` (`AC-6.1`).
         let automated_doc = build_mcp_config(&empty, None, None, Actor::Automated).unwrap();
-        assert_eq!(
-            automated_doc["mcpServers"]["subagents"]["env"],
-            json!({ "HEY_COMPUTER_ACTOR": "automated" })
-        );
+        assert_eq!(automated_doc["mcpServers"].as_object().unwrap().len(), 1);
         assert!(automated_doc["mcpServers"].get("threads").is_none());
-
-        empty.subagents.enabled = false;
-        let disabled_sub = build_mcp_config(&empty, None, None, Actor::Human).unwrap();
-        assert_eq!(disabled_sub["mcpServers"].as_object().unwrap().len(), 2);
-        assert!(disabled_sub["mcpServers"].get("subagents").is_none());
-        assert!(disabled_sub["mcpServers"].get("threads").is_some());
 
         let browser = Path::new("/tmp/hc-mcp-browser");
         let doc =
             build_mcp_config(&config, Some(browser), None, Actor::Human).expect("mcp config built");
         let servers = doc["mcpServers"].as_object().unwrap();
-        assert_eq!(servers.len(), 5, "{servers:?}");
+        assert_eq!(servers.len(), 4, "{servers:?}");
         assert_eq!(servers["mcp-ui"]["type"], "stdio");
         assert_eq!(servers["mcp-ui"]["args"], json!(["mcp-ui"]));
         assert_eq!(servers["mcp-ui"]["enabled"], true);
         assert!(servers["mcp-ui"].get("env").is_none());
-        assert_eq!(servers["subagents"]["args"], json!(["mcp-subagent"]));
-        assert_eq!(
-            servers["subagents"]["env"],
-            json!({ "HEY_COMPUTER_ACTOR": "human" })
-        );
         assert_eq!(servers["threads"]["args"], json!(["mcp-threads"]));
         assert_eq!(
             servers["threads"]["env"],
@@ -3001,228 +2699,6 @@ mod tests {
         let parsed_resp: Value = serde_json::from_str(body).unwrap();
         assert_eq!(parsed_resp["id"], 99);
         assert_eq!(parsed_resp["result"]["protocolVersion"], "2024-11-05");
-    }
-
-    #[test]
-    fn validates_delegate_arguments_and_bounds_output() {
-        let parsed = parse_delegate_args(&json!({
-            "role": " Personal Comms ",
-            "prompt": " Summarize inbox ",
-            "profile": "fast",
-            "allowed_mcp_servers": ["google-workspace"]
-        }))
-        .unwrap();
-        assert_eq!(parsed.role, "Personal Comms");
-        assert_eq!(parsed.prompt, "Summarize inbox");
-        assert_eq!(parsed.profile.as_deref(), Some("fast"));
-        assert_eq!(
-            parsed.allowed_mcp_servers,
-            Some(vec!["google-workspace".to_string()])
-        );
-
-        let minimal = parse_delegate_args(&json!({
-            "role": "Worker",
-            "prompt": "Check logs",
-            "profile": "   ",
-            "allowed_mcp_servers": []
-        }))
-        .unwrap();
-        assert_eq!(minimal.profile, None);
-        assert_eq!(minimal.allowed_mcp_servers, Some(vec![]));
-
-        for bad in [
-            json!("not-an-object"),
-            json!({"role": "", "prompt": "ok"}),
-            json!({"role": "r", "prompt": "   "}),
-            json!({"role": "r", "prompt": "p", "profile": 42}),
-            json!({"role": "r", "prompt": "p", "allowed_mcp_servers": "slack"}),
-            json!({"role": "r", "prompt": "p", "allowed_mcp_servers": [""]}),
-        ] {
-            assert!(
-                parse_delegate_args(&bad).is_err(),
-                "{bad} should be rejected"
-            );
-        }
-
-        let short = "hello world";
-        assert_eq!(bound_subagent_answer(short), short);
-
-        // Multi-byte UTF-8 truncation respects char boundaries and stays within 32 KiB.
-        let huge = "ä".repeat(MAX_SUBAGENT_ANSWER_BYTES);
-        let bounded = bound_subagent_answer(&huge);
-        assert!(bounded.len() <= MAX_SUBAGENT_ANSWER_BYTES);
-        assert!(bounded.ends_with("[Output truncated to 32 KiB]"));
-    }
-
-    #[tokio::test]
-    async fn stdio_subagent_server_runs_concurrent_delegates_and_cancels_inflight() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        use tokio::net::UnixListener;
-
-        let dir = std::env::temp_dir().join(format!("hc-mcp-sub-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("sub.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        // Fake daemon socket server:
-        // - role "slow" sleeps 120ms then answers
-        // - role "fast" answers immediately (proving concurrent out-of-order completion!)
-        // - role "hang" waits until client disconnects (proving notifications/cancelled closes socket!)
-        let (hang_connected_tx, hang_connected_rx) = tokio::sync::oneshot::channel::<()>();
-        let (hang_disconnected_tx, hang_disconnected_rx) = tokio::sync::oneshot::channel::<()>();
-        let hang_connected_tx = Arc::new(Mutex::new(Some(hang_connected_tx)));
-        let hang_disconnected_tx = Arc::new(Mutex::new(Some(hang_disconnected_tx)));
-
-        let server_task = tokio::spawn({
-            let hang_connected_tx = Arc::clone(&hang_connected_tx);
-            let hang_disconnected_tx = Arc::clone(&hang_disconnected_tx);
-            async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    let hang_connected_tx = Arc::clone(&hang_connected_tx);
-                    let hang_disconnected_tx = Arc::clone(&hang_disconnected_tx);
-                    tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
-                        let mut reader = tokio::io::BufReader::new(r);
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let req: Request = serde_json::from_str(line.trim()).unwrap();
-                        let Request::Delegate { role, prompt, .. } = req else {
-                            panic!("unexpected request: {req:?}");
-                        };
-                        match role.as_str() {
-                            "slow" => {
-                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                                let mut out = crate::protocol::encode(&Reply::Answer {
-                                    id: 1,
-                                    text: format!("done:{prompt}"),
-                                    denied: vec![],
-                                    suppressed: false,
-                                    widgets: vec![],
-                                    conversation_id: None,
-                                    profile: None,
-                                    tool_icons: vec![],
-                                    project_slug: None,
-                                    status_notes: vec![],
-                                });
-                                out.push('\n');
-                                let _ = w.write_all(out.as_bytes()).await;
-                            }
-                            "fast" => {
-                                let mut out = crate::protocol::encode(&Reply::Answer {
-                                    id: 2,
-                                    text: format!("quick:{prompt}"),
-                                    denied: vec!["sudo id".to_string()],
-                                    suppressed: false,
-                                    widgets: vec![],
-                                    conversation_id: None,
-                                    profile: None,
-                                    tool_icons: vec![],
-                                    project_slug: None,
-                                    status_notes: vec![],
-                                });
-                                out.push('\n');
-                                let _ = w.write_all(out.as_bytes()).await;
-                            }
-                            "hang" => {
-                                if let Some(tx) = hang_connected_tx.lock().unwrap().take() {
-                                    let _ = tx.send(());
-                                }
-                                let mut buf = [0u8; 32];
-                                let _ = reader.read(&mut buf).await;
-                                if let Some(tx) = hang_disconnected_tx.lock().unwrap().take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-                            other => panic!("unexpected role {other}"),
-                        }
-                    });
-                }
-            }
-        });
-
-        let (mut client_in_w, server_in_r) = tokio::io::duplex(16 * 1024);
-        let (server_out_w, client_out_r) = tokio::io::duplex(16 * 1024);
-        let sock_clone = sock_path.clone();
-        let mcp_task = tokio::spawn(async move {
-            serve_subagent_stdio(
-                tokio::io::BufReader::new(server_in_r),
-                server_out_w,
-                Some(sock_clone),
-            )
-            .await
-        });
-
-        let mut out_lines = tokio::io::BufReader::new(client_out_r).lines();
-
-        // Initialize & tools/list.
-        for msg in [
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        ] {
-            let line = format!("{msg}\n");
-            client_in_w.write_all(line.as_bytes()).await.unwrap();
-        }
-        let init_resp: Value =
-            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(
-            init_resp["result"]["serverInfo"]["name"],
-            "hey-computer-mcp-subagent"
-        );
-        let list_resp: Value =
-            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(list_resp["result"]["tools"][0]["name"], "delegate");
-
-        // Issue slow, fast, and hang concurrently!
-        for msg in [
-            json!({"jsonrpc": "2.0", "id": "c-slow", "method": "tools/call", "params": {"name": "delegate", "arguments": {"role": "slow", "prompt": "p1"}}}),
-            json!({"jsonrpc": "2.0", "id": "c-fast", "method": "tools/call", "params": {"name": "delegate", "arguments": {"role": "fast", "prompt": "p2"}}}),
-            json!({"jsonrpc": "2.0", "id": "c-hang", "method": "tools/call", "params": {"name": "delegate", "arguments": {"role": "hang", "prompt": "p3"}}}),
-        ] {
-            let line = format!("{msg}\n");
-            client_in_w.write_all(line.as_bytes()).await.unwrap();
-        }
-
-        // Wait until "hang" has actually connected to the daemon socket, then cancel it.
-        tokio::time::timeout(std::time::Duration::from_secs(5), hang_connected_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        let cancel_msg = format!(
-            "{}\n",
-            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "c-hang"}})
-        );
-        client_in_w.write_all(cancel_msg.as_bytes()).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), hang_disconnected_rx)
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Both fast and slow complete; fast finishes first despite being sent after slow!
-        let r1: Value =
-            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
-        let r2: Value =
-            serde_json::from_str(&out_lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(r1["id"], "c-fast");
-        let r1_body: Value =
-            serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(r1_body["ok"], true);
-        assert_eq!(r1_body["answer"], "quick:p2");
-        assert_eq!(r1_body["denied"], json!(["sudo id"]));
-
-        assert_eq!(r2["id"], "c-slow");
-        let r2_body: Value =
-            serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(r2_body["ok"], true);
-        assert_eq!(r2_body["answer"], "done:p1");
-
-        drop(client_in_w);
-        assert!(out_lines.next_line().await.unwrap().is_none());
-        mcp_task.await.unwrap().unwrap();
-        server_task.abort();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

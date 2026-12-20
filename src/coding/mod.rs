@@ -21,8 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 pub use discovery::{
     ClaudeJsonlMeta, DiscoveredCodingSession, DiscoveredSessionStatus, ManagedSessionMeta,
     ProcStatInfo, TmuxPane, discover_coding_sessions, discover_coding_sessions_with,
-    extract_takeover_tail_summary, is_agy_conversation_idle, is_agy_conversation_idle_in,
-    list_tmux_panes, merge_managed_sessions, resolve_tmux_tmpdir,
+    extract_takeover_tail_summary, list_tmux_panes, merge_managed_sessions, resolve_tmux_tmpdir,
     scan_live_orchestrated_driver_ids,
 };
 pub use driver::{
@@ -41,7 +40,6 @@ pub use jump::{
 
 use crate::config::{CodingConfig, Config};
 use crate::memory;
-use crate::policy::Policy;
 use crate::store::{
     self, CodingPendingQuestion, CodingQuestionItem, CodingSessionOwner, CodingSessionRecord,
     CodingSessionStateUpdate, CodingSessionStatus, Store,
@@ -185,7 +183,6 @@ impl Drop for StartSlotGuard {
 pub struct CodingManager {
     store: Store,
     config: CodingConfig,
-    deny_policy: Policy,
     state_dir: PathBuf,
     vault_root: PathBuf,
     project_memory_max_chars: usize,
@@ -201,13 +198,11 @@ impl CodingManager {
         state_dir: PathBuf,
         vault_root: PathBuf,
         project_memory_max_chars: usize,
-        deny_policy: Policy,
     ) -> Self {
         let (state_tx, _) = watch::channel(0u64);
         Self {
             store,
             config,
-            deny_policy,
             state_dir,
             vault_root,
             project_memory_max_chars,
@@ -229,7 +224,6 @@ impl CodingManager {
             state_dir,
             config.instructions.vault.clone(),
             config.projects.memory_max_chars,
-            Policy::new(&config.permissions.deny),
         ))
     }
 
@@ -340,7 +334,6 @@ impl CodingManager {
             model: model.clone(),
             resume_conv_id: None,
             coding_config: self.config.clone(),
-            deny_policy: self.deny_policy.clone(),
         };
 
         let driver = match CodingDriver::spawn(cli, spawn_cfg).await {
@@ -979,7 +972,6 @@ impl CodingManager {
             model,
             resume_conv_id: Some(conv_id),
             coding_config: self.config.clone(),
-            deny_policy: self.deny_policy.clone(),
         };
         let driver = match CodingDriver::spawn(cli, spawn_cfg).await {
             Ok(d) => d,
@@ -1248,7 +1240,6 @@ impl CodingManager {
             model,
             resume_conv_id: Some(conv_id),
             coding_config: self.config.clone(),
-            deny_policy: self.deny_policy.clone(),
         };
         let driver = CodingDriver::spawn(cli, spawn_cfg).await?;
         let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
@@ -2115,7 +2106,6 @@ mod tests {
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         let dead = Arc::new(ManagedSession {
@@ -2174,7 +2164,6 @@ mod tests {
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         let now = store::unix_timestamp_ms();
@@ -2268,7 +2257,6 @@ mod tests {
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         let now = store::unix_timestamp_ms();
@@ -2457,7 +2445,6 @@ done
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         // Fire 5 concurrent starts when max_concurrent == 2: strictly 2 must succeed, 3 rejected!
@@ -2510,7 +2497,6 @@ done
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
         assert!(
             mgr_fail
@@ -2558,7 +2544,6 @@ done
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         let now = store::unix_timestamp_ms();
@@ -2742,7 +2727,6 @@ done
             dir.clone(),
             dir.clone(),
             6000,
-            Policy::default(),
         ));
 
         let started = mgr

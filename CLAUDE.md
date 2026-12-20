@@ -42,7 +42,7 @@ files: `git add` new files before building.
 One workspace, two packages, three binaries: `packages.default` ships `hey-computer` (`daemon`,
 `ask`, `cancel`, `status`, `speak`, `distill`, `memory`, `view`, `history`, `last`, `tasks`,
 `recall`, `schedule`, `draft`, `projects`, `coding`, `browser`, internal `mcp-ui`,
-`mcp-subagent`, `mcp-threads`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
+`mcp-threads`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
 and `hey-computer-viewer` (native GTK4 + WebKitGTK 6.0 viewer with `application_id =
 "hey_computer.answer"`, `NON_UNIQUE`); `packages.messenger-bridge` ships `hey-computer-bridge`
 wrapped with `hey-computer-baileys-reader` (Node 22 + Baileys v7) and `signal-cli` for strictly
@@ -55,7 +55,7 @@ subcommand is a client.
 - `daemon`: binds `$XDG_RUNTIME_DIR/hey-computer.sock` (0600) **before** preparing the agent
   directory, so a second daemon is refused without touching the first one's files; then
   serves clients (`Ask`, `Attach`, `AnswerQuestion`, `Cancel`, `Status`, `Speak`, internal
-  `Thread*`, `Delegate`, `Projects*`, `Coding*`, etc.) and hands requests to the conductor.
+  `Thread*`, `Projects*`, `Coding*`, etc.) and hands requests to the conductor.
   For non-`caller` `Ask { stream: true }` clients (such as `hey-computer-viewer`), client
   disconnect or write failure detaches passively (`detach_to_present = true`, draining any
   raced terminal fallback via `detach_stream_rx`) so the turn completes via background
@@ -72,13 +72,9 @@ subcommand is a client.
   or on the next queued turn), whereas `interrupt = true` (`-I`/`--interrupt`) steers via
   `session/cancel` without closing the session. Pre-tool plain text within
   `threads.narration_max_chars` is promoted to `StatusNoteKind::Narration` + live status
-  instead of leaking into final answers. Standalone `WAIT_BG` (pausing for a backgrounded
-  `run_command`) and `WAIT_CODING` (yielding for daemon-watched coding sessions) wait sentinels
-  are held back and silently stripped across thought, tool, and finalization boundaries; bare
-  `<SYSTEM_MESSAGE>` / `<task_notification>` protocol
-  blocks outside fenced code blocks trigger `TurnAbort::FabricatedProtocolTag` (aborting
-  before hallucination-driven tool calls fire and marking the ACP session `broken = true` for
-  recycling). Interactive silent completion
+  instead of leaking into final answers. Standalone `WAIT_CODING` (yielding for daemon-watched
+  coding sessions) wait sentinels are held back and silently stripped across thought, tool, and
+  finalization boundaries. Interactive silent completion
   (`present.allow_silent_completion`, `SILENT_OK`) lets visible human apparent-action turns
   complete without notifications or TTS: `could_be_suppressed_prefix` holds back streamed
   chunks/TTS only while buffered text can still match `SILENT_OK`, safety guards refuse
@@ -87,8 +83,8 @@ subcommand is a client.
   turns keep their warm session, persist as `Completed`, and emit `ThreadSilentComplete`.
   Detached `Sink::Stream` turns continue running and finish through focus-safe background
   presentation (`fast_return_secs = 0.0`). `ask_user` pauses the turn in `NeedsAttention`,
-  releases the compute slot, suspends `inactivity_timeout_secs`/`max_turn_secs` up to
-  `threads.question_timeout_secs`, and resumes on `AnswerQuestion` or `--reply-to`.
+  releases the compute slot, and resumes on `AnswerQuestion` or `--reply-to` (up to
+  `threads.question_timeout_secs`).
   Similarly, `wait_coding_sessions` (`Request::ThreadWaitCoding`) waits briefly inline
   (default `30 s`, clamped to `<= 120 s` below `agy`'s `3m0s` MCP ceiling) and, if any watched
   session is still active, arms `pending_coding_wait` so an ACP `WAIT_CODING` yield suspends
@@ -107,7 +103,7 @@ subcommand is a client.
   silent `attach_to_thread` session merging (rejected on `--new`, `reply_to`, `thread_hop > 0`,
   or once side-effect tools run) and cross-thread `send_thread_message` (`thread_hop <= 1` on
   `wake_if_idle`). Automated work (`Actor::Automated`: scheduler, notification/messenger
-  enrichment and triage, phone self-chat, distill, their subagents, replies to them) runs in a
+  enrichment and triage, phone self-chat, distill, replies to them) runs in a
   **second isolated conductor instance** with its own `agy acp` signed in with a Gemini API key
   (`[automation]`, `Credential::ApiKey`, `config.automated_config()`: `threads.warm_sessions = 0`,
   `fast_return_secs = 0.0`, `allow_threads = false`); `Handle` routes by actor and shares IDs,
@@ -131,8 +127,8 @@ subcommand is a client.
   checks and size caps (`8` files, `512 KiB` text, `10 MiB` image, `16 MiB`
   total raw bytes).
 - `mcp`: builds `<agent_dir>/config/mcp_config.json` (mode `0600`) from
-  `[mcp.<name>]` stdio/HTTP/SSE definitions (reserving `"mcp-ui"`, `"subagents"`, and
-  `"threads"` for internal stdio servers), loading `env_files` / `header_files` at prepare time
+  `[mcp.<name>]` stdio/HTTP/SSE definitions (reserving `"mcp-ui"` and `"threads"` for
+  internal stdio servers), loading `env_files` / `header_files` at prepare time
   (trimmed, `16 KiB` cap, skipping servers with missing secret files without logging secret
   values). Internal `mcp-threads` exposes `notify_user`, blocking `ask_user`,
   `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`,
@@ -147,26 +143,25 @@ subcommand is a client.
   sessions and steer/attach redirects are never stopped). Per-profile `mcp_servers` allowlists
   and per-lane MCP/threads boundaries are enforced on `call_mcp_tool` / `mcp_*` permission
   requests in `policy.rs`.
-- `environment`: the agent's private `--gemini-dir` (settings.json, managed custom agent
-  `config/agents/hey-computer.md` restricting built-in tools to `read_file`/`write_file`/
-  `edit_file`/`run_command`/`search_web` + auto `manage_task`/lazy MCP while dropping
-  unused built-in tools, skills, `<slash_commands>`, and `<subagents>`, linked skills, and
-  optional `mcp_oauth_tokens.json` symlink shared across both OAuth and ApiKey agents;
-  the API-key agent's under `<state_dir>/automated/` with `modelProvider = "gemini"`),
+- `environment`: the agent's private `--gemini-dir` (`settings.json` with credential-split
+  `toolPermission` — `"always-proceed"` for `OAuth`, `"request-review"` for `ApiKey` — plus
+  native `"permissions": { "deny": ["command(<w>)"] }`, managed custom agent
+  `config/agents/hey-computer.md` enabling native subagents/workflows alongside managed
+  `config/agents/research.md`, linked skills, and optional `mcp_oauth_tokens.json` symlink
+  shared across both OAuth and ApiKey agents; the API-key agent's under
+  `<state_dir>/automated/` with `modelProvider = "gemini"`),
   the empty `session/` working directory (used as `cwd` for `agy acp` and every
   `session/new` when `_meta.antigravity.systemPrompt.append` is advertised, preventing
   single-process `agy acp` cross-workspace `AGENTS.md` leakage), plus legacy fallback
   `triage-workspace/`, `restricted-workspace/`, `restricted-enrich-workspace/`,
-  `subagent-workspace/`, `workspace/` (with generated `AGENTS.md`), `projects/`, and
+  `workspace/` (with generated `AGENTS.md`), `projects/`, and
   the `0700` `artifacts/` scratch dir (age-pruned alongside `history_days`). Per-lane
   instructions (including `SILENT_COMPLETION_INSTRUCTIONS` when
   `present.allow_silent_completion` is enabled and `THREADS_INSTRUCTIONS` strictly for
   `Credential::OAuth`—never on `Credential::ApiKey`—plus ambient desktop/browser context
-  guidance, `## Turn budgets` excluding restricted-only notification profiles, live
-  `MEMORY: <used> / <max>` capacity header across `memory_file` + `memory_files`, and a
-  22,000/24,000-byte size guardrail surfaced in logs, `status`, and `memory show`) are
-  automatically refreshed when idle if memory files change, or immediately via
-  `Request::MemoryReload`, and rewritten before every agent start.
+  guidance and live `MEMORY: <used> / <max>` capacity header across `memory_file` +
+  `memory_files`) are automatically refreshed when idle if memory files change, or
+  immediately via `Request::MemoryReload`, and rewritten before every agent start.
 - `memory`: durable memory inspection (`inspect_memory`), atomic `0600` rewrites
   (`write_mutable_memory`), and deduplicated section-aware bullet appending
   (`append_memory_entry`) shared by `hey-computer memory` and the viewer's
@@ -192,7 +187,7 @@ subcommand is a client.
   restricted/caller/automated/notification lanes) prepended inside
   `<untrusted_desktop_context>`, alongside `<untrusted_threads_context>` (active + 4 h recent
   visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
-  source="voice">`, `<caller ...>`, project context/vault excerpts, and `<budget>` headers.
+  source="voice">`, `<caller ...>`, and project context/vault excerpts.
 - `store`: private `0600` SQLite WAL + FTS5 database at
   `<state_dir>/history.db` (schema v10 with `turns`, `schedules`, `draft_checkpoints`, and
   `coding_sessions`; `turns` stores `lane IN ('thread', 'automated', 'caller', 'restricted')`,
@@ -272,10 +267,9 @@ subcommand is a client.
   sessions and orchestrates managed sessions via unified ACP v1 (`AcpCodingDriver` over `agy acp
   --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent
   `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via
-  `elicitation/create` → `NeedsAttention` / `CodingAnswer`), pairing an `agy`-scoped idle watchdog
-  (`10 s` `AGY_WATCHDOG_INTERVAL`, 2 consecutive `is_agy_conversation_idle` confirmations past `30 s`
-  `AGY_IDLE_SILENCE_THRESHOLD` to synthesize completion when `agy` drops its RPC reply) with tmux
-  `takeover`/`handback` and startup orphan reconciliation in `store`.
+  `elicitation/create` → `NeedsAttention` / `CodingAnswer`), pairing a `10 s`
+  `ACP_WATCHDOG_INTERVAL` child-exit (`try_wait()`) watchdog with tmux `takeover`/`handback`
+  and startup orphan reconciliation in `store`.
 - `mock`: a scripted ACP agent, run as the hidden `debug mock-agent SCRIPT`, so the package
   installs one binary. Script format and log lines are documented at the top of `mock.rs`.
 - `debug`: hidden commands that check one part at a time (`config`, `instructions`, `context`,
@@ -311,10 +305,14 @@ subcommand is a client.
   the agent had read and edited the vault.
 - Timings: agent start 0.09–0.17 s; first session 0.8–1.2 s, later 0.02–0.06 s; a plain
   answer 1.5–2.8 s; one shell command 5–10 s (tool call to permission request alone was
-  0.8 s in one run and 5.7 s in another). Hence inactivity timeouts alongside generous hard turn caps (`max_turn_secs`, `max_tool_calls`).
+  0.8 s in one run and 5.7 s in another). Standard turns trust `agy`'s own lifecycle without
+  custom inactivity/tool-count/repeat caps; only latency-SLA lanes retain wall-clock deadlines
+  (`notifications.max_turn_secs`, `notifications.triage_timeout_secs`, `routing.triage_timeout_secs`).
 - agy's terminal sandbox fails on some NixOS hosts; with it on, a `hyprctl version` turn took
-  16.6 s, off 6.4 s. `enableTerminalSandbox = false` and `toolPermission = "request-review"`
-  are the generated defaults; both changed between the two runs.
+  16.6 s, off 6.4 s. `enableTerminalSandbox = false` is always set; `toolPermission` is
+  `"always-proceed"` for `Credential::OAuth` and `"request-review"` for `Credential::ApiKey`,
+  and `permissions.deny` is emitted natively as `settings.json` `"permissions": { "deny": ["command(<w>)"] }`
+  (honored natively by `agy >= 1.5.30`; `1.5.29` ignores `permissions.deny` under `always-proceed`).
 - Under `NoNewPrivileges=yes` agy starts and answers normally, and `sudo -n true` run by the
   agent prints `The "no new privileges" flag is set, which prevents sudo from running as
   root.` (checked in a transient user unit with the module's PATH and properties). It is
@@ -404,15 +402,14 @@ subcommand is a client.
   workspaces into `<user_rules>` of subsequent sessions. `agy 1.5.21` advertises
   `agentCapabilities._meta.antigravity.systemPrompt.append: true`; passing per-lane prompts
   in `session/new` `_meta.antigravity.systemPrompt.append` while keeping every session's
-  `cwd` on the empty `session/` directory isolates all 5 lanes cleanly without
+  `cwd` on the empty `session/` directory isolates all 4 lanes cleanly without
   `--process-per-session` latency and without `AGENTS.md`'s 24 KB truncation cap (verified
   with 26.7 KB). Launching with `--agent hey-computer` (`<agent_dir>/config/agents/hey-computer.md`
-  listing `tools: [read_file, write_file, edit_file, run_command, search_web]`) strips the 9
-  unused/clashing built-in tools (`invoke_subagent`, `define_subagent`, `manage_subagents`,
-  `run_workflow`, `swarm`, `send_message`, `schedule`, `ask_question`, `update_steps`), all
-  6 built-in `agy` skills, `<slash_commands>`, and `<subagents>`, while automatically keeping
-  `manage_task` and lazy MCP tools (`call_mcp_tool`, `list_resources`, `read_resource`) with
-  full `session/request_permission` enforcement on `run_command` and `call_mcp_tool`.
+  with `subagent: true`, `agents: [research.md]`, and native subagent/workflow tools alongside
+  managed `research.md`) drops the default built-in `research`/`self` subagents unless explicitly
+  declared in `agents:` (measured on `agy 1.5.29`), while keeping `manage_task` and lazy MCP
+  tools (`call_mcp_tool`, `list_resources`, `read_resource`). Under `request-review` (`ApiKey`),
+  native subagents bubble `session/request_permission` on the parent's `sessionId`.
 
 ## Testing
 

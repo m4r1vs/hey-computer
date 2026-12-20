@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use hey_computer::coding::discovery::{
     DiscoveredCodingSession, clean_tmux_pane_title, decode_file_uri, discover_coding_sessions_with,
-    extract_claude_jsonl_meta, extract_tmux_pane_id, is_agy_conversation_idle_in,
-    is_derived_claude_name, is_interactive_agy_cmdline, merge_managed_sessions, parse_pbtxt_title,
-    parse_proc_stat, parse_tmux_panes_output,
+    extract_claude_jsonl_meta, extract_tmux_pane_id, is_derived_claude_name,
+    is_interactive_agy_cmdline, merge_managed_sessions, parse_pbtxt_title, parse_proc_stat,
+    parse_tmux_panes_output,
 };
 use hey_computer::coding::driver::{
     AcpCodingDriver, CodingCli, CodingElicitationReply, DriverSpawnConfig, build_agy_command,
@@ -23,7 +23,6 @@ use hey_computer::coding::jump::{
 };
 use hey_computer::coding::{CodingManager, DiscoveredSessionStatus, StartCodingSessionParams};
 use hey_computer::config::{CodingConfig, History as HistoryConfig};
-use hey_computer::policy::Policy;
 use hey_computer::store::{
     CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, Store, get_coding_session,
 };
@@ -155,7 +154,6 @@ fn driver_commands_enforce_flags_direnv_precedence_and_env_hygiene() {
             claude_acp_bin: "custom-claude-acp".to_string(),
             ..CodingConfig::default()
         },
-        deny_policy: Policy::default(),
     };
 
     // Malicious/overriding direnv map attempting to re-introduce stripped vars & override depth.
@@ -711,7 +709,6 @@ done
             model: Some("gemini-3-pro".to_string()),
             resume_conv_id: None,
             coding_config: coding_cfg.clone(),
-            deny_policy: Policy::default(),
         },
     )
     .await
@@ -733,7 +730,6 @@ done
             model: Some("gemini-3-pro".to_string()),
             resume_conv_id: Some("aaaa1111-2222-3333-4444-555555555555".to_string()),
             coding_config: coding_cfg,
-            deny_policy: Policy::default(),
         },
     )
     .await
@@ -815,7 +811,6 @@ done
             model: None,
             resume_conv_id: None,
             coding_config: coding_cfg.clone(),
-            deny_policy: Policy::default(),
         },
     )
     .await
@@ -838,7 +833,6 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
-        Policy::default(),
     ));
 
     let started = mgr
@@ -1100,7 +1094,6 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
-        Policy::default(),
     ));
 
     let agy_started = mgr
@@ -1215,7 +1208,6 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
-        Policy::default(),
     ));
     let resumed = mgr2
         .send_turn(&agy_started.id, "Continue work".to_string())
@@ -1239,111 +1231,9 @@ done
 
     let _ = fs::remove_dir_all(&dir);
 }
-
 #[tokio::test]
-async fn agy_idle_watchdog_synthesizes_completion_and_handles_child_exit() {
-    let dir = temp_dir("agy-watchdog");
-    let agy_dir = dir.join("gemini").join("antigravity-cli");
-    fs::create_dir_all(&agy_dir).unwrap();
-    let db_path = agy_dir.join("conversation_summaries.db");
-
-    let conv_id = "dddd1111-2222-3333-4444-555555555555";
-    let conn = Connection::open(&db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE conversation_summaries (
-            conversation_id text PRIMARY KEY,
-            status text NOT NULL DEFAULT '',
-            not_fully_idle numeric NOT NULL DEFAULT 0
-        );
-        INSERT INTO conversation_summaries VALUES
-            ('dddd1111-2222-3333-4444-555555555555', 'CASCADE_RUN_STATUS_RUNNING', 1);",
-    )
-    .unwrap();
-    drop(conn);
-
-    assert_eq!(is_agy_conversation_idle_in(&agy_dir, conv_id), Some(false));
-    assert_eq!(is_agy_conversation_idle_in(&agy_dir, "missing-id"), None);
-
-    // Mock agy that emits updates on `session/prompt` and then drops the final JSON-RPC reply.
-    let mock_drop = dir.join("mock-agy-drop.sh");
-    write_executable(
-        &mock_drop,
-        r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"dddd1111-2222-3333-4444-555555555555"}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dddd1111-2222-3333-4444-555555555555","update":{"sessionUpdate":"session_info_update","title":"Dropped Reply Title"}}}\n'
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dddd1111-2222-3333-4444-555555555555","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial text before drop"}}}}\n'
-      # Intentionally drop the JSON-RPC reply to session/prompt!
-      ;;
-    *'"method":"session/close"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#,
-    );
-
-    let mut driver = AcpCodingDriver::spawn(
-        CodingCli::Agy,
-        DriverSpawnConfig {
-            session_id: "cs-watch01".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                agy_bin: mock_drop.to_string_lossy().into_owned(),
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: Policy::default(),
-        },
-    )
-    .await
-    .unwrap();
-    driver.set_watchdog_for_test(
-        Duration::from_millis(40),
-        Duration::from_millis(60),
-        Some(agy_dir.clone()),
-    );
-
-    // Flip DB row to idle after a short delay while `send_turn` is waiting.
-    let db_for_flip = db_path.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        let conn = Connection::open(&db_for_flip).unwrap();
-        conn.execute(
-            "UPDATE conversation_summaries
-             SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0
-             WHERE conversation_id = 'dddd1111-2222-3333-4444-555555555555'",
-            [],
-        )
-        .unwrap();
-    });
-
-    assert_eq!(driver.conversation_id(), Some(conv_id));
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        driver.send_turn("Do work", None, None),
-    )
-    .await
-    .expect("watchdog must synthesize completion instead of hanging")
-    .expect("synthesized completion should succeed");
-    assert_eq!(out.text, "Partial text before drop");
-    assert_eq!(out.title.as_deref(), Some("Dropped Reply Title"));
-    assert!(!out.is_error);
-    driver.close().await;
-
+async fn agy_watchdog_handles_child_exit() {
+    let dir = temp_dir("agy-watchdog-exit");
     // Child exit without closing stdout (simulated via background sleep holding pipe FD)
     // must return a clean error rather than blocking forever.
     let mock_exit = dir.join("mock-agy-exit.sh");
@@ -1380,16 +1270,11 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
-            deny_policy: Policy::default(),
         },
     )
     .await
     .unwrap();
-    exit_driver.set_watchdog_for_test(
-        Duration::from_millis(40),
-        Duration::from_secs(30),
-        Some(agy_dir),
-    );
+    exit_driver.set_watchdog_for_test(Duration::from_millis(40));
     let err = tokio::time::timeout(
         Duration::from_secs(2),
         exit_driver.send_turn("Crash", None, None),
@@ -1404,305 +1289,7 @@ done
 }
 
 #[tokio::test]
-async fn agy_driver_enforces_deny_policy_on_permission_requests() {
-    let dir = temp_dir("agy-deny-policy");
-    let log_file = dir.join("perm-decisions.log");
-    let mock_bin = dir.join("mock-agy-perms.sh");
-    let script = format!(
-        r#"#!/bin/sh
-LOG="{log}"
-read_reply() {{
-  IFS= read -r resp
-  echo "$resp" >> "$LOG"
-}}
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"11112222-3333-4444-5555-666677778888"}}}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      for spec in \
-        '101|execute|run_command|sudo id' \
-        '102|execute|run_command|nixos-rebuild switch' \
-        '103|execute|run_command|nh os switch' \
-        '104|execute|run_command|home-manager switch' \
-        '105|execute|run_command|systemd-run --user sudo id' \
-        '106|execute|run_command|cargo test' \
-        '107|execute|run_command|git status' \
-        '108|read|read_file|'
-      do
-        req_id=$(printf '%s' "$spec" | cut -d'|' -f1)
-        kind=$(printf '%s' "$spec" | cut -d'|' -f2)
-        name=$(printf '%s' "$spec" | cut -d'|' -f3)
-        cmd=$(printf '%s' "$spec" | cut -d'|' -f4)
-        if [ -n "$cmd" ]; then
-          printf '{{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","toolCall":{{"toolCallId":"tc-%s","kind":"%s","name":"%s","rawInput":{{"CommandLine":"%s"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$req_id" "$req_id" "$kind" "$name" "$cmd"
-        else
-          printf '{{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","toolCall":{{"toolCallId":"tc-%s","kind":"%s","name":"%s","rawInput":{{"Path":"/tmp/example.rs"}}}},"options":[{{"optionId":"allow","kind":"allow_once"}},{{"optionId":"deny","kind":"reject_once"}}]}}}}\n' "$req_id" "$req_id" "$kind" "$name"
-        fi
-        read_reply
-      done
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"11112222-3333-4444-5555-666677778888","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"All done."}}}}}}}}\n'
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$pid"
-      ;;
-    *'"method":"session/close"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#,
-        log = log_file.display()
-    );
-    write_executable(&mock_bin, &script);
-
-    let policy = Policy::new(&[
-        "sudo".to_string(),
-        "nixos-rebuild".to_string(),
-        "nh".to_string(),
-        "home-manager".to_string(),
-    ]);
-    let mut driver = AcpCodingDriver::spawn(
-        CodingCli::Agy,
-        DriverSpawnConfig {
-            session_id: "cs-perm01".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                agy_bin: mock_bin.to_string_lossy().into_owned(),
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: policy,
-        },
-    )
-    .await
-    .unwrap();
-
-    let out = driver.send_turn("Run checks", None, None).await.unwrap();
-    assert_eq!(out.text, "All done.");
-    driver.close().await;
-
-    let lines: Vec<serde_json::Value> = fs::read_to_string(&log_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 8);
-    let decision = |id: u64| {
-        lines
-            .iter()
-            .find(|v| v.get("id").and_then(|x| x.as_u64()) == Some(id))
-            .and_then(|v| v.pointer("/result/outcome/optionId"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    // Denied commands must receive `deny` (reject_once).
-    for denied_id in [101, 102, 103, 104, 105] {
-        assert_eq!(
-            decision(denied_id),
-            "deny",
-            "expected request {denied_id} to be rejected"
-        );
-    }
-    // Allowed commands and non-execute tools must receive `allow` (allow_once).
-    for allowed_id in [106, 107, 108] {
-        assert_eq!(
-            decision(allowed_id),
-            "allow",
-            "expected request {allowed_id} to be approved"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn agy_driver_enforces_optional_tool_and_turn_caps_while_zero_is_unlimited() {
-    let dir = temp_dir("agy-caps");
-
-    // 1. Mock script that performs 3 tool calls (each emitting tool_call + matching permission).
-    let mock_tools = dir.join("mock-agy-tools.sh");
-    let tools_script = r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"22223333-4444-5555-6666-777788889999"}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      cancelled=0
-      for n in 1 2 3; do
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"22223333-4444-5555-6666-777788889999","update":{"sessionUpdate":"tool_call","toolCallId":"tc-%s","kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo %s"}}}}\n' "$n" "$n"
-        printf '{"jsonrpc":"2.0","id":%s,"method":"session/request_permission","params":{"sessionId":"22223333-4444-5555-6666-777788889999","toolCall":{"toolCallId":"tc-%s","kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo %s"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}\n' "$((200 + n))" "$n" "$n"
-        IFS= read -r reply
-        case "$reply" in
-          *'"method":"session/cancel"'*|*'"outcome":"cancelled"'*)
-            cancelled=1
-            break
-            ;;
-        esac
-      done
-      if [ "$cancelled" = "1" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pid"
-      else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"22223333-4444-5555-6666-777788889999","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Three calls completed."}}}}\n'
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
-      fi
-      ;;
-    *'"method":"session/close"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#;
-    write_executable(&mock_tools, tools_script);
-
-    // 1a. Default caps (`max_tool_calls = 0`, `max_turn_secs = 0`) are unlimited -> all 3 succeed.
-    let mut unlimited_driver = AcpCodingDriver::spawn(
-        CodingCli::Agy,
-        DriverSpawnConfig {
-            session_id: "cs-cap0".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                agy_bin: mock_tools.to_string_lossy().into_owned(),
-                max_turn_secs: 0,
-                max_tool_calls: 0,
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: Policy::default(),
-        },
-    )
-    .await
-    .unwrap();
-    let out = unlimited_driver
-        .send_turn("Run 3 tools", None, None)
-        .await
-        .unwrap();
-    assert_eq!(out.text, "Three calls completed.");
-    unlimited_driver.close().await;
-
-    // 1b. `max_tool_calls = 2` allows 2 deduplicated tool calls and cancels on the 3rd.
-    let mut capped_tools_driver = AcpCodingDriver::spawn(
-        CodingCli::Agy,
-        DriverSpawnConfig {
-            session_id: "cs-cap2".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                agy_bin: mock_tools.to_string_lossy().into_owned(),
-                max_turn_secs: 0,
-                max_tool_calls: 2,
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: Policy::default(),
-        },
-    )
-    .await
-    .unwrap();
-    let err = capped_tools_driver
-        .send_turn("Run 3 tools", None, None)
-        .await
-        .expect_err("3rd tool call must trigger max_tool_calls cap");
-    assert!(
-        err.to_string().contains("max_tool_calls (2)"),
-        "unexpected error: {err:#}"
-    );
-    capped_tools_driver.close().await;
-
-    // 2. Mock script that hangs until `session/cancel` to verify `max_turn_secs` enforcement.
-    let mock_slow = dir.join("mock-agy-slow.sh");
-    let slow_script = r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"33334444-5555-6666-7777-888899990000"}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      while IFS= read -r subline; do
-        case "$subline" in
-          *'"method":"session/cancel"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$pid"
-            break
-            ;;
-        esac
-      done
-      ;;
-    *'"method":"session/close"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#;
-    write_executable(&mock_slow, slow_script);
-
-    let mut timed_driver = AcpCodingDriver::spawn(
-        CodingCli::Agy,
-        DriverSpawnConfig {
-            session_id: "cs-cap-time".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                agy_bin: mock_slow.to_string_lossy().into_owned(),
-                max_turn_secs: 1,
-                max_tool_calls: 0,
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: Policy::default(),
-        },
-    )
-    .await
-    .unwrap();
-    timed_driver.set_caps_for_test(Some(Duration::from_millis(120)), 0);
-    let err = tokio::time::timeout(
-        Duration::from_secs(2),
-        timed_driver.send_turn("Slow task", None, None),
-    )
-    .await
-    .expect("max_turn_secs must cancel slow turn promptly")
-    .expect_err("slow turn exceeding max_turn_secs must return an error");
-    assert!(
-        err.to_string().contains("max_turn_secs"),
-        "unexpected timeout error: {err:#}"
-    );
-    timed_driver.close().await;
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn claude_acp_driver_capabilities_chrome_mode_model_fallback_and_deny_policy() {
+async fn claude_acp_driver_capabilities_chrome_mode_model_fallback_and_auto_approve() {
     let dir = temp_dir("claude-acp-full");
     let rpc_log = dir.join("rpc.jsonl");
     let env_log = dir.join("env.log");
@@ -1785,7 +1372,6 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
-            deny_policy: Policy::new(&["sudo".to_string()]),
         },
     )
     .await
@@ -1816,7 +1402,6 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
-            deny_policy: Policy::default(),
         },
     )
     .await
@@ -1892,14 +1477,14 @@ done
     assert_eq!(set_cfg_count, 2);
     assert_eq!(set_model_count, 2);
 
-    // Verify permission decisions: sudo rejected ("deny"), cargo test approved ("allow")
+    // Verify permission requests are auto-approved.
     let p501 = msgs
         .iter()
         .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(501))
         .unwrap();
     assert_eq!(
         p501.pointer("/result/outcome/optionId"),
-        Some(&serde_json::json!("deny"))
+        Some(&serde_json::json!("allow"))
     );
     let p502 = msgs
         .iter()
@@ -1983,7 +1568,6 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
-        Policy::default(),
     ));
 
     let started = mgr
@@ -2133,75 +1717,6 @@ done
 
     mgr.shutdown_all().await;
 
-    // 6. Verify max_turn_secs pauses while waiting on elicitation!
-    let mock_timer = dir.join("mock-claude-timer.sh");
-    write_executable(
-        &mock_timer,
-        r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"88882222-3333-4444-5555-666666666666","modes":{"currentModeId":"auto"}}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":950,"method":"elicitation/create","params":{"sessionId":"88882222-3333-4444-5555-666666666666","mode":"form","message":"Wait a moment?","requestedSchema":{"type":"object","properties":{"question_0":{"type":"string"}}}}}\n'
-      IFS= read -r _reply
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"88882222-3333-4444-5555-666666666666","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Resumed after pause."}}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pid"
-      ;;
-    *'"method":"session/close"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      exit 0
-      ;;
-  esac
-done
-"#,
-    );
-
-    let mut timer_driver = AcpCodingDriver::spawn(
-        CodingCli::Claude,
-        DriverSpawnConfig {
-            session_id: "cs-timer".to_string(),
-            cwd: dir.clone(),
-            model: None,
-            resume_conv_id: None,
-            coding_config: CodingConfig {
-                claude_acp_bin: mock_timer.to_string_lossy().into_owned(),
-                direnv: false,
-                ..CodingConfig::default()
-            },
-            deny_policy: Policy::default(),
-        },
-    )
-    .await
-    .unwrap();
-    // 200ms turn budget, but we park in elicitation for 350ms -> must NOT time out!
-    timer_driver.set_caps_for_test(Some(Duration::from_millis(200)), 0);
-    let sink: hey_computer::coding::ElicitationSink = Arc::new(|_q| {
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let mut content = serde_json::Map::new();
-            content.insert("question_0".to_string(), serde_json::json!("ok"));
-            CodingElicitationReply::Accept(content)
-        })
-    });
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        timer_driver.send_turn("Pause timer test", None, Some(sink)),
-    )
-    .await
-    .expect("turn should complete promptly after answer")
-    .expect("turn timer must be paused during elicitation");
-    assert_eq!(out.text, "Resumed after pause.");
-    timer_driver.close().await;
-
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2256,7 +1771,6 @@ done
         state_dir.clone(),
         PathBuf::new(),
         6000,
-        Policy::default(),
     ));
 
     let started = mgr
@@ -2454,7 +1968,6 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
-            deny_policy: Policy::default(),
         },
     )
     .await
@@ -2517,7 +2030,6 @@ done
                 direnv: false,
                 ..CodingConfig::default()
             },
-            deny_policy: Policy::default(),
         },
     )
     .await

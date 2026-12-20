@@ -1065,15 +1065,6 @@
     || cfg.threads.networkRecoveryTimeoutSecs != null
     || cfg.threads.narrationMaxChars != null;
 
-  subagentsConfigured =
-    cfg.subagents.enable
-    != null
-    || cfg.subagents.profile != null
-    || cfg.subagents.maxConcurrent != null
-    || cfg.subagents.maxQueued != null
-    || cfg.subagents.maxTurnSecs != null
-    || cfg.subagents.maxToolCalls != null;
-
   projectsConfigured =
     cfg.projects.enable
     != null
@@ -1101,9 +1092,7 @@
     || cfg.coding.claudeChrome != null
     || cfg.coding.claudeBgWaitCeilingMs != null
     || cfg.coding.direnv != null
-    || cfg.coding.agyModel != null
-    || cfg.coding.maxTurnSecs != null
-    || cfg.coding.maxToolCalls != null;
+    || cfg.coding.agyModel != null;
 in {
   options.programs.hey-computer = {
     enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
@@ -1120,11 +1109,6 @@ in {
       default = {};
       example = literalExpression ''
         {
-          agent = {
-            inactivity_timeout_secs = 60;
-            max_turn_secs = 300;
-            max_tool_calls = 30;
-          };
           threads = {
             max_concurrent = 4;
             warm_ttl_secs = 1800;
@@ -1498,52 +1482,6 @@ in {
         type = types.nullOr (types.ints.between 0 1000);
         default = null;
         description = "Maximum plain-text characters for tool-call live status narration (`settings.threads.narration_max_chars`, 0..=1000, default `240`).";
-      };
-    };
-
-    subagents = {
-      enable = mkOption {
-        type = types.nullOr types.bool;
-        default = null;
-        description = ''
-          Enable or disable native synchronous subagents (`settings.subagents.enabled`).
-          When `null`, `[subagents]` is omitted from `config.toml` unless another
-          `subagents.*` option is set (falling back to the daemon default).
-        '';
-      };
-
-      profile = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = ''
-          Default named profile for delegated subagents (`settings.subagents.profile`).
-          When `null`, the daemon falls back to `routing.fast_profile` (if routing
-          is enabled) or base `[agent]`.
-        '';
-      };
-
-      maxConcurrent = mkOption {
-        type = types.nullOr types.ints.positive;
-        default = null;
-        description = "Maximum concurrent delegated subagent sessions (`settings.subagents.max_concurrent`, 1..=16).";
-      };
-
-      maxQueued = mkOption {
-        type = types.nullOr types.ints.positive;
-        default = null;
-        description = "Maximum queued delegated subagent requests (`settings.subagents.max_queued`, 1..=64).";
-      };
-
-      maxTurnSecs = mkOption {
-        type = types.nullOr types.number;
-        default = null;
-        description = "Hard wall-clock timeout in seconds per delegated subagent turn (`settings.subagents.max_turn_secs`, `0` disables).";
-      };
-
-      maxToolCalls = mkOption {
-        type = types.nullOr types.ints.unsigned;
-        default = null;
-        description = "Maximum distinct tool calls per delegated subagent turn (`settings.subagents.max_tool_calls`).";
       };
     };
 
@@ -2093,12 +2031,6 @@ in {
         description = "Hard wall-clock cap per restricted notification drafting turn in seconds.";
       };
 
-      maxToolCalls = mkOption {
-        type = types.ints.unsigned;
-        default = 0;
-        description = "Maximum tool calls per restricted notification drafting turn (`0` = notification text only).";
-      };
-
       draftTtlSecs = mkOption {
         type = types.number;
         default = 43200;
@@ -2369,18 +2301,6 @@ in {
         default = null;
         description = "Optional default model override for orchestrated `agy` sessions (`[coding].agy_model`).";
       };
-
-      maxTurnSecs = mkOption {
-        type = types.nullOr types.ints.unsigned;
-        default = null;
-        description = "Optional hard wall-clock turn timeout in seconds for orchestrated coding sessions (`[coding].max_turn_secs`, default `0` = unlimited).";
-      };
-
-      maxToolCalls = mkOption {
-        type = types.nullOr types.ints.unsigned;
-        default = null;
-        description = "Optional maximum tool calls per turn for orchestrated coding sessions (`[coding].max_tool_calls`, default `0` = unlimited).";
-      };
     };
 
     service.enable = mkOption {
@@ -2480,7 +2400,6 @@ in {
         max_queued = mkIf (cfg.notifications.maxQueued != null) (mkDefault cfg.notifications.maxQueued);
         max_hold_secs = mkDefault cfg.notifications.maxHoldSecs;
         max_turn_secs = mkDefault cfg.notifications.maxTurnSecs;
-        max_tool_calls = mkDefault cfg.notifications.maxToolCalls;
         draft_ttl_secs = mkDefault cfg.notifications.draftTtlSecs;
         drop_2fa_codes = mkDefault cfg.notifications.drop2faCodes;
         respect_dnd = mkDefault cfg.notifications.respectDnd;
@@ -2510,14 +2429,6 @@ in {
         network_recovery_timeout_secs = mkIf (cfg.threads.networkRecoveryTimeoutSecs != null) (mkDefault cfg.threads.networkRecoveryTimeoutSecs);
         narration_max_chars = mkIf (cfg.threads.narrationMaxChars != null) (mkDefault cfg.threads.narrationMaxChars);
       };
-      subagents = mkIf subagentsConfigured {
-        enabled = mkIf (cfg.subagents.enable != null) (mkDefault cfg.subagents.enable);
-        profile = mkIf (cfg.subagents.profile != null) (mkDefault cfg.subagents.profile);
-        max_concurrent = mkIf (cfg.subagents.maxConcurrent != null) (mkDefault cfg.subagents.maxConcurrent);
-        max_queued = mkIf (cfg.subagents.maxQueued != null) (mkDefault cfg.subagents.maxQueued);
-        max_turn_secs = mkIf (cfg.subagents.maxTurnSecs != null) (mkDefault cfg.subagents.maxTurnSecs);
-        max_tool_calls = mkIf (cfg.subagents.maxToolCalls != null) (mkDefault cfg.subagents.maxToolCalls);
-      };
       projects = mkIf projectsConfigured {
         enabled = mkIf (cfg.projects.enable != null) (mkDefault cfg.projects.enable);
         vault_dir = mkIf (cfg.projects.vaultDir != null) (mkDefault cfg.projects.vaultDir);
@@ -2543,8 +2454,6 @@ in {
         claude_bg_wait_ceiling_ms = mkIf (cfg.coding.claudeBgWaitCeilingMs != null) (mkDefault cfg.coding.claudeBgWaitCeilingMs);
         direnv = mkIf (cfg.coding.direnv != null) (mkDefault cfg.coding.direnv);
         agy_model = mkIf (cfg.coding.agyModel != null) (mkDefault cfg.coding.agyModel);
-        max_turn_secs = mkIf (cfg.coding.maxTurnSecs != null) (mkDefault cfg.coding.maxTurnSecs);
-        max_tool_calls = mkIf (cfg.coding.maxToolCalls != null) (mkDefault cfg.coding.maxToolCalls);
       };
     };
 

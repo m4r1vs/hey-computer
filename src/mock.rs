@@ -1014,13 +1014,11 @@ impl Mock {
             });
         let mcp_socket = mcp_cfg.as_ref().and_then(|cfg| {
             cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_SOCKET")
-                .or_else(|| cfg.pointer("/mcpServers/subagents/env/HEY_COMPUTER_SOCKET"))
                 .and_then(Value::as_str)
                 .map(String::from)
         });
         let mcp_actor = mcp_cfg.as_ref().and_then(|cfg| {
             cfg.pointer("/mcpServers/threads/env/HEY_COMPUTER_ACTOR")
-                .or_else(|| cfg.pointer("/mcpServers/subagents/env/HEY_COMPUTER_ACTOR"))
                 .and_then(Value::as_str)
                 .map(String::from)
         });

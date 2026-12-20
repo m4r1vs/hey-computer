@@ -134,7 +134,6 @@ pub enum PolicyLane {
     Standard,
     Restricted,
     Caller,
-    Subagent,
 }
 
 /// Reason category behind a [`LanePolicy`] denial.
@@ -211,38 +210,22 @@ pub const RESTRICTED_DENY_NAMES: &[&str] = &[
     "edit_file",
 ];
 
-/// Built-in `agy` tool names unconditionally denied across all non-restricted
-/// lanes (`Standard`, `Subagent`, and `Caller`) because they are unsupported in
-/// ACP mode or clash with `hey-computer`'s own `subagents` (`delegate`),
-/// `threads` (`ask_user`), and `hey-computer schedule` CLI.
+/// Built-in `agy` tool names unconditionally denied across non-restricted
+/// lanes (`Standard` and `Caller`) because they clash with `hey-computer`'s
+/// `threads` (`ask_user`) and `hey-computer schedule` CLI.
 ///
 /// Checked only against exact non-MCP ACP `toolCall.name` values (after lazy
 /// `call_mcp_tool` / `list_resources` / `read_resource` and eager `mcp_*`
-/// dispatch), so MCP tools (`threads/ask_user`, `subagents/delegate`, etc.) and
-/// shell commands (`hey-computer schedule`) are never falsely denied.
-pub const UNSUPPORTED_BUILTIN_DENY_NAMES: &[&str] = &[
-    "invoke_subagent",
-    "define_subagent",
-    "manage_subagents",
-    "run_workflow",
-    "swarm",
-    "send_message",
-    "schedule",
-    "ask_question",
-];
-
-/// Alias retained for built-in orchestration/clashing tool names denied in
-/// [`LanePolicy::subagent`] (and all other non-restricted lanes).
-pub const SUBAGENT_DENY_NAMES: &[&str] = UNSUPPORTED_BUILTIN_DENY_NAMES;
+/// dispatch), so MCP tools (`threads/ask_user`, etc.) and shell commands
+/// (`hey-computer schedule`) are never falsely denied.
+pub const UNSUPPORTED_BUILTIN_DENY_NAMES: &[&str] = &["schedule", "ask_question"];
 
 /// Per-lane permission profile hook.
 ///
 /// Interactive and background lanes enforce the configured shell deny list and
-/// allow configured MCP servers; restricted lanes (for Phase 6 reactive tasks)
+/// allow configured MCP servers (and native `agy` subagents); restricted lanes
 /// additionally refuse every mutating, network, search, subagent, workflow, and
-/// unknown tool kind/name and disable MCP; subagent lanes preserve main-agent
-/// read/write/shell/MCP parity while blocking `mcp-ui`, `subagents`, and
-/// built-in orchestration tools.
+/// unknown tool kind/name and disable MCP unless allowlisted.
 #[derive(Debug, Clone)]
 pub struct LanePolicy {
     lane: PolicyLane,
@@ -253,15 +236,11 @@ pub struct LanePolicy {
     /// Whether the internal `mcp-ui` server (`show_widget`, `propose_widget_template`)
     /// is permitted on this lane. Checked before the internal-server early-allow.
     pub allow_mcp_ui: bool,
-    /// Whether the internal `subagents` server (`delegate`) is permitted on this lane.
-    /// Checked before the internal-server early-allow (`false` on restricted and
-    /// subagent lanes so recursion depth is strictly <= 1).
-    pub allow_subagents: bool,
     /// Whether the internal `threads` server (`notify_user`, `ask_user`,
     /// `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`,
     /// `check_inbox`, `cancel_thread`) is permitted on this lane.
     /// Checked before the internal-server early-allow (`true` only on visible/human
-    /// standard turns; `false` on automated, restricted, subagent, and caller lanes).
+    /// standard turns; `false` on automated, restricted, and caller lanes).
     pub allow_threads: bool,
     /// Optional per-turn allowlist of MCP server names (`None` allows all
     /// configured servers when `allow_mcp` is true).
@@ -300,7 +279,6 @@ impl LanePolicy {
                 .collect(),
             allow_mcp: true,
             allow_mcp_ui: true,
-            allow_subagents: true,
             allow_threads: true,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
@@ -313,7 +291,7 @@ impl LanePolicy {
     /// Restricted read-only lane: refuses mutating, network, search, and
     /// unknown tool kinds (`RESTRICTED_DENY_KINDS`), blocks risky tool names
     /// (`RESTRICTED_DENY_NAMES`) even if reported as `"read"`, disables all
-    /// MCP servers (including internal `mcp-ui`, `subagents`, and `threads`) unless
+    /// MCP servers (including internal `mcp-ui` and `threads`) unless
     /// specific read-only `"server/tool"` entries are added via
     /// [`Self::with_allowed_mcp_tools`], and fails closed on filesystem reads
     /// (`allowed_read_paths = Some(vec![])`) unless explicit roots are granted
@@ -332,7 +310,6 @@ impl LanePolicy {
                 .collect(),
             allow_mcp: false,
             allow_mcp_ui: false,
-            allow_subagents: false,
             allow_threads: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
@@ -342,53 +319,10 @@ impl LanePolicy {
         }
     }
 
-    /// Subagent worker lane: same read/write file, shell (`execute`), web, and
-    /// MCP capabilities as the main agent (enforcing `base_deny`), while
-    /// structurally blocking `mcp-ui` (`allow_mcp_ui = false`), `subagents`
-    /// (`allow_subagents = false`, depth <= 1), `threads` (`allow_threads = false`),
-    /// and built-in orchestration tools (`SUBAGENT_DENY_NAMES`).
-    ///
-    /// When `caller_allowed_mcp_servers` is `Some`, it is intersected with
-    /// `profile_mcp_servers` so callers may narrow — never widen — the child
-    /// profile's MCP permissions.
-    pub fn subagent(
-        base_deny: &[String],
-        profile_mcp_servers: &[String],
-        caller_allowed_mcp_servers: Option<&[String]>,
-        known_mcp_servers: Vec<String>,
-    ) -> Self {
-        let effective_mcp = match caller_allowed_mcp_servers {
-            Some(requested) => profile_mcp_servers
-                .iter()
-                .filter(|s| requested.iter().any(|r| r == *s))
-                .cloned()
-                .collect(),
-            None => profile_mcp_servers.to_vec(),
-        };
-        Self {
-            lane: PolicyLane::Subagent,
-            deny_commands: Policy::new(base_deny),
-            deny_tool_kinds: Vec::new(),
-            deny_tool_names: SUBAGENT_DENY_NAMES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            allow_mcp: true,
-            allow_mcp_ui: false,
-            allow_subagents: false,
-            allow_threads: false,
-            allowed_mcp_servers: Some(effective_mcp),
-            allowed_mcp_tools: Vec::new(),
-            known_mcp_servers,
-            allowed_read_paths: None,
-            allowed_mcp_schema_agent_dir: None,
-        }
-    }
-
     /// Coding-CLI `--caller` lane: full trust for tools, MCP servers, Obsidian,
     /// and schedules (inheriting `config.permissions.deny` and configured MCP
     /// servers like [`Self::standard`]), while disabling `mcp-ui` (prevents
-    /// empty stdout widget-only turns), `subagents`, and `threads`, and adding
+    /// empty stdout widget-only turns) and `threads`, and adding
     /// `claude`, `agy`, `hey-computer ask`, and `hey-computer coding` to
     /// `deny_commands` to prevent recursive CLI spawning or re-entering
     /// `hey-computer ask` while still permitting non-recursive subcommands like
@@ -403,7 +337,6 @@ impl LanePolicy {
         let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
         for internal in [
             crate::mcp::INTERNAL_UI_MCP_SERVER,
-            crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER,
             crate::config::INTERNAL_THREADS_MCP_SERVER,
         ] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
@@ -414,13 +347,12 @@ impl LanePolicy {
             lane: PolicyLane::Caller,
             deny_commands: Policy::new(&deny),
             deny_tool_kinds: Vec::new(),
-            deny_tool_names: SUBAGENT_DENY_NAMES
+            deny_tool_names: UNSUPPORTED_BUILTIN_DENY_NAMES
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
             allow_mcp: true,
             allow_mcp_ui: false,
-            allow_subagents: false,
             allow_threads: false,
             allowed_mcp_servers: None,
             allowed_mcp_tools: Vec::new(),
@@ -438,12 +370,6 @@ impl LanePolicy {
     /// Whether this policy governs a restricted lane.
     pub fn is_restricted(&self) -> bool {
         self.lane == PolicyLane::Restricted
-    }
-
-    /// Control whether this lane may call the internal `subagents` MCP server.
-    pub fn with_subagents(mut self, allow: bool) -> Self {
-        self.allow_subagents = allow;
-        self
     }
 
     /// Control whether this lane may call the internal `threads` MCP server.
@@ -582,17 +508,6 @@ impl LanePolicy {
                     }
                 };
             }
-            if server.as_deref() == Some(crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER) {
-                return if self.allow_subagents {
-                    ToolDecision::Allow
-                } else {
-                    ToolDecision::Deny {
-                        tag: "mcp".to_string(),
-                        detail,
-                        source: DenySource::Mcp,
-                    }
-                };
-            }
             if server.as_deref() == Some(crate::config::INTERNAL_THREADS_MCP_SERVER) {
                 return if self.allow_threads {
                     ToolDecision::Allow
@@ -641,20 +556,6 @@ impl LanePolicy {
             }
             if mcp_name.starts_with(&format!("mcp_{}_", crate::mcp::INTERNAL_UI_MCP_SERVER)) {
                 return if self.allow_mcp_ui {
-                    ToolDecision::Allow
-                } else {
-                    ToolDecision::Deny {
-                        tag: "mcp".to_string(),
-                        detail: mcp_name.to_string(),
-                        source: DenySource::Mcp,
-                    }
-                };
-            }
-            if mcp_name.starts_with(&format!(
-                "mcp_{}_",
-                crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
-            )) {
-                return if self.allow_subagents {
                     ToolDecision::Allow
                 } else {
                     ToolDecision::Deny {
@@ -2238,128 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_policy_subagent_has_rw_parity_blocks_ui_and_recursion_and_intersects_mcp() {
-        use serde_json::json;
-
-        // Standard lane allows `subagents` even with an explicit `mcp_servers` allowlist,
-        // and blocks it when `with_subagents(false)` is set.
-        let std_scoped = LanePolicy::standard(&["sudo".to_string()])
-            .with_subagents(true)
-            .with_mcp_servers(Some(vec!["nixos".to_string()]));
-        let std_disabled = LanePolicy::standard(&["sudo".to_string()])
-            .with_subagents(false)
-            .with_mcp_servers(Some(vec!["nixos".to_string()]));
-        for sub_call in [
-            json!({"toolCall": {
-                "kind": "execute",
-                "name": "call_mcp_tool",
-                "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}
-            }}),
-            json!({"toolCall": {
-                "kind": "other",
-                "name": "mcp_subagents_delegate"
-            }}),
-        ] {
-            assert_eq!(
-                std_scoped.evaluate_permission(&sub_call),
-                PermissionDecision::Allow,
-                "standard lane with subagents enabled should allow {sub_call}"
-            );
-            assert!(
-                matches!(
-                    std_disabled.evaluate_permission(&sub_call),
-                    PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
-                ),
-                "standard lane with subagents disabled must deny {sub_call}"
-            );
-        }
-
-        // Subagent lane: intersects caller allowlist with profile allowlist.
-        let profile_mcp = vec![
-            "google-workspace".to_string(),
-            "slack".to_string(),
-            "linear".to_string(),
-        ];
-        let caller_mcp = vec![
-            "google-workspace".to_string(),
-            "unconfigured-extra".to_string(),
-        ];
-        let sub_policy = LanePolicy::subagent(
-            &["sudo".to_string(), "pkexec".to_string()],
-            &profile_mcp,
-            Some(&caller_mcp),
-            vec![
-                "google-workspace".to_string(),
-                "slack".to_string(),
-                "linear".to_string(),
-                "mcp-ui".to_string(),
-                "subagents".to_string(),
-            ],
-        );
-        assert!(sub_policy.allow_mcp);
-        assert!(!sub_policy.allow_mcp_ui);
-        assert!(!sub_policy.allow_subagents);
-        assert_eq!(
-            sub_policy.allowed_mcp_servers.as_deref(),
-            Some(&["google-workspace".to_string()][..])
-        );
-
-        // Allowed in subagent lane: read/write/edit/execute/web + intersected MCP server.
-        for allowed in [
-            json!({"toolCall": {"kind": "read", "name": "read_file", "title": "note.md"}}),
-            json!({"toolCall": {"kind": "edit", "name": "write_file", "title": "note.md"}}),
-            json!({"toolCall": {"kind": "edit", "name": "edit_file", "title": "note.md"}}),
-            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "rg TODO notes/"}}}),
-            json!({"toolCall": {"kind": "fetch", "name": "read_url_content"}}),
-            json!({"toolCall": {"kind": "search", "name": "search_web"}}),
-            json!({"toolCall": {
-                "kind": "execute",
-                "name": "call_mcp_tool",
-                "rawInput": {"ServerName": "google-workspace", "ToolName": "get_events"}
-            }}),
-            json!({"toolCall": {
-                "kind": "other",
-                "name": "mcp_google-workspace_get_events"
-            }}),
-        ] {
-            assert_eq!(
-                sub_policy.evaluate_permission(&allowed),
-                PermissionDecision::Allow,
-                "expected subagent policy to allow {allowed}"
-            );
-        }
-
-        // Denied in subagent lane: permissions.deny, mcp-ui, subagents, built-in orchestration,
-        // and MCP servers outside the intersection.
-        for blocked in [
-            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "sudo id"}}}),
-            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "pkexec sh"}}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
-            json!({"toolCall": {"kind": "other", "name": "mcp_mcp-ui_show_widget"}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}}}),
-            json!({"toolCall": {"kind": "other", "name": "mcp_subagents_delegate"}}),
-            json!({"toolCall": {"kind": "other", "name": "invoke_subagent"}}),
-            json!({"toolCall": {"kind": "other", "name": "define_subagent"}}),
-            json!({"toolCall": {"kind": "other", "name": "manage_subagents"}}),
-            json!({"toolCall": {"kind": "other", "name": "run_workflow"}}),
-            json!({"toolCall": {"kind": "other", "name": "swarm"}}),
-            json!({"toolCall": {"kind": "other", "name": "send_message"}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "slack", "ToolName": "conversations_history"}}}),
-            json!({"toolCall": {"kind": "other", "name": "mcp_slack_conversations_history"}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "unconfigured-extra", "ToolName": "ping"}}}),
-        ] {
-            assert!(
-                matches!(
-                    sub_policy.evaluate_permission(&blocked),
-                    PermissionDecision::Deny { .. }
-                ),
-                "expected subagent policy to deny {blocked}"
-            );
-        }
-    }
-
-    #[test]
-    fn caller_lane_policy_allows_tools_and_mcp_while_blocking_ui_subagents_and_recursion() {
+    fn caller_lane_policy_allows_tools_and_mcp_while_blocking_ui_and_recursion() {
         use serde_json::json;
 
         let mut cfg = crate::config::Config::default();
@@ -2381,13 +2161,11 @@ mod tests {
         let policy = LanePolicy::caller(&cfg);
         assert!(policy.allow_mcp);
         assert!(!policy.allow_mcp_ui);
-        assert!(!policy.allow_subagents);
         assert!(policy.known_mcp_servers.iter().any(|s| s == "slack"));
         assert!(policy.known_mcp_servers.iter().any(|s| s == "linear"));
         assert!(policy.known_mcp_servers.iter().any(|s| s == "mcp-ui"));
-        assert!(policy.known_mcp_servers.iter().any(|s| s == "subagents"));
 
-        // Normal commands, file edits, web, schedules, and configured MCP servers are allowed.
+        // Normal commands, file edits, web, schedules, native subagents, and configured MCP servers are allowed.
         for allowed in [
             json!({"toolCall": {"kind": "read", "name": "read_file", "title": "vault/note.md"}}),
             json!({"toolCall": {"kind": "edit", "name": "write_file", "title": "vault/note.md"}}),
@@ -2398,6 +2176,7 @@ mod tests {
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer memory add 'note'"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer recall --query nix"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule list"}}}),
+            json!({"toolCall": {"kind": "other", "name": "invoke_subagent"}}),
             json!({"toolCall": {
                 "kind": "execute",
                 "name": "call_mcp_tool",
@@ -2412,8 +2191,7 @@ mod tests {
             );
         }
 
-        // Denied: inherited permissions.deny, mcp-ui, subagents, built-in orchestration,
-        // and coding-CLI / self-recursion commands (`claude`, `agy`, `hey-computer`).
+        // Denied: inherited permissions.deny, mcp-ui, and coding-CLI / self-recursion commands.
         for blocked in [
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "sudo id"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "claude -p hi"}}}),
@@ -2424,9 +2202,6 @@ mod tests {
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "env FOO=1 bash -c 'hey-computer ask hi'"}}}),
             json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
             json!({"toolCall": {"kind": "other", "name": "mcp_mcp-ui_show_widget"}}),
-            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}}}),
-            json!({"toolCall": {"kind": "other", "name": "mcp_subagents_delegate"}}),
-            json!({"toolCall": {"kind": "other", "name": "invoke_subagent"}}),
         ] {
             assert!(
                 matches!(
@@ -2582,10 +2357,10 @@ EOF
         let info = caller.denied_update_info(&caller_shell).unwrap();
         assert!(!info.abort_on_in_progress);
 
-        // Built-in orchestration tool (`deny_tool_names`) on caller/subagent lanes
+        // Clashing built-in tool (`deny_tool_names`) on caller lane
         // aborts immediately on `in_progress` because `agy` auto-executes it.
-        let sub_builtin = json!({"kind": "other", "name": "invoke_subagent"});
-        let info = caller.denied_update_info(&sub_builtin).unwrap();
+        let clashing_builtin = json!({"kind": "other", "name": "ask_question"});
+        let info = caller.denied_update_info(&clashing_builtin).unwrap();
         assert!(info.abort_on_in_progress);
 
         // Restricted lane ALWAYS aborts immediately on `in_progress`.
@@ -2617,14 +2392,6 @@ EOF
             .with_known_mcp_servers(vec!["google-workspace".to_string()])
             .with_allowed_mcp_tools(vec!["google-workspace/get_events".to_string()]);
         assert!(!restricted_cal.allows_threads());
-
-        let subagent = LanePolicy::subagent(
-            &["sudo".to_string()],
-            &["google-workspace".to_string()],
-            None,
-            vec!["google-workspace".to_string(), "threads".to_string()],
-        );
-        assert!(!subagent.allows_threads());
 
         let caller_cfg = crate::config::Config::default();
         let caller = LanePolicy::caller(&caller_cfg);
@@ -2670,13 +2437,7 @@ EOF
                 PermissionDecision::Allow,
                 "standard empty mcp_servers allowlist should still allow {call}"
             );
-            for denied_policy in [
-                &std_automated,
-                &restricted,
-                &restricted_cal,
-                &subagent,
-                &caller,
-            ] {
+            for denied_policy in [&std_automated, &restricted, &restricted_cal, &caller] {
                 assert!(
                     matches!(
                         denied_policy.evaluate_permission(call),
@@ -2732,31 +2493,15 @@ EOF
         );
 
         let standard = LanePolicy::standard(&["sudo".to_string()]);
-        let subagent = LanePolicy::subagent(
-            &["sudo".to_string()],
-            &["slack".to_string(), "cal".to_string()],
-            None,
-            vec!["slack".to_string(), "cal".to_string()],
-        );
         let caller = LanePolicy::caller(&caller_cfg);
         let restricted = LanePolicy::restricted();
 
-        // Every unsupported/clashing built-in `agy` tool is denied on every lane
-        // (even if reported with `kind: "read"` or mixed case) and aborts on `in_progress`.
-        for tool_name in [
-            "invoke_subagent",
-            "define_subagent",
-            "manage_subagents",
-            "run_workflow",
-            "swarm",
-            "send_message",
-            "schedule",
-            "ask_question",
-            "ASK_QUESTION",
-        ] {
+        // Clashing built-in `agy` tools (`schedule`, `ask_question`) are denied on every lane
+        // (even if reported with `kind: "read"` or mixed case) and abort on `in_progress`.
+        for tool_name in ["schedule", "ask_question", "ASK_QUESTION"] {
             for kind in ["other", "read"] {
                 let perm = json!({"toolCall": {"kind": kind, "name": tool_name}});
-                for policy in [&standard, &subagent, &caller, &restricted] {
+                for policy in [&standard, &caller, &restricted] {
                     assert!(
                         matches!(
                             policy.evaluate_permission(&perm),
@@ -2782,10 +2527,37 @@ EOF
             }
         }
 
+        // Native `agy` subagent/workflow tools are allowed on Standard & Caller,
+        // and still denied on Restricted.
+        for native_sub in [
+            "invoke_subagent",
+            "define_subagent",
+            "manage_subagents",
+            "run_workflow",
+            "send_message",
+        ] {
+            let perm = json!({"toolCall": {"kind": "other", "name": native_sub}});
+            for policy in [&standard, &caller] {
+                assert_eq!(
+                    policy.evaluate_permission(&perm),
+                    PermissionDecision::Allow,
+                    "{:?} lane must allow native `{native_sub}`",
+                    policy.lane()
+                );
+            }
+            assert!(
+                matches!(
+                    restricted.evaluate_permission(&perm),
+                    PermissionDecision::Deny { .. }
+                ),
+                "restricted lane must deny `{native_sub}`"
+            );
+        }
+
         // Shell `hey-computer schedule ...`, `read_file` on schedule files, and
         // MCP tools whose tool name happens to match (`threads/ask_user`,
-        // `subagents/delegate`, `slack/send_message`, `cal/schedule`) are NEVER
-        // falsely denied by `UNSUPPORTED_BUILTIN_DENY_NAMES`.
+        // `slack/send_message`, `cal/schedule`) are NEVER falsely denied by
+        // `UNSUPPORTED_BUILTIN_DENY_NAMES`.
         for allowed in [
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule list"}}}),
             json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "hey-computer schedule add remind --schedule 'in 5m' --prompt hi"}}}),
@@ -2795,7 +2567,7 @@ EOF
             json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "cal", "ToolName": "schedule"}}}),
             json!({"toolCall": {"kind": "other", "name": "mcp_cal_schedule"}}),
         ] {
-            for policy in [&standard, &subagent, &caller] {
+            for policy in [&standard, &caller] {
                 assert_eq!(
                     policy.evaluate_permission(&allowed),
                     PermissionDecision::Allow,

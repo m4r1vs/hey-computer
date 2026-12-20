@@ -51,10 +51,6 @@ pub fn prepare(config: &Config) -> Result<()> {
     println!("workspace:       {}", paths.workspace.display());
     println!("artifacts:       {}", paths.artifacts.display());
     println!("memory:          {}", paths.memory);
-    println!(
-        "agents.md:       {}",
-        environment::format_agents_md_size_summary(paths.agents_md_bytes)
-    );
     println!("agent command:   {:?}", paths.agent_command(config));
     println!(
         "settings:        {}",

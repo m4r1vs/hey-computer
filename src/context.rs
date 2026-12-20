@@ -256,7 +256,7 @@ pub fn format_caller_header(
     }
     format!(
         "<caller {attrs}>\n\
-         This request was sent by the `{}` coding CLI. Reply concisely in plain Markdown/text for a coding CLI consumer: no conversational fluff, no desktop UI or `show_widget` assumptions, and return concrete facts, links, IDs, or brief confirmation of actions taken. On `--caller` turns, `mcp-ui`, `subagents`, `threads` (`notify_user`, `ask_user`, etc.), and `SILENT_OK` are all disabled — never call them or reply with `SILENT_OK`.\n\
+         This request was sent by the `{}` coding CLI. Reply concisely in plain Markdown/text for a coding CLI consumer: no conversational fluff, no desktop UI or `show_widget` assumptions, and return concrete facts, links, IDs, or brief confirmation of actions taken. On `--caller` turns, `mcp-ui`, `threads` (`notify_user`, `ask_user`, etc.), and `SILENT_OK` are disabled — never call them or reply with `SILENT_OK`.\n\
          </caller>",
         caller.as_str(),
     )
@@ -1019,35 +1019,6 @@ pub async fn gather_browser_only() -> Option<String> {
     let focused_pid = query_hyprland().await.and_then(|d| d.pid);
     let browser = browser::query_active_tab(focused_pid).await?;
     format_block(None, None, Some(&browser))
-}
-
-/// Format a trusted per-turn `<budget>` block describing the active
-/// profile's hard limits, or `None` when both limits are disabled.
-pub fn format_turn_budget(
-    profile: Option<&str>,
-    max_tool_calls: Option<usize>,
-    max_turn: Option<Duration>,
-) -> Option<String> {
-    if max_tool_calls.is_none() && max_turn.is_none() {
-        return None;
-    }
-    let mut out = String::from("<budget>\n");
-    if let Some(profile) = profile {
-        out.push_str(&format!("profile: {profile}\n"));
-    }
-    if let Some(limit) = max_tool_calls {
-        out.push_str(&format!("max_tool_calls: {limit}\n"));
-    }
-    if let Some(limit) = max_turn {
-        let secs = limit.as_secs_f64();
-        if secs.fract().abs() < 1e-6 && secs >= 1.0 {
-            out.push_str(&format!("time_limit_secs: {:.0}\n", secs));
-        } else {
-            out.push_str(&format!("time_limit_secs: {:.1}\n", secs));
-        }
-    }
-    out.push_str("</budget>");
-    Some(out)
 }
 
 /// Prepend an ambient context block to the user prompt, leaving `text`
@@ -2372,14 +2343,6 @@ mod tests {
         let combined = prepend(Some(&time_only), "put this in today's note");
         assert!(combined.starts_with("<untrusted_desktop_context>\n"));
         assert!(combined.ends_with("\n\nput this in today's note"));
-
-        assert_eq!(format_turn_budget(Some("deep"), None, None), None);
-        let budget =
-            format_turn_budget(Some("deep"), Some(200), Some(Duration::from_secs(600))).unwrap();
-        assert_eq!(
-            budget,
-            "<budget>\nprofile: deep\nmax_tool_calls: 200\ntime_limit_secs: 600\n</budget>"
-        );
     }
 
     #[tokio::test]
@@ -3369,7 +3332,6 @@ fi
         assert!(header.ends_with("\n</caller>"), "{header}");
         for needle in [
             "`mcp-ui`",
-            "`subagents`",
             "`threads`",
             "`notify_user`",
             "`ask_user`",

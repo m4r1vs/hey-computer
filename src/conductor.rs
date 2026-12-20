@@ -7,11 +7,11 @@
 //! transitions (start, restart, idle stop, warm LRU session pool eviction,
 //! queueing, and shutdown) stay serialized inside `Conductor::run`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,7 @@ use crate::context::{self, ContextProvider, SystemContext};
 use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
-use crate::mcp::{
-    INTERNAL_SUBAGENT_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER,
-};
+use crate::mcp::{INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER};
 use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
 use crate::present::{Presentation, Presenter};
 use crate::protocol::{
@@ -59,9 +57,6 @@ const MAX_RESTART_DELAY: Duration = Duration::from_secs(MAX_RESTART_DELAY_SECS a
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 /// How often an idle warm conductor checks whether configured memory files changed.
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Upper bound on internal `<agent_dir>/.../mcp/` schema `read_file` calls
-/// exempted from `max_tool_calls` within a single turn.
-const MAX_EXEMPT_SCHEMA_READS: usize = 64;
 /// Maximum turns loaded from `history.db` when seeding a closed `reply_to` thread.
 const MAX_SEEDED_HISTORY_TURNS: usize = 12;
 /// Maximum characters injected inside `<untrusted_conversation_history>`.
@@ -239,17 +234,6 @@ pub struct AskParams {
     pub thread_hop: u8,
 }
 
-/// Parameters submitted to [`Handle::delegate`].
-pub struct DelegateParams {
-    pub role: String,
-    pub prompt: String,
-    pub profile: Option<String>,
-    pub allowed_mcp_servers: Option<Vec<String>>,
-    pub parent_session: Option<String>,
-    /// The parent's actor: a subagent of automated work runs on the API-key agent.
-    pub actor: Actor,
-}
-
 /// Bounded settle wait right after `initialize` so remote HTTP/SSE MCP servers
 /// finish writing their lazy schema directories before the first `session/new`
 /// snapshots `<mcp_servers>`.
@@ -411,13 +395,6 @@ fn turn_is_automated(turn: &TurnRecord) -> bool {
             turn.origin,
             TurnOrigin::Schedule | TurnOrigin::ScheduleScript | TurnOrigin::Distill
         )
-}
-
-/// Handle returned by [`Handle::delegate`] to await or cancel a delegated subagent turn.
-pub struct DelegateHandle {
-    pub id: u64,
-    pub token: Arc<CancelToken>,
-    pub reply: oneshot::Receiver<Reply>,
 }
 
 /// What became of a request.
@@ -602,141 +579,6 @@ impl Ask {
     }
 }
 
-struct DelegateRequest {
-    id: u64,
-    params: DelegateParams,
-    reply: oneshot::Sender<Reply>,
-    token: Arc<CancelToken>,
-}
-
-struct SubagentTask {
-    id: u64,
-    role: String,
-    prompt: String,
-    profile: Option<String>,
-    allowed_mcp_servers: Option<Vec<String>>,
-    parent_turn_id: Option<u64>,
-    reply: oneshot::Sender<Reply>,
-    token: Arc<CancelToken>,
-}
-
-struct SubagentFinished {
-    id: u64,
-    role: String,
-    parent_turn_id: Option<u64>,
-    session: String,
-    started: Instant,
-    reply: oneshot::Sender<Reply>,
-    token: Arc<CancelToken>,
-    end: TurnEnd,
-}
-
-/// Shared correlation state between a running parent turn and any synchronous
-/// child `Delegate` turns it spawns.
-struct ParentDelegateState {
-    active_subagents: AtomicUsize,
-    closed: AtomicBool,
-    inflight_mcp_calls: Mutex<HashMap<String, Option<String>>>,
-    children: Mutex<Vec<Arc<CancelToken>>>,
-    activity: Notify,
-    wake_tx: mpsc::UnboundedSender<Message>,
-}
-
-impl ParentDelegateState {
-    fn new(wake_tx: mpsc::UnboundedSender<Message>) -> Self {
-        Self {
-            active_subagents: AtomicUsize::new(0),
-            closed: AtomicBool::new(false),
-            inflight_mcp_calls: Mutex::new(HashMap::new()),
-            children: Mutex::new(Vec::new()),
-            activity: Notify::new(),
-            wake_tx,
-        }
-    }
-
-    fn record_mcp_call(&self, tc_id: String, role: Option<String>) {
-        if let Ok(mut map) = self.inflight_mcp_calls.lock() {
-            map.insert(tc_id, role);
-        }
-    }
-
-    fn finish_mcp_call(&self, tc_id: &str) {
-        if let Ok(mut map) = self.inflight_mcp_calls.lock() {
-            map.remove(tc_id);
-        }
-    }
-
-    fn matches_role(&self, role: &str) -> bool {
-        let needle = role.trim();
-        self.inflight_mcp_calls.lock().ok().is_some_and(|map| {
-            map.values().any(|r| {
-                r.as_deref()
-                    .is_some_and(|r| r.trim().eq_ignore_ascii_case(needle))
-            })
-        })
-    }
-
-    fn has_inflight_mcp(&self) -> bool {
-        self.inflight_mcp_calls
-            .lock()
-            .ok()
-            .is_some_and(|map| !map.is_empty())
-    }
-
-    fn has_active_children(&self) -> bool {
-        self.active_subagents.load(Ordering::SeqCst) > 0
-    }
-
-    fn register_child(&self, token: Arc<CancelToken>) -> bool {
-        let Ok(mut children) = self.children.lock() else {
-            return false;
-        };
-        if self.closed.load(Ordering::SeqCst) {
-            return false;
-        }
-        children.push(token);
-        self.active_subagents.fetch_add(1, Ordering::SeqCst);
-        self.activity.notify_waiters();
-        true
-    }
-
-    fn finish_child(&self) {
-        let _ = self
-            .active_subagents
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
-        self.activity.notify_waiters();
-    }
-
-    fn close_and_cancel_children(&self, reason: FailReason) {
-        self.closed.store(true, Ordering::SeqCst);
-        let tokens: Vec<Arc<CancelToken>> = self
-            .children
-            .lock()
-            .map(|mut guard| guard.drain(..).collect())
-            .unwrap_or_default();
-        let mut any_cancelled = false;
-        for child in tokens {
-            if child.cancel(reason) {
-                any_cancelled = true;
-            }
-        }
-        if let Ok(mut map) = self.inflight_mcp_calls.lock() {
-            map.clear();
-        }
-        self.activity.notify_waiters();
-        if any_cancelled {
-            let _ = self.wake_tx.send(Message::Wake);
-        }
-    }
-}
-
-struct ActiveParent {
-    session: String,
-    state: Arc<ParentDelegateState>,
-}
-
 /// External subscriber attached to a live turn (`Attach`, `NeedsAttention`
 /// continuation, or absorbed `UserFollowUp`).
 pub struct Subscriber {
@@ -828,20 +670,11 @@ struct RunningHandles {
     steer_flag: Arc<AtomicBool>,
     attach_target: Arc<Mutex<Option<u64>>>,
     attach_notify: Arc<Notify>,
-    question_notified: Arc<Notify>,
     is_needs_attention: Arc<AtomicBool>,
     saw_side_effect_tool: Arc<AtomicBool>,
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     pending_coding_wait: Arc<Mutex<Option<Vec<String>>>>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
-}
-
-impl RunningHandles {
-    fn has_inflight_threads_tool(&self, tool_name: &str) -> bool {
-        self.inflight_threads_calls
-            .lock()
-            .is_ok_and(|calls| calls.iter().any(|(_, name)| name == tool_name))
-    }
 }
 
 struct RunningThreadState {
@@ -901,7 +734,6 @@ type ThreadCancelResult = std::result::Result<(Option<u64>, Vec<u64>), String>;
 
 enum Message {
     Ask(Box<Ask>),
-    Delegate(Box<DelegateRequest>),
     TriageNotification {
         prompt: String,
         token: Arc<CancelToken>,
@@ -1070,9 +902,6 @@ struct Shared {
     /// Active or queued restricted tasks indexed by task id.
     restricted_tasks: HashMap<u64, Arc<CancelToken>>,
     restricted_queued: usize,
-    /// Active or queued delegated subagent turns indexed by monotonic id.
-    subagent_tasks: HashMap<u64, Arc<CancelToken>>,
-    subagent_queued: usize,
     /// Active or queued `--caller` turns indexed by monotonic id.
     caller_tasks: HashMap<u64, Arc<CancelToken>>,
     caller_queued: usize,
@@ -1083,12 +912,10 @@ struct Shared {
     /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
     /// agent's, which keyring handling and the status bar read.
     automated_agent: AgentState,
-    agents_md_bytes: Option<usize>,
-    automated_agents_md_bytes: Option<usize>,
     handled: u64,
     /// Optional daemon coding-session manager notified on conductor terminal
-    /// aborts (`TurnTimeout`, `ToolLimit`, `Quiet`, `DeniedTool`,
-    /// `FabricatedProtocolTag`, etc.) to cascade-stop child coding sessions.
+    /// aborts (`TurnTimeout`, `DeniedTool`, etc.) to cascade-stop child coding
+    /// sessions.
     coding_manager: Option<Arc<crate::coding::CodingManager>>,
 }
 
@@ -1441,71 +1268,6 @@ impl Handle {
             .map_err(|_| "the assistant conductor stopped".to_string())?;
         rx.await
             .map_err(|_| "the assistant conductor dropped the reply".to_string())?
-    }
-
-    /// Queue a synchronous delegated subagent turn on the isolated subagent lane.
-    /// Never writes to `history.db` or invokes the desktop presenter.
-    pub fn delegate(
-        &self,
-        params: DelegateParams,
-    ) -> std::result::Result<DelegateHandle, (FailReason, String)> {
-        let target = self.route(params.actor)?.clone();
-        if !self.config.subagents.enabled {
-            return Err((
-                FailReason::Denied,
-                "subagents are disabled in configuration".to_string(),
-            ));
-        }
-        if let Some(profile) = params.profile.as_deref()
-            && let Err(msg) = self.config.resolve_profile(Some(profile))
-        {
-            return Err((FailReason::AgentError, msg));
-        }
-        let token = Arc::new(CancelToken::default());
-        let id = {
-            let mut shared = self
-                .shared
-                .lock()
-                .expect("the shared state is never poisoned");
-            if shared.subagent_queued >= self.config.subagents.max_queued {
-                return Err((
-                    FailReason::LimitReached,
-                    format!(
-                        "too many subagents queued (limit {})",
-                        self.config.subagents.max_queued
-                    ),
-                ));
-            }
-            shared.next_id += 1;
-            let id = shared.next_id;
-            shared.subagent_tasks.insert(id, Arc::clone(&token));
-            shared.subagent_queued += 1;
-            id
-        };
-        let (tx, rx) = oneshot::channel();
-        if let Err(mpsc::error::SendError(Message::Delegate(req))) =
-            target.send(Message::Delegate(Box::new(DelegateRequest {
-                id,
-                params,
-                reply: tx,
-                token: Arc::clone(&token),
-            })))
-        {
-            if let Ok(mut shared) = self.shared.lock() {
-                shared.subagent_tasks.remove(&id);
-                shared.subagent_queued = shared.subagent_queued.saturating_sub(1);
-            }
-            let _ = req.reply.send(Reply::Failed {
-                id,
-                reason: FailReason::AgentDown,
-                message: "the daemon is shutting down".to_string(),
-            });
-        }
-        Ok(DelegateHandle {
-            id,
-            token,
-            reply: rx,
-        })
     }
 
     /// Run Stage 1 ultra-fast binary notification triage (`true`/`false`) in
@@ -2149,8 +1911,6 @@ impl Handle {
                 }
             } else if let Some(token) = shared.restricted_tasks.get(&target) {
                 matched = token.cancel(reason).then_some(target);
-            } else if let Some(token) = shared.subagent_tasks.get(&target) {
-                matched = token.cancel(reason).then_some(target);
             } else if let Some(token) = shared.caller_tasks.get(&target) {
                 matched = token.cancel(reason).then_some(target);
             }
@@ -2241,8 +2001,6 @@ impl Handle {
             speaking,
             speaking_turn_id,
             running_schedules: Vec::new(),
-            agents_md_bytes: shared.agents_md_bytes,
-            automated_agents_md_bytes: shared.automated_agents_md_bytes,
             mcp_oauth_warnings: Vec::new(),
         }
     }
@@ -2399,15 +2157,11 @@ pub fn spawn_with_full_deps(
         unaccepted_automated_asks: 0,
         restricted_tasks: HashMap::new(),
         restricted_queued: 0,
-        subagent_tasks: HashMap::new(),
-        subagent_queued: 0,
         caller_tasks: HashMap::new(),
         caller_queued: 0,
         caller_orchestrated_sessions: HashMap::new(),
         agent: AgentState::Down,
         automated_agent: AgentState::Down,
-        agents_md_bytes: None,
-        automated_agents_md_bytes: None,
         handled: 0,
         coding_manager: None,
     }));
@@ -2511,13 +2265,8 @@ impl Conductor {
     ) -> (Self, mpsc::UnboundedSender<Message>) {
         let (messages, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
         let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
-        for internal in [
-            INTERNAL_UI_MCP_SERVER,
-            INTERNAL_SUBAGENT_MCP_SERVER,
-            INTERNAL_THREADS_MCP_SERVER,
-        ] {
+        for internal in [INTERNAL_UI_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER] {
             if !known_mcp_servers.iter().any(|s| s == internal) {
                 known_mcp_servers.push(internal.to_string());
             }
@@ -2527,7 +2276,6 @@ impl Conductor {
             serves_restricted,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
-                    .with_subagents(config.subagents.enabled)
                     .with_allow_threads(credential != Credential::ApiKey)
                     .with_known_mcp_servers(known_mcp_servers),
             ),
@@ -2546,8 +2294,6 @@ impl Conductor {
             inbox_tx: messages.clone(),
             done_tx,
             done_rx,
-            subagent_done_tx,
-            subagent_done_rx,
             stop: Arc::clone(&deps.stop),
             live: None,
             paths: None,
@@ -2556,12 +2302,8 @@ impl Conductor {
             in_flight_project_overrides: HashMap::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),
-            subagent_active: HashSet::new(),
-            subagent_queue: VecDeque::new(),
             caller_active: HashSet::new(),
             caller_queue: VecDeque::new(),
-            active_parents: HashMap::new(),
-            recently_cancelled_sessions: VecDeque::new(),
             triage_active: 0,
             failures: 0,
             restart_at: None,
@@ -2589,7 +2331,6 @@ enum SessionLane {
     RoutingTriage,
     RestrictedTriage,
     RestrictedEnrich,
-    Subagent,
 }
 
 /// A running agent process shared by concurrent lanes.
@@ -2645,8 +2386,6 @@ struct Conductor {
     inbox_tx: mpsc::UnboundedSender<Message>,
     done_tx: mpsc::UnboundedSender<TurnFinished>,
     done_rx: mpsc::UnboundedReceiver<TurnFinished>,
-    subagent_done_tx: mpsc::UnboundedSender<SubagentFinished>,
-    subagent_done_rx: mpsc::UnboundedReceiver<SubagentFinished>,
     stop: Arc<CancelToken>,
     live: Option<Live>,
     paths: Option<Paths>,
@@ -2659,12 +2398,8 @@ struct Conductor {
     in_flight_project_overrides: HashMap<u64, Option<String>>,
     restricted_active: HashSet<u64>,
     restricted_queue: VecDeque<Ask>,
-    subagent_active: HashSet<u64>,
-    subagent_queue: VecDeque<SubagentTask>,
     caller_active: HashSet<u64>,
     caller_queue: VecDeque<Ask>,
-    active_parents: HashMap<u64, ActiveParent>,
-    recently_cancelled_sessions: VecDeque<String>,
     triage_active: usize,
     /// Agent deaths in a row, for the restart back-off.
     failures: u32,
@@ -2716,27 +2451,14 @@ struct TurnEnd {
 enum Step {
     Responded(Result<Result<Value, CallError>, oneshot::error::RecvError>),
     Event(Option<SessionEvent>),
-    DelegateActivity,
-    QuestionStateChanged,
     AttachRedirect,
-    Quiet,
     TurnTimeout,
     Cancelled(FailReason),
 }
 
 #[derive(Clone, Copy)]
 struct Budgets {
-    inactivity: Option<Duration>,
     max_turn: Option<Duration>,
-    max_tool_calls: Option<usize>,
-    max_repeat_tool_calls: Option<usize>,
-}
-
-fn clamp_inactivity(inactivity: Option<Duration>, max_turn: Option<Duration>) -> Option<Duration> {
-    match (inactivity, max_turn) {
-        (Some(i), Some(m)) => Some(i.min(m)),
-        (i, _) => i,
-    }
 }
 
 struct TurnContext<'a> {
@@ -2750,7 +2472,6 @@ struct TurnContext<'a> {
     emit_speech: bool,
     force_speech: bool,
     stream_tx: Option<&'a mpsc::UnboundedSender<StreamDelivery>>,
-    delegate_state: Option<&'a Arc<ParentDelegateState>>,
     agent_dir: Option<&'a Path>,
     store: Option<&'a Store>,
     id: u64,
@@ -2773,247 +2494,10 @@ impl TurnContext<'_> {
 }
 
 enum TurnAbort {
-    Quiet,
     TurnTimeout(Duration),
-    ToolLimit(usize),
-    RepeatToolLoop { count: usize, tool: String },
     DeniedTool(String),
-    FabricatedProtocolTag(&'static str),
     AttachedTo(u64),
     Cancelled(FailReason),
-}
-
-/// Counts distinct tool calls in a single turn without double-counting
-/// repeated `tool_call` updates or the matching `session/request_permission`,
-/// exempts internal `<agent_dir>/.../mcp/` lazy schema `read_file` calls from
-/// `max_tool_calls`, and detects consecutive identical tool-call retry loops
-/// without falsely tripping on parallel argument-less `tool_call` stubs.
-#[derive(Default)]
-struct ToolTracker {
-    agent_dir: Option<PathBuf>,
-    seen: HashSet<String>,
-    calls: Vec<TrackedCall>,
-    exempt_count: usize,
-}
-
-struct TrackedCall {
-    id: Option<String>,
-    sig: (String, String),
-    has_args: bool,
-    confirmed: bool,
-    is_read: bool,
-    exempt_schema_read: bool,
-    pending_path: bool,
-}
-
-impl ToolTracker {
-    fn new(agent_dir: Option<PathBuf>, max_tool_calls: Option<usize>) -> Self {
-        // When `max_tool_calls == Some(0)`, literally zero tool calls are
-        // permitted — disable the internal MCP-schema read exemption so even
-        // schema reads trip the zero-call cap immediately.
-        let effective_agent_dir = if max_tool_calls == Some(0) {
-            None
-        } else {
-            agent_dir
-        };
-        Self {
-            agent_dir: effective_agent_dir,
-            ..Self::default()
-        }
-    }
-
-    fn classify_read(&mut self, call: &Value) -> (bool, bool, bool) {
-        let is_read = is_read_tool(call);
-        if !is_read || self.agent_dir.is_none() {
-            return (is_read, false, false);
-        }
-        match extract_read_path(call) {
-            Some(path) => {
-                if self.exempt_count < MAX_EXEMPT_SCHEMA_READS
-                    && is_internal_mcp_schema_path(&path, self.agent_dir.as_deref())
-                {
-                    self.exempt_count += 1;
-                    (true, true, false)
-                } else {
-                    (true, false, false)
-                }
-            }
-            None => {
-                let pending = self.exempt_count < MAX_EXEMPT_SCHEMA_READS;
-                (true, false, pending)
-            }
-        }
-    }
-
-    fn record_update(&mut self, call: &Value) -> bool {
-        let id = acp::tool_call_id(call);
-        let (sig, has_args) = tool_signature(call);
-        match id {
-            Some(id) => {
-                if self.seen.insert(id.to_string()) {
-                    let (is_read, exempt_schema_read, pending_path) = self.classify_read(call);
-                    self.calls.push(TrackedCall {
-                        id: Some(id.to_string()),
-                        sig,
-                        has_args,
-                        confirmed: has_args,
-                        is_read,
-                        exempt_schema_read,
-                        pending_path,
-                    });
-                    true
-                } else {
-                    let resolved_path = extract_read_path(call);
-                    self.upgrade(id, sig, has_args, has_args, resolved_path.as_deref(), false);
-                    false
-                }
-            }
-            None => {
-                let (is_read, exempt_schema_read, _) = self.classify_read(call);
-                self.calls.push(TrackedCall {
-                    id: None,
-                    sig,
-                    has_args,
-                    confirmed: has_args,
-                    is_read,
-                    exempt_schema_read,
-                    pending_path: false,
-                });
-                true
-            }
-        }
-    }
-
-    fn record_followup_update(&mut self, call: &Value) {
-        let Some(id) = acp::tool_call_id(call) else {
-            return;
-        };
-        if !self.seen.contains(id) {
-            return;
-        }
-        let (sig, has_args) = tool_signature(call);
-        let terminal = matches!(
-            call.get("status").and_then(Value::as_str),
-            Some("completed" | "failed" | "cancelled")
-        );
-        let resolved_path = extract_read_path(call);
-        self.upgrade(
-            id,
-            sig,
-            has_args,
-            has_args || terminal,
-            resolved_path.as_deref(),
-            terminal,
-        );
-    }
-
-    fn record_permission(&mut self, call: Option<&Value>) -> bool {
-        let Some(call) = call else {
-            return false;
-        };
-        let Some(id) = acp::tool_call_id(call) else {
-            return false;
-        };
-        let (sig, has_args) = tool_signature(call);
-        if self.seen.insert(id.to_string()) {
-            let (is_read, exempt_schema_read, _) = self.classify_read(call);
-            self.calls.push(TrackedCall {
-                id: Some(id.to_string()),
-                sig,
-                has_args,
-                confirmed: true,
-                is_read,
-                exempt_schema_read,
-                pending_path: false,
-            });
-            true
-        } else {
-            let resolved_path = extract_read_path(call);
-            self.upgrade(id, sig, has_args, true, resolved_path.as_deref(), true);
-            false
-        }
-    }
-
-    fn upgrade(
-        &mut self,
-        id: &str,
-        sig: (String, String),
-        has_args: bool,
-        confirm: bool,
-        resolved_path: Option<&str>,
-        finalize_pending: bool,
-    ) {
-        let agent_dir = self.agent_dir.clone();
-        if let Some(entry) = self
-            .calls
-            .iter_mut()
-            .rev()
-            .find(|c| c.id.as_deref() == Some(id))
-        {
-            if has_args || (!entry.has_args && sig.1 != "{}") {
-                entry.sig = sig;
-                entry.has_args = entry.has_args || has_args;
-            }
-            if confirm {
-                entry.confirmed = true;
-            }
-            if entry.is_read && !entry.exempt_schema_read {
-                if let Some(path) = resolved_path {
-                    entry.pending_path = false;
-                    if self.exempt_count < MAX_EXEMPT_SCHEMA_READS
-                        && is_internal_mcp_schema_path(path, agent_dir.as_deref())
-                    {
-                        entry.exempt_schema_read = true;
-                        self.exempt_count += 1;
-                    }
-                } else if finalize_pending {
-                    entry.pending_path = false;
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn count(&self) -> usize {
-        self.calls.len()
-    }
-
-    fn budget_count(&self) -> usize {
-        self.calls
-            .iter()
-            .filter(|c| !c.exempt_schema_read && !c.pending_path)
-            .count()
-    }
-
-    fn is_exempt_call(&self, call: &Value) -> bool {
-        if let Some(id) = acp::tool_call_id(call) {
-            self.calls
-                .iter()
-                .rev()
-                .find(|c| c.id.as_deref() == Some(id))
-                .is_some_and(|c| c.exempt_schema_read)
-        } else {
-            self.calls.last().is_some_and(|c| c.exempt_schema_read)
-        }
-    }
-
-    fn repeat_streak(&self) -> usize {
-        let mut confirmed = self.calls.iter().rev().filter(|c| c.confirmed);
-        let Some(last) = confirmed.next() else {
-            return 0;
-        };
-        1 + confirmed.take_while(|c| c.sig == last.sig).count()
-    }
-
-    fn last_tool_name(&self) -> String {
-        self.calls
-            .iter()
-            .rev()
-            .find(|c| c.confirmed)
-            .or_else(|| self.calls.last())
-            .map(|c| c.sig.0.clone())
-            .unwrap_or_else(|| "tool".to_string())
-    }
 }
 
 fn is_read_tool(call: &Value) -> bool {
@@ -3059,105 +2543,13 @@ fn is_internal_mcp_schema_path(path_str: &str, agent_dir: Option<&Path>) -> bool
     }
     rel.components().any(|c| {
         let s = c.as_os_str();
-        s == "mcp"
-            || s == crate::mcp::INTERNAL_UI_MCP_SERVER
-            || s == crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
+        s == "mcp" || s == crate::mcp::INTERNAL_UI_MCP_SERVER
     })
 }
 
-fn tool_signature(call: &Value) -> ((String, String), bool) {
-    let raw_name = call
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let name = if raw_name == Some("call_mcp_tool") {
-        match (acp::mcp_server_name(call), acp::mcp_tool_name(call)) {
-            (Some(s), Some(t)) => format!("mcp:{s}/{t}"),
-            (Some(s), None) => format!("mcp:{s}"),
-            _ => "call_mcp_tool".to_string(),
-        }
-    } else if let Some(n) = raw_name {
-        n.to_string()
-    } else {
-        call.get("kind")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("other")
-            .to_string()
-    };
-
-    let input = ["rawInput", "args"]
-        .into_iter()
-        .find_map(|key| call.get(key).filter(|v| !is_empty_json(v)));
-    let (args, has_args) = match input {
-        Some(v) => (canonical_json(v), true),
-        None => {
-            if let Some(cmd) = acp::tool_command(call).filter(|c| !c.trim().is_empty()) {
-                (canonical_json(&Value::String(cmd)), true)
-            } else if let Some(title) = call
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-            {
-                (canonical_json(&Value::String(title.to_string())), false)
-            } else {
-                ("{}".to_string(), false)
-            }
-        }
-    };
-    ((name, args), has_args)
-}
-
-fn is_empty_json(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::Object(map) => map.is_empty(),
-        Value::Array(arr) => arr.is_empty(),
-        Value::String(s) => s.is_empty(),
-        _ => false,
-    }
-}
-
-/// Deterministic JSON serialization with object keys sorted lexicographically.
-fn canonical_json(value: &Value) -> String {
-    fn write_canon(v: &Value, out: &mut String) {
-        match v {
-            Value::Object(map) => {
-                let sorted: BTreeMap<&str, &Value> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                out.push('{');
-                for (i, (k, val)) in sorted.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Ok(ks) = serde_json::to_string(k) {
-                        out.push_str(&ks);
-                    }
-                    out.push(':');
-                    write_canon(val, out);
-                }
-                out.push('}');
-            }
-            Value::Array(arr) => {
-                out.push('[');
-                for (i, val) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canon(val, out);
-                }
-                out.push(']');
-            }
-            primitive => {
-                if let Ok(s) = serde_json::to_string(primitive) {
-                    out.push_str(&s);
-                }
-            }
-        }
-    }
-    let mut out = String::new();
-    write_canon(value, &mut out);
-    out
+fn is_internal_mcp_schema_read(agent_dir: Option<&Path>, call: &Value) -> bool {
+    is_read_tool(call)
+        && extract_read_path(call).is_some_and(|path| is_internal_mcp_schema_path(&path, agent_dir))
 }
 
 /// Sentinel answer token that allows interactive apparent-action turns to finish
@@ -3344,15 +2736,6 @@ impl Conductor {
                         self.dispatch_ready().await;
                     }
                 }
-                sub_finished = self.subagent_done_rx.recv() => {
-                    if let Some(finished) = sub_finished {
-                        self.handle_subagent_finished(finished).await;
-                        if self.pending_memory_reload {
-                            self.maybe_reload_changed_memory().await;
-                        }
-                        self.dispatch_ready().await;
-                    }
-                }
                 () = poll_opt(&mut keyring_wait) => {
                     keyring_wait = None;
                     self.keyring_locked = false;
@@ -3363,7 +2746,6 @@ impl Conductor {
                         && self.live.is_none()
                         && self.thread_queue.is_empty()
                         && self.restricted_queue.is_empty()
-                        && self.subagent_queue.is_empty()
                         && self.caller_queue.is_empty()
                     {
                         tokio::select! {
@@ -3413,10 +2795,6 @@ impl Conductor {
                                 Some(self.context.gather(&self.config.context).await);
                         }
                         self.enqueue(ask).await;
-                        self.dispatch_ready().await;
-                    }
-                    Some(Message::Delegate(req)) => {
-                        self.enqueue_delegate(*req);
                         self.dispatch_ready().await;
                     }
                     Some(Message::TriageNotification {
@@ -3720,10 +3098,6 @@ impl Conductor {
                     Some(finished) => self.handle_finished(finished).await,
                     None => break,
                 },
-                sub_finished = self.subagent_done_rx.recv() => match sub_finished {
-                    Some(finished) => self.handle_subagent_finished(finished).await,
-                    None => break,
-                },
                 () = tokio::time::sleep_until(shutdown_deadline) => break,
             }
         }
@@ -3784,9 +3158,6 @@ impl Conductor {
                 Vec::new(),
             );
         }
-        while let Some(task) = self.subagent_queue.pop_front() {
-            self.finish_subagent_early(task, cancelled(FailReason::AgentDown), true);
-        }
         while let Some(ask) = self.caller_queue.pop_front() {
             let profile = self.effective_display_profile(&ask);
             self.finish_request(
@@ -3810,17 +3181,6 @@ impl Conductor {
                         true,
                         Vec::new(),
                     );
-                }
-                Message::Delegate(req) => {
-                    let req = *req;
-                    req.token.finish();
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.subagent_tasks.remove(&req.id);
-                        shared.subagent_queued = shared.subagent_queued.saturating_sub(1);
-                    }
-                    let _ = req
-                        .reply
-                        .send(cancelled(FailReason::AgentDown).into_reply(req.id));
                 }
                 Message::TriageNotification { reply, .. } => {
                     let _ = reply.send(Err((
@@ -3924,7 +3284,6 @@ impl Conductor {
     fn has_active_turns(&self) -> bool {
         self.threads.values().any(|t| t.running.is_some())
             || !self.restricted_active.is_empty()
-            || !self.subagent_active.is_empty()
             || !self.caller_active.is_empty()
             || self.triage_active > 0
     }
@@ -3950,7 +3309,6 @@ impl Conductor {
         !self.has_active_turns()
             && self.thread_queue.is_empty()
             && self.restricted_queue.is_empty()
-            && self.subagent_queue.is_empty()
             && self.caller_queue.is_empty()
             && !self
                 .threads
@@ -4156,430 +3514,6 @@ impl Conductor {
         self.publish_thread_state();
     }
 
-    fn enqueue_delegate(&mut self, req: DelegateRequest) {
-        let parent_turn_id =
-            match self.correlate_parent(req.params.parent_session.as_deref(), &req.params.role) {
-                Ok(pid) => pid,
-                Err(reason) => {
-                    let task = SubagentTask {
-                        id: req.id,
-                        role: req.params.role,
-                        prompt: req.params.prompt,
-                        profile: req.params.profile,
-                        allowed_mcp_servers: req.params.allowed_mcp_servers,
-                        parent_turn_id: None,
-                        reply: req.reply,
-                        token: req.token,
-                    };
-                    self.finish_subagent_early(
-                        task,
-                        Outcome::failed(reason, "The parent request was cancelled."),
-                        true,
-                    );
-                    return;
-                }
-            };
-        if let Some(pid) = parent_turn_id
-            && let Some(parent) = self.active_parents.get(&pid)
-            && !parent.state.register_child(Arc::clone(&req.token))
-        {
-            let task = SubagentTask {
-                id: req.id,
-                role: req.params.role,
-                prompt: req.params.prompt,
-                profile: req.params.profile,
-                allowed_mcp_servers: req.params.allowed_mcp_servers,
-                parent_turn_id: None,
-                reply: req.reply,
-                token: req.token,
-            };
-            self.finish_subagent_early(
-                task,
-                Outcome::failed(FailReason::Cancelled, "The parent request was cancelled."),
-                true,
-            );
-            return;
-        }
-        self.subagent_queue.push_back(SubagentTask {
-            id: req.id,
-            role: req.params.role,
-            prompt: req.params.prompt,
-            profile: req.params.profile,
-            allowed_mcp_servers: req.params.allowed_mcp_servers,
-            parent_turn_id,
-            reply: req.reply,
-            token: req.token,
-        });
-    }
-
-    fn correlate_parent(
-        &self,
-        parent_session: Option<&str>,
-        role: &str,
-    ) -> std::result::Result<Option<u64>, FailReason> {
-        if let Some(sid) = parent_session.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((&turn_id, _)) = self
-                .active_parents
-                .iter()
-                .find(|(_, parent)| parent.session == sid)
-            {
-                return Ok(Some(turn_id));
-            }
-            if self
-                .recently_cancelled_sessions
-                .iter()
-                .any(|cancelled_sid| cancelled_sid == sid)
-            {
-                return Err(FailReason::Cancelled);
-            }
-            return Ok(None);
-        }
-        if let Some((&turn_id, _)) = self
-            .active_parents
-            .iter()
-            .find(|(_, parent)| parent.state.matches_role(role))
-        {
-            return Ok(Some(turn_id));
-        }
-        if let Some((&turn_id, _)) = self
-            .active_parents
-            .iter()
-            .find(|(_, parent)| parent.state.has_inflight_mcp())
-        {
-            return Ok(Some(turn_id));
-        }
-        Ok(None)
-    }
-
-    fn notify_parent_subagent_finished(&self, parent_turn_id: Option<u64>) {
-        if let Some(pid) = parent_turn_id
-            && let Some(parent) = self.active_parents.get(&pid)
-        {
-            parent.state.finish_child();
-        }
-    }
-
-    fn finish_subagent_early(&mut self, task: SubagentTask, outcome: Outcome, was_queued: bool) {
-        task.token.finish();
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.subagent_tasks.remove(&task.id);
-            if was_queued {
-                shared.subagent_queued = shared.subagent_queued.saturating_sub(1);
-            }
-        }
-        self.notify_parent_subagent_finished(task.parent_turn_id);
-        let _ = task.reply.send(outcome.into_reply(task.id));
-    }
-
-    async fn launch_subagent(&mut self, task: SubagentTask) {
-        if let Some(reason) = task.token.reason() {
-            self.finish_subagent_early(task, cancelled(reason), false);
-            return;
-        }
-        let requested_profile = task
-            .profile
-            .as_deref()
-            .or_else(|| self.config.default_subagent_profile());
-        let resolved = match self.config.resolve_profile(requested_profile) {
-            Ok(resolved) => resolved,
-            Err(msg) => {
-                self.finish_subagent_early(
-                    task,
-                    Outcome::failed(FailReason::AgentError, msg),
-                    false,
-                );
-                return;
-            }
-        };
-
-        let started = Instant::now();
-        tracing::info!(
-            "subagent {} ({:?}): {} characters{}",
-            task.id,
-            task.role,
-            task.prompt.chars().count(),
-            resolved
-                .name
-                .as_deref()
-                .map(|p| format!(", profile {p}"))
-                .unwrap_or_default(),
-        );
-        tracing::debug!("subagent {} prompt: {:?}", task.id, task.prompt);
-
-        let token = Arc::clone(&task.token);
-        let stop = Arc::clone(&self.stop);
-        let interrupts = Interrupts {
-            request: &token,
-            stop: &stop,
-        };
-
-        let mut retried_auth = false;
-        let session = loop {
-            let was_live = self.live.is_some();
-            if !was_live {
-                self.restart_at = None;
-                let start = tokio::select! {
-                    result = self.start_agent() => result,
-                    reason = stop.cancelled() => {
-                        self.set_agent(AgentState::Down);
-                        self.finish_subagent_early(task, cancelled(reason), false);
-                        return;
-                    }
-                };
-                if let Err(e) = start {
-                    self.schedule_restart_if_warm();
-                    self.finish_subagent_early(
-                        task,
-                        Outcome::failed(
-                            FailReason::AgentDown,
-                            format!("Cannot start the assistant: {e:#}"),
-                        ),
-                        false,
-                    );
-                    return;
-                }
-                if let Some(reason) = token.reason() {
-                    self.finish_subagent_early(task, cancelled(reason), false);
-                    return;
-                }
-            }
-            let session_result = tokio::select! {
-                res = self.new_session_for_lane(&resolved, SessionLane::Subagent) => res,
-                reason = interrupts.wait() => {
-                    self.finish_subagent_early(task, cancelled(reason), false);
-                    return;
-                }
-            };
-            match session_result {
-                Ok(session) => break session,
-                Err(outcome) => {
-                    if was_live
-                        && !retried_auth
-                        && self.live.is_none()
-                        && matches!(
-                            outcome,
-                            Outcome::Failed {
-                                reason: FailReason::AgentError,
-                                ..
-                            }
-                        )
-                    {
-                        retried_auth = true;
-                        continue;
-                    }
-                    self.finish_subagent_early(task, outcome, false);
-                    return;
-                }
-            }
-        };
-
-        let Some(live) = &self.live else {
-            self.finish_subagent_early(
-                task,
-                Outcome::failed(FailReason::AgentDown, "the assistant exited"),
-                false,
-            );
-            return;
-        };
-
-        let client = live.conn.client();
-        let subscription = client.subscribe(&session);
-        self.subagent_active.insert(task.id);
-
-        let max_turn = secs(self.config.subagents.max_turn_secs);
-        let inactivity = clamp_inactivity(resolved.inactivity, max_turn);
-        let budgets = Budgets {
-            inactivity,
-            max_turn,
-            max_tool_calls: (self.config.subagents.max_tool_calls > 0)
-                .then_some(self.config.subagents.max_tool_calls),
-            max_repeat_tool_calls: resolved.max_repeat_tool_calls,
-        };
-        let policy = Arc::new(LanePolicy::subagent(
-            &self.config.permissions.deny,
-            &resolved.mcp_servers,
-            task.allowed_mcp_servers.as_deref(),
-            self.policy.known_mcp_servers.clone(),
-        ));
-        let agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
-        let no_icons = Arc::new(IconResolver::from_config(&Config::default(), None));
-        let config = Arc::clone(&self.config);
-        let context_provider = Arc::clone(&self.context);
-        let done_tx = self.subagent_done_tx.clone();
-        let stop = Arc::clone(&self.stop);
-        let used_profile = resolved.name.clone();
-
-        tokio::spawn(async move {
-            let token = Arc::clone(&task.token);
-            let interrupts = Interrupts {
-                request: &token,
-                stop: &stop,
-            };
-            let ambient = if config.context.time {
-                let time_only = crate::config::Context {
-                    time: true,
-                    desktop: false,
-                    browser: false,
-                };
-                tokio::select! {
-                    header = context_provider.gather(&time_only) => header,
-                    reason = interrupts.wait() => {
-                        let _ = done_tx.send(SubagentFinished {
-                            id: task.id,
-                            role: task.role,
-                            parent_turn_id: task.parent_turn_id,
-                            session,
-                            started,
-                            reply: task.reply,
-                            token: task.token,
-                            end: TurnEnd {
-                                outcome: cancelled(reason),
-                                tool_icons: Vec::new(),
-                                status_notes: Vec::new(),
-                                speech_started: false,
-                                attach_target: None,
-                                coding_wait_ids: None,
-                                steer_cancelled: false,
-                                alive: true,
-                                wedged: false,
-                                broken: false,
-                                auth_required: false,
-                                soft_network_banner: false,
-                                saw_flushed_text: false,
-                                saw_tool_calls: false,
-                            },
-                        });
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            let budget_header = context::format_turn_budget(
-                used_profile.as_deref(),
-                budgets.max_tool_calls,
-                budgets.max_turn,
-            );
-            let mut header_parts: Vec<&str> = Vec::new();
-            if let Some(b) = budget_header.as_deref() {
-                header_parts.push(b);
-            }
-            if let Some(a) = ambient.as_deref() {
-                header_parts.push(a);
-            }
-            let header = (!header_parts.is_empty()).then(|| header_parts.join("\n\n"));
-            let body = format!("Role: {}\n\n{}", task.role.trim(), task.prompt);
-            let full_prompt = context::prepend(header.as_deref(), &body);
-            let blocks = vec![json!({"type": "text", "text": full_prompt})];
-            let ctx = TurnContext {
-                policy: &policy,
-                icons: &no_icons,
-                initial_icons: &[],
-                budgets,
-                presenter: None,
-                emit_progress_toasts: false,
-                detach_to_present: false,
-                emit_speech: false,
-                force_speech: false,
-                stream_tx: None,
-                delegate_state: None,
-                agent_dir: agent_dir.as_deref(),
-                store: None,
-                id: task.id,
-                conversation_id: task.id,
-                profile: None,
-                project_slug: None,
-                narration_max_chars: None,
-                silent_token: None,
-                running: None,
-            };
-            let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
-            let _ = done_tx.send(SubagentFinished {
-                id: task.id,
-                role: task.role,
-                parent_turn_id: task.parent_turn_id,
-                session,
-                started,
-                reply: task.reply,
-                token: task.token,
-                end,
-            });
-        });
-    }
-
-    async fn handle_subagent_finished(&mut self, finished: SubagentFinished) {
-        let SubagentFinished {
-            id,
-            role,
-            parent_turn_id,
-            session,
-            started,
-            reply,
-            token,
-            mut end,
-        } = finished;
-
-        self.subagent_active.remove(&id);
-        token.finish();
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.subagent_tasks.remove(&id);
-        }
-        self.notify_parent_subagent_finished(parent_turn_id);
-
-        if end.alive {
-            if let Some(live) = &self.live {
-                drop(
-                    live.conn
-                        .start_call("session/close", json!({"sessionId": session})),
-                );
-            }
-            if end.auth_required {
-                if !self.has_active_turns() {
-                    self.stop_agent().await;
-                } else if let Some(live) = &mut self.live {
-                    live.auth_failed = true;
-                }
-            } else if end.wedged {
-                if !self.has_active_turns() {
-                    self.stop_agent().await;
-                    self.schedule_restart_if_warm();
-                } else if let Some(live) = &mut self.live {
-                    live.draining = true;
-                }
-            }
-        } else {
-            let detail = match self.live.take() {
-                Some(live) => {
-                    let detail = self.agent_died(live).await;
-                    self.last_death_detail = Some(detail.clone());
-                    detail
-                }
-                None => self.last_death_detail.clone().unwrap_or_default(),
-            };
-            if let Outcome::Failed {
-                reason: FailReason::AgentDown,
-                message,
-            } = &end.outcome
-                && !detail.is_empty()
-            {
-                end.outcome =
-                    Outcome::failed(FailReason::AgentDown, format!("{message} ({detail})"));
-            }
-        }
-
-        if matches!(end.outcome, Outcome::Answer { .. }) {
-            self.failures = 0;
-        }
-        self.last_used = Instant::now();
-        tracing::info!(
-            "subagent {} ({:?}) finished in {:.2} s",
-            id,
-            role,
-            started.elapsed().as_secs_f64()
-        );
-        let _ = reply.send(end.outcome.into_reply(id));
-    }
-
     fn fail_restricted_queue(&mut self, reason: FailReason, message: &str) {
         while let Some(ask) = self.restricted_queue.pop_front() {
             let profile = self.effective_display_profile(&ask);
@@ -4590,12 +3524,6 @@ impl Conductor {
                 true,
                 Vec::new(),
             );
-        }
-    }
-
-    fn fail_subagent_queue(&mut self, reason: FailReason, message: &str) {
-        while let Some(task) = self.subagent_queue.pop_front() {
-            self.finish_subagent_early(task, Outcome::failed(reason, message), true);
         }
     }
 
@@ -4714,16 +3642,6 @@ impl Conductor {
         }
         self.restricted_queue = remaining_restricted;
 
-        let mut remaining_subagents = VecDeque::with_capacity(self.subagent_queue.len());
-        while let Some(task) = self.subagent_queue.pop_front() {
-            if let Some(reason) = task.token.reason() {
-                self.finish_subagent_early(task, cancelled(reason), true);
-            } else {
-                remaining_subagents.push_back(task);
-            }
-        }
-        self.subagent_queue = remaining_subagents;
-
         let mut remaining_callers = VecDeque::with_capacity(self.caller_queue.len());
         while let Some(ask) = self.caller_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -4744,8 +3662,8 @@ impl Conductor {
             return;
         }
         // Finish draining a wedged or unauthenticated agent once all sibling
-        // turns have completed. Fail queued restricted tasks (e.g. NotifyHold),
-        // subagents, and callers immediately so they do not stall behind a draining turn.
+        // turns have completed. Fail queued restricted tasks (e.g. NotifyHold)
+        // and callers immediately so they do not stall behind a draining turn.
         if let Some(live) = &self.live
             && (live.draining || live.auth_failed)
         {
@@ -4762,7 +3680,6 @@ impl Conductor {
                 )
             };
             self.fail_restricted_queue(reason, message);
-            self.fail_subagent_queue(reason, message);
             self.fail_caller_queue(reason, message);
             if self.has_active_turns() {
                 return;
@@ -4785,26 +3702,20 @@ impl Conductor {
             let can_restricted = self.restricted_active.len()
                 < self.config.notifications.max_concurrent
                 && !self.restricted_queue.is_empty();
-            let can_subagent = self.subagent_active.len() < self.config.subagents.max_concurrent
-                && !self.subagent_queue.is_empty();
             let can_caller = self.caller_active.len() < self.config.caller.max_concurrent
                 && !self.caller_queue.is_empty();
             let can_thread = self.active_thread_compute_count()
                 < self.config.threads.max_concurrent
                 && !self.thread_queue.is_empty();
 
-            if !can_restricted && !can_subagent && !can_caller && !can_thread {
+            if !can_restricted && !can_caller && !can_thread {
                 return;
             }
 
             if self.live.is_none() && !self.ensure_keyring_ready().await {
-                // Fail restricted tasks, subagents, and callers immediately while locked;
+                // Fail restricted tasks and callers immediately while locked;
                 // keep thread_queue asks until unlock or KEYRING_UNLOCK_GRACE expires.
                 self.fail_restricted_queue(
-                    FailReason::KeyringLocked,
-                    "The login keyring is still locked.",
-                );
-                self.fail_subagent_queue(
                     FailReason::KeyringLocked,
                     "The login keyring is still locked.",
                 );
@@ -4828,12 +3739,6 @@ impl Conductor {
                     shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
                 }
                 self.launch_ask(ask).await;
-            } else if can_subagent {
-                let task = self.subagent_queue.pop_front().expect("checked");
-                if let Ok(mut shared) = self.shared.lock() {
-                    shared.subagent_queued = shared.subagent_queued.saturating_sub(1);
-                }
-                self.launch_subagent(task).await;
             } else if can_caller {
                 let ask = self.caller_queue.pop_front().expect("checked");
                 if let Ok(mut shared) = self.shared.lock() {
@@ -4856,7 +3761,7 @@ impl Conductor {
             }
 
             // If a turn aborted early or drained the agent, fail any remaining
-            // restricted holds/subagents/callers immediately and wait for active turns to drain.
+            // restricted holds/callers immediately and wait for active turns to drain.
             if let Some(live) = &self.live
                 && (live.draining || live.auth_failed)
             {
@@ -4872,7 +3777,6 @@ impl Conductor {
                     )
                 };
                 self.fail_restricted_queue(reason, message);
-                self.fail_subagent_queue(reason, message);
                 self.fail_caller_queue(reason, message);
                 return;
             }
@@ -5149,7 +4053,6 @@ impl Conductor {
                 steer_flag: Arc::new(AtomicBool::new(false)),
                 attach_target: Arc::new(Mutex::new(None)),
                 attach_notify: Arc::new(Notify::new()),
-                question_notified: Arc::new(Notify::new()),
                 is_needs_attention: Arc::new(AtomicBool::new(false)),
                 saw_side_effect_tool: Arc::new(AtomicBool::new(false)),
                 inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
@@ -5211,32 +4114,11 @@ impl Conductor {
         };
 
         let budgets = if ask.restricted {
-            let notif_turn = secs(self.config.notifications.max_turn_secs);
-            let max_turn = match (resolved.max_turn, notif_turn) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let inactivity = clamp_inactivity(resolved.inactivity, max_turn);
             Budgets {
-                inactivity,
-                max_turn,
-                max_tool_calls: Some(self.config.notifications.max_tool_calls),
-                max_repeat_tool_calls: resolved.max_repeat_tool_calls,
-            }
-        } else if ask.is_caller() {
-            Budgets {
-                inactivity: None,
-                max_turn: None,
-                max_tool_calls: resolved.max_tool_calls,
-                max_repeat_tool_calls: resolved.max_repeat_tool_calls,
+                max_turn: secs(self.config.notifications.max_turn_secs),
             }
         } else {
-            Budgets {
-                inactivity: resolved.inactivity,
-                max_turn: resolved.max_turn,
-                max_tool_calls: resolved.max_tool_calls,
-                max_repeat_tool_calls: resolved.max_repeat_tool_calls,
-            }
+            Budgets { max_turn: None }
         };
 
         let config = Arc::clone(&self.config);
@@ -5249,13 +4131,10 @@ impl Conductor {
             Arc::new(LanePolicy::caller(&self.config))
         } else if ask.restricted {
             let mut allowed_read_paths = Vec::new();
-            if budgets.max_tool_calls != Some(0)
-                && !self.config.instructions.vault.as_os_str().is_empty()
-            {
+            if !self.config.instructions.vault.as_os_str().is_empty() {
                 allowed_read_paths.push(self.config.instructions.vault.clone());
             }
-            let allow_mcp_schemas = budgets.max_tool_calls != Some(0)
-                && !self.config.notifications.allowed_mcp_tools.is_empty();
+            let allow_mcp_schemas = !self.config.notifications.allowed_mcp_tools.is_empty();
             let mcp_schema_agent_dir = allow_mcp_schemas
                 .then_some(real_agent_dir.clone())
                 .flatten();
@@ -5306,26 +4185,14 @@ impl Conductor {
             allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN);
 
         // Exempt internal MCP schema reads in `Lane::Restricted` only when an
-        // explicit read-only `allowed_mcp_tools` subset is configured and
-        // `max_tool_calls` is non-zero.
-        let agent_dir = (budgets.max_tool_calls != Some(0)
-            && (!ask.restricted || !self.config.notifications.allowed_mcp_tools.is_empty()))
+        // explicit read-only `allowed_mcp_tools` subset is configured.
+        let agent_dir = (!ask.restricted
+            || !self.config.notifications.allowed_mcp_tools.is_empty())
         .then_some(real_agent_dir)
         .flatten();
         let done_tx = self.done_tx.clone();
         let stop = Arc::clone(&self.stop);
         let store_clone = self.store.clone();
-        let delegate_state = (!ask.restricted && !ask.is_caller()).then(|| {
-            let state = Arc::new(ParentDelegateState::new(self.inbox_tx.clone()));
-            self.active_parents.insert(
-                ask.id,
-                ActiveParent {
-                    session: session.clone(),
-                    state: Arc::clone(&state),
-                },
-            );
-            state
-        });
         let (active_threads_snapshot, warm_cids_snapshot): (
             Vec<ActiveThreadSummary>,
             HashSet<u64>,
@@ -5397,15 +4264,6 @@ impl Conductor {
                     } else {
                         Vec::new()
                     };
-                    let budget_header = if config.context.is_enabled() || used_profile.is_some() {
-                        context::format_turn_budget(
-                            used_profile.as_deref(),
-                            budgets.max_tool_calls,
-                            budgets.max_turn,
-                        )
-                    } else {
-                        None
-                    };
                     let modality_header = context::format_modality(ask.source);
                     let effective_text =
                         if ask.text.trim().is_empty() && !ask.attachments.is_empty() {
@@ -5420,9 +4278,6 @@ impl Conductor {
                     let mut header_parts: Vec<&str> = vec![turn_identity.as_str()];
                     for block in &project_blocks {
                         header_parts.push(block.as_str());
-                    }
-                    if let Some(b) = budget_header.as_deref() {
-                        header_parts.push(b);
                     }
                     if let Some(m) = modality_header {
                         header_parts.push(m);
@@ -5580,15 +4435,6 @@ impl Conductor {
                         None
                     };
 
-                let budget_header = if config.context.is_enabled() || used_profile.is_some() {
-                    context::format_turn_budget(
-                        used_profile.as_deref(),
-                        budgets.max_tool_calls,
-                        budgets.max_turn,
-                    )
-                } else {
-                    None
-                };
                 let caller_header = ask.caller.map(|c| {
                     context::format_caller_header(
                         c,
@@ -5611,9 +4457,6 @@ impl Conductor {
                 }
                 if let Some(ch) = caller_header.as_deref() {
                     header_parts.push(ch);
-                }
-                if let Some(b) = budget_header.as_deref() {
-                    header_parts.push(b);
                 }
                 if let Some(m) = modality_header {
                     header_parts.push(m);
@@ -5650,7 +4493,6 @@ impl Conductor {
                 emit_speech,
                 force_speech,
                 stream_tx: stream_tx.as_ref(),
-                delegate_state: delegate_state.as_ref(),
                 agent_dir: agent_dir.as_deref(),
                 store: store_clone.as_ref(),
                 id: ask.id,
@@ -5680,27 +4522,6 @@ impl Conductor {
             started,
             mut end,
         } = finished;
-
-        if let Some(parent) = self.active_parents.remove(&ask.id) {
-            parent
-                .state
-                .close_and_cancel_children(FailReason::Cancelled);
-            if matches!(
-                end.outcome,
-                Outcome::Failed {
-                    reason: FailReason::Cancelled
-                        | FailReason::Timeout
-                        | FailReason::LimitReached
-                        | FailReason::AgentDown,
-                    ..
-                }
-            ) {
-                if self.recently_cancelled_sessions.len() >= 32 {
-                    self.recently_cancelled_sessions.pop_front();
-                }
-                self.recently_cancelled_sessions.push_back(parent.session);
-            }
-        }
 
         if ask.is_caller() {
             self.caller_active.remove(&ask.id);
@@ -6354,7 +5175,7 @@ impl Conductor {
             && matches!(
                 end.outcome,
                 Outcome::Failed {
-                    reason: FailReason::Empty | FailReason::AgentError | FailReason::LimitReached,
+                    reason: FailReason::Empty | FailReason::AgentError,
                     ..
                 }
             )
@@ -6803,10 +5624,7 @@ impl Conductor {
         let restricted = LanePolicy::restricted();
         let no_icons = IconResolver::from_config(&Config::default(), None);
         let budgets = Budgets {
-            inactivity: Some(timeout),
             max_turn: Some(timeout),
-            max_tool_calls: Some(0),
-            max_repeat_tool_calls: None,
         };
         let ctx = TurnContext {
             policy: &restricted,
@@ -6819,7 +5637,6 @@ impl Conductor {
             emit_speech: false,
             force_speech: false,
             stream_tx: None,
-            delegate_state: None,
             agent_dir: None,
             store: None,
             id: ask.id,
@@ -7116,7 +5933,6 @@ impl Conductor {
             && let Ok(paths) =
                 environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
         {
-            self.record_agents_md_bytes(paths.agents_md_bytes);
             self.paths = Some(paths);
         }
     }
@@ -7245,7 +6061,6 @@ impl Conductor {
         if self.has_active_turns()
             || !self.thread_queue.is_empty()
             || !self.restricted_queue.is_empty()
-            || !self.subagent_queue.is_empty()
             || !self.caller_queue.is_empty()
             || self
                 .threads
@@ -7686,7 +6501,6 @@ impl Conductor {
                     answer: clean.clone(),
                 });
             }
-            running.handles.question_notified.notify_waiters();
             (running.turn_id, slot)
         };
 
@@ -7744,7 +6558,6 @@ impl Conductor {
                         },
                     });
                 }
-                running.handles.question_notified.notify_waiters();
                 if timed_out {
                     cancel_token = Some(Arc::clone(&running.token));
                 }
@@ -7884,7 +6697,6 @@ impl Conductor {
                             question: pq.clone(),
                         });
                     }
-                    running.handles.question_notified.notify_waiters();
                     (
                         Arc::clone(&running.token),
                         running.actor,
@@ -9337,10 +8149,7 @@ impl Conductor {
             let restricted = LanePolicy::restricted();
             let no_icons = IconResolver::from_config(&Config::default(), None);
             let budgets = Budgets {
-                inactivity: Some(timeout),
                 max_turn: Some(timeout),
-                max_tool_calls: Some(0),
-                max_repeat_tool_calls: None,
             };
             let ctx = TurnContext {
                 policy: &restricted,
@@ -9353,7 +8162,6 @@ impl Conductor {
                 emit_speech: false,
                 force_speech: false,
                 stream_tx: None,
-                delegate_state: None,
                 agent_dir: None,
                 store: None,
                 id: 0,
@@ -9431,20 +8239,10 @@ impl Conductor {
         result
     }
 
-    fn record_agents_md_bytes(&self, bytes: usize) {
-        if let Ok(mut shared) = self.shared.lock() {
-            match self.credential {
-                Credential::OAuth => shared.agents_md_bytes = Some(bytes),
-                Credential::ApiKey => shared.automated_agents_md_bytes = Some(bytes),
-            }
-        }
-    }
-
     async fn spawn_agent(&mut self) -> Result<()> {
         let started = Instant::now();
         let paths = environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
             .context("preparing the agent's directory")?;
-        self.record_agents_md_bytes(paths.agents_md_bytes);
         // The agent is not running, so nothing it has open is deleted.
         environment::prune_history(&paths.agent_dir, self.config.agent.history_days);
         environment::prune_artifacts(&paths.artifacts, self.config.agent.history_days);
@@ -9660,14 +8458,9 @@ impl Conductor {
             .config
             .resolve_profile(requested)
             .map_err(|e| Outcome::failed(FailReason::AgentError, e))?;
-        let use_enrich_workspace = self.config.notifications.max_tool_calls > 0
-            || !self.config.notifications.allowed_mcp_tools.is_empty();
-        let lane = if use_enrich_workspace {
-            SessionLane::RestrictedEnrich
-        } else {
-            SessionLane::RestrictedTriage
-        };
-        let session = self.new_session_for_lane(&resolved, lane).await?;
+        let session = self
+            .new_session_for_lane(&resolved, SessionLane::RestrictedEnrich)
+            .await?;
         Ok((session, resolved))
     }
 
@@ -10057,7 +8850,6 @@ impl Conductor {
                 SessionLane::RoutingTriage => &paths.lane_instructions.triage,
                 SessionLane::RestrictedTriage => &paths.lane_instructions.restricted,
                 SessionLane::RestrictedEnrich => &paths.lane_instructions.restricted_enrich,
-                SessionLane::Subagent => &paths.lane_instructions.subagent,
             };
             json!({
                 "cwd": paths.session_workspace,
@@ -10076,7 +8868,6 @@ impl Conductor {
                 SessionLane::RoutingTriage => &paths.triage_workspace,
                 SessionLane::RestrictedTriage => &paths.restricted_workspace,
                 SessionLane::RestrictedEnrich => &paths.restricted_enrich_workspace,
-                SessionLane::Subagent => &paths.subagent_workspace,
             };
             json!({"cwd": legacy_cwd, "mcpServers": []})
         };
@@ -10677,26 +9468,19 @@ fn summarize_denied_detail(detail: &str) -> String {
     truncated
 }
 
-/// Sentinel token the assistant emits when yielding to wait for a backgrounded
-/// `run_command` task so it never attempts a zero-token EOS after `</thought>`.
-pub(crate) const WAIT_BG_TOKEN: &str = "WAIT_BG";
 /// Sentinel token the assistant emits when yielding to wait for daemon-watched
 /// orchestrated coding sessions so the ACP turn suspends cleanly without polling.
 pub(crate) const WAIT_CODING_TOKEN: &str = "WAIT_CODING";
 
-const MAX_PROTOCOL_SCAN_BYTES: usize = 4096;
-const MAX_PROTOCOL_HOLD_CHARS: usize = 512;
-
 pub(crate) fn is_wait_sentinel(text: &str) -> bool {
-    is_suppressed(text, WAIT_BG_TOKEN, &[]) || is_suppressed(text, WAIT_CODING_TOKEN, &[])
+    is_suppressed(text, WAIT_CODING_TOKEN, &[])
 }
 
 pub(crate) fn could_be_wait_sentinel_prefix(text: &str) -> bool {
-    could_be_suppressed_prefix(text, WAIT_BG_TOKEN)
-        || could_be_suppressed_prefix(text, WAIT_CODING_TOKEN)
+    could_be_suppressed_prefix(text, WAIT_CODING_TOKEN)
 }
 
-/// Strip one or more leading standalone `WAIT_BG` / `WAIT_CODING` lines from
+/// Strip one or more leading standalone `WAIT_CODING` lines from
 /// `text` in place. Returns `true` if at least one sentinel line was removed.
 pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
     let mut stripped_any = false;
@@ -10716,7 +9500,7 @@ pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
     stripped_any
 }
 
-/// Strip one or more trailing standalone `WAIT_BG` / `WAIT_CODING` lines from
+/// Strip one or more trailing standalone `WAIT_CODING` lines from
 /// `text` in place. Returns `true` if at least one sentinel line was removed.
 pub(crate) fn strip_trailing_wait_sentinels(text: &mut String) -> bool {
     let mut stripped_any = false;
@@ -10856,228 +9640,11 @@ fn format_coding_wait_continuation(
     format!("<coding_sessions_completed>\n{body}\n</coding_sessions_completed>")
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-struct CodeFence {
-    ch: char,
-    len: usize,
-}
-
-fn update_fence_state(trimmed_line: &str, in_fence: &mut Option<CodeFence>) -> bool {
-    let first = match trimmed_line.chars().next() {
-        Some(c @ ('`' | '~')) => c,
-        _ => return false,
-    };
-    let run_len = trimmed_line.chars().take_while(|&c| c == first).count();
-    if run_len < 3 {
-        return false;
-    }
-    let rest = &trimmed_line[run_len..];
-    match *in_fence {
-        None => {
-            // CommonMark: backtick fence info strings cannot contain backticks
-            // (so single-line inline code like ```` ```foo``` ```` does not open a fence).
-            if first == '`' && rest.contains('`') {
-                return false;
-            }
-            *in_fence = Some(CodeFence {
-                ch: first,
-                len: run_len,
-            });
-            true
-        }
-        Some(open) => {
-            // CommonMark: a closing fence uses the same delimiter char, at least as
-            // many delimiters as the opener, and no info string.
-            if open.ch == first && run_len >= open.len && rest.is_empty() {
-                *in_fence = None;
-                true
-            } else {
-                false
-            }
-        }
-    }
-}
-
-/// Incremental per-line scanner for fabricated `<SYSTEM_MESSAGE>` and
-/// `<task_notification>` protocol blocks outside Markdown fenced code blocks.
-///
-/// Tracking fence state per complete line avoids losing the opening fence when
-/// long code blocks (>4 KiB) stream past a sliding window.
-#[derive(Default, Clone, Debug)]
-struct ProtocolTagScanner {
-    pending_line: String,
-    line_truncated: bool,
-    in_fence: Option<CodeFence>,
-    saw_system_message: bool,
-    saw_task_notification: bool,
-    saw_bg_finished: bool,
-}
-
-impl ProtocolTagScanner {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn reset_envelope_flags(&mut self) {
-        self.saw_system_message = false;
-        self.saw_task_notification = false;
-        self.saw_bg_finished = false;
-    }
-
-    fn check_line_match(&self, trimmed: &str, truncated: bool) -> Option<&'static str> {
-        if self.in_fence.is_some() || trimmed.is_empty() {
-            return None;
-        }
-        if self.saw_system_message
-            && (trimmed.starts_with("[Message] ") || (!truncated && trimmed == "</SYSTEM_MESSAGE>"))
-        {
-            return Some("<SYSTEM_MESSAGE>");
-        }
-        if self.saw_task_notification
-            && (trimmed.starts_with("<task_id>")
-                || trimmed.starts_with("<status>")
-                || (!truncated && trimmed == "</task_notification>"))
-        {
-            return Some("<task_notification>");
-        }
-        if self.saw_bg_finished && !truncated && trimmed == "<task_notification>" {
-            return Some("<task_notification>");
-        }
-        None
-    }
-
-    fn process_complete_line(&mut self, raw_line: &str, truncated: bool) -> Option<&'static str> {
-        let trimmed = raw_line.trim();
-        if !truncated && update_fence_state(trimmed, &mut self.in_fence) {
-            self.reset_envelope_flags();
-            return None;
-        }
-        if self.in_fence.is_some() || trimmed.is_empty() {
-            return None;
-        }
-        if let Some(tag) = self.check_line_match(trimmed, truncated) {
-            return Some(tag);
-        }
-        if truncated {
-            self.reset_envelope_flags();
-        } else {
-            self.saw_system_message = trimmed == "<SYSTEM_MESSAGE>";
-            self.saw_task_notification = trimmed == "<task_notification>";
-            self.saw_bg_finished =
-                trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]");
-        }
-        None
-    }
-
-    fn push_to_pending(&mut self, piece: &str) {
-        if self.line_truncated || piece.is_empty() {
-            return;
-        }
-        let room = MAX_PROTOCOL_SCAN_BYTES.saturating_sub(self.pending_line.len());
-        if piece.len() <= room {
-            self.pending_line.push_str(piece);
-        } else {
-            let mut take = room;
-            while take > 0 && !piece.is_char_boundary(take) {
-                take -= 1;
-            }
-            self.pending_line.push_str(&piece[..take]);
-            self.line_truncated = true;
-        }
-    }
-
-    fn push(&mut self, delta: &str) -> Option<&'static str> {
-        let mut rest = delta;
-        while let Some(nl) = rest.find('\n') {
-            self.push_to_pending(&rest[..nl]);
-            let line = std::mem::take(&mut self.pending_line);
-            let truncated = std::mem::take(&mut self.line_truncated);
-            if let Some(tag) = self.process_complete_line(&line, truncated) {
-                return Some(tag);
-            }
-            rest = &rest[nl + 1..];
-        }
-        self.push_to_pending(rest);
-        if !self.pending_line.is_empty() {
-            let trimmed = self.pending_line.trim();
-            if let Some(tag) = self.check_line_match(trimmed, self.line_truncated) {
-                return Some(tag);
-            }
-        }
-        None
-    }
-}
-
-/// Detect fabricated `<SYSTEM_MESSAGE>` or `<task_notification>` protocol blocks
-/// emitted outside Markdown code fences.
-#[cfg(test)]
-pub(crate) fn detect_fabricated_protocol_tag(text: &str) -> Option<&'static str> {
-    let mut scanner = ProtocolTagScanner::default();
-    scanner.push(text)
-}
-
-/// Returns `true` when `text` (while short) looks like the opening prefix of a
-/// fabricated `<SYSTEM_MESSAGE>` / `<task_notification>` block, so `TurnOutput`
-/// holds flushing until the confirming line arrives and triggers an abort.
-pub(crate) fn could_be_fabricated_tag_prefix(text: &str) -> bool {
-    if text.chars().count() > MAX_PROTOCOL_HOLD_CHARS {
-        return false;
-    }
-    let mut in_fence: Option<CodeFence> = None;
-    let mut last_non_empty: Option<&str> = None;
-    let mut saw_open_envelope = false;
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if update_fence_state(trimmed, &mut in_fence) {
-            saw_open_envelope = false;
-            continue;
-        }
-        if in_fence.is_some() || trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "<SYSTEM_MESSAGE>"
-            || trimmed == "<task_notification>"
-            || (trimmed.starts_with("[Background task ") && trimmed.ends_with(" finished]"))
-        {
-            saw_open_envelope = true;
-        } else if saw_open_envelope {
-            // Only keep holding if the following line could still complete a confirming tag.
-            let could_confirm = "[Message] ".starts_with(trimmed)
-                || trimmed.starts_with("[Message] ")
-                || "</SYSTEM_MESSAGE>".starts_with(trimmed)
-                || "<task_id>".starts_with(trimmed)
-                || "<status>".starts_with(trimmed)
-                || "</task_notification>".starts_with(trimmed)
-                || "<task_notification>".starts_with(trimmed);
-            if !could_confirm {
-                saw_open_envelope = false;
-            }
-        }
-        last_non_empty = Some(trimmed);
-    }
-
-    if in_fence.is_some() {
-        return false;
-    }
-    if saw_open_envelope {
-        return true;
-    }
-    let Some(last) = last_non_empty else {
-        return false;
-    };
-    "<SYSTEM_MESSAGE>".starts_with(last)
-        || "<task_notification>".starts_with(last)
-        || "[Background task ".starts_with(last)
-        || last.starts_with("[Background task ")
-}
-
 /// One prompt, from `session/prompt` to its stop reason, isolated to one
 /// session via its [`SessionSubscription`].
 struct TurnOutput {
     answer: String,
     current_segment: String,
-    protocol_scanner: ProtocolTagScanner,
     segment_flushed: bool,
     saw_flushed_text: bool,
     saw_exempt_tool_since_chunk: bool,
@@ -11090,7 +9657,6 @@ impl TurnOutput {
         Self {
             answer: String::new(),
             current_segment: String::new(),
-            protocol_scanner: ProtocolTagScanner::default(),
             segment_flushed: false,
             saw_flushed_text: false,
             saw_exempt_tool_since_chunk: false,
@@ -11103,15 +9669,6 @@ impl TurnOutput {
         if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
             self.current_segment.clear();
         }
-        self.protocol_scanner.reset();
-    }
-
-    fn is_waiting_bg(&self) -> bool {
-        !self.segment_flushed && is_suppressed(&self.current_segment, WAIT_BG_TOKEN, &[])
-    }
-
-    fn append_protocol_scan(&mut self, delta: &str) -> Option<&'static str> {
-        self.protocol_scanner.push(delta)
     }
 
     fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
@@ -11159,15 +9716,10 @@ impl TurnOutput {
         self.flush_text(seg, ctx);
     }
 
-    /// Buffer or stream an assistant text delta. Returns `Some(tag)` if a
-    /// fabricated `<SYSTEM_MESSAGE>` / `<task_notification>` block is detected,
-    /// without flushing the fabricated payload.
-    fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) -> Option<&'static str> {
+    /// Buffer or stream an assistant text delta.
+    fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) {
         if delta.is_empty() {
-            return None;
-        }
-        if let Some(tag) = self.append_protocol_scan(delta) {
-            return Some(tag);
+            return;
         }
         if self.saw_exempt_tool_since_chunk {
             self.saw_exempt_tool_since_chunk = false;
@@ -11182,9 +9734,9 @@ impl TurnOutput {
         }
         if self.segment_flushed {
             self.flush_text(delta.to_string(), ctx);
-            return None;
+            return;
         }
-        // If the prior chunk was a standalone `WAIT_BG` / `WAIT_CODING` sentinel
+        // If the prior chunk was a standalone `WAIT_CODING` sentinel
         // and appending `delta` diverges from a wait-sentinel prefix (starting
         // with a non-identifier char), drop the sentinel — unless `delta` simply
         // completes the sentinel line before a newline (e.g. `".\nNext"`), which
@@ -11209,7 +9761,7 @@ impl TurnOutput {
             self.current_segment.clear();
             let trimmed = delta.trim_start_matches(['\r', '\n']);
             if trimmed.is_empty() {
-                return None;
+                return;
             }
             self.current_segment.push_str(trimmed);
         } else {
@@ -11219,14 +9771,13 @@ impl TurnOutput {
             strip_leading_wait_sentinels(&mut self.current_segment);
         }
         if self.current_segment.is_empty() {
-            return None;
+            return;
         }
         let hold_for_silent = self.answer.is_empty()
             && ctx
                 .silent_token
                 .is_some_and(|tok| could_be_suppressed_prefix(&self.current_segment, tok));
         let hold_for_wait = could_be_wait_sentinel_prefix(&self.current_segment);
-        let hold_for_protocol = could_be_fabricated_tag_prefix(&self.current_segment);
         let hold_for_network_banner = self.answer.is_empty() && {
             let trimmed = self.current_segment.trim_start();
             (trimmed.starts_with('⚠') && trimmed.len() <= 512 && !trimmed.contains('\n'))
@@ -11234,7 +9785,6 @@ impl TurnOutput {
         };
         if !hold_for_silent
             && !hold_for_wait
-            && !hold_for_protocol
             && !hold_for_network_banner
             && ctx.narration_max_chars.is_none_or(|max| {
                 self.current_segment.trim().chars().count() > max
@@ -11243,7 +9793,6 @@ impl TurnOutput {
         {
             self.flush_segment(ctx);
         }
-        None
     }
 
     fn promote_narration(
@@ -11305,7 +9854,6 @@ impl TurnOutput {
         last_icons_len: &mut usize,
         ctx: &TurnContext<'_>,
     ) {
-        self.protocol_scanner.reset();
         if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
             self.current_segment.clear();
         }
@@ -11452,8 +10000,7 @@ async fn turn(
     let mut committed_widgets: HashSet<String> = HashSet::new();
     let mut widgets: Vec<WidgetSpec> = Vec::new();
     let mut widget_seq: usize = 0;
-    let mut tracker =
-        ToolTracker::new(ctx.agent_dir.map(Path::to_path_buf), budgets.max_tool_calls);
+    let mut seen_tool_ids: HashSet<String> = HashSet::new();
     let mut icon_tracker = if ctx.icons.is_enabled() {
         IconTracker::with_initial(ctx.initial_icons)
     } else {
@@ -11466,11 +10013,7 @@ async fn turn(
     let mut last_emitted_icons_len: usize = icon_tracker.icons().len();
     let mut first_text: Option<Duration> = None;
 
-    let mut deadline: Option<Instant> = budgets.inactivity.map(|d| Instant::now() + d);
-    let mut remaining_turn: Option<Duration> = budgets.max_turn;
-    let mut turn_active_since: Option<Instant> = budgets.max_turn.map(|_| Instant::now());
-    let mut held_timers = false;
-    let mut was_waiting_bg = false;
+    let turn_deadline: Option<Instant> = budgets.max_turn.map(|d| Instant::now() + d);
 
     let at = || started.elapsed().as_secs_f64();
     let emit_progress = |last: &mut Option<String>,
@@ -11587,16 +10130,6 @@ async fn turn(
     };
 
     let ended = loop {
-        let delegate_notified = ctx.delegate_state.map(|s| s.activity.notified());
-        tokio::pin!(delegate_notified);
-        if let Some(n) = delegate_notified.as_mut().as_pin_mut() {
-            n.enable();
-        }
-        let q_notified = ctx.running.map(|r| r.question_notified.notified());
-        tokio::pin!(q_notified);
-        if let Some(n) = q_notified.as_mut().as_pin_mut() {
-            n.enable();
-        }
         let a_notified = ctx.running.map(|r| r.attach_notify.notified());
         tokio::pin!(a_notified);
         if let Some(n) = a_notified.as_mut().as_pin_mut() {
@@ -11608,57 +10141,6 @@ async fn turn(
         {
             break Err(TurnAbort::AttachedTo(target_cid));
         }
-
-        let paused_question = ctx
-            .running
-            .is_some_and(|r| r.is_needs_attention.load(Ordering::Acquire));
-        let waiting_coding = ctx
-            .running
-            .is_some_and(|r| r.has_inflight_threads_tool("wait_coding_sessions"));
-        // When the assistant has explicitly yielded with `WAIT_BG` after
-        // running a tool (e.g. a backgrounded `run_command`), ACP emits no
-        // session updates until the command finishes. Pause the inactivity
-        // timer during that wait while keeping `max_turn` as the outer cap.
-        let waiting_bg = !tools.is_empty() && out.is_waiting_bg();
-        // Pause both inactivity and max_turn budgets during blocking waits
-        // (`ask_user`, `wait_coding_sessions`, or active delegated subagents)
-        // so time spent waiting on a child or user does not burn the parent's
-        // turn budget.
-        let hold_timers = paused_question
-            || waiting_coding
-            || ctx.delegate_state.is_some_and(|s| s.has_active_children());
-        if hold_timers && !held_timers {
-            if let (Some(rem), Some(since)) = (&mut remaining_turn, turn_active_since.take()) {
-                *rem = rem.saturating_sub(since.elapsed());
-            }
-            deadline = None;
-        } else if !hold_timers && held_timers {
-            // Blocking wait finished; resume the remaining max_turn budget and
-            // grant a fresh inactivity window to process results.
-            if remaining_turn.is_some() {
-                turn_active_since = Some(Instant::now());
-            }
-            deadline = budgets.inactivity.map(|d| Instant::now() + d);
-        } else if !hold_timers && was_waiting_bg && !waiting_bg {
-            deadline = budgets.inactivity.map(|d| Instant::now() + d);
-        }
-        held_timers = hold_timers;
-        was_waiting_bg = waiting_bg;
-
-        let inactivity_deadline = if hold_timers || waiting_bg {
-            None
-        } else {
-            deadline
-        };
-
-        let cur_turn_deadline = if hold_timers {
-            None
-        } else {
-            match (remaining_turn, turn_active_since) {
-                (Some(rem), Some(since)) => since.checked_add(rem),
-                _ => None,
-            }
-        };
 
         // Events first: read_loop queues every update before it hands over the
         // response that follows them.
@@ -11672,26 +10154,10 @@ async fn turn(
                     None => std::future::pending::<()>().await,
                 }
             } => Step::AttachRedirect,
-            () = async {
-                match q_notified.as_mut().as_pin_mut() {
-                    Some(n) => n.await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => Step::QuestionStateChanged,
-            () = async {
-                match delegate_notified.as_mut().as_pin_mut() {
-                    Some(n) => n.await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => Step::DelegateActivity,
-            () = sleep_until(inactivity_deadline) => Step::Quiet,
-            () = sleep_until(cur_turn_deadline) => Step::TurnTimeout,
+            () = sleep_until(turn_deadline) => Step::TurnTimeout,
             reason = interrupts.wait() => Step::Cancelled(reason),
         };
         match step {
-            Step::QuestionStateChanged => {
-                deadline = budgets.inactivity.map(|d| Instant::now() + d);
-            }
             Step::AttachRedirect => {
                 if let Some(r) = ctx.running
                     && let Some(target_cid) = r.attach_target.lock().ok().and_then(|g| *g)
@@ -11699,14 +10165,8 @@ async fn turn(
                     break Err(TurnAbort::AttachedTo(target_cid));
                 }
             }
-            Step::DelegateActivity => {
-                deadline = budgets.inactivity.map(|d| Instant::now() + d);
-            }
             Step::Responded(result) => break Ok(result),
             Step::Event(None) => {
-                if let Some(ds) = ctx.delegate_state {
-                    ds.close_and_cancel_children(FailReason::Cancelled);
-                }
                 return TurnEnd {
                     outcome: Outcome::failed(
                         FailReason::AgentDown,
@@ -11729,19 +10189,14 @@ async fn turn(
             }
             Step::Event(Some(SessionEvent::Update(update))) => {
                 if let Some(limit) = budgets.max_turn
-                    && cur_turn_deadline.is_some_and(|d| Instant::now() >= d)
+                    && turn_deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     break Err(TurnAbort::TurnTimeout(limit));
-                }
-                if !hold_timers {
-                    deadline = budgets.inactivity.map(|d| Instant::now() + d);
                 }
                 if let Some(chunk) = acp::chunk_text(&update) {
                     if !chunk.is_empty() {
                         first_text.get_or_insert_with(|| started.elapsed());
-                        if let Some(tag) = out.push_chunk(chunk, ctx) {
-                            break Err(TurnAbort::FabricatedProtocolTag(tag));
-                        }
+                        out.push_chunk(chunk, ctx);
                     }
                 } else {
                     match update.get("sessionUpdate").and_then(Value::as_str) {
@@ -11749,7 +10204,11 @@ async fn turn(
                             out.on_thought_boundary();
                         }
                         Some("tool_call") => {
-                            if tracker.record_update(&update) {
+                            let is_new = match acp::tool_call_id(&update) {
+                                Some(tc_id) => seen_tool_ids.insert(tc_id.to_string()),
+                                None => true,
+                            };
+                            if is_new {
                                 let kind = update
                                     .get("kind")
                                     .and_then(Value::as_str)
@@ -11760,19 +10219,6 @@ async fn turn(
                                     update.get("title").and_then(Value::as_str).unwrap_or("");
                                 tracing::debug!("request {id}: tool call {title}");
                                 tools.push(kind);
-                            }
-                            if let Some(limit) = budgets.max_tool_calls
-                                && tracker.budget_count() > limit
-                            {
-                                break Err(TurnAbort::ToolLimit(limit));
-                            }
-                            if let Some(limit) = budgets.max_repeat_tool_calls
-                                && tracker.repeat_streak() >= limit
-                            {
-                                break Err(TurnAbort::RepeatToolLoop {
-                                    count: tracker.repeat_streak(),
-                                    tool: tracker.last_tool_name(),
-                                });
                             }
                             if let Some(denied_info) = policy.denied_update_info(&update) {
                                 let status = update.get("status").and_then(Value::as_str);
@@ -11810,11 +10256,6 @@ async fn turn(
                                 record_threads_inflight(ctx.running, &update, None, status);
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
                                     allowed_call_ids.insert(tc_id.to_string());
-                                    if let Some(ds) = ctx.delegate_state
-                                        && let Some(sub) = acp::extract_mcp_subagent_call(&update)
-                                    {
-                                        ds.record_mcp_call(tc_id.to_string(), sub.role);
-                                    }
                                 }
                                 stage_widget(
                                     &update,
@@ -11838,10 +10279,11 @@ async fn turn(
                                     .get("kind")
                                     .and_then(Value::as_str)
                                     .unwrap_or("other");
-                                let is_progress_exempt = tracker.is_exempt_call(&update)
-                                    || is_threads_call
-                                    || call_kind == "think";
-                                let is_narration_exempt = tracker.is_exempt_call(&update)
+                                let is_schema_read =
+                                    is_internal_mcp_schema_read(ctx.agent_dir, &update);
+                                let is_progress_exempt =
+                                    is_schema_read || is_threads_call || call_kind == "think";
+                                let is_narration_exempt = is_schema_read
                                     || (is_threads_call && !is_wait_coding_call)
                                     || call_kind == "think"
                                     || is_ui_call;
@@ -11869,20 +10311,6 @@ async fn turn(
                             }
                         }
                         Some("tool_call_update") => {
-                            tracker.record_followup_update(&update);
-                            if let Some(limit) = budgets.max_tool_calls
-                                && tracker.budget_count() > limit
-                            {
-                                break Err(TurnAbort::ToolLimit(limit));
-                            }
-                            if let Some(limit) = budgets.max_repeat_tool_calls
-                                && tracker.repeat_streak() >= limit
-                            {
-                                break Err(TurnAbort::RepeatToolLoop {
-                                    count: tracker.repeat_streak(),
-                                    tool: tracker.last_tool_name(),
-                                });
-                            }
                             let tc_id = acp::tool_call_id(&update);
                             let status = update.get("status").and_then(Value::as_str);
                             let is_denied_call =
@@ -11967,45 +10395,31 @@ async fn turn(
                             }
                             match status {
                                 Some("completed") => {
-                                    if let Some(tc_id) = tc_id {
-                                        if let Some(ds) = ctx.delegate_state {
-                                            ds.finish_mcp_call(tc_id);
-                                        }
-                                        if !is_denied_call && !is_pending_denied {
-                                            commit_widget(
-                                                tc_id,
-                                                &mut pending_widgets,
-                                                &mut committed_widgets,
-                                                &mut widgets,
-                                            );
-                                        }
+                                    if let Some(tc_id) = tc_id
+                                        && !is_denied_call
+                                        && !is_pending_denied
+                                    {
+                                        commit_widget(
+                                            tc_id,
+                                            &mut pending_widgets,
+                                            &mut committed_widgets,
+                                            &mut widgets,
+                                        );
                                     }
                                 }
                                 Some("failed" | "cancelled") => {
                                     if let Some(tc_id) = tc_id {
-                                        if let Some(ds) = ctx.delegate_state {
-                                            ds.finish_mcp_call(tc_id);
-                                        }
                                         pending_widgets.remove(tc_id);
                                     }
                                 }
-                                _ => {
-                                    if !is_denied_call
-                                        && !is_pending_denied
-                                        && let Some(ds) = ctx.delegate_state
-                                        && let Some(tc_id) = tc_id
-                                        && let Some(sub) = acp::extract_mcp_subagent_call(&update)
-                                    {
-                                        ds.record_mcp_call(tc_id.to_string(), sub.role);
-                                    }
-                                }
+                                _ => {}
                             }
                             if !is_denied_call
                                 && !is_pending_denied
                                 && (is_allowed_status_delta || !policy.will_deny_update(&update))
                             {
                                 icon_tracker.observe_followup(ctx.icons, &update);
-                                let is_exempt = tracker.is_exempt_call(&update)
+                                let is_exempt = is_internal_mcp_schema_read(ctx.agent_dir, &update)
                                     || acp::extract_mcp_threads_call(&update).is_some();
                                 if !is_exempt {
                                     emit_progress(
@@ -12026,29 +10440,10 @@ async fn turn(
                 params,
             })) => {
                 if let Some(limit) = budgets.max_turn
-                    && cur_turn_deadline.is_some_and(|d| Instant::now() >= d)
+                    && turn_deadline.is_some_and(|d| Instant::now() >= d)
                 {
                     client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
                     break Err(TurnAbort::TurnTimeout(limit));
-                }
-                if !hold_timers {
-                    deadline = budgets.inactivity.map(|d| Instant::now() + d);
-                }
-                let _ = tracker.record_permission(params.get("toolCall"));
-                if let Some(limit) = budgets.max_tool_calls
-                    && tracker.budget_count() > limit
-                {
-                    client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
-                    break Err(TurnAbort::ToolLimit(limit));
-                }
-                if let Some(limit) = budgets.max_repeat_tool_calls
-                    && tracker.repeat_streak() >= limit
-                {
-                    client.respond(request, json!({"outcome": {"outcome": "cancelled"}}));
-                    break Err(TurnAbort::RepeatToolLoop {
-                        count: tracker.repeat_streak(),
-                        tool: tracker.last_tool_name(),
-                    });
                 }
                 let kind = params
                     .pointer("/toolCall/kind")
@@ -12087,11 +10482,6 @@ async fn turn(
                             if let Some(tc_id) = acp::tool_call_id(tc) {
                                 pending_denied_calls.remove(tc_id);
                                 allowed_call_ids.insert(tc_id.to_string());
-                                if let Some(ds) = ctx.delegate_state
-                                    && let Some(sub) = acp::extract_mcp_subagent_call(tc)
-                                {
-                                    ds.record_mcp_call(tc_id.to_string(), sub.role);
-                                }
                             }
                             stage_widget(tc, &mut ui_calls, &mut pending_widgets, &mut widget_seq);
                         } else if is_threads_call {
@@ -12103,9 +10493,9 @@ async fn turn(
                                 .get("toolCall")
                                 .is_some_and(|tc| acp::extract_mcp_ui_call(tc).is_some());
                             let is_progress_exempt = kind == "think"
-                                || params
-                                    .get("toolCall")
-                                    .is_some_and(|tc| tracker.is_exempt_call(tc));
+                                || params.get("toolCall").is_some_and(|tc| {
+                                    is_internal_mcp_schema_read(ctx.agent_dir, tc)
+                                });
                             let is_narration_exempt = is_progress_exempt || is_ui_call;
                             if !is_progress_exempt
                                 && kind != "read"
@@ -12142,7 +10532,6 @@ async fn turn(
                 };
                 client.respond(request, outcome);
             }
-            Step::Quiet => break Err(TurnAbort::Quiet),
             Step::TurnTimeout => {
                 let limit = budgets.max_turn.unwrap_or(Duration::ZERO);
                 break Err(TurnAbort::TurnTimeout(limit));
@@ -12150,10 +10539,6 @@ async fn turn(
             Step::Cancelled(reason) => break Err(TurnAbort::Cancelled(reason)),
         }
     };
-
-    if let Some(ds) = ctx.delegate_state {
-        ds.close_and_cancel_children(FailReason::Cancelled);
-    }
 
     let result = match ended {
         Ok(result) => result,
@@ -12186,14 +10571,6 @@ async fn turn(
                 .running
                 .is_some_and(|r| r.steer_flag.load(Ordering::SeqCst));
             let (reason, message, broken) = match abort {
-                TurnAbort::Quiet => (
-                    FailReason::Timeout,
-                    format!(
-                        "The assistant sent nothing for {} s and was stopped.",
-                        budgets.inactivity.unwrap_or_default().as_secs_f64().round()
-                    ),
-                    true,
-                ),
                 TurnAbort::TurnTimeout(limit) => {
                     tracing::warn!(
                         "request {id}: +{:.2} s exceeded max_turn_secs ({:.0} s)",
@@ -12209,62 +10586,17 @@ async fn turn(
                         true,
                     )
                 }
-                TurnAbort::ToolLimit(limit) => {
-                    tracing::warn!(
-                        "request {id}: +{:.2} s exceeded max_tool_calls ({limit})",
-                        at()
-                    );
-                    let noun = if limit == 1 {
-                        "tool call"
-                    } else {
-                        "tool calls"
-                    };
-                    (
-                        FailReason::LimitReached,
-                        format!(
-                            "The assistant exceeded the limit of {limit} {noun} and was stopped."
-                        ),
-                        true,
-                    )
-                }
-                TurnAbort::RepeatToolLoop { count, tool } => {
-                    tracing::warn!(
-                        "request {id}: +{:.2} s aborted repeat tool loop ({count} consecutive calls to {tool})",
-                        at()
-                    );
-                    (
-                        FailReason::LimitReached,
-                        format!(
-                            "The assistant repeated the same tool call {count} times ({tool}) and was stopped."
-                        ),
-                        true,
-                    )
-                }
                 TurnAbort::DeniedTool(detail) => {
                     let summary = summarize_denied_detail(&detail);
                     let context = match policy.lane() {
                         PolicyLane::Restricted => "in a restricted lane",
                         PolicyLane::Caller => "in a caller lane",
-                        PolicyLane::Subagent => "in a subagent lane",
                         PolicyLane::Standard => "without permission",
                     };
                     (
                         FailReason::Denied,
                         format!(
                             "The assistant attempted a denied tool (`{summary}`) {context} and was stopped."
-                        ),
-                        true,
-                    )
-                }
-                TurnAbort::FabricatedProtocolTag(tag) => {
-                    tracing::warn!(
-                        "request {id}: +{:.2} s aborted fabricated {tag} block in model output",
-                        at()
-                    );
-                    (
-                        FailReason::AgentError,
-                        format!(
-                            "The assistant hallucinated an internal `{tag}` block and was stopped. Please retry."
                         ),
                         true,
                     )
@@ -12632,109 +10964,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_tracker_counts_distinct_calls_without_double_counting() {
-        let mut tracker = ToolTracker::default();
-        let c1 = json!({"toolCallId": "call_1", "name": "read_file", "rawInput": {"Path": "/a"}});
-        let c2 = json!({"toolCallId": "call_2", "name": "read_file", "rawInput": {"Path": "/b"}});
-        let c_anon = json!({"name": "read_file", "rawInput": {"Path": "/c"}});
-        assert!(tracker.record_update(&c1));
-        assert!(!tracker.record_update(&c1));
-        assert!(!tracker.record_permission(Some(&c1)));
-        assert_eq!(tracker.count(), 1);
-        assert_eq!(tracker.repeat_streak(), 1);
-
-        assert!(tracker.record_permission(Some(&c2)));
-        assert!(!tracker.record_update(&c2));
-        assert_eq!(tracker.count(), 2);
-        assert_eq!(tracker.repeat_streak(), 1);
-
-        assert!(tracker.record_update(&c_anon));
-        assert!(!tracker.record_permission(None));
-        assert_eq!(tracker.count(), 3);
-    }
-
-    #[test]
-    fn tool_tracker_detects_consecutive_repeats_across_key_order_and_upgraded_args() {
-        let mut tracker = ToolTracker::default();
-        // Call 1: tool_call arrives empty, permission upgrades with populated rawInput.
-        tracker
-            .record_update(&json!({"toolCallId": "c1", "name": "run_command", "kind": "execute"}));
-        tracker.record_permission(Some(&json!({
-            "toolCallId": "c1",
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"b": 2, "a": 1}
-        })));
-        assert_eq!(tracker.repeat_streak(), 1);
-
-        // Call 2: same args in different JSON key order.
-        tracker
-            .record_update(&json!({"toolCallId": "c2", "name": "run_command", "kind": "execute"}));
-        tracker.record_permission(Some(&json!({
-            "toolCallId": "c2",
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"a": 1, "b": 2}
-        })));
-        assert_eq!(tracker.repeat_streak(), 2);
-
-        // Call 3: identical again -> streak reaches 3.
-        tracker.record_update(&json!({
-            "toolCallId": "c3",
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"a": 1, "b": 2}
-        }));
-        assert_eq!(tracker.repeat_streak(), 3);
-        assert_eq!(tracker.last_tool_name(), "run_command");
-
-        // Different call resets streak to 1.
-        tracker.record_update(&json!({
-            "toolCallId": "c4",
-            "name": "run_command",
-            "kind": "execute",
-            "rawInput": {"a": 9, "b": 2}
-        }));
-        assert_eq!(tracker.repeat_streak(), 1);
-
-        // Parallel batch of 3 argument-less `tool_call` stubs followed by 3
-        // distinct `session/request_permission` payloads must NOT falsely
-        // abort on stub #3 and must upgrade each call by its own toolCallId.
-        let mut batch = ToolTracker::default();
-        for id in ["p1", "p2", "p3"] {
-            assert!(batch.record_update(
-                &json!({"toolCallId": id, "name": "run_command", "kind": "execute"})
-            ));
-            assert_eq!(batch.repeat_streak(), 0);
-        }
-        assert_eq!(batch.count(), 3);
-        for (id, cmd) in [("p1", "git status"), ("p2", "git diff"), ("p3", "git log")] {
-            assert!(!batch.record_permission(Some(&json!({
-                "toolCallId": id,
-                "name": "run_command",
-                "kind": "execute",
-                "rawInput": {"CommandLine": cmd}
-            }))));
-            assert_eq!(batch.repeat_streak(), 1);
-        }
-
-        // Permissionless `read_file` stubs upgraded via `tool_call_update` also
-        // track repeats accurately without tripping on distinct parallel reads.
-        let mut reads = ToolTracker::default();
-        for (id, path) in [("r1", "/a"), ("r2", "/a"), ("r3", "/a")] {
-            reads.record_update(&json!({"toolCallId": id, "name": "read_file", "kind": "read"}));
-            reads.record_followup_update(&json!({
-                "toolCallId": id,
-                "name": "read_file",
-                "kind": "read",
-                "rawInput": {"Path": path},
-                "status": "completed"
-            }));
-        }
-        assert_eq!(reads.repeat_streak(), 3);
-    }
-
-    #[test]
     fn suppress_token_matching_handles_wrappers_and_rejects_alerts_or_denials() {
         for matched in [
             "HEARTBEAT_OK",
@@ -12836,12 +11065,7 @@ mod tests {
     fn turn_output_holds_back_silent_ok_from_streaming_tts_and_streams_normal_text() {
         let policy = LanePolicy::standard(&[]);
         let icons = IconResolver::from_config(&Config::default(), None);
-        let budgets = Budgets {
-            inactivity: None,
-            max_turn: None,
-            max_tool_calls: None,
-            max_repeat_tool_calls: None,
-        };
+        let budgets = Budgets { max_turn: None };
         fn make_ctx<'a>(
             policy: &'a LanePolicy,
             icons: &'a IconResolver,
@@ -12861,7 +11085,6 @@ mod tests {
                 emit_speech: true,
                 force_speech: true,
                 stream_tx: None,
-                delegate_state: None,
                 agent_dir: None,
                 store: None,
                 id: 42,
@@ -13010,104 +11233,6 @@ mod tests {
             out.finalize(false, false, &ctx);
             assert!(!out.speech_started && recorder.items().is_empty());
         }
-    }
-
-    #[test]
-    fn tool_tracker_exempts_internal_mcp_schema_reads_from_budget() {
-        let agent_dir = PathBuf::from("/tmp/hc-state/agent");
-        let mut tracker = ToolTracker::new(Some(agent_dir), Some(4));
-
-        // 1. Direct MCP schema read_file under <agent_dir>/.gemini/antigravity-cli/mcp/
-        tracker.record_update(&json!({
-            "toolCallId": "s1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/.gemini/antigravity-cli/mcp/slack/conversations_history.json"}
-        }));
-        assert_eq!(tracker.count(), 1);
-        assert_eq!(tracker.budget_count(), 0);
-
-        // 2. Argument-less read_file stub upgraded via tool_call_update to an MCP schema path
-        tracker.record_update(&json!({"toolCallId": "s2", "name": "read_file", "kind": "read"}));
-        assert_eq!(tracker.budget_count(), 0);
-        tracker.record_followup_update(&json!({
-            "toolCallId": "s2",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/mcp/google-workspace/list_events.json"},
-            "status": "completed"
-        }));
-        assert_eq!(tracker.budget_count(), 0);
-
-        // 3. Argument-less read_file stub upgraded to a regular file DOES count!
-        tracker.record_update(&json!({"toolCallId": "r1", "name": "read_file", "kind": "read"}));
-        tracker.record_followup_update(&json!({
-            "toolCallId": "r1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/etc/hosts"},
-            "status": "completed"
-        }));
-        assert_eq!(tracker.budget_count(), 1);
-
-        // 4. Workspace `mcp/` files and `..` traversal are NEVER exempted.
-        tracker.record_update(&json!({
-            "toolCallId": "w1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/workspace/mcp/fake.json"}
-        }));
-        tracker.record_update(&json!({
-            "toolCallId": "w2",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/mcp/../../etc/passwd"}
-        }));
-        assert_eq!(tracker.budget_count(), 3);
-
-        // 5. Internal `mcp-ui` and `subagents` schema reads are also exempted from budget.
-        tracker.record_update(&json!({
-            "toolCallId": "ui_s1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/.gemini/antigravity-cli/mcp/mcp-ui/show_widget.json"}
-        }));
-        tracker.record_update(&json!({
-            "toolCallId": "sub_s1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/subagents/delegate.json"}
-        }));
-        assert_eq!(tracker.budget_count(), 3);
-    }
-
-    #[test]
-    fn tool_tracker_zero_budget_disables_mcp_schema_exemption() {
-        let agent_dir = PathBuf::from("/tmp/hc-state/agent");
-        let mut tracker = ToolTracker::new(Some(agent_dir), Some(0));
-
-        // Direct MCP schema read_file must NOT be exempted when max_tool_calls == Some(0).
-        tracker.record_update(&json!({
-            "toolCallId": "s1",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/.gemini/antigravity-cli/mcp/google-workspace/get_events.json"}
-        }));
-        assert_eq!(tracker.count(), 1);
-        assert_eq!(tracker.budget_count(), 1);
-        assert!(!tracker.is_exempt_call(&json!({"toolCallId": "s1"})));
-
-        // Argument-less read_file stub must also count immediately (no pending deferral).
-        tracker.record_update(&json!({"toolCallId": "s2", "name": "read_file", "kind": "read"}));
-        assert_eq!(tracker.budget_count(), 2);
-        tracker.record_followup_update(&json!({
-            "toolCallId": "s2",
-            "name": "read_file",
-            "kind": "read",
-            "rawInput": {"Path": "/tmp/hc-state/agent/mcp/google-workspace/get_events.json"},
-            "status": "completed"
-        }));
-        assert_eq!(tracker.budget_count(), 2);
     }
 
     struct MockSpeechPresenter {
@@ -13419,28 +11544,21 @@ mod tests {
             unaccepted_automated_asks: 0,
             restricted_tasks: HashMap::new(),
             restricted_queued: 0,
-            subagent_tasks: HashMap::new(),
-            subagent_queued: 0,
             caller_tasks: HashMap::new(),
             caller_queued: 0,
             caller_orchestrated_sessions: HashMap::new(),
             agent: AgentState::Down,
             automated_agent: AgentState::Down,
-            agents_md_bytes: None,
-            automated_agents_md_bytes: None,
             handled: 0,
             coding_manager: None,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        let (subagent_done_tx, subagent_done_rx) = mpsc::unbounded_channel();
         let conductor = Conductor {
             credential: Credential::OAuth,
             serves_restricted: true,
             policy: Arc::new(
-                LanePolicy::standard(&config.permissions.deny)
-                    .with_subagents(config.subagents.enabled)
-                    .with_allow_threads(true),
+                LanePolicy::standard(&config.permissions.deny).with_allow_threads(true),
             ),
             config: Arc::new(config),
             presenter: crate::present::Recorder::new(),
@@ -13457,8 +11575,6 @@ mod tests {
             inbox_tx: tx.clone(),
             done_tx,
             done_rx,
-            subagent_done_tx,
-            subagent_done_rx,
             stop: Arc::new(CancelToken::default()),
             live: None,
             paths: None,
@@ -13467,12 +11583,8 @@ mod tests {
             in_flight_project_overrides: HashMap::new(),
             restricted_active: HashSet::new(),
             restricted_queue: VecDeque::new(),
-            subagent_active: HashSet::new(),
-            subagent_queue: VecDeque::new(),
             caller_active: HashSet::new(),
             caller_queue: VecDeque::new(),
-            active_parents: HashMap::new(),
-            recently_cancelled_sessions: VecDeque::new(),
             triage_active: 0,
             failures: 0,
             restart_at: None,
@@ -14763,1060 +12875,6 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn turn_output_strips_wait_bg_and_detects_fabricated_protocol_tags() {
-        let policy = LanePolicy::standard(&[]);
-        let icons = IconResolver::from_config(&Config::default(), None);
-        let budgets = Budgets {
-            inactivity: None,
-            max_turn: None,
-            max_tool_calls: None,
-            max_repeat_tool_calls: None,
-        };
-        fn make_ctx<'a>(
-            policy: &'a LanePolicy,
-            icons: &'a IconResolver,
-            budgets: Budgets,
-            presenter: &'a Arc<dyn Presenter>,
-        ) -> TurnContext<'a> {
-            TurnContext {
-                policy,
-                icons,
-                initial_icons: &[],
-                budgets,
-                presenter: Some(presenter),
-                emit_progress_toasts: false,
-                detach_to_present: false,
-                emit_speech: true,
-                force_speech: true,
-                stream_tx: None,
-                delegate_state: None,
-                agent_dir: None,
-                store: None,
-                id: 77,
-                conversation_id: 77,
-                profile: None,
-                project_slug: None,
-                narration_max_chars: Some(240),
-                silent_token: Some(SILENT_COMPLETION_TOKEN),
-                running: None,
-            }
-        }
-
-        // 1. Split `WAIT_BG` chunks held back, cleared on thought boundary before direct answer.
-        {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT", &ctx), None);
-            assert_eq!(out.push_chunk("_BG", &ctx), None);
-            assert!(!out.speech_started && recorder.items().is_empty());
-            out.on_thought_boundary();
-            assert_eq!(out.push_chunk("Done! All checks passed.", &ctx), None);
-            out.finalize(false, false, &ctx);
-            assert_eq!(out.answer, "Done! All checks passed.");
-        }
-
-        // 2. `WAIT_BG` followed by a tool call produces ZERO promoted StatusNote.
-        {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            let mut last_progress = None;
-            let mut last_icons_len = 0;
-            assert_eq!(out.push_chunk("WAIT_BG", &ctx), None);
-            out.on_tool_start(false, &[], &mut last_progress, &mut last_icons_len, &ctx);
-            assert!(out.promoted_notes.is_empty());
-            assert_eq!(out.push_chunk("Final result.", &ctx), None);
-            out.finalize(false, false, &ctx);
-            assert_eq!(out.answer, "Final result.");
-        }
-
-        // 3. `WAIT_BG\nFinal answer` without thought boundary strips the sentinel cleanly.
-        {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT_BG", &ctx), None);
-            assert_eq!(out.push_chunk("\nAll done.", &ctx), None);
-            out.finalize(false, false, &ctx);
-            assert_eq!(out.answer, "All done.");
-        }
-
-        // 4. Degenerate turn ending on `WAIT_BG` alone empties answer (never leaks literal token).
-        {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("  `WAIT_BG`  ", &ctx), None);
-            out.finalize(false, false, &ctx);
-            assert!(out.answer.is_empty());
-        }
-
-        // 5. Normal prose mentioning `WAIT_BG`, `<SYSTEM_MESSAGE>`, or fenced quotes is preserved.
-        let safe_prose = "We added a `WAIT_BG` sentinel to avoid hallucinated `<SYSTEM_MESSAGE>` blocks.\n\n```xml\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:40:00Z sender=task-1\n</SYSTEM_MESSAGE>\n```\n";
-        assert_eq!(detect_fabricated_protocol_tag(safe_prose), None);
-        {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk(safe_prose, &ctx), None);
-            out.finalize(false, false, &ctx);
-            assert_eq!(out.answer, safe_prose);
-        }
-
-        // 6. All fabricated protocol signatures from turn #22 are detected BEFORE streaming to viewer/TTS.
-        for (chunks, expected_tag) in [
-            (
-                vec![
-                    "\n[Background task `sess/task-26` finished]\n",
-                    "<task_notification>\n",
-                    "<task_id>sess/task-26</task_id>\n",
-                ],
-                "<task_notification>",
-            ),
-            (
-                vec![
-                    "\n<SYSTEM_MES",
-                    "SAGE>\n[Message] timestamp=2026-12-07T00:42:55Z sender=task-42",
-                ],
-                "<SYSTEM_MESSAGE>",
-            ),
-        ] {
-            let recorder = crate::present::Recorder::new();
-            let presenter: Arc<dyn Presenter> = recorder.clone();
-            let ctx = make_ctx(&policy, &icons, budgets, &presenter);
-            let mut out = TurnOutput::new();
-            let mut detected = None;
-            for chunk in chunks {
-                if let Some(tag) = out.push_chunk(chunk, &ctx) {
-                    detected = Some(tag);
-                    break;
-                }
-            }
-            assert_eq!(detected, Some(expected_tag));
-            assert!(
-                out.answer.is_empty() && !out.speech_started && recorder.items().is_empty(),
-                "fabricated {expected_tag} must not flush before abort"
-            );
-        }
-    }
-
-    #[test]
-    fn protocol_scanner_handles_long_fences_nested_fences_tildes_and_unrelated_lines() {
-        let policy = LanePolicy::standard(&[]);
-        let icons = IconResolver::from_config(&Config::default(), None);
-        let budgets = Budgets {
-            inactivity: None,
-            max_turn: None,
-            max_tool_calls: None,
-            max_repeat_tool_calls: None,
-        };
-        let recorder = crate::present::Recorder::new();
-        let presenter: Arc<dyn Presenter> = recorder.clone();
-        let ctx = TurnContext {
-            policy: &policy,
-            icons: &icons,
-            initial_icons: &[],
-            budgets,
-            presenter: Some(&presenter),
-            emit_progress_toasts: false,
-            detach_to_present: false,
-            emit_speech: false,
-            force_speech: false,
-            stream_tx: None,
-            delegate_state: None,
-            agent_dir: None,
-            store: None,
-            id: 78,
-            conversation_id: 78,
-            profile: None,
-            project_slug: None,
-            narration_max_chars: Some(240),
-            silent_token: None,
-            running: None,
-        };
-
-        // 1. >8 KiB fenced code block streamed in tiny chunks containing both
-        //    `<SYSTEM_MESSAGE>` and `<task_notification>` must never false-positive.
-        let mut long_fenced = String::from("Here is an excerpt from the scanner:\n\n```rust\n");
-        for i in 0..160 {
-            long_fenced.push_str(&format!(
-                "// line {i:03}: padding to exceed 8192 bytes before quoted protocol tags\n"
-            ));
-        }
-        assert!(long_fenced.len() > 8192);
-        long_fenced.push_str(
-            "<SYSTEM_MESSAGE>\n\
-             [Message] timestamp=2026-12-07T00:40:00Z sender=task-99\n\
-             </SYSTEM_MESSAGE>\n\
-             [Background task `sess/task-99` finished]\n\
-             <task_notification>\n\
-             <task_id>sess/task-99</task_id>\n\
-             <status>completed</status>\n\
-             </task_notification>\n\
-             ```\n\
-             Done explaining.\n",
-        );
-        assert_eq!(detect_fabricated_protocol_tag(&long_fenced), None);
-        {
-            let mut out = TurnOutput::new();
-            for chunk in long_fenced.as_bytes().chunks(64) {
-                let s = std::str::from_utf8(chunk).unwrap();
-                assert_eq!(
-                    out.push_chunk(s, &ctx),
-                    None,
-                    "long fenced code block must not trigger FabricatedProtocolTag"
-                );
-            }
-            out.finalize(false, false, &ctx);
-            assert_eq!(out.answer, long_fenced);
-        }
-
-        // 2. Tilde `~~~` fences ignore inner backtick fences and require `~~~` (>=3) to close.
-        let mut tilde_doc = String::from("~~~markdown\n");
-        for _ in 0..100 {
-            tilde_doc.push_str("padding line inside tilde fence exceeding 4096 bytes\n");
-        }
-        tilde_doc.push_str(
-            "```\n\
-             <SYSTEM_MESSAGE>\n\
-             [Message] timestamp=2026-12-07T00:40:00Z sender=tilde-1\n\
-             </SYSTEM_MESSAGE>\n\
-             ```\n\
-             ~~~~\n",
-        );
-        assert!(tilde_doc.len() > 4096);
-        assert_eq!(detect_fabricated_protocol_tag(&tilde_doc), None);
-
-        // 3. Nested/longer fences (4 backticks wrapping 3-backtick fences) stay inside
-        //    the outer 4-backtick fence until a `>= 4` backtick closing line arrives.
-        let nested_4 = "\
-````markdown
-Outer fence explaining code blocks:
-```xml
-<SYSTEM_MESSAGE>
-[Message] timestamp=2026-12-07T00:40:00Z sender=nested-1
-</SYSTEM_MESSAGE>
-```
-Still inside the 4-backtick fence!
-[Background task `sess/task-2` finished]
-<task_notification>
-<task_id>sess/task-2</task_id>
-</task_notification>
-````
-All safe after closing 4-backtick fence.
-";
-        assert_eq!(detect_fabricated_protocol_tag(nested_4), None);
-
-        // 4. Closing a long fence followed by a REAL fabricated tag outside the fence IS caught.
-        let mut closed_then_real = long_fenced.clone();
-        closed_then_real.push_str(
-            "\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T00:41:00Z sender=hallucinated\n",
-        );
-        assert_eq!(
-            detect_fabricated_protocol_tag(&closed_then_real),
-            Some("<SYSTEM_MESSAGE>")
-        );
-        {
-            let mut out = TurnOutput::new();
-            let mut detected = None;
-            for chunk in closed_then_real.as_bytes().chunks(73) {
-                let s = std::str::from_utf8(chunk).unwrap();
-                if let Some(tag) = out.push_chunk(s, &ctx) {
-                    detected = Some(tag);
-                    break;
-                }
-            }
-            assert_eq!(detected, Some("<SYSTEM_MESSAGE>"));
-        }
-
-        // 5. Closing a 4-backtick fence followed by a real fabricated `<task_notification>` IS caught.
-        let nested_then_real = format!(
-            "{nested_4}\n<task_notification>\n<task_id>fake-99</task_id>\n</task_notification>\n"
-        );
-        assert_eq!(
-            detect_fabricated_protocol_tag(&nested_then_real),
-            Some("<task_notification>")
-        );
-
-        // 6. Unrelated lines after `<SYSTEM_MESSAGE>`, `<task_notification>`, or
-        //    `[Background task ... finished]` reset the envelope state so later lines
-        //    do not false-positive.
-        let unrelated_after_sys = "\
-<SYSTEM_MESSAGE>
-This is normal prose explaining the tag, not a fabricated block.
-Another unrelated paragraph.
-[Message] prefix in a completely separate section later.
-</SYSTEM_MESSAGE>
-";
-        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_sys), None);
-
-        let unrelated_after_task = "\
-<task_notification>
-Here we discuss how notifications work in plain text.
-<status>unrelated</status>
-</task_notification>
-";
-        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_task), None);
-
-        let unrelated_after_bg = "\
-[Background task `demo` finished]
-Now we write a normal summary sentence.
-<task_notification>
-";
-        assert_eq!(detect_fabricated_protocol_tag(unrelated_after_bg), None);
-
-        // 7. Single-line inline backticks (` ```foo``` `) do NOT open a code fence and
-        //    blind the scanner to a real fabricated block right after.
-        let inline_code_then_real = "\
-Use ```<SYSTEM_MESSAGE>``` in docs only.
-<SYSTEM_MESSAGE>
-[Message] timestamp=2026-12-07T00:42:00Z sender=sneaky
-";
-        assert_eq!(
-            detect_fabricated_protocol_tag(inline_code_then_real),
-            Some("<SYSTEM_MESSAGE>")
-        );
-
-        // 8. A >4 KiB single-line `[Message] ...` payload immediately following
-        //    `<SYSTEM_MESSAGE>` is still caught without unbounded buffering.
-        let huge_msg = format!("<SYSTEM_MESSAGE>\n[Message] {}", "x".repeat(6000));
-        assert_eq!(
-            detect_fabricated_protocol_tag(&huge_msg),
-            Some("<SYSTEM_MESSAGE>")
-        );
-    }
-
-    #[tokio::test]
-    async fn fabricated_protocol_tag_aborts_turn_recycles_session_and_next_turn_succeeds() {
-        let dir =
-            std::env::temp_dir().join(format!("hc-fabricated-tag-abort-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_dir = dir.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let script = dir.join("mock_agent.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-set -u
-seq=0
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      seq=$((seq + 1))
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
-      ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      if printf '%s' "$line" | grep -q 'HALLUCINATE'; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-07T00:40:00Z sender=t-1\\n</SYSTEM_MESSAGE>"}}}}\n' "$sid"
-        # Wait for session/cancel from conductor
-        while IFS= read -r next; do
-          case "$next" in
-            *'"method":"session/cancel"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
-              break
-              ;;
-          esac
-        done
-      else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Clean reply on %s"}}}}\n' "$sid" "$sid"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-      fi
-      ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let mut cfg = Config {
-            state_dir: state_dir.clone(),
-            ..Config::default()
-        };
-        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
-        cfg.agent.warm_start = false;
-        cfg.instructions.vault = dir.clone();
-
-        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
-        let recorder = crate::present::Recorder::new();
-        let presenter: Arc<dyn Presenter> = recorder.clone();
-        let (handle, task) = spawn_with_store(
-            Arc::new(cfg),
-            presenter,
-            Arc::new(SystemContext),
-            Some((store.clone(), last_id)),
-        );
-
-        let mk_ask = |text: &str| AskParams {
-            text: text.to_string(),
-            new: true,
-            profile: None,
-            restricted: false,
-            suppress_token: None,
-            attachments: Vec::new(),
-            source: InputSource::Typed,
-            reply_to: None,
-            distill: false,
-            schedule_id: None,
-            schedule_has_script: false,
-            initial_icons: Vec::new(),
-            actor: Actor::Human,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-            interrupt: false,
-            thread_hop: 0,
-        };
-
-        let (tx1, rx1) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("HALLUCINATE"), Sink::Client(tx1))
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(5), rx1)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Failed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, FailReason::AgentError);
-                assert!(message.contains("<SYSTEM_MESSAGE>"), "{message}");
-            }
-            other => panic!("expected AgentError on fabricated tag, got {other:?}"),
-        }
-
-        // Next turn succeeds cleanly on a recycled session (s-2, not poisoned s-1).
-        let (tx2, rx2) = oneshot::channel();
-        let _ = handle.ask(mk_ask("NORMAL"), Sink::Client(tx2)).unwrap();
-        match tokio::time::timeout(Duration::from_secs(5), rx2)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Clean reply on s-2"),
-            other => panic!("expected clean Answer on recycled session, got {other:?}"),
-        }
-
-        handle.shutdown();
-        let _ = task.await;
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn max_turn_secs_pauses_during_wait_coding_sessions_and_resumes_after() {
-        let dir =
-            std::env::temp_dir().join(format!("hc-max-turn-wait-coding-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_dir = dir.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let script = dir.join("mock_agent.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-set -u
-seq=0
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      seq=$((seq + 1))
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
-      ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      if printf '%s' "$line" | grep -q 'WAIT_THEN_EXCEED'; then
-        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-wait-2","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{"ServerName":"threads","ToolName":"wait_coding_sessions","Arguments":{}}}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
-        sleep 1.0
-        done_tc='{"sessionUpdate":"tool_call_update","toolCallId":"tc-wait-2","status":"completed"}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$done_tc"
-        (
-          i=0
-          while [ "$i" -lt 20 ]; do
-            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}\n' "$sid"
-            sleep 0.1
-            i=$((i + 1))
-          done
-        ) &
-        bg_pid=$!
-        while IFS= read -r next; do
-          case "$next" in
-            *'"method":"session/cancel"'*)
-              kill "$bg_pid" 2>/dev/null || true
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
-              break
-              ;;
-          esac
-        done
-      elif printf '%s' "$line" | grep -q 'WAIT_COMPLETE'; then
-        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-wait-1","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{"ServerName":"threads","ToolName":"wait_coding_sessions","Arguments":{}}}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
-        sleep 1.1
-        done_tc='{"sessionUpdate":"tool_call_update","toolCallId":"tc-wait-1","status":"completed"}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$done_tc"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Coding sessions finished"}}}}\n' "$sid"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-      fi
-      ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let mut cfg = Config {
-            state_dir: state_dir.clone(),
-            ..Config::default()
-        };
-        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
-        cfg.agent.warm_start = false;
-        cfg.agent.max_turn_secs = 0.6;
-        cfg.agent.inactivity_timeout_secs = 0.6;
-        cfg.instructions.vault = dir.clone();
-
-        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
-        let recorder = crate::present::Recorder::new();
-        let presenter: Arc<dyn Presenter> = recorder.clone();
-        let (handle, task) = spawn_with_store(
-            Arc::new(cfg),
-            presenter,
-            Arc::new(SystemContext),
-            Some((store.clone(), last_id)),
-        );
-
-        let mk_ask = |text: &str| AskParams {
-            text: text.to_string(),
-            new: true,
-            profile: None,
-            restricted: false,
-            suppress_token: None,
-            attachments: Vec::new(),
-            source: InputSource::Typed,
-            reply_to: None,
-            distill: false,
-            schedule_id: None,
-            schedule_has_script: false,
-            initial_icons: Vec::new(),
-            actor: Actor::Human,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-            interrupt: false,
-            thread_hop: 0,
-        };
-
-        // 1. Waiting inside `wait_coding_sessions` for 1.1 s (> 0.6 s max_turn_secs) succeeds.
-        let (tx1, rx1) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("WAIT_COMPLETE"), Sink::Client(tx1))
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), rx1)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Coding sessions finished"),
-            other => panic!("expected Answer after wait_coding_sessions, got {other:?}"),
-        }
-
-        // 2. Once `wait_coding_sessions` completes, active work past max_turn_secs still triggers TurnTimeout.
-        let (tx2, rx2) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("WAIT_THEN_EXCEED"), Sink::Client(tx2))
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), rx2)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Failed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, FailReason::Timeout);
-                assert!(
-                    message.contains("ran for more than"),
-                    "expected TurnTimeout message, got: {message}"
-                );
-            }
-            other => {
-                panic!("expected TurnTimeout after wait_coding_sessions resumed, got {other:?}")
-            }
-        }
-
-        handle.shutdown();
-        let _ = task.await;
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn inactivity_timeout_pauses_during_wait_bg_while_keeping_max_turn_cap() {
-        let dir = std::env::temp_dir().join(format!("hc-wait-bg-timeout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_dir = dir.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let script = dir.join("mock_agent.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-set -u
-seq=0
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      seq=$((seq + 1))
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
-      ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      if printf '%s' "$line" | grep -q 'WAIT_BG_NO_TOOL'; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG"}}}}\n' "$sid"
-        while IFS= read -r next; do
-          case "$next" in
-            *'"method":"session/cancel"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
-              break
-              ;;
-          esac
-        done
-      elif printf '%s' "$line" | grep -q 'WAIT_BG_EXCEED_MAX_TURN'; then
-        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-bg-2","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"sleep 60"}}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG"}}}}\n' "$sid"
-        while IFS= read -r next; do
-          case "$next" in
-            *'"method":"session/cancel"'*)
-              printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
-              break
-              ;;
-          esac
-        done
-      elif printf '%s' "$line" | grep -q 'WAIT_BG_OK'; then
-        tc='{"sessionUpdate":"tool_call","toolCallId":"tc-bg-1","name":"run_command","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"echo hi"}}'
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$sid" "$tc"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"WAIT_BG\\n"}}}}\n' "$sid"
-        sleep 0.9
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Task done"}}}}\n' "$sid"
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Background upload complete"}}}}\n' "$sid"
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-      fi
-      ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let mut cfg = Config {
-            state_dir: state_dir.clone(),
-            ..Config::default()
-        };
-        cfg.agent.command = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
-        cfg.agent.warm_start = false;
-        cfg.agent.inactivity_timeout_secs = 0.4;
-        cfg.agent.max_turn_secs = 1.6;
-        cfg.instructions.vault = dir.clone();
-
-        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
-        let recorder = crate::present::Recorder::new();
-        let presenter: Arc<dyn Presenter> = recorder.clone();
-        let (handle, task) = spawn_with_store(
-            Arc::new(cfg),
-            presenter,
-            Arc::new(SystemContext),
-            Some((store.clone(), last_id)),
-        );
-
-        let mk_ask = |text: &str| AskParams {
-            text: text.to_string(),
-            new: true,
-            profile: None,
-            restricted: false,
-            suppress_token: None,
-            attachments: Vec::new(),
-            source: InputSource::Typed,
-            reply_to: None,
-            distill: false,
-            schedule_id: None,
-            schedule_has_script: false,
-            initial_icons: Vec::new(),
-            actor: Actor::Human,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-            interrupt: false,
-            thread_hop: 0,
-        };
-
-        // 1. After a tool call + WAIT_BG, staying silent past inactivity_timeout_secs (0.4 s) succeeds.
-        let (tx1, rx1) = oneshot::channel();
-        let _ = handle.ask(mk_ask("WAIT_BG_OK"), Sink::Client(tx1)).unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), rx1)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Background upload complete"),
-            other => panic!("expected Answer after WAIT_BG wait, got {other:?}"),
-        }
-
-        // 2. Staying silent in WAIT_BG past max_turn_secs (1.6 s) still aborts with TurnTimeout.
-        let (tx2, rx2) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("WAIT_BG_EXCEED_MAX_TURN"), Sink::Client(tx2))
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), rx2)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Failed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, FailReason::Timeout);
-                assert!(
-                    message.contains("ran for more than"),
-                    "expected TurnTimeout message, got: {message}"
-                );
-            }
-            other => panic!("expected TurnTimeout on WAIT_BG past max_turn_secs, got {other:?}"),
-        }
-
-        // 3. Emitting WAIT_BG without any prior tool call does NOT bypass inactivity_timeout_secs.
-        let (tx3, rx3) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("WAIT_BG_NO_TOOL"), Sink::Client(tx3))
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), rx3)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Failed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, FailReason::Timeout);
-                assert!(
-                    message.contains("sent nothing"),
-                    "expected Quiet inactivity message without tool call, got: {message}"
-                );
-            }
-            other => panic!("expected Quiet timeout on tool-less WAIT_BG, got {other:?}"),
-        }
-
-        handle.shutdown();
-        let _ = task.await;
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn max_turn_secs_pauses_during_active_delegate_subagent_and_resumes_after() {
-        let dir = std::env::temp_dir().join(format!("hc-max-turn-delegate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_dir = dir.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let p1_ready = dir.join("p1_ready");
-        let p1_release = dir.join("p1_release");
-        let p2_ready = dir.join("p2_ready");
-        let p2_release = dir.join("p2_release");
-        std::fs::write(&p1_release, b"hold").unwrap();
-        std::fs::write(&p2_release, b"hold").unwrap();
-
-        let script = dir.join("mock_agent.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-set -u
-p1_ready="$1"
-p1_release="$2"
-p2_ready="$3"
-p2_release="$4"
-seq=0
-p2_bg=""
-p2_mid=""
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      seq=$((seq + 1))
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s-%s","configOptions":[]}}\n' "$id" "$seq"
-      ;;
-    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
-      if printf '%s' "$line" | grep -q 'SLOW_SUBAGENT'; then
-        (
-          sleep 1.1
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Subagent finished"}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-        ) &
-      elif printf '%s' "$line" | grep -q 'PARENT_THEN_EXCEED'; then
-        printf '%s\n' "$sid" > "$p2_ready"
-        p2_mid="$id"
-        (
-          while [ -f "$p2_release" ]; do sleep 0.02; done
-          i=0
-          while [ "$i" -lt 25 ]; do
-            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."}}}}\n' "$sid"
-            sleep 0.1
-            i=$((i + 1))
-          done
-        ) &
-        p2_bg=$!
-      elif printf '%s' "$line" | grep -q 'PARENT_COMPLETE'; then
-        printf '%s\n' "$sid" > "$p1_ready"
-        (
-          while [ -f "$p1_release" ]; do sleep 0.02; done
-          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Parent done after delegate"}}}}\n' "$sid"
-          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-        ) &
-      fi
-      ;;
-    *'"method":"session/cancel"'*)
-      if [ -n "$p2_bg" ]; then
-        kill "$p2_bg" 2>/dev/null || true
-        p2_bg=""
-      fi
-      if [ -n "$p2_mid" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$p2_mid"
-        p2_mid=""
-      fi
-      ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
-        }
-
-        let mut cfg = Config {
-            state_dir: state_dir.clone(),
-            ..Config::default()
-        };
-        cfg.agent.command = vec![
-            "/bin/sh".to_string(),
-            script.to_string_lossy().into_owned(),
-            p1_ready.to_string_lossy().into_owned(),
-            p1_release.to_string_lossy().into_owned(),
-            p2_ready.to_string_lossy().into_owned(),
-            p2_release.to_string_lossy().into_owned(),
-        ];
-        cfg.agent.warm_start = false;
-        cfg.agent.max_turn_secs = 0.6;
-        cfg.agent.inactivity_timeout_secs = 5.0;
-        cfg.subagents.enabled = true;
-        cfg.subagents.max_turn_secs = 10.0;
-        cfg.instructions.vault = dir.clone();
-
-        let (store, last_id) = Store::open(&state_dir, &cfg.history).unwrap();
-        let recorder = crate::present::Recorder::new();
-        let presenter: Arc<dyn Presenter> = recorder.clone();
-        let (handle, task) = spawn_with_store(
-            Arc::new(cfg),
-            presenter,
-            Arc::new(SystemContext),
-            Some((store.clone(), last_id)),
-        );
-
-        let mk_ask = |text: &str| AskParams {
-            text: text.to_string(),
-            new: true,
-            profile: None,
-            restricted: false,
-            suppress_token: None,
-            attachments: Vec::new(),
-            source: InputSource::Typed,
-            reply_to: None,
-            distill: false,
-            schedule_id: None,
-            schedule_has_script: false,
-            initial_icons: Vec::new(),
-            actor: Actor::Human,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-            interrupt: false,
-            thread_hop: 0,
-        };
-
-        // 1. Subagent runs 1.1 s (> parent's 0.6 s max_turn_secs); parent survives and completes.
-        let (tx1, rx1) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("PARENT_COMPLETE"), Sink::Client(tx1))
-            .unwrap();
-        for _ in 0..150 {
-            if p1_ready.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let parent_sid_1 = std::fs::read_to_string(&p1_ready)
-            .unwrap()
-            .trim()
-            .to_string();
-        let sub1 = handle
-            .delegate(DelegateParams {
-                role: "worker".to_string(),
-                prompt: "SLOW_SUBAGENT".to_string(),
-                profile: None,
-                allowed_mcp_servers: None,
-                parent_session: Some(parent_sid_1),
-                actor: Actor::Human,
-            })
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), sub1.reply)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Subagent finished"),
-            other => panic!("expected subagent Answer, got {other:?}"),
-        }
-        let _ = std::fs::remove_file(&p1_release);
-        match tokio::time::timeout(Duration::from_secs(6), rx1)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Parent done after delegate"),
-            other => panic!("expected parent Answer after subagent finished, got {other:?}"),
-        }
-
-        // 2. After subagent finishes, active parent work exceeding remaining max_turn_secs still times out.
-        let (tx2, rx2) = oneshot::channel();
-        let _ = handle
-            .ask(mk_ask("PARENT_THEN_EXCEED"), Sink::Client(tx2))
-            .unwrap();
-        for _ in 0..150 {
-            if p2_ready.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let parent_sid_2 = std::fs::read_to_string(&p2_ready)
-            .unwrap()
-            .trim()
-            .to_string();
-        let sub2 = handle
-            .delegate(DelegateParams {
-                role: "worker".to_string(),
-                prompt: "SLOW_SUBAGENT".to_string(),
-                profile: None,
-                allowed_mcp_servers: None,
-                parent_session: Some(parent_sid_2),
-                actor: Actor::Human,
-            })
-            .unwrap();
-        match tokio::time::timeout(Duration::from_secs(6), sub2.reply)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Answer { text, .. } => assert_eq!(text, "Subagent finished"),
-            other => panic!("expected subagent Answer, got {other:?}"),
-        }
-        let _ = std::fs::remove_file(&p2_release);
-        match tokio::time::timeout(Duration::from_secs(6), rx2)
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Reply::Failed {
-                reason, message, ..
-            } => {
-                assert_eq!(reason, FailReason::Timeout);
-                assert!(
-                    message.contains("ran for more than"),
-                    "expected TurnTimeout after delegate resumed, got: {message}"
-                );
-            }
-            other => panic!("expected TurnTimeout after subagent finished, got {other:?}"),
-        }
-
-        handle.shutdown();
-        let _ = task.await;
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
     async fn active_thread_elapsed_secs_advances_in_status_and_list_threads_without_state_transitions()
      {
@@ -16091,12 +13149,7 @@ done
     fn wait_coding_sentinel_held_stripped_and_preserves_prose() {
         let policy = LanePolicy::standard(&[]);
         let icons = IconResolver::from_config(&Config::default(), None);
-        let budgets = Budgets {
-            inactivity: None,
-            max_turn: None,
-            max_tool_calls: None,
-            max_repeat_tool_calls: None,
-        };
+        let budgets = Budgets { max_turn: None };
         macro_rules! make_ctx {
             ($presenter:expr, $stream_tx:expr) => {
                 TurnContext {
@@ -16110,7 +13163,6 @@ done
                     emit_speech: true,
                     force_speech: true,
                     stream_tx: $stream_tx,
-                    delegate_state: None,
                     agent_dir: None,
                     store: None,
                     id: 88,
@@ -16149,12 +13201,12 @@ done
             let (tx, mut rx) = mpsc::unbounded_channel();
             let ctx = make_ctx!(&presenter, Some(&tx));
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT", &ctx), None);
-            assert_eq!(out.push_chunk("_CODING", &ctx), None);
+            out.push_chunk("WAIT", &ctx);
+            out.push_chunk("_CODING", &ctx);
             assert!(!out.speech_started && recorder.items().is_empty());
             assert!(rx.try_recv().is_err());
             out.on_thought_boundary();
-            assert_eq!(out.push_chunk("Coding session done.", &ctx), None);
+            out.push_chunk("Coding session done.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "Coding session done.");
         }
@@ -16167,28 +13219,24 @@ done
             let mut out = TurnOutput::new();
             let mut last_progress = None;
             let mut last_icons_len = 0;
-            assert_eq!(out.push_chunk("WAIT_CODING", &ctx), None);
+            out.push_chunk("WAIT_CODING", &ctx);
             out.on_tool_start(false, &[], &mut last_progress, &mut last_icons_len, &ctx);
             assert!(out.promoted_notes.is_empty());
-            assert_eq!(out.push_chunk("Final result.", &ctx), None);
+            out.push_chunk("Final result.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "Final result.");
         }
 
-        // 3. `WAIT_CODING\nFinal answer` and stacked `WAIT_CODING\nWAIT_BG\nFinal answer` strip cleanly.
+        // 3. `WAIT_CODING\nFinal answer` strips cleanly.
         {
             let recorder = crate::present::Recorder::new();
             let presenter: Arc<dyn Presenter> = recorder.clone();
             let ctx = make_ctx!(&presenter, None);
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT_CODING", &ctx), None);
-            assert_eq!(out.push_chunk("\nAll tests pass.", &ctx), None);
+            out.push_chunk("WAIT_CODING", &ctx);
+            out.push_chunk("\nAll tests pass.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "All tests pass.");
-
-            let mut stacked = "  WAIT_CODING\n`WAIT_BG`\nReal output".to_string();
-            assert!(strip_leading_wait_sentinels(&mut stacked));
-            assert_eq!(stacked, "Real output");
         }
 
         // 4. Degenerate turn ending on `WAIT_CODING` alone empties answer and emits zero speech/chunks.
@@ -16198,7 +13246,7 @@ done
             let (tx, mut rx) = mpsc::unbounded_channel();
             let ctx = make_ctx!(&presenter, Some(&tx));
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk(raw, &ctx), None);
+            out.push_chunk(raw, &ctx);
             out.finalize(false, false, &ctx);
             assert!(out.answer.is_empty(), "{raw:?} leaked {:?}", out.answer);
             assert!(!out.speech_started && recorder.items().is_empty());
@@ -16212,7 +13260,7 @@ done
             let presenter: Arc<dyn Presenter> = recorder.clone();
             let ctx = make_ctx!(&presenter, None);
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk(safe_prose, &ctx), None);
+            out.push_chunk(safe_prose, &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, safe_prose);
         }
@@ -16227,7 +13275,7 @@ done
             let presenter: Arc<dyn Presenter> = recorder.clone();
             let ctx = make_ctx!(&presenter, None);
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("Yielding now.\nWAIT_CODING", &ctx), None);
+            out.push_chunk("Yielding now.\nWAIT_CODING", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "Yielding now.");
         }
@@ -16239,8 +13287,8 @@ done
             let (tx, mut rx) = mpsc::unbounded_channel();
             let ctx = make_ctx!(&presenter, Some(&tx));
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT_CODING", &ctx), None);
-            assert_eq!(out.push_chunk(tail, &ctx), None);
+            out.push_chunk("WAIT_CODING", &ctx);
+            out.push_chunk(tail, &ctx);
             out.finalize(false, false, &ctx);
             assert!(
                 out.answer.is_empty(),
@@ -16255,8 +13303,8 @@ done
             let presenter: Arc<dyn Presenter> = recorder.clone();
             let ctx = make_ctx!(&presenter, None);
             let mut out = TurnOutput::new();
-            assert_eq!(out.push_chunk("WAIT_CODING", &ctx), None);
-            assert_eq!(out.push_chunk(".\nAll done.", &ctx), None);
+            out.push_chunk("WAIT_CODING", &ctx);
+            out.push_chunk(".\nAll done.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "All done.");
         }

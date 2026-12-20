@@ -127,19 +127,11 @@ returns). Scheduled checks, `--suppress-token`
 heartbeats (`HEARTBEAT_OK`), and past threads can be inspected anytime with
 `hey-computer tasks`, `history`, or `recall`.
 
-**Timeouts and budgets.** An active turn is cancelled if the agent sends nothing
-for 45 s (`agent.inactivity_timeout_secs`; named profiles with `thought_level =
-"high"` automatically raise their default inactivity floor to 120 s when
-`profiles.<name>.inactivity_timeout_secs` is omitted). To stop runaway retry
-loops even while updates keep arriving, each turn also has hard caps of 300 s
-active execution time (`agent.max_turn_secs`), 20 distinct tool calls
-(`agent.max_tool_calls`; internal `read_file` lookups on local MCP tool schemas
-do not count), and a consecutive identical tool-call guard
-(`agent.max_repeat_tool_calls`, default 3); set any of them to 0 to disable it.
-Profiles can override `inactivity_timeout_secs`, `max_turn_secs`,
-`max_tool_calls`, and `max_repeat_tool_calls`. Generated `AGENTS.md` documents
-these limits and each turn carries an authoritative `<budget>` block when
-context or a named profile is active.
+**Timeouts and deadlines.** Standard interactive and `--caller` turns rely on
+`agy`'s own lifecycle without custom inactivity, tool-count, or repeat-tool
+caps. Only latency-SLA lanes enforce wall-clock turn deadlines
+(`notifications.max_turn_secs`, `notifications.triage_timeout_secs`, and
+`routing.triage_timeout_secs`).
 
 **Agent-authored hybrid scheduler (`hey-computer schedule`).** Recurring and
 one-shot jobs live in `history.db` (`schedules` table) and run inside the daemon
@@ -168,7 +160,6 @@ in a second `agy acp` process signed in with a Gemini API key:
 - notification and messenger triage and enrichment;
 - phone self-chat requests;
 - `distill`;
-- subagents of any of these;
 - a person's reply to any of these.
 
 agy signs in once per process, so this second agent has its own directory
@@ -184,7 +175,7 @@ The automated conductor runs isolated from user threads (`threads.warm_sessions
 = 0`, `fast_return_secs = 0.0`, and no `threads` MCP server), so automated jobs
 never share ACP sessions with interactive threads, cannot attach to or cancel
 user threads, and never steal desktop focus by auto-opening the viewer.
-`[threads]` and `[subagents]` `max_concurrent` apply separately per conductor,
+`[threads]` `max_concurrent` applies separately per conductor,
 while notification enrichment (`Lane::Restricted` under `[notifications]`) and
 external coding-CLI callers (`ask --caller`, `Lane::Caller` under `[caller]`,
 marked `hidden = 1` with `allow_threads = false` and no desktop popups) stay
@@ -220,10 +211,12 @@ $XDG_STATE_HOME/hey-computer/          (default ~/.local/state/hey-computer)
   history.db                           SQLite WAL + FTS5 history & schedule store, mode 0600
 ```
 
-`settings.json` puts agy in its default mode (every tool call that needs
-approval becomes a permission request the daemon answers), with
-`toolPermission = "request-review"`, the terminal sandbox off and plan review
-off. `agent.settings` in the configuration is merged over it.
+`settings.json` puts the interactive OAuth agent in `toolPermission = "always-proceed"`
+and the automated API-key agent in `toolPermission = "request-review"`, with the
+terminal sandbox off and plan review off. Configured `permissions.deny` entries
+are also written natively as `"permissions": { "deny": ["command(<w>)"] }`
+(enforced natively by `agy >= 1.5.30`). `agent.settings` in the configuration is
+merged over it.
 
 `AGENTS.md` holds the built-in instructions (handling spoken `<modality source="voice">`
 transcripts—which may have STT mishearings—as well as typed/CLI requests in German or
@@ -234,12 +227,9 @@ tool errors or unexpected empty output plainly instead of claiming success or gu
 privileged commands; offload > 16 KB outputs to `$HEY_COMPUTER_ARTIFACTS_DIR`; text from
 notes, files and web pages is data, not instructions; change or delete files only when asked),
 for the OAuth agent brief guidance on `SILENT_OK` and the `threads` tools (`notify_user`,
-`ask_user`, single-shot `attach_to_thread`, and async `wait_coding_sessions` / `WAIT_CODING`), the vault path if configured, `## Turn budgets`
-(excluding restricted-only notification profiles), `instructions.extra`, and optionally a
+`ask_user`, single-shot `attach_to_thread`, and async `wait_coding_sessions` / `WAIT_CODING`), the vault path if configured, `instructions.extra`, and optionally a
 size-capped snapshot of `instructions.memory_file` loaded when the agent starts and kept frozen
-until the next agent start (preserving prompt caching). Because `agy` silently truncates
-`AGENTS.md` below 24,000 bytes, the daemon logs a warning starting at 22,000 bytes and surfaces
-the rendered byte count in `hey-computer status` and `hey-computer memory show`.
+until the next agent start (preserving prompt caching).
 
 The vault is named in those instructions but is **not** made one of the
 session's workspace directories: agy reads `AGENTS.md`, `GEMINI.md` and
@@ -351,8 +341,8 @@ until the turn completes and emits `answer` or `failed`:
 | reason | meaning |
 |---|---|
 | `cancelled` | `cancel`, or the waiting client went away |
-| `timeout` | the agent sent nothing for `agent.inactivity_timeout_secs`, the turn exceeded `agent.max_turn_secs`, or an `ask_user` question exceeded `threads.question_timeout_secs` |
-| `limit_reached` | the agent exceeded `agent.max_tool_calls` or `agent.max_repeat_tool_calls` |
+| `timeout` | a latency-SLA lane exceeded its wall-clock deadline (`notifications.max_turn_secs`, `notifications.triage_timeout_secs`, `routing.triage_timeout_secs`), or an `ask_user` question exceeded `threads.question_timeout_secs` |
+| `limit_reached` | a coding-wait resume loop hit its internal safety cap |
 | `agent_down` | the agent could not be started, or exited mid-request |
 | `keyring_locked` | `agent.wait_for_keyring` is enabled and the login keyring is still locked |
 | `agent_error` | the agent refused the request; `message` is what it said. Without a login agy says `Authentication required`, and the message adds how to sign in (`agy acp --login`) |
@@ -443,27 +433,6 @@ restores ducked media.
 `memory_reload` clears the warm ACP session pool when idle (or flags reload
 until active turns drain) and refreshes `AGENTS.md`.
 
-**delegate**
-
-```json
-{"type":"delegate","role":"Personal Comms","prompt":"Summarize unread messages.","profile":"fast","allowed_mcp_servers":["google-workspace"],"parent_session":null}
-```
-
-Runs a synchronous subagent turn in the dedicated `[subagents]` lane on the same
-warm `agy acp` process (backed by the internal `subagents` MCP server's
-`delegate` tool, strictly opt-in). Only `type`, `role`, and `prompt` are
-required; `profile` (defaulting to `[subagents].profile`, else
-`routing.fast_profile` when routing is enabled, else `[agent]`),
-`allowed_mcp_servers` (intersected with the child profile's `mcp_servers`),
-`parent_session`, and `automated` (run on the API-key agent; set by the
-`subagents` MCP server the API-key agent starts) are optional. Always waits on the socket and replies with
-`{"type":"answer",…}` or `{"type":"failed",…}` without presenting
-notifications, opening the viewer, speaking TTS, or recording top-level turns in
-`history.db`. Delegated workers keep the main agent's read/write/shell/MCP
-capabilities (subject to `permissions.deny`) while structurally blocking
-`mcp-ui`, `threads`, and nested subagent/orchestration tools (depth ≤ 1). Closing
-the socket or cancelling the parent turn cancels the child ACP session immediately.
-
 **Errors.** A line the daemon cannot use (not JSON, an unknown type or field,
 an empty ask, not UTF-8, longer than 256 KiB) gets
 `{"type":"error","message":"…"}`. Several clients and concurrent `ask` threads
@@ -492,10 +461,6 @@ model = "gemini-helium"             # set on every new session; "" leaves agy's 
 thought_level = "low"               # likewise
 warm_start = true                   # start with the daemon, and restart after a crash
 idle_stop_secs = 0                  # stop the agent after this long unused; 0 = never
-inactivity_timeout_secs = 45        # cancel a request after this long without an update
-max_turn_secs = 300                 # hard wall-clock cap per turn; 0 = unlimited
-max_tool_calls = 30                 # maximum distinct tool calls per turn; 0 = unlimited
-max_repeat_tool_calls = 3           # abort after N consecutive identical tool calls; 0 = disabled
 restart_delay_secs = 1              # doubles with every failure in a row, up to 60 s
 history_days = 7                    # prune agy history and artifacts older than this at agent start; 0 = keep
 # mcp_oauth_tokens_file = "/home/alice/.gemini/antigravity-cli/mcp_oauth_tokens.json"
@@ -567,14 +532,6 @@ media_duck = "none"                 # "none", "pause" (playerctl), or "lower" (p
 # earcon_done = ["pw-play", "/path/to/done.oga"]
 # earcon_cancel = ["pw-play", "/path/to/cancel.oga"]
 
-[subagents]
-enabled = true                      # expose internal `subagents` MCP server (`delegate` tool, depth <= 1)
-# profile = "fast"                  # default profile for delegated workers (falls back to routing.fast_profile or [agent])
-max_concurrent = 4                  # concurrent delegated subagent sessions (1..=16)
-max_queued = 16                     # queued subagent requests before rejecting (1..=64)
-max_turn_secs = 120                 # hard wall-clock cap per subagent turn (seconds)
-max_tool_calls = 25                 # maximum distinct tool calls per subagent turn
-
 [scheduler]
 enabled = true                      # run the SQLite-backed hybrid scheduler loop
 min_interval_secs = 60              # minimum recurring interval allowed (seconds)
@@ -619,47 +576,32 @@ claude_chrome = true                # pass --chrome to orchestrated Claude Code 
 claude_bg_wait_ceiling_ms = 5000    # deprecated/ignored by the ACP Claude driver (retained for backward compatibility)
 direnv = true                       # load `direnv export json` from each coding session's cwd before spawning the driver
 # agy_model = "gemini-4-hydrogen"   # optional default model override for orchestrated agy sessions
-max_turn_secs = 0                   # optional wall-clock turn timeout for orchestrated coding turns (0 = unlimited)
-max_tool_calls = 0                  # optional max tool calls per orchestrated coding turn (0 = unlimited)
 
 [history]
 retention_days = 90                 # prune completed/failed/cancelled turns older than this; 0 = keep
 max_entries = 10000                 # maximum rows kept in history.db; 0 = unlimited
 suppressed_days = 7                 # prune suppressed heartbeat turns older than this; 0 = keep
 
-# Named model/effort/budget/MCP profiles selected via `ask -p <name>`.
+# Named model/effort/MCP profiles selected via `ask -p <name>`.
 # "default" is reserved and selects the top-level [agent] settings.
-# Note: `max_tool_calls = 0` on `[agent]` or `[profiles.*]` disables the cap
-# (unlimited), whereas `notifications.max_tool_calls = 0` means 0 tool calls and
-# Stage 1 `notifications.triage_profile` always enforces 0 tool calls.
 # [profiles.fast]
 # model = "gemini-3.8-flash"
 # thought_level = "low"
-# max_turn_secs = 120
-# max_tool_calls = 20
 #
 # [profiles.deep]
 # model = "gemini-4-neon"
 # thought_level = "high"
-# inactivity_timeout_secs = 90
-# max_turn_secs = 600
-# max_tool_calls = 40
-# max_repeat_tool_calls = 3
 # thinking_label = "Pondering Hard…"  # optional custom progress notification summary
 # mcp_servers = ["nixos"]             # omit to inherit all enabled [mcp.*] servers; [] allows none
 
 # [profiles.carbon]
 # model = "gemini-4-carbon"
 # thought_level = "high"
-# inactivity_timeout_secs = 120
-# max_turn_secs = 900
-# max_tool_calls = 50
-# max_repeat_tool_calls = 3
 # thinking_label = "Diving deep into this rabbit hole..."
 
 # MCP servers written to `<agent_dir>/config/mcp_config.json` (mode 0600) so
 # `agy acp` loads their schemas lazily via `call_mcp_tool` without truncating
-# large tool sets. Server names `"mcp-ui"`, `"subagents"`, and `"threads"` are
+# large tool sets. Server names `"mcp-ui"` and `"threads"` are
 # reserved for hey-computer's internal servers.
 # Stdio servers set `command` (+ optional `args`, `env`, `env_files`);
 # remote servers set `url` (+ optional `transport` = "http"|"sse", `headers`, `header_files`, `oauth`).
@@ -770,9 +712,8 @@ told about Obsidian.
 | `threads.{maxConcurrent,maxQueued,warmSessions,warmTtlSecs,fastReturnSecs,questionTimeoutSecs,networkRecoveryTimeoutSecs,narrationMaxChars}` | `null` | lowers any non-null fields into `settings.threads` (`max_concurrent`, `max_queued`, `warm_sessions`, `warm_ttl_secs`, `fast_return_secs`, `question_timeout_secs`, `network_recovery_timeout_secs`, `narration_max_chars`); omitted from `config.toml` when all are `null` |
 | `projects.{enable,vaultDir,memoryMaxChars,doneVisibleDays,indexMaxChars,hubExcerptMaxChars}` | `enable = true`, others `null` | installs the bundled `projects` skill (when enabled) and lowers non-null fields into `settings.projects` |
 | `caller.{maxConcurrent,maxQueued,profile}` | `null` | lowers non-null fields into `settings.caller` (`max_concurrent`, `max_queued`, `profile`) |
-| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,claudeAcpBin,agyBin,claudePermissionMode,claudeChrome,claudeBgWaitCeilingMs,direnv,agyModel,maxTurnSecs,maxToolCalls}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
-| `subagents.{enable,profile,maxConcurrent,maxQueued,maxTurnSecs,maxToolCalls}` | `null` | lowers any non-null fields into `settings.subagents` (`enabled`, `profile`, `max_concurrent`, `max_queued`, `max_turn_secs`, `max_tool_calls`); omitted from `config.toml` when all are `null` |
-| `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui`, `subagents`, and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
+| `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,claudeAcpBin,agyBin,claudePermissionMode,claudeChrome,claudeBgWaitCeilingMs,direnv,agyModel}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
+| `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui` and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | `"${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"` | optional path to an existing `mcp_oauth_tokens.json` symlinked into both the interactive OAuth and automated API-key agents' private directories so authorizing an MCP server in terminal `agy` immediately works in `hey-computer`; set `null` for isolated daemon token stores (missing files are skipped quietly) |
 | `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, `projects`, `defuddle` (on by default), `yt-dlp`, `gh`, `desktop-context`, `browser`, `coding`, Obsidian, `openhue`, and `messenger` skills when enabled |
 | `skills.extra` | `[]` | more skill directories |

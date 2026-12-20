@@ -202,7 +202,6 @@ pub async fn serve_with_full_deps(
         paths.state_dir.clone(),
         config.instructions.vault.clone(),
         config.projects.memory_max_chars,
-        crate::policy::Policy::new(&config.permissions.deny),
     ));
     handle.set_coding_manager(Arc::clone(&coding));
     let services = DaemonServices {
@@ -877,86 +876,6 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
         Request::DraftResume { token, action } => {
             handle_draft_resume(svc, &mut write, token, action).await
-        }
-        Request::Delegate {
-            role,
-            prompt,
-            profile,
-            allowed_mcp_servers,
-            parent_session,
-            automated,
-        } => {
-            if role.trim().is_empty() || prompt.trim().is_empty() {
-                return send(
-                    &mut write,
-                    &Reply::Error {
-                        message: "delegate `role` and `prompt` must not be empty".to_string(),
-                    },
-                )
-                .await;
-            }
-            if !svc.config.subagents.enabled {
-                return send(
-                    &mut write,
-                    &Reply::Failed {
-                        id: 0,
-                        reason: FailReason::Denied,
-                        message: "subagents are disabled in configuration".to_string(),
-                    },
-                )
-                .await;
-            }
-            if let Err(message) = handle.validate_profile(profile.as_deref()) {
-                return send(&mut write, &Reply::Error { message }).await;
-            }
-            let conductor::DelegateHandle {
-                id,
-                token,
-                reply: rx,
-            } = match handle.delegate(conductor::DelegateParams {
-                role,
-                prompt,
-                profile,
-                allowed_mcp_servers,
-                parent_session,
-                actor: Actor::from_automated(automated),
-            }) {
-                Ok(delegated) => delegated,
-                Err((reason, message)) => {
-                    return send(
-                        &mut write,
-                        &Reply::Failed {
-                            id: 0,
-                            reason,
-                            message,
-                        },
-                    )
-                    .await;
-                }
-            };
-            let reply = tokio::select! {
-                reply = rx => reply,
-                () = hung_up(&mut reader) => {
-                    tracing::debug!("the client of subagent {id} left");
-                    token.cancel(FailReason::Cancelled);
-                    handle.wake();
-                    return Ok(());
-                }
-            };
-            match reply {
-                Ok(reply) => send(&mut write, &reply).await,
-                Err(_) => {
-                    send(
-                        &mut write,
-                        &Reply::Failed {
-                            id,
-                            reason: FailReason::AgentDown,
-                            message: "the daemon is shutting down".to_string(),
-                        },
-                    )
-                    .await
-                }
-            }
         }
         Request::TagConversationProject {
             conversation_id,

@@ -26,9 +26,7 @@ use hey_computer::protocol::{
     self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_REQUEST_LINE,
     NotifyReleaseAction, Reply, Request, SpeakAction,
 };
-use hey_computer::{
-    coding, daemon, debug, environment, mcp, memory, mock, projects, scheduler, store,
-};
+use hey_computer::{coding, daemon, debug, mcp, memory, mock, projects, scheduler, store};
 
 #[derive(Debug, Parser)]
 #[command(name = "hey-computer", version, about, long_about = None)]
@@ -352,9 +350,6 @@ enum Command {
     /// Internal stdio MCP server exposing structured UI widget tools.
     #[command(hide = true, name = "mcp-ui")]
     McpUi,
-    /// Internal stdio MCP server exposing synchronous subagent delegation.
-    #[command(hide = true, name = "mcp-subagent")]
-    McpSubagent,
     /// Internal stdio MCP server exposing unified thread tools.
     #[command(hide = true, name = "mcp-threads")]
     McpThreads,
@@ -1126,15 +1121,6 @@ async fn main() -> ExitCode {
             }
         };
     }
-    if matches!(cli.command, Command::McpSubagent) {
-        return match mcp::run_stdio_subagent_server(cli.socket).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("hey-computer mcp-subagent: {e:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
     if matches!(cli.command, Command::McpThreads) {
         return match mcp::run_stdio_threads_server(cli.socket).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -1164,10 +1150,6 @@ async fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     if matches!(cli.command, Command::McpUi) {
         tokio::task::block_in_place(mcp::run_stdio_ui_server)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if matches!(cli.command, Command::McpSubagent) {
-        mcp::run_stdio_subagent_server(cli.socket).await?;
         return Ok(ExitCode::SUCCESS);
     }
     if matches!(cli.command, Command::McpThreads) {
@@ -1470,11 +1452,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             memory_cmd(&config, &socket, action, json).await
         }
-        Command::Speak { .. }
-        | Command::View { .. }
-        | Command::McpUi
-        | Command::McpSubagent
-        | Command::McpThreads => {
+        Command::Speak { .. } | Command::View { .. } | Command::McpUi | Command::McpThreads => {
             unreachable!("handled above")
         }
         Command::Status { json } => {
@@ -1562,20 +1540,6 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
 fn format_status_text(status: &protocol::Status) -> String {
     use std::fmt::Write as _;
     let mut out = format!("{status}\n");
-    if let Some(bytes) = status.agents_md_bytes {
-        let _ = writeln!(
-            out,
-            "AGENTS.md: {}",
-            environment::format_agents_md_size_summary(bytes)
-        );
-    }
-    if let Some(bytes) = status.automated_agents_md_bytes {
-        let _ = writeln!(
-            out,
-            "automated AGENTS.md: {}",
-            environment::format_agents_md_size_summary(bytes)
-        );
-    }
     for warning in &status.mcp_oauth_warnings {
         let _ = writeln!(
             out,
@@ -2737,35 +2701,12 @@ async fn memory_cmd(
         MemoryCommand::Show { json } => {
             let as_json = json || top_json;
             let snapshot = memory::inspect_memory(config)?;
-            let agents_md_bytes = environment::instructions(config).len();
-            let agents_md_warning = environment::agents_md_size_warning(agents_md_bytes);
             if as_json {
-                #[derive(serde::Serialize)]
-                struct MemoryShowJson<'a> {
-                    #[serde(flatten)]
-                    snapshot: &'a memory::MemorySnapshot,
-                    agents_md_bytes: usize,
-                    agents_md_limit_bytes: usize,
-                    agents_md_warn_bytes: usize,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    agents_md_warning: Option<String>,
-                }
-                let payload = MemoryShowJson {
-                    snapshot: &snapshot,
-                    agents_md_bytes,
-                    agents_md_limit_bytes: environment::AGENTS_MD_LIMIT_BYTES,
-                    agents_md_warn_bytes: environment::AGENTS_MD_WARN_BYTES,
-                    agents_md_warning,
-                };
-                println!("{}", serde_json::to_string(&payload)?);
+                println!("{}", serde_json::to_string(&snapshot)?);
             } else {
                 println!(
                     "Memory: {}",
                     memory::format_memory_budget(snapshot.combined_used_chars, snapshot.max_chars)
-                );
-                println!(
-                    "AGENTS.md: {}",
-                    environment::format_agents_md_size_summary(agents_md_bytes)
                 );
                 for src in &snapshot.read_only {
                     println!("\n[read-only] {} ({} chars)", src.path.display(), src.chars);
@@ -4948,7 +4889,6 @@ mod tests {
                 "/tmp/answer.md",
             ],
             vec!["hey-computer", "mcp-ui"],
-            vec!["hey-computer", "mcp-subagent"],
             vec!["hey-computer", "mcp-threads"],
             vec!["hey-computer", "status", "--json"],
             vec!["hey-computer", "last"],
@@ -5235,7 +5175,7 @@ mod tests {
     }
 
     #[test]
-    fn status_text_surfaces_agents_md_size_and_truncation_warnings() {
+    fn status_text_surfaces_warnings_and_active_threads() {
         let ok_status = protocol::Status {
             agent: protocol::AgentState::Ready,
             automated_agent: Some(protocol::AgentState::Ready),
@@ -5258,8 +5198,6 @@ mod tests {
             speaking: false,
             speaking_turn_id: None,
             running_schedules: vec![],
-            agents_md_bytes: Some(18_500),
-            automated_agents_md_bytes: Some(25_100),
             mcp_oauth_warnings: vec![protocol::McpOAuthWarning {
                 server: "metrics".to_string(),
                 kind: protocol::McpOAuthWarningKind::RefreshFailed,
@@ -5269,16 +5207,6 @@ mod tests {
             }],
         };
         let rendered = format_status_text(&ok_status);
-        assert!(
-            rendered.contains("AGENTS.md: 18,500 / 24,000 bytes (77%)\n"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "automated AGENTS.md: 25,100 / 24,000 bytes (105%) [WARNING: exceeds agy's 24,000-byte limit by 1,100 bytes"
-            ),
-            "{rendered}"
-        );
         assert!(
             rendered.contains("MCP OAuth warning (metrics): OAuth token refresh failed"),
             "{rendered}"

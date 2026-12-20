@@ -11,7 +11,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1494,61 +1493,8 @@ pub fn is_interactive_agy_cmdline(args: &[String], default_gemini_dir: Option<&P
 }
 
 // ---------------------------------------------------------------------------
-// Agy conversation idle check & live orchestrated driver scan
+// Live orchestrated driver scan
 // ---------------------------------------------------------------------------
-
-/// Query Antigravity CLI's `conversation_summaries.db` read-only for whether
-/// `conv_id` is currently marked idle (`status != 'CASCADE_RUN_STATUS_RUNNING'`
-/// and `not_fully_idle == 0`).
-///
-/// Returns `None` if `conv_id` is empty, the database does not exist, no row
-/// matches `conv_id`, or the query fails.
-pub fn is_agy_conversation_idle(conv_id: &str) -> Option<bool> {
-    let agy_dir = dirs::home_dir()?.join(".gemini").join("antigravity-cli");
-    is_agy_conversation_idle_in(&agy_dir, conv_id)
-}
-
-/// Testable core of [`is_agy_conversation_idle`] rooted at an explicit `agy_dir`.
-pub fn is_agy_conversation_idle_in(agy_dir: &Path, conv_id: &str) -> Option<bool> {
-    let conv_id = conv_id.trim();
-    if conv_id.is_empty() {
-        return None;
-    }
-    let db_path = agy_dir.join("conversation_summaries.db");
-    if !db_path.is_file() {
-        return None;
-    }
-    let conn = open_agy_summaries_ro(&db_path).ok()?;
-    let row: Option<(String, bool)> = conn
-        .query_row(
-            "SELECT status, not_fully_idle
-             FROM conversation_summaries
-             WHERE conversation_id = ?1",
-            [conv_id],
-            |r| {
-                let status = r.get::<_, String>(0)?;
-                let nfi = r.get_ref(1).map(sql_bool_nonzero).unwrap_or(false);
-                Ok((status, nfi))
-            },
-        )
-        .ok();
-    let (db_status, not_fully_idle) = row?;
-    let active = db_status == "CASCADE_RUN_STATUS_RUNNING" || not_fully_idle;
-    Some(!active)
-}
-
-fn sql_bool_nonzero(val: ValueRef<'_>) -> bool {
-    match val {
-        ValueRef::Null => false,
-        ValueRef::Integer(i) => i != 0,
-        ValueRef::Real(f) => f != 0.0,
-        ValueRef::Text(bytes) => {
-            let s = std::str::from_utf8(bytes).unwrap_or("").trim();
-            !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
-        }
-        ValueRef::Blob(b) => !b.is_empty(),
-    }
-}
 
 fn is_orchestrated_driver_cmdline(args: &[String]) -> bool {
     let Some(argv0) = args.first() else {

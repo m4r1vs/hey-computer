@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::acp;
 use crate::config::{Config, normalize_lexical};
-use crate::mcp::{INTERNAL_SUBAGENT_MCP_SERVER, INTERNAL_UI_MCP_SERVER};
+use crate::mcp::INTERNAL_UI_MCP_SERVER;
 use crate::policy;
 
 /// Valid keys under `[present.tool_icons.kinds]`.
@@ -244,9 +244,6 @@ impl IconResolver {
         if server == INTERNAL_UI_MCP_SERVER {
             return self.kind_icon("mcp_ui");
         }
-        if server == INTERNAL_SUBAGENT_MCP_SERVER {
-            return self.kind_icon("subagents");
-        }
         if let Some(tool_name) = tool {
             if let Some(rules) = self.user_mcp_tool_rules.get(server)
                 && let Some(glyph) = match_tool_icon(rules, tool_name)
@@ -371,12 +368,10 @@ impl IconResolver {
                 if norm.file_name().and_then(|f| f.to_str()) == Some("SKILL.md") {
                     return true;
                 }
-                if rel.components().any(|c| {
-                    matches!(
-                        c.as_os_str().to_str(),
-                        Some("mcp" | "mcp-ui" | "subagents" | "skills")
-                    )
-                }) {
+                if rel
+                    .components()
+                    .any(|c| matches!(c.as_os_str().to_str(), Some("mcp" | "mcp-ui" | "skills")))
+                {
                     return true;
                 }
             }
@@ -424,6 +419,13 @@ impl IconResolver {
 
         if kind == Some("search") || name == Some("search_web") {
             return Resolution::Resolved(self.kind_icon("search"));
+        }
+
+        if matches!(
+            name,
+            Some("invoke_subagent" | "define_subagent" | "manage_subagents" | "run_workflow")
+        ) {
+            return Resolution::Resolved(self.kind_icon("subagents"));
         }
 
         if kind == Some("think") {
@@ -1620,26 +1622,25 @@ mod tests {
                 "rawInput": {"Path": "/home/user/skills/transit/SKILL.md"}
             })
         ));
-        // Suppressed: internal `subagents` schema read under <agent_dir>.
-        assert!(!tracker.observe_update(
-            &resolver,
-            &json!({
-                "toolCallId": "r2b",
-                "name": "read_file",
-                "kind": "read",
-                "rawInput": {"Path": "/tmp/agent/subagents/delegate.json"}
-            })
-        ));
         assert!(tracker.icons().is_empty());
 
-        // `subagents` delegation emits its dedicated icon (`\u{f0e8}`).
+        // Native subagent/workflow calls emit the dedicated `subagents` icon (`\u{f0e8}`), deduplicated.
         assert!(tracker.observe_update(
             &resolver,
             &json!({
                 "toolCallId": "sub1",
-                "name": "call_mcp_tool",
-                "kind": "execute",
-                "rawInput": {"ServerName": "subagents", "ToolName": "delegate"}
+                "name": "invoke_subagent",
+                "kind": "other",
+                "rawInput": {"TypeName": "research", "Role": "Codebase Researcher", "Prompt": "check"}
+            })
+        ));
+        assert!(!tracker.observe_update(
+            &resolver,
+            &json!({
+                "toolCallId": "sub2",
+                "name": "run_workflow",
+                "kind": "other",
+                "rawInput": {"Description": "fan out"}
             })
         ));
         assert_eq!(tracker.icons(), &["\u{f0e8}"]);

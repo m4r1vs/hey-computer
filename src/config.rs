@@ -28,7 +28,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServer>,
     pub threads: Threads,
-    pub subagents: Subagents,
     pub scheduler: Scheduler,
     pub routing: Routing,
     pub permissions: Permissions,
@@ -133,12 +132,6 @@ pub struct CodingConfig {
     /// Optional default model override for orchestrated `agy` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_model: Option<String>,
-    /// Optional hard wall-clock time limit in seconds for a single orchestrated
-    /// coding turn (`0` = unlimited, default `0`).
-    pub max_turn_secs: u64,
-    /// Optional maximum number of tool calls permitted in a single orchestrated
-    /// coding turn (`0` = unlimited, default `0`).
-    pub max_tool_calls: usize,
 }
 
 impl Default for CodingConfig {
@@ -155,8 +148,6 @@ impl Default for CodingConfig {
             direnv: true,
             claude_bg_wait_ceiling_ms: 5_000,
             agy_model: None,
-            max_turn_secs: 0,
-            max_tool_calls: 0,
         }
     }
 }
@@ -247,20 +238,6 @@ pub struct Profile {
     /// Overrides `agent.thought_level` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_level: Option<String>,
-    /// Overrides `agent.inactivity_timeout_secs` when set (0 disables the timeout).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inactivity_timeout_secs: Option<f64>,
-    /// Overrides `agent.max_turn_secs` when set (0 disables the cap).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turn_secs: Option<f64>,
-    /// Overrides `agent.max_tool_calls` when set (`0` disables the cap, i.e. unlimited;
-    /// Stage 1 `notifications.triage_profile` and `[notifications]` enforce their own
-    /// restricted tool-call budgets separately).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tool_calls: Option<usize>,
-    /// Overrides `agent.max_repeat_tool_calls` when set (0 disables the guard).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_repeat_tool_calls: Option<usize>,
     /// Restricts which configured `[mcp.<name>]` servers this profile may call
     /// (enforced per turn by `LanePolicy` on `call_mcp_tool` / `mcp_*` calls).
     /// `None` allows all enabled servers; `Some([])` allows none.
@@ -350,7 +327,7 @@ impl Default for McpServer {
     }
 }
 
-/// Effective model, effort, budgets, and MCP server set after applying a
+/// Effective model, effort, and MCP server set after applying a
 /// profile (if any) on top of `[agent]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProfile {
@@ -358,10 +335,6 @@ pub struct ResolvedProfile {
     pub name: Option<String>,
     pub model: String,
     pub thought_level: String,
-    pub inactivity: Option<Duration>,
-    pub max_turn: Option<Duration>,
-    pub max_tool_calls: Option<usize>,
-    pub max_repeat_tool_calls: Option<usize>,
     /// Sorted list of enabled `[mcp.<name>]` servers allowed for this profile.
     pub mcp_servers: Vec<String>,
     /// Optional custom progress notification summary for this profile.
@@ -465,20 +438,6 @@ pub struct Agent {
     pub wait_for_keyring: bool,
     /// Stop the agent after this long without a request. Zero keeps it up.
     pub idle_stop_secs: f64,
-    /// A request is cancelled when the agent sends nothing for this long.
-    /// It is not a cap on the whole request: one shell command alone can
-    /// take ten seconds.
-    pub inactivity_timeout_secs: f64,
-    /// Hard wall-clock cap on a single turn, even while updates keep arriving.
-    /// Zero disables the cap.
-    pub max_turn_secs: f64,
-    /// Maximum distinct tool calls allowed in a single turn. Zero disables the
-    /// cap.
-    pub max_tool_calls: usize,
-    /// Abort a turn when the agent makes this many consecutive identical tool
-    /// calls (same tool name/kind and canonical JSON arguments). Zero disables
-    /// the guard.
-    pub max_repeat_tool_calls: usize,
     /// First delay before restarting an agent that died; it doubles with
     /// every failure in a row, up to a minute.
     pub restart_delay_secs: f64,
@@ -541,39 +500,6 @@ impl Default for Threads {
             question_timeout_secs: 3600.0,
             network_recovery_timeout_secs: 1800.0,
             narration_max_chars: 240,
-        }
-    }
-}
-
-/// Configuration for native synchronous subagent delegation (`[subagents]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Subagents {
-    /// Enable the internal `subagents` MCP server (`delegate`) and socket delegation lane.
-    pub enabled: bool,
-    /// Default profile for delegated subagent turns (`None` falls back to
-    /// `routing.fast_profile` when `routing.enabled`, else base `[agent]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// Maximum concurrent delegated subagent sessions (`1..=16`).
-    pub max_concurrent: usize,
-    /// Maximum queued delegated subagent turns (`1..=64`).
-    pub max_queued: usize,
-    /// Hard wall-clock cap per delegated subagent turn in seconds (`1.0..=3600.0`).
-    pub max_turn_secs: f64,
-    /// Maximum tool calls per delegated subagent turn (`0..=500`; `0` disables the cap).
-    pub max_tool_calls: usize,
-}
-
-impl Default for Subagents {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            profile: None,
-            max_concurrent: 4,
-            max_queued: 16,
-            max_turn_secs: 120.0,
-            max_tool_calls: 25,
         }
     }
 }
@@ -928,10 +854,6 @@ impl Default for Agent {
             warm_start: true,
             wait_for_keyring: false,
             idle_stop_secs: 0.0,
-            inactivity_timeout_secs: 45.0,
-            max_turn_secs: 300.0,
-            max_tool_calls: 30,
-            max_repeat_tool_calls: 3,
             restart_delay_secs: 1.0,
             history_days: 7.0,
             mcp_oauth_tokens_file: PathBuf::new(),
@@ -983,33 +905,6 @@ pub fn secs(value: f64) -> Option<Duration> {
     (value > 0.0 && value.is_finite()).then(|| Duration::from_secs_f64(value))
 }
 
-/// Minimum default inactivity timeout for high-effort profiles when
-/// `profiles.<name>.inactivity_timeout_secs` is not explicitly configured.
-/// High-effort models (`thought_level = "high"`) routinely spend >45 s
-/// synthesizing or streaming large `write_file` tool-call payloads before
-/// `agy acp` emits the next `session/update`.
-const HIGH_THOUGHT_MIN_INACTIVITY: Duration = Duration::from_secs(120);
-
-fn default_inactivity_for_thought_level(
-    base: Option<Duration>,
-    thought_level: &str,
-    max_turn: Option<Duration>,
-) -> Option<Duration> {
-    let base = base?;
-    let is_high = matches!(
-        thought_level.trim().to_ascii_lowercase().as_str(),
-        "high" | "xhigh" | "max"
-    );
-    if !is_high {
-        return Some(base);
-    }
-    let raised = base.max(HIGH_THOUGHT_MIN_INACTIVITY);
-    Some(match max_turn {
-        Some(cap) => raised.min(cap.max(base)),
-        None => raised,
-    })
-}
-
 impl Config {
     /// `~/.config/hey-computer/config.toml`.
     pub fn default_path() -> Option<PathBuf> {
@@ -1046,11 +941,6 @@ impl Config {
         }
         for (key, value) in [
             ("agent.idle_stop_secs", self.agent.idle_stop_secs),
-            (
-                "agent.inactivity_timeout_secs",
-                self.agent.inactivity_timeout_secs,
-            ),
-            ("agent.max_turn_secs", self.agent.max_turn_secs),
             ("agent.restart_delay_secs", self.agent.restart_delay_secs),
             ("threads.warm_ttl_secs", self.threads.warm_ttl_secs),
             (
@@ -1214,20 +1104,6 @@ impl Config {
             if name.eq_ignore_ascii_case("default") {
                 bail!("profiles.{name}: \"default\" is reserved for the base [agent] settings");
             }
-            if let Some(v) = profile.inactivity_timeout_secs
-                && (!v.is_finite() || v < 0.0 || v > MAX_SECS)
-            {
-                bail!(
-                    "profiles.{name}.inactivity_timeout_secs must be between 0 and {MAX_SECS} seconds, not {v}"
-                );
-            }
-            if let Some(v) = profile.max_turn_secs
-                && (!v.is_finite() || v < 0.0 || v > MAX_SECS)
-            {
-                bail!(
-                    "profiles.{name}.max_turn_secs must be between 0 and {MAX_SECS} seconds, not {v}"
-                );
-            }
             if let Some(servers) = &profile.mcp_servers {
                 for server in servers {
                     if !self.mcp.contains_key(server) {
@@ -1262,12 +1138,6 @@ impl Config {
             }
             if name.eq_ignore_ascii_case(crate::mcp::INTERNAL_UI_MCP_SERVER) {
                 bail!("mcp.{name}: \"mcp-ui\" is reserved for hey-computer's internal UI server");
-            }
-            if name.eq_ignore_ascii_case(crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER) {
-                bail!(
-                    "mcp.{name}: \"{}\" is reserved for hey-computer's internal subagent server",
-                    crate::mcp::INTERNAL_SUBAGENT_MCP_SERVER
-                );
             }
             if name.eq_ignore_ascii_case(INTERNAL_THREADS_MCP_SERVER) {
                 bail!(
@@ -1382,38 +1252,6 @@ impl Config {
                 "threads.narration_max_chars must be between 0 and 1000, not {}",
                 self.threads.narration_max_chars
             );
-        }
-        if !(1..=16).contains(&self.subagents.max_concurrent) {
-            bail!(
-                "subagents.max_concurrent must be between 1 and 16, not {}",
-                self.subagents.max_concurrent
-            );
-        }
-        if !(1..=64).contains(&self.subagents.max_queued) {
-            bail!(
-                "subagents.max_queued must be between 1 and 64, not {}",
-                self.subagents.max_queued
-            );
-        }
-        if !self.subagents.max_turn_secs.is_finite()
-            || (self.subagents.max_turn_secs != 0.0
-                && !(1.0..=3600.0).contains(&self.subagents.max_turn_secs))
-        {
-            bail!(
-                "subagents.max_turn_secs must be 0 or between 1 and 3600 seconds, not {}",
-                self.subagents.max_turn_secs
-            );
-        }
-        if self.subagents.max_tool_calls > 500 {
-            bail!(
-                "subagents.max_tool_calls must be at most 500, not {}",
-                self.subagents.max_tool_calls
-            );
-        }
-        if let Some(profile) = self.subagents.profile.as_deref()
-            && let Err(msg) = self.resolve_profile(Some(profile))
-        {
-            bail!("subagents.profile: {msg}");
         }
         for (key, value) in [
             (
@@ -1581,7 +1419,6 @@ impl Config {
         &self,
         name: Option<&str>,
     ) -> std::result::Result<ResolvedProfile, String> {
-        let base_inactivity = secs(self.agent.inactivity_timeout_secs);
         let all_enabled_mcp: Vec<String> = self
             .mcp
             .iter()
@@ -1606,12 +1443,6 @@ impl Config {
                 name: None,
                 model: self.agent.model.clone(),
                 thought_level: self.agent.thought_level.clone(),
-                inactivity: base_inactivity,
-                max_turn: secs(self.agent.max_turn_secs),
-                max_tool_calls: (self.agent.max_tool_calls > 0)
-                    .then_some(self.agent.max_tool_calls),
-                max_repeat_tool_calls: (self.agent.max_repeat_tool_calls > 0)
-                    .then_some(self.agent.max_repeat_tool_calls),
                 mcp_servers: default_mcp,
                 thinking_label: None,
             });
@@ -1627,10 +1458,6 @@ impl Config {
             };
             return Err(format!("unknown profile `{name}` (available: {available})"));
         };
-        let max_tool_calls = profile.max_tool_calls.unwrap_or(self.agent.max_tool_calls);
-        let max_repeat_tool_calls = profile
-            .max_repeat_tool_calls
-            .unwrap_or(self.agent.max_repeat_tool_calls);
         let mcp_servers = match &profile.mcp_servers {
             None => all_enabled_mcp,
             Some(list) => {
@@ -1644,15 +1471,10 @@ impl Config {
                 chosen
             }
         };
-        let max_turn = secs(profile.max_turn_secs.unwrap_or(self.agent.max_turn_secs));
         let thought_level = profile
             .thought_level
             .clone()
             .unwrap_or_else(|| self.agent.thought_level.clone());
-        let inactivity = match profile.inactivity_timeout_secs {
-            Some(v) => secs(v),
-            None => default_inactivity_for_thought_level(base_inactivity, &thought_level, max_turn),
-        };
         Ok(ResolvedProfile {
             name: Some(name.to_string()),
             model: profile
@@ -1660,26 +1482,11 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| self.agent.model.clone()),
             thought_level,
-            inactivity,
-            max_turn,
-            max_tool_calls: (max_tool_calls > 0).then_some(max_tool_calls),
-            max_repeat_tool_calls: (max_repeat_tool_calls > 0).then_some(max_repeat_tool_calls),
             mcp_servers,
             thinking_label: profile
                 .thinking_label
                 .as_deref()
                 .map(|s| s.trim().to_string()),
-        })
-    }
-
-    /// Effective default profile name for delegated subagent turns when the
-    /// caller omits `profile`: `subagents.profile`, else `routing.fast_profile`
-    /// when `routing.enabled`, else `None` (base `[agent]`).
-    pub fn default_subagent_profile(&self) -> Option<&str> {
-        self.subagents.profile.as_deref().or_else(|| {
-            self.routing
-                .enabled
-                .then_some(self.routing.fast_profile.as_str())
         })
     }
 
@@ -1847,13 +1654,6 @@ impl Config {
         {
             bail!("coding.agy_model must be non-empty without control characters when set");
         }
-        if c.max_turn_secs > MAX_SECS as u64 {
-            bail!(
-                "coding.max_turn_secs must be at most {} seconds (a year), not {}",
-                MAX_SECS as u64,
-                c.max_turn_secs
-            );
-        }
         Ok(())
     }
 
@@ -1957,8 +1757,6 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.agent.model, "gemini-helium");
         assert_eq!(parsed.automation.fallback_model, "gemini-4-hydrogen");
-        assert_eq!(parsed.agent.max_turn_secs, 300.0);
-        assert_eq!(parsed.agent.max_tool_calls, 30);
         assert_eq!(parsed.present.max_chars, 230);
         assert!(parsed.instructions.memory_file.as_os_str().is_empty());
         assert_eq!(
@@ -1974,7 +1772,6 @@ mod tests {
             toml::from_str("[agent]\nthought_level = \"medium\"\n[present]\nmax_lines = 6\n")
                 .unwrap();
         assert_eq!(parsed.agent.thought_level, "medium");
-        assert_eq!(parsed.agent.inactivity_timeout_secs, 45.0);
         assert_eq!(parsed.present.max_lines, 6);
         assert_eq!(parsed.threads.max_concurrent, 4);
         assert_eq!(parsed.threads.max_queued, 32);
@@ -1995,10 +1792,10 @@ mod tests {
     #[test]
     fn whole_seconds_and_fractions_both_parse() {
         let parsed: Config = toml::from_str(
-            "[agent]\ninactivity_timeout_secs = 30\n[threads]\nfast_return_secs = 0.5\n",
+            "[threads]\nfast_return_secs = 0.5\n[notifications]\nmax_turn_secs = 30\n",
         )
         .unwrap();
-        assert_eq!(parsed.agent.inactivity_timeout_secs, 30.0);
+        assert_eq!(parsed.notifications.max_turn_secs, 30.0);
         assert_eq!(
             secs(parsed.threads.fast_return_secs).unwrap().as_millis(),
             500
@@ -2037,15 +1834,6 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
-        config.agent.inactivity_timeout_secs = -1.0;
-        assert!(config.validate().is_err());
-
-        let mut config = Config::default();
-        config.agent.inactivity_timeout_secs = 0.0;
-        assert!(config.validate().is_ok());
-        assert_eq!(config.resolve_profile(None).unwrap().inactivity, None);
-
-        let mut config = Config::default();
         config.instructions.vault = PathBuf::from("Notes");
         assert!(config.validate().is_err());
     }
@@ -2068,10 +1856,6 @@ mod tests {
 
         let mut config = Config::default();
         config.threads.network_recovery_timeout_secs = 1e19;
-        assert!(config.validate().is_err());
-
-        let mut config = Config::default();
-        config.agent.inactivity_timeout_secs = MAX_SECS + 1.0;
         assert!(config.validate().is_err());
 
         let mut config = Config::default();
@@ -2121,31 +1905,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_budget_config_is_validated() {
-        let parsed: Config =
-            toml::from_str("[agent]\nmax_turn_secs = 0\nmax_tool_calls = 0\n").unwrap();
-        assert_eq!(parsed.agent.max_turn_secs, 0.0);
-        assert_eq!(parsed.agent.max_tool_calls, 0);
-        parsed.validate().unwrap();
-
-        let parsed: Config =
-            toml::from_str("[agent]\nmax_turn_secs = 12.5\nmax_tool_calls = 15\n").unwrap();
-        assert_eq!(parsed.agent.max_turn_secs, 12.5);
-        assert_eq!(parsed.agent.max_tool_calls, 15);
-        parsed.validate().unwrap();
-
-        for bad in [-1.0, f64::NAN, f64::INFINITY, MAX_SECS + 1.0] {
-            let mut config = Config::default();
-            config.agent.max_turn_secs = bad;
-            assert!(config.validate().is_err(), "{bad} should be refused");
-        }
-
-        let mut config = Config::default();
-        config.agent.max_turn_secs = MAX_SECS;
-        config.validate().unwrap();
-    }
-
-    #[test]
     fn context_config_parses_partially() {
         let default = Config::default();
         assert!(!default.context.time);
@@ -2190,19 +1949,14 @@ mod tests {
             [agent]
             model = "fast-model"
             thought_level = "low"
-            max_tool_calls = 20
-            max_turn_secs = 300
 
             [profiles.deep]
             model = "deep-model"
             thought_level = "high"
-            max_tool_calls = 40
-            max_turn_secs = 600
             thinking_label = "Pondering Hard…"
 
             [profiles.quick]
             thought_level = "low"
-            max_tool_calls = 0
             "#,
         )
         .unwrap();
@@ -2212,7 +1966,6 @@ mod tests {
         assert_eq!(base.name, None);
         assert_eq!(base.model, "fast-model");
         assert_eq!(base.thought_level, "low");
-        assert_eq!(base.max_tool_calls, Some(20));
 
         assert_eq!(parsed.resolve_profile(Some("default")).unwrap(), base);
 
@@ -2220,25 +1973,20 @@ mod tests {
         assert_eq!(deep.name.as_deref(), Some("deep"));
         assert_eq!(deep.model, "deep-model");
         assert_eq!(deep.thought_level, "high");
-        assert_eq!(deep.max_tool_calls, Some(40));
-        assert_eq!(deep.max_turn, Some(Duration::from_secs(600)));
         assert_eq!(deep.thinking_label.as_deref(), Some("Pondering Hard…"));
 
         let quick = parsed.resolve_profile(Some("quick")).unwrap();
         assert_eq!(quick.model, "fast-model");
-        assert_eq!(quick.max_tool_calls, None);
         assert_eq!(quick.thinking_label, None);
 
         let err = parsed.resolve_profile(Some("missing")).unwrap_err();
         assert!(err.contains("unknown profile `missing`"), "{err}");
         assert!(err.contains("deep"), "{err}");
 
-        // Reserved "default", bad characters, bad durations, bad labels, and relative OAuth paths are rejected.
+        // Reserved "default", bad characters, bad labels, and relative OAuth paths are rejected.
         for bad in [
             "[profiles.default]\nthought_level = \"high\"\n",
             "[profiles.\"bad name\"]\nthought_level = \"high\"\n",
-            "[profiles.deep]\ninactivity_timeout_secs = -1\n",
-            "[profiles.deep]\nmax_turn_secs = -5\n",
             "[profiles.deep]\nthinking_label = \"   \"\n",
             "[profiles.deep]\nthinking_label = \"line1\\nline2\"\n",
             "[agent]\nmcp_oauth_tokens_file = \"relative/tokens.json\"\n",
@@ -2255,9 +2003,8 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_routing_and_repeat_guard_defaults_and_validation() {
+    fn scheduler_and_routing_defaults_and_validation() {
         let cfg = Config::default();
-        assert_eq!(cfg.agent.max_repeat_tool_calls, 3);
         assert!(cfg.scheduler.enabled);
         assert_eq!(cfg.scheduler.min_interval_secs, 60.0);
         assert_eq!(cfg.scheduler.script_timeout_secs, 30.0);
@@ -2271,11 +2018,8 @@ mod tests {
 
         let parsed: Config = toml::from_str(
             r#"
-            [agent]
-            max_repeat_tool_calls = 4
             [profiles.fast]
             thought_level = "low"
-            max_repeat_tool_calls = 0
             [profiles.deep]
             thought_level = "high"
             [routing]
@@ -2292,24 +2036,6 @@ mod tests {
         )
         .unwrap();
         parsed.validate().unwrap();
-        assert_eq!(
-            parsed.resolve_profile(None).unwrap().max_repeat_tool_calls,
-            Some(4)
-        );
-        assert_eq!(
-            parsed
-                .resolve_profile(Some("fast"))
-                .unwrap()
-                .max_repeat_tool_calls,
-            None
-        );
-        assert_eq!(
-            parsed
-                .resolve_profile(Some("deep"))
-                .unwrap()
-                .max_repeat_tool_calls,
-            Some(4)
-        );
 
         for ok_url in [
             "https://mcp.example.com/mcp",
@@ -2509,7 +2235,6 @@ mod tests {
             profile = "fast"
             max_hold_secs = 60
             max_turn_secs = 45
-            max_tool_calls = 0
             draft_ttl_secs = 43200
             quiet_start = "22:00"
             quiet_end = "08:00"
@@ -2549,159 +2274,6 @@ mod tests {
             "[messenger]\nquiet_start = \"25:00\"\nquiet_end = \"08:00\"\n",
             "[messenger]\ndraft_profile = \"missing\"\n",
             "[messenger]\nself_chat_profile = \"missing\"\n",
-        ] {
-            let cfg: Config = toml::from_str(bad).unwrap();
-            assert!(cfg.validate().is_err(), "{bad} should fail validation");
-        }
-    }
-
-    #[test]
-    fn high_thought_profile_raises_default_inactivity_floor_and_respects_explicit_override() {
-        let parsed: Config = toml::from_str(
-            r#"
-            [agent]
-            inactivity_timeout_secs = 45
-            thought_level = "low"
-
-            [profiles.deep]
-            model = "gemini-4-neon"
-            thought_level = "high"
-            max_turn_secs = 900
-
-            [profiles.deep_short]
-            model = "gemini-4-neon"
-            thought_level = "high"
-            max_turn_secs = 80
-
-            [profiles.deep_explicit]
-            model = "gemini-4-neon"
-            thought_level = "high"
-            inactivity_timeout_secs = 180
-            max_turn_secs = 900
-
-            [profiles.deep_unlimited]
-            model = "gemini-4-neon"
-            thought_level = "high"
-            inactivity_timeout_secs = 0
-            max_turn_secs = 0
-
-            [profiles.fast]
-            model = "gemini-4-hydrogen"
-            thought_level = "low"
-            "#,
-        )
-        .unwrap();
-        parsed.validate().unwrap();
-
-        let deep = parsed.resolve_profile(Some("deep")).unwrap();
-        assert_eq!(deep.inactivity, Some(Duration::from_secs(120)));
-
-        let deep_short = parsed.resolve_profile(Some("deep_short")).unwrap();
-        assert_eq!(deep_short.inactivity, Some(Duration::from_secs(80)));
-
-        let deep_explicit = parsed.resolve_profile(Some("deep_explicit")).unwrap();
-        assert_eq!(deep_explicit.inactivity, Some(Duration::from_secs(180)));
-
-        let deep_unlimited = parsed.resolve_profile(Some("deep_unlimited")).unwrap();
-        assert_eq!(deep_unlimited.inactivity, None);
-        assert_eq!(deep_unlimited.max_turn, None);
-
-        let fast = parsed.resolve_profile(Some("fast")).unwrap();
-        assert_eq!(fast.inactivity, Some(Duration::from_secs(45)));
-
-        // When base [agent] disables inactivity (0), high-thought profiles inherit None unless overridden.
-        let base_off: Config = toml::from_str(
-            r#"
-            [agent]
-            inactivity_timeout_secs = 0
-            [profiles.deep]
-            thought_level = "high"
-            [profiles.fast]
-            inactivity_timeout_secs = 60
-            "#,
-        )
-        .unwrap();
-        base_off.validate().unwrap();
-        assert_eq!(
-            base_off.resolve_profile(Some("deep")).unwrap().inactivity,
-            None
-        );
-        assert_eq!(
-            base_off.resolve_profile(Some("fast")).unwrap().inactivity,
-            Some(Duration::from_secs(60))
-        );
-    }
-
-    #[test]
-    fn subagents_config_defaults_validation_and_reserved_mcp_name() {
-        let cfg = Config::default();
-        assert!(cfg.subagents.enabled);
-        assert_eq!(cfg.subagents.profile, None);
-        assert_eq!(cfg.subagents.max_concurrent, 4);
-        assert_eq!(cfg.subagents.max_queued, 16);
-        assert_eq!(cfg.subagents.max_turn_secs, 120.0);
-        assert_eq!(cfg.subagents.max_tool_calls, 25);
-        assert_eq!(cfg.default_subagent_profile(), None);
-        cfg.validate().unwrap();
-
-        let parsed: Config = toml::from_str(
-            r#"
-            [profiles.fast]
-            thought_level = "low"
-
-            [profiles.deep]
-            thought_level = "high"
-
-            [routing]
-            enabled = true
-            fast_profile = "fast"
-            deep_profile = "deep"
-
-            [subagents]
-            enabled = true
-            max_concurrent = 6
-            max_queued = 24
-            max_turn_secs = 90
-            max_tool_calls = 30
-            "#,
-        )
-        .unwrap();
-        parsed.validate().unwrap();
-        // When `subagents.profile` is None and routing is enabled, falls back to `routing.fast_profile`.
-        assert_eq!(parsed.default_subagent_profile(), Some("fast"));
-
-        let explicit: Config = toml::from_str(
-            r#"
-            [profiles.fast]
-            thought_level = "low"
-            [profiles.deep]
-            thought_level = "high"
-            [routing]
-            enabled = true
-            fast_profile = "fast"
-            deep_profile = "deep"
-            [subagents]
-            profile = "deep"
-            max_turn_secs = 0
-            max_tool_calls = 0
-            "#,
-        )
-        .unwrap();
-        explicit.validate().unwrap();
-        assert_eq!(explicit.default_subagent_profile(), Some("deep"));
-
-        for bad in [
-            "[mcp.subagents]\ncommand = \"/bin/true\"\n",
-            "[mcp.Subagents]\ncommand = \"/bin/true\"\n",
-            "[subagents]\nmax_concurrent = 0\n",
-            "[subagents]\nmax_concurrent = 17\n",
-            "[subagents]\nmax_queued = 0\n",
-            "[subagents]\nmax_queued = 65\n",
-            "[subagents]\nmax_turn_secs = -1\n",
-            "[subagents]\nmax_turn_secs = 0.5\n",
-            "[subagents]\nmax_turn_secs = 3601\n",
-            "[subagents]\nmax_tool_calls = 501\n",
-            "[subagents]\nprofile = \"missing\"\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");
@@ -2754,8 +2326,6 @@ mod tests {
         assert!(cfg.coding.direnv);
         assert_eq!(cfg.coding.claude_bg_wait_ceiling_ms, 5_000);
         assert_eq!(cfg.coding.agy_model, None);
-        assert_eq!(cfg.coding.max_turn_secs, 0);
-        assert_eq!(cfg.coding.max_tool_calls, 0);
 
         let with_fast: Config = toml::from_str(
             r#"
@@ -2776,8 +2346,6 @@ mod tests {
             claude_chrome = false
             direnv = false
             agy_model = "gemini-4-neon"
-            max_turn_secs = 900
-            max_tool_calls = 150
             "#,
         )
         .unwrap();
@@ -2789,8 +2357,6 @@ mod tests {
         );
         assert!(!with_fast.coding.claude_chrome);
         assert!(!with_fast.coding.direnv);
-        assert_eq!(with_fast.coding.max_turn_secs, 900);
-        assert_eq!(with_fast.coding.max_tool_calls, 150);
 
         // Unknown fields are rejected by `deny_unknown_fields`.
         for unknown in [
