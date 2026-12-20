@@ -1,0 +1,216 @@
+//! Centralized HTTPS/WSS server mode: Private CA, mandatory mTLS API,
+//! CSR enrollment, and Passkey-gated dashboard listeners.
+
+pub mod auth;
+pub mod ca;
+pub mod http;
+pub mod ws;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::extract::ConnectInfo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tower::Service;
+
+use crate::daemon::DaemonServices;
+use crate::server::auth::{PeerClientCertDer, RateLimiter, WebAuthnState};
+use crate::server::ca::PrivateCa;
+use crate::server::http::{ApiState, DashboardState, api_router, dashboard_router};
+
+/// Ephemeral/configured addresses reported once server listeners are bound.
+#[derive(Debug, Clone)]
+pub struct ServerHandles {
+    pub api_addr: Option<SocketAddr>,
+    pub dashboard_addr: Option<SocketAddr>,
+    pub ca: Arc<PrivateCa>,
+}
+
+/// Bind and spawn the configured HTTPS/WSS API and dashboard listeners.
+/// Returns bound addresses immediately so callers and tests never need to poll.
+pub(crate) async fn spawn(
+    svc: DaemonServices,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(ServerHandles, tokio::task::JoinHandle<()>)> {
+    let cfg = &svc.config.server;
+    let ca = svc.get_or_init_ca().await?;
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut api_addr = None;
+    let mut dashboard_addr = None;
+
+    let api_listen = cfg.api_listen.trim();
+    if !api_listen.is_empty() {
+        let listener = TcpListener::bind(api_listen)
+            .await
+            .with_context(|| format!("binding server.api_listen `{api_listen}`"))?;
+        let local_addr = listener.local_addr()?;
+        api_addr = Some(local_addr);
+        let router = api_router(ApiState {
+            svc: svc.clone(),
+            ca: Arc::clone(&ca),
+        });
+        if let (Some(cert_path), Some(key_path)) = (&cfg.api_tls_cert, &cfg.api_tls_key) {
+            let tls_cfg = ca.build_mtls_server_config(cert_path, key_path)?;
+            let acceptor = TlsAcceptor::from(tls_cfg);
+            let sd = shutdown.clone();
+            tracing::info!(addr = %local_addr, "API server listening (TLS 1.3 mandatory mTLS)");
+            tasks.spawn(serve_tls(listener, acceptor, router, true, sd));
+        } else {
+            let sd = shutdown.clone();
+            tracing::info!(addr = %local_addr, "API server listening (loopback proxy mTLS)");
+            tasks.spawn(serve_plain(listener, router, sd));
+        }
+    }
+
+    let dash_listen = cfg.dashboard_listen.trim();
+    if !dash_listen.is_empty() {
+        let webauthn = Arc::new(WebAuthnState::new(
+            &cfg.rp_id,
+            &cfg.rp_origin,
+            &cfg.rp_name,
+        )?);
+        let rate_limiter = Arc::new(RateLimiter::new(cfg.auth_rate_limit_per_min));
+        let listener = TcpListener::bind(dash_listen)
+            .await
+            .with_context(|| format!("binding server.dashboard_listen `{dash_listen}`"))?;
+        let local_addr = listener.local_addr()?;
+        dashboard_addr = Some(local_addr);
+        let router = dashboard_router(DashboardState {
+            svc: svc.clone(),
+            ca: Arc::clone(&ca),
+            webauthn,
+            rate_limiter,
+        });
+        if let (Some(cert_path), Some(key_path)) = (&cfg.dashboard_tls_cert, &cfg.dashboard_tls_key)
+        {
+            let tls_cfg = PrivateCa::build_tls_server_config(cert_path, key_path)?;
+            let acceptor = TlsAcceptor::from(tls_cfg);
+            let sd = shutdown.clone();
+            tracing::info!(addr = %local_addr, "dashboard server listening (TLS 1.3)");
+            tasks.spawn(serve_tls(listener, acceptor, router, false, sd));
+        } else {
+            let sd = shutdown.clone();
+            tracing::info!(addr = %local_addr, "dashboard server listening (loopback proxy)");
+            tasks.spawn(serve_plain(listener, router, sd));
+        }
+    }
+
+    let supervisor = tokio::spawn(async move {
+        while let Some(res) = tasks.join_next().await {
+            if let Err(e) = res {
+                tracing::error!("server listener task panicked: {e}");
+            }
+        }
+    });
+
+    Ok((
+        ServerHandles {
+            api_addr,
+            dashboard_addr,
+            ca,
+        },
+        supervisor,
+    ))
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn serve_plain(
+    listener: TcpListener,
+    router: axum::Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let svc = router.into_make_service_with_connect_info::<SocketAddr>();
+    let result = axum::serve(listener, svc)
+        .with_graceful_shutdown(async move {
+            wait_shutdown(&mut shutdown).await;
+        })
+        .await;
+    if let Err(e) = result {
+        tracing::error!("HTTP server exited with error: {e}");
+    }
+}
+
+async fn serve_tls(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    router: axum::Router,
+    capture_client_cert: bool,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (tcp, peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!("TLS accept failed: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let router = router.clone();
+                conns.spawn(async move {
+                    let tls_stream = match acceptor.accept(tcp).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::debug!(peer = %peer_addr, "TLS handshake rejected: {e}");
+                            return;
+                        }
+                    };
+                    let peer_cert_der = if capture_client_cert {
+                        tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .map(|c| PeerClientCertDer(c.as_ref().to_vec()))
+                    } else {
+                        None
+                    };
+                    let svc = tower::service_fn(
+                        move |req: axum::http::Request<hyper::body::Incoming>| {
+                            let mut req = req.map(axum::body::Body::new);
+                            req.extensions_mut().insert(ConnectInfo(peer_addr));
+                            if let Some(ref cert) = peer_cert_der {
+                                req.extensions_mut().insert(cert.clone());
+                            }
+                            let mut r = router.clone();
+                            async move { r.call(req).await }
+                        },
+                    );
+                    let hyper_svc = TowerToHyperService::new(svc);
+                    let io = TokioIo::new(tls_stream);
+                    let builder = HyperAutoBuilder::new(TokioExecutor::new());
+                    if let Err(e) = builder.serve_connection_with_upgrades(io, hyper_svc).await {
+                        tracing::debug!(peer = %peer_addr, "TLS HTTP connection ended: {e}");
+                    }
+                });
+            }
+            _ = wait_shutdown(&mut shutdown) => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+}

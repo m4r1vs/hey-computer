@@ -6659,6 +6659,32 @@ fn claim_enrollment_token_conn(
     Ok(result)
 }
 
+/// Read-only check for an unused, unexpired WebAuthn passkey bootstrap token (`role = 'web'`).
+pub fn peek_valid_web_bootstrap_token(
+    state_dir: &Path,
+    token_hash: &str,
+    now_ms: i64,
+) -> Result<Option<EnrollmentTokenRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(None);
+    };
+    let rec = conn
+        .query_row(
+            &format!(
+                "SELECT {ENROLLMENT_TOKEN_COLUMNS}
+                 FROM enrollment_tokens
+                 WHERE token_hash = ?1
+                   AND role = 'web'
+                   AND used_at IS NULL
+                   AND expires_at > ?2"
+            ),
+            params![token_hash, now_ms],
+            row_to_enrollment_token,
+        )
+        .optional()?;
+    Ok(rec)
+}
+
 const AUDIT_COLUMNS: &str =
     "id, created_at, actor, device_id, turn_id, event_type, summary, outcome, meta_json";
 

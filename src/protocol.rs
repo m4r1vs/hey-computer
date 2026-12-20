@@ -57,6 +57,9 @@ pub const MAX_REQUEST_LINE: usize = 24 * 1024 * 1024;
 /// [`MAX_REQUEST_LINE`] permits larger inline binary attachments.
 pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 
+/// Version advertised in [`WsServerFrame::Hello`].
+pub const WS_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
@@ -826,6 +829,27 @@ pub enum Request {
     },
     /// List enrolled devices and host nodes.
     DeviceList,
+    /// Create a single-use enrollment token for a device or host node.
+    DeviceCreateEnrollToken {
+        name: String,
+        role: crate::store::DeviceRole,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    /// Revoke an enrolled device immediately.
+    DeviceRevoke {
+        id: String,
+    },
+    /// Create a single-use bootstrap token for registering a WebAuthn passkey.
+    PasskeyBootstrapCreate {
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    /// Inspect the private CA certificate and fingerprint.
+    ServerCaInfo,
     /// List recent metadata-only security/execution audit entries.
     AuditList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1069,10 +1093,76 @@ pub enum Reply {
     DeviceList {
         devices: Vec<crate::store::DeviceRecord>,
     },
+    EnrollToken {
+        token: String,
+        device_name: String,
+        role: crate::store::DeviceRole,
+        expires_at_ms: i64,
+        ca_fingerprint: String,
+    },
+    DeviceRevoked {
+        id: String,
+        revoked: bool,
+    },
+    PasskeyBootstrap {
+        token: String,
+        label: String,
+        expires_at_ms: i64,
+    },
+    ServerCaInfo {
+        ca_cert_pem: String,
+        ca_fingerprint: String,
+    },
     AuditList {
         events: Vec<crate::store::AuditEvent>,
     },
     Error {
+        message: String,
+    },
+}
+
+/// Client-to-server multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WsClientFrame {
+    Request {
+        req_id: String,
+        request: Box<Request>,
+    },
+    CancelRequest {
+        req_id: String,
+    },
+    Ping {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_ms: Option<i64>,
+    },
+}
+
+/// Server-to-client multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WsServerFrame {
+    Hello {
+        protocol_version: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<crate::store::DeviceRole>,
+    },
+    Reply {
+        req_id: String,
+        reply: Box<Reply>,
+    },
+    Done {
+        req_id: String,
+    },
+    Pong {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_ms: Option<i64>,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
         message: String,
     },
 }
@@ -1995,5 +2085,101 @@ mod tests {
         );
         assert!(serde_json::from_str::<Request>(r#"{"type":"reboot"}"#).is_err());
         assert!(serde_json::from_str::<Request>("ask hi").is_err());
+    }
+
+    #[test]
+    fn server_admin_rpcs_and_ws_frames_round_trip() {
+        let admin_reqs = [
+            Request::DeviceCreateEnrollToken {
+                name: "laptop".to_string(),
+                role: crate::store::DeviceRole::HostNode,
+                capabilities: vec!["notify".to_string()],
+                ttl_secs: Some(300),
+            },
+            Request::DeviceRevoke {
+                id: "dev-1".to_string(),
+            },
+            Request::PasskeyBootstrapCreate {
+                label: "Primary Passkey".to_string(),
+                ttl_secs: Some(600),
+            },
+            Request::ServerCaInfo,
+        ];
+        for req in admin_reqs {
+            let encoded = encode(&req);
+            let decoded: Request = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let admin_replies = [
+            Reply::EnrollToken {
+                token: "tok".to_string(),
+                device_name: "laptop".to_string(),
+                role: crate::store::DeviceRole::HostNode,
+                expires_at_ms: 1234,
+                ca_fingerprint: "abcd".to_string(),
+            },
+            Reply::DeviceRevoked {
+                id: "dev-1".to_string(),
+                revoked: true,
+            },
+            Reply::PasskeyBootstrap {
+                token: "ptok".to_string(),
+                label: "Primary Passkey".to_string(),
+                expires_at_ms: 5678,
+            },
+            Reply::ServerCaInfo {
+                ca_cert_pem: "PEM".to_string(),
+                ca_fingerprint: "abcd".to_string(),
+            },
+        ];
+        for rep in admin_replies {
+            let encoded = serde_json::to_string(&rep).unwrap();
+            let decoded: Reply = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, rep);
+        }
+
+        let client_frames = [
+            WsClientFrame::Request {
+                req_id: "r1".to_string(),
+                request: Box::new(Request::Status),
+            },
+            WsClientFrame::CancelRequest {
+                req_id: "r1".to_string(),
+            },
+            WsClientFrame::Ping { ts_ms: Some(42) },
+        ];
+        for frame in client_frames {
+            let encoded = serde_json::to_string(&frame).unwrap();
+            let decoded: WsClientFrame = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, frame);
+        }
+
+        let server_frames = [
+            WsServerFrame::Hello {
+                protocol_version: WS_PROTOCOL_VERSION,
+                device_id: Some("dev-1".to_string()),
+                role: Some(crate::store::DeviceRole::HostNode),
+            },
+            WsServerFrame::Reply {
+                req_id: "r1".to_string(),
+                reply: Box::new(Reply::Ok {
+                    message: "ok".to_string(),
+                }),
+            },
+            WsServerFrame::Done {
+                req_id: "r1".to_string(),
+            },
+            WsServerFrame::Pong { ts_ms: Some(42) },
+            WsServerFrame::Error {
+                req_id: Some("r1".to_string()),
+                message: "boom".to_string(),
+            },
+        ];
+        for frame in server_frames {
+            let encoded = serde_json::to_string(&frame).unwrap();
+            let decoded: WsServerFrame = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, frame);
+        }
     }
 }

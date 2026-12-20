@@ -1,0 +1,1184 @@
+//! End-to-end offline integration tests for centralized HTTPS/WSS server mode:
+//! - SEC-1: Mandatory mTLS API, CSR enrollment, hostile-field stripping, renewal,
+//!   admin denial + audit, instant revocation kill, and loopback proxy headers.
+//! - SEC-2: WebAuthn/Passkey bootstrap registration, login, Origin/CSRF checks,
+//!   WebSocket Origin enforcement, step-up gating, logout revocation, security
+//!   headers, and IP rate limiting.
+
+use std::io::BufReader;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use hey_computer::config::Config;
+use hey_computer::context::ContextProvider;
+use hey_computer::daemon;
+use hey_computer::ipc;
+use hey_computer::keyring::{KeyringStatus, KeyringWatcher};
+use hey_computer::present::{Presentation, Presenter};
+use hey_computer::protocol::{
+    Attachment, AttachmentKind, InputSource, OriginContext, Reply, Request, WS_PROTOCOL_VERSION,
+    WsClientFrame, WsServerFrame,
+};
+use hey_computer::server::ServerHandles;
+use hey_computer::server::auth::{CSRF_HEADER, HEADER_SSL_CLIENT_CERT, HEADER_SSL_CLIENT_VERIFY};
+use hey_computer::server::ca::{
+    PrivateCa, first_cert_der_from_pem, generate_client_csr, generate_self_signed_server_cert,
+};
+use hey_computer::store::{self, AuditOutcome, DeviceRole};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
+};
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::sync::oneshot;
+use tokio_tungstenite::Connector;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use url::Url;
+use webauthn_authenticator_rs::WebauthnAuthenticator;
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const MOCK_SCRIPT: &str = r#"{
+    "turns": [
+        {"match": "slow", "steps": ["hang"]}
+    ],
+    "default": ["attachment_info"]
+}"#;
+
+struct NoopPresenter;
+impl Presenter for NoopPresenter {
+    fn present(&self, _: Presentation) {}
+}
+
+struct NoopContext;
+impl ContextProvider for NoopContext {
+    fn gather<'a>(
+        &'a self,
+        _: &'a hey_computer::config::Context,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+}
+
+struct UnlockedKeyring;
+impl KeyringWatcher for UnlockedKeyring {
+    fn check_locked(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = KeyringStatus> + Send>> {
+        Box::pin(async { KeyringStatus::Unlocked })
+    }
+
+    fn wait_unlocked(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+}
+
+struct ServerHarness {
+    dir: PathBuf,
+    state_dir: PathBuf,
+    socket: PathBuf,
+    handles: ServerHandles,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl ServerHarness {
+    async fn start(tweak: impl FnOnce(&mut Config, &PathBuf)) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hc-srv-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let skills = dir.join("skills");
+        let socket = dir.join("hc.sock");
+        let script_path = dir.join("script.json");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(&script_path, MOCK_SCRIPT).unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.instructions.skills = Vec::new();
+        cfg.agent.command = vec![
+            env!("CARGO_BIN_EXE_hey-computer").to_string(),
+            "debug".to_string(),
+            "mock-agent".to_string(),
+            script_path.display().to_string(),
+        ];
+        cfg.agent.idle_stop_secs = 0.0;
+        cfg.agent.wait_for_keyring = false;
+        cfg.context.time = false;
+        cfg.context.desktop = false;
+        cfg.context.browser = false;
+        cfg.server.enabled = true;
+        tweak(&mut cfg, &dir);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let sock_c = socket.clone();
+        let task = tokio::spawn(async move {
+            daemon::serve_with_full_deps_and_ready(
+                cfg,
+                &sock_c,
+                Arc::new(NoopPresenter),
+                Arc::new(NoopContext),
+                Arc::new(UnlockedKeyring),
+                Arc::new(hey_computer::conductor::SystemConnectivityProbe),
+                async {
+                    let _ = shutdown_rx.await;
+                },
+                Some(ready_tx),
+            )
+            .await
+        });
+        let handles = match ready_rx.await {
+            Ok(Some(h)) => h,
+            Ok(None) => panic!("server.enabled was true"),
+            Err(_) => {
+                let err = task.await;
+                panic!("daemon exited before reporting server handles: {err:?}");
+            }
+        };
+        Self {
+            dir,
+            state_dir,
+            socket,
+            handles,
+            shutdown: Some(shutdown_tx),
+            task,
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), self.task)
+            .await
+            .expect("daemon shutdown timed out")
+            .expect("daemon task panicked");
+        assert!(res.is_ok(), "daemon returned error: {res:?}");
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn build_tls_client_config(
+    server_cert_pem: &str,
+    client_cert_and_key: Option<(&str, &str)>,
+) -> Arc<rustls::ClientConfig> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = RootCertStore::empty();
+    let mut reader = BufReader::new(server_cert_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut reader) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots);
+    let cfg = match client_cert_and_key {
+        Some((cert_pem, key_pem)) => {
+            let mut cr = BufReader::new(cert_pem.as_bytes());
+            let certs: Vec<CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut cr).map(|r| r.unwrap()).collect();
+            let mut kr = BufReader::new(key_pem.as_bytes());
+            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut kr)
+                .unwrap()
+                .expect("private key");
+            builder.with_client_auth_cert(certs, key).unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    Arc::new(cfg)
+}
+
+fn reqwest_tls_client(
+    server_cert_pem: &str,
+    client_cert_and_key: Option<(&str, &str)>,
+) -> reqwest::Client {
+    let tls = build_tls_client_config(server_cert_pem, client_cert_and_key);
+    reqwest::Client::builder()
+        .use_preconfigured_tls((*tls).clone())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+}
+
+fn percent_encode_pem(pem: &str) -> String {
+    let mut out = String::with_capacity(pem.len() * 2);
+    for b in pem.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn hostile_csr() -> (String, String) {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = CertificateParams::new(vec!["evil.example".to_string()]).unwrap();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "admin");
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+    (key.serialize_pem(), csr_pem)
+}
+
+fn extract_cookie_pair(resp: &reqwest::Response) -> (String, String) {
+    let raw = resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("missing Set-Cookie")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let pair = raw.split(';').next().unwrap().trim().to_string();
+    (raw, pair)
+}
+
+fn assert_security_headers(headers: &reqwest::header::HeaderMap) {
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec1_direct_mtls_enrollment_ws_renewal_and_revocation() {
+    let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let (server_cert_pem, server_key_pem) =
+        generate_self_signed_server_cert(&["localhost"], &[ip]).unwrap();
+    let cert_for_cfg = server_cert_pem.clone();
+    let key_for_cfg = server_key_pem.clone();
+
+    let h = ServerHarness::start(|cfg, dir| {
+        let cert_path = dir.join("api.crt");
+        let key_path = dir.join("api.key");
+        std::fs::write(&cert_path, &cert_for_cfg).unwrap();
+        std::fs::write(&key_path, &key_for_cfg).unwrap();
+        cfg.server.api_listen = "127.0.0.1:0".to_string();
+        cfg.server.api_tls_cert = Some(cert_path);
+        cfg.server.api_tls_key = Some(key_path);
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+        cfg.server.auth_rate_limit_per_min = 60;
+    })
+    .await;
+
+    let api_addr = h.handles.api_addr.unwrap();
+    let dash_addr = h.handles.dashboard_addr.unwrap();
+    let api_base = format!("https://127.0.0.1:{}", api_addr.port());
+    let dash_base = format!("http://127.0.0.1:{}", dash_addr.port());
+
+    // 1. Unauthenticated client (no client cert) fails TLS handshake.
+    let no_cert_client = reqwest_tls_client(&server_cert_pem, None);
+    assert!(
+        no_cert_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .is_err(),
+        "API listener must reject client without certificate"
+    );
+
+    // 2. Client with cert signed by a rogue CA fails TLS handshake.
+    let rogue_dir = h.dir.join("rogue-ca");
+    let rogue_ca = PrivateCa::load_or_init(&rogue_dir).unwrap();
+    let (rogue_key_pem, rogue_csr_pem) = generate_client_csr("rogue").unwrap();
+    let rogue_signed = rogue_ca
+        .sign_client_csr(&rogue_csr_pem, "dev-rogue", DeviceRole::HostNode, 7)
+        .unwrap();
+    let rogue_client = reqwest_tls_client(
+        &server_cert_pem,
+        Some((&rogue_signed.cert_pem, &rogue_key_pem)),
+    );
+    assert!(
+        rogue_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .is_err(),
+        "API listener must reject client signed by untrusted CA"
+    );
+
+    // 3. Mint enrollment token over local Unix socket.
+    let enroll_token = match ipc::request(
+        &h.socket,
+        &Request::DeviceCreateEnrollToken {
+            name: "workstation".to_string(),
+            role: DeviceRole::HostNode,
+            capabilities: vec!["notify".to_string()],
+            ttl_secs: Some(300),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::EnrollToken { token, .. } => token,
+        other => panic!("expected EnrollToken, got {other:?}"),
+    };
+
+    let http = reqwest::Client::new();
+    let (client_key_pem, csr_pem) = hostile_csr();
+
+    // Invalid token rejected.
+    let bad = http
+        .post(format!("{dash_base}/api/v1/enroll"))
+        .json(&serde_json::json!({ "token": "wrong", "csr_pem": csr_pem }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 401);
+
+    // Valid token + hostile CSR succeeds once; CA overwrites hostile fields.
+    let ok_resp = http
+        .post(format!("{dash_base}/api/v1/enroll"))
+        .json(&serde_json::json!({
+            "token": enroll_token,
+            "csr_pem": csr_pem,
+            "platform": "linux"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    assert_security_headers(ok_resp.headers());
+    let enrolled: serde_json::Value = ok_resp.json().await.unwrap();
+    let device_id = enrolled["device_id"].as_str().unwrap().to_string();
+    let cert_pem = enrolled["cert_pem"].as_str().unwrap().to_string();
+
+    let cert_der = first_cert_der_from_pem(&cert_pem).unwrap();
+    let (_, x509) = X509Certificate::from_der(&cert_der).unwrap();
+    assert!(!x509.is_ca(), "issued cert must never be a CA");
+    let cn = x509
+        .subject()
+        .iter_common_name()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(cn, device_id);
+    let eku = x509.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.client_auth);
+
+    // Replaying the same enrollment token is rejected.
+    let replay = http
+        .post(format!("{dash_base}/api/v1/enroll"))
+        .json(&serde_json::json!({ "token": enroll_token, "csr_pem": csr_pem }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 401);
+
+    // 4. Enrolled mTLS client calls /v1/whoami and /v1/rpc (Ask w/ inline attachment + origin stamping).
+    let mtls_client = reqwest_tls_client(&server_cert_pem, Some((&cert_pem, &client_key_pem)));
+    let who = mtls_client
+        .get(format!("{api_base}/v1/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(who.status(), 200);
+    let who_json: serde_json::Value = who.json().await.unwrap();
+    assert_eq!(who_json["id"], device_id);
+
+    let ask_reply: Reply = mtls_client
+        .post(format!("{api_base}/v1/rpc"))
+        .json(&Request::Ask {
+            text: "via mtls".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![Attachment {
+                kind: AttachmentKind::File,
+                path: PathBuf::new(),
+                name: Some("note.txt".to_string()),
+                data_base64: None,
+                text: Some("hello mtls".to_string()),
+            }],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            origin: Some(OriginContext {
+                // Attempt to spoof device_id; server must overwrite with mTLS device_id.
+                device_id: Some("spoofed-id".to_string()),
+                host: Some("workstation".to_string()),
+                platform: None,
+                location: None,
+                ambient_context: None,
+            }),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn_id = match ask_reply {
+        Reply::Answer { id, text, .. } => {
+            assert!(text.contains("via mtls"), "{text}");
+            assert!(text.contains("resource:inline://note.txt"), "{text}");
+            id
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    };
+    let turn_rec = store::get_turn(&h.state_dir, turn_id).unwrap().unwrap();
+    assert_eq!(
+        turn_rec.origin_device_id.as_deref(),
+        Some(device_id.as_str())
+    );
+
+    // 5. Enrolled mTLS device cannot invoke admin RPCs.
+    let denied_reply: Reply = mtls_client
+        .post(format!("{api_base}/v1/rpc"))
+        .json(&Request::DeviceCreateEnrollToken {
+            name: "escalate".to_string(),
+            role: DeviceRole::HostNode,
+            capabilities: vec![],
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(denied_reply, Reply::Error { .. }),
+        "{denied_reply:?}"
+    );
+    let denied_revoke: Reply = mtls_client
+        .post(format!("{api_base}/v1/rpc"))
+        .json(&Request::DeviceRevoke {
+            id: device_id.clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(denied_revoke, Reply::Error { .. }));
+    let denied_boot: Reply = mtls_client
+        .post(format!("{api_base}/v1/rpc"))
+        .json(&Request::PasskeyBootstrapCreate {
+            label: "evil".to_string(),
+            ttl_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(denied_boot, Reply::Error { .. }));
+
+    let audit = store::list_audit_events(&h.state_dir, 50).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.event_type == "enroll_token_create" && e.outcome == AuditOutcome::Denied),
+        "expected denied admin audit entry: {audit:?}"
+    );
+
+    // 6. Multiplexed WSS: Hello, Ping/Pong, concurrent Status + streaming Ask + CancelRequest.
+    let ws_tls = build_tls_client_config(&server_cert_pem, Some((&cert_pem, &client_key_pem)));
+    let ws_req = format!("wss://127.0.0.1:{}/v1/ws", api_addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        ws_req,
+        None,
+        false,
+        Some(Connector::Rustls(ws_tls)),
+    )
+    .await
+    .expect("mTLS WSS connect should succeed");
+    let hello: WsServerFrame =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(
+        hello,
+        WsServerFrame::Hello {
+            protocol_version: WS_PROTOCOL_VERSION,
+            device_id: Some(device_id.clone()),
+            role: Some(DeviceRole::HostNode),
+        }
+    );
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&WsClientFrame::Ping { ts_ms: Some(99) })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let pong: WsServerFrame =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(pong, WsServerFrame::Pong { ts_ms: Some(99) });
+
+    // Start slow streaming ask and concurrent status request.
+    let slow_ask = WsClientFrame::Request {
+        req_id: "slow-1".to_string(),
+        request: Box::new(Request::Ask {
+            text: "slow".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            origin: None,
+        }),
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&slow_ask).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&WsClientFrame::Request {
+            req_id: "status-1".to_string(),
+            request: Box::new(Request::Status),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_status = false;
+    let mut saw_slow_accepted = false;
+    while !(saw_status && saw_slow_accepted) {
+        let frame: WsServerFrame =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        match frame {
+            WsServerFrame::Reply { req_id, reply } if req_id == "status-1" => {
+                assert!(matches!(*reply, Reply::Status(_)));
+                saw_status = true;
+            }
+            WsServerFrame::Reply { req_id, reply } if req_id == "slow-1" => {
+                if matches!(*reply, Reply::Accepted { .. }) {
+                    saw_slow_accepted = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&WsClientFrame::CancelRequest {
+            req_id: "slow-1".to_string(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    drop(ws);
+
+    // 7. Certificate renewal rotates cert; old cert immediately fails, new cert succeeds.
+    let (new_key_pem, new_csr_pem) = generate_client_csr("renew").unwrap();
+    let renew_resp = mtls_client
+        .post(format!("{api_base}/v1/cert/renew"))
+        .json(&serde_json::json!({ "csr_pem": new_csr_pem }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renew_resp.status(), 200);
+    let renewed: serde_json::Value = renew_resp.json().await.unwrap();
+    let new_cert_pem = renewed["cert_pem"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        mtls_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401,
+        "old cert must fail immediately after renewal"
+    );
+
+    let new_client = reqwest_tls_client(&server_cert_pem, Some((&new_cert_pem, &new_key_pem)));
+    assert_eq!(
+        new_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 8. Open WS with new cert, revoke device, confirm live WS closes and HTTP fails 403.
+    let rev_tls = build_tls_client_config(&server_cert_pem, Some((&new_cert_pem, &new_key_pem)));
+    let rev_req = format!("wss://127.0.0.1:{}/v1/ws", api_addr.port())
+        .into_client_request()
+        .unwrap();
+    let (mut rev_ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        rev_req,
+        None,
+        false,
+        Some(Connector::Rustls(rev_tls)),
+    )
+    .await
+    .unwrap();
+    let _ = rev_ws.next().await.unwrap().unwrap(); // Hello
+
+    match ipc::request(
+        &h.socket,
+        &Request::DeviceRevoke {
+            id: device_id.clone(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::DeviceRevoked { revoked: true, .. } => {}
+        other => panic!("expected DeviceRevoked(true), got {other:?}"),
+    }
+
+    let closed_ev = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = rev_ws.next().await {
+            if matches!(msg, Ok(WsMessage::Close(_)) | Err(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .expect("revoked WebSocket must close promptly");
+    assert!(closed_ev);
+
+    assert_eq!(
+        new_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec1_loopback_proxy_mtls_headers_mode() {
+    let h = ServerHarness::start(|cfg, _| {
+        cfg.server.api_listen = "127.0.0.1:0".to_string();
+        cfg.server.trust_proxy_mtls_headers = true;
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+    })
+    .await;
+
+    let api_base = format!("http://127.0.0.1:{}", h.handles.api_addr.unwrap().port());
+    let dash_base = format!(
+        "http://127.0.0.1:{}",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let client = reqwest::Client::new();
+
+    // Missing header -> 401
+    assert_eq!(
+        client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // Failed verify -> 401
+    assert_eq!(
+        client
+            .get(format!("{api_base}/v1/whoami"))
+            .header(HEADER_SSL_CLIENT_VERIFY, "FAILED")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Forged/untrusted cert -> 401
+    let rogue_ca = PrivateCa::load_or_init(&h.dir.join("rogue")).unwrap();
+    let (_, rogue_csr) = generate_client_csr("rogue").unwrap();
+    let rogue_cert = rogue_ca
+        .sign_client_csr(&rogue_csr, "dev-x", DeviceRole::Cli, 7)
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{api_base}/v1/whoami"))
+            .header(HEADER_SSL_CLIENT_VERIFY, "SUCCESS")
+            .header(
+                HEADER_SSL_CLIENT_CERT,
+                percent_encode_pem(&rogue_cert.cert_pem)
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Enroll a legitimate device, verify SUCCESS header works, then revoke -> 403.
+    let token = match ipc::request(
+        &h.socket,
+        &Request::DeviceCreateEnrollToken {
+            name: "proxy-cli".to_string(),
+            role: DeviceRole::Cli,
+            capabilities: vec![],
+            ttl_secs: Some(300),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::EnrollToken { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let (_, csr) = generate_client_csr("proxy-cli").unwrap();
+    let enrolled: serde_json::Value = client
+        .post(format!("{dash_base}/api/v1/enroll"))
+        .json(&serde_json::json!({ "token": token, "csr_pem": csr }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dev_id = enrolled["device_id"].as_str().unwrap().to_string();
+    let encoded_cert = percent_encode_pem(enrolled["cert_pem"].as_str().unwrap());
+
+    assert_eq!(
+        client
+            .get(format!("{api_base}/v1/whoami"))
+            .header(HEADER_SSL_CLIENT_VERIFY, "SUCCESS")
+            .header(HEADER_SSL_CLIENT_CERT, &encoded_cert)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let _ = ipc::request(&h.socket, &Request::DeviceRevoke { id: dev_id })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{api_base}/v1/whoami"))
+            .header(HEADER_SSL_CLIENT_VERIFY, "SUCCESS")
+            .header(HEADER_SSL_CLIENT_CERT, &encoded_cert)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
+    let rp_origin = "http://localhost";
+    let h = ServerHarness::start(|cfg, _| {
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = rp_origin.to_string();
+        cfg.server.cookie_secure = false;
+        cfg.server.auth_rate_limit_per_min = 60;
+    })
+    .await;
+
+    let base = format!(
+        "http://127.0.0.1:{}",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated access rejected with 401 and strict security headers.
+    for (method, path) in [
+        ("GET", "/api/v1/devices"),
+        ("GET", "/api/v1/audit"),
+        ("POST", "/api/v1/rpc"),
+        ("POST", "/api/v1/devices/enroll-token"),
+    ] {
+        let req = if method == "GET" {
+            client.get(format!("{base}{path}"))
+        } else {
+            client
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({}))
+        };
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 401, "{method} {path} should return 401");
+        assert_security_headers(resp.headers());
+    }
+
+    // Registration without bootstrap token or session is rejected.
+    let no_tok = client
+        .post(format!("{base}/api/v1/auth/register/start"))
+        .json(&serde_json::json!({ "label": "Sneaky" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), 401);
+
+    // 2. Mint bootstrap token and register real SoftPasskey.
+    let bootstrap_token = match ipc::request(
+        &h.socket,
+        &Request::PasskeyBootstrapCreate {
+            label: "Test Passkey".to_string(),
+            ttl_secs: Some(300),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::PasskeyBootstrap { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+
+    let reg_start: serde_json::Value = client
+        .post(format!("{base}/api/v1/auth/register/start"))
+        .json(&serde_json::json!({
+            "bootstrap_token": bootstrap_token,
+            "label": "Test Passkey"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let challenge_id = reg_start["challenge_id"].as_str().unwrap().to_string();
+    let ccr: CreationChallengeResponse =
+        serde_json::from_value(reg_start["options"].clone()).unwrap();
+
+    let mut passkey = SoftPasskey::new(true);
+    let origin_url = Url::parse(rp_origin).unwrap();
+    let reg_cred = passkey.do_registration(origin_url.clone(), ccr).unwrap();
+
+    let reg_finish = client
+        .post(format!("{base}/api/v1/auth/register/finish"))
+        .json(&serde_json::json!({
+            "challenge_id": challenge_id,
+            "credential": reg_cred
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_finish.status(), 200);
+
+    // Replaying bootstrap token is rejected.
+    let replay = client
+        .post(format!("{base}/api/v1/auth/register/start"))
+        .json(&serde_json::json!({ "bootstrap_token": bootstrap_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), 401);
+
+    // 3. Login with SoftPasskey.
+    let login_start: serde_json::Value = client
+        .post(format!("{base}/api/v1/auth/login/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let login_cid = login_start["challenge_id"].as_str().unwrap().to_string();
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(login_start["options"].clone()).unwrap();
+    let assertion = passkey.do_authentication(origin_url.clone(), rcr).unwrap();
+
+    let login_finish = client
+        .post(format!("{base}/api/v1/auth/login/finish"))
+        .json(&serde_json::json!({
+            "challenge_id": login_cid,
+            "credential": assertion
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_finish.status(), 200);
+    let (raw_set_cookie, cookie_pair) = extract_cookie_pair(&login_finish);
+    assert!(raw_set_cookie.contains("HttpOnly"), "{raw_set_cookie}");
+    assert!(
+        raw_set_cookie.contains("SameSite=Strict"),
+        "{raw_set_cookie}"
+    );
+    let login_body: serde_json::Value = login_finish.json().await.unwrap();
+    let csrf_token = login_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 4. Origin & CSRF checks on POST /api/v1/rpc.
+    let status_body = serde_json::to_value(Request::Status).unwrap();
+    let cases = [
+        (None, Some(csrf_token.as_str()), 403),
+        (Some("http://evil.example"), Some(csrf_token.as_str()), 403),
+        (Some(rp_origin), None, 403),
+        (Some(rp_origin), Some("wrong-csrf"), 403),
+        (Some(rp_origin), Some(csrf_token.as_str()), 200),
+    ];
+    for (origin, csrf, expected) in cases {
+        let mut req = client
+            .post(format!("{base}/api/v1/rpc"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .json(&status_body);
+        if let Some(o) = origin {
+            req = req.header(reqwest::header::ORIGIN, o);
+        }
+        if let Some(c) = csrf {
+            req = req.header(CSRF_HEADER, c);
+        }
+        assert_eq!(req.send().await.unwrap().status(), expected);
+    }
+
+    // 5. WebSocket Origin enforcement.
+    let mut bad_ws_req = format!(
+        "ws://127.0.0.1:{}/api/v1/ws",
+        h.handles.dashboard_addr.unwrap().port()
+    )
+    .into_client_request()
+    .unwrap();
+    bad_ws_req
+        .headers_mut()
+        .insert("Cookie", cookie_pair.parse().unwrap());
+    bad_ws_req
+        .headers_mut()
+        .insert("Origin", "http://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(bad_ws_req).await.is_err());
+
+    let mut good_ws_req = format!(
+        "ws://127.0.0.1:{}/api/v1/ws",
+        h.handles.dashboard_addr.unwrap().port()
+    )
+    .into_client_request()
+    .unwrap();
+    good_ws_req
+        .headers_mut()
+        .insert("Cookie", cookie_pair.parse().unwrap());
+    good_ws_req
+        .headers_mut()
+        .insert("Origin", rp_origin.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(good_ws_req).await.unwrap();
+    let hello: WsServerFrame =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(
+        hello,
+        WsServerFrame::Hello {
+            protocol_version: WS_PROTOCOL_VERSION,
+            device_id: None,
+            role: Some(DeviceRole::Web),
+        }
+    );
+    drop(ws);
+
+    // 6. Step-up gate: expire step_up_until in SQLite, verify 403, re-verify via SoftPasskey, verify 200.
+    {
+        let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
+        conn.execute("UPDATE web_sessions SET step_up_until = 1", [])
+            .unwrap();
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/devices/enroll-token"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .json(&serde_json::json!({ "name": "laptop", "role": "host_node" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/devices/dev-x/revoke"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    let su_start: serde_json::Value = client
+        .post(format!("{base}/api/v1/auth/step-up/start"))
+        .header(reqwest::header::COOKIE, &cookie_pair)
+        .header(reqwest::header::ORIGIN, rp_origin)
+        .header(CSRF_HEADER, &csrf_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let su_cid = su_start["challenge_id"].as_str().unwrap().to_string();
+    let su_rcr: RequestChallengeResponse =
+        serde_json::from_value(su_start["options"].clone()).unwrap();
+    let su_assertion = passkey.do_authentication(origin_url, su_rcr).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/auth/step-up/finish"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .json(&serde_json::json!({
+                "challenge_id": su_cid,
+                "credential": su_assertion
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/devices/enroll-token"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .json(&serde_json::json!({ "name": "laptop", "role": "host_node" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/devices/dev-x/revoke"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 7. Logout revokes session.
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/auth/logout"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/devices"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sec2_rate_limiter_enforces_429() {
+    let h = ServerHarness::start(|cfg, _| {
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+        cfg.server.auth_rate_limit_per_min = 3;
+    })
+    .await;
+
+    let base = format!(
+        "http://127.0.0.1:{}",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let client = reqwest::Client::new();
+    for i in 0..3 {
+        let resp = client
+            .post(format!("{base}/api/v1/enroll"))
+            .json(&serde_json::json!({ "token": "bad", "csr_pem": "nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "attempt {i} should return 401");
+    }
+    let fourth = client
+        .post(format!("{base}/api/v1/enroll"))
+        .json(&serde_json::json!({ "token": "bad", "csr_pem": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fourth.status(), 429);
+
+    h.stop().await;
+}

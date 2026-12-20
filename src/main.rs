@@ -347,6 +347,11 @@ enum Command {
         #[arg(long, conflicts_with_all = ["copy", "open"])]
         json: bool,
     },
+    /// Manage the centralized HTTPS/WSS server (devices, tokens, CA, audit log).
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
     /// Internal stdio MCP server exposing structured UI widget tools.
     #[command(hide = true, name = "mcp-ui")]
     McpUi,
@@ -358,6 +363,68 @@ enum Command {
     Debug {
         #[command(subcommand)]
         what: DebugCommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DeviceRoleArg {
+    HostNode,
+    Mobile,
+    Cli,
+}
+
+impl DeviceRoleArg {
+    fn into_role(self) -> store::DeviceRole {
+        match self {
+            Self::HostNode => store::DeviceRole::HostNode,
+            Self::Mobile => store::DeviceRole::Mobile,
+            Self::Cli => store::DeviceRole::Cli,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCmd {
+    /// Mint a single-use enrollment token for a device or host node.
+    EnrollToken {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum, default_value_t = DeviceRoleArg::HostNode)]
+        role: DeviceRoleArg,
+        #[arg(long = "cap")]
+        capabilities: Vec<String>,
+        #[arg(long)]
+        ttl: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mint a single-use bootstrap token for registering a WebAuthn passkey.
+    BootstrapPasskey {
+        #[arg(long, default_value = "Primary Passkey")]
+        label: String,
+        #[arg(long)]
+        ttl: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List enrolled devices and host nodes.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an enrolled device immediately.
+    Revoke { id: String },
+    /// Show recent metadata-only security and execution audit events.
+    Audit {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the private CA certificate and fingerprint.
+    CaInfo {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1254,6 +1321,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             | Command::Memory { .. }
             | Command::Projects { .. }
             | Command::Coding { .. }
+            | Command::Server { .. }
             | Command::Browser { .. }
             | Command::Debug {
                 what: DebugCommand::BrowserContext,
@@ -1447,6 +1515,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Coding { action } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             coding_cmd(&config, &socket, action).await
+        }
+        Command::Server { cmd } => {
+            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            server_cmd(&socket, cmd).await
         }
         Command::Memory { action, json } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
@@ -4523,6 +4595,173 @@ async fn text_or_stdin(words: Vec<String>) -> Result<String> {
     String::from_utf8(bytes).context("the request on stdin is not UTF-8")
 }
 
+async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
+    match cmd {
+        ServerCmd::EnrollToken {
+            name,
+            role,
+            capabilities,
+            ttl,
+            json,
+        } => {
+            let reply = ipc::request(
+                socket,
+                &Request::DeviceCreateEnrollToken {
+                    name,
+                    role: role.into_role(),
+                    capabilities,
+                    ttl_secs: ttl,
+                },
+            )
+            .await?;
+            match reply {
+                Reply::EnrollToken {
+                    token,
+                    device_name,
+                    role,
+                    expires_at_ms,
+                    ca_fingerprint,
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "token": token,
+                                "device_name": device_name,
+                                "role": role,
+                                "expires_at_ms": expires_at_ms,
+                                "ca_fingerprint": ca_fingerprint,
+                            }))?
+                        );
+                    } else {
+                        println!("Device:         {device_name} ({})", role.as_str());
+                        println!("Token:          {token}");
+                        println!("Expires (ms):   {expires_at_ms}");
+                        println!("CA Fingerprint: {ca_fingerprint}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        ServerCmd::BootstrapPasskey { label, ttl, json } => {
+            let reply = ipc::request(
+                socket,
+                &Request::PasskeyBootstrapCreate {
+                    label,
+                    ttl_secs: ttl,
+                },
+            )
+            .await?;
+            match reply {
+                Reply::PasskeyBootstrap {
+                    token,
+                    label,
+                    expires_at_ms,
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "token": token,
+                                "label": label,
+                                "expires_at_ms": expires_at_ms,
+                            }))?
+                        );
+                    } else {
+                        println!("Label:        {label}");
+                        println!("Token:        {token}");
+                        println!("Expires (ms): {expires_at_ms}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        ServerCmd::Devices { json } => match ipc::request(socket, &Request::DeviceList).await? {
+            Reply::DeviceList { devices } => {
+                if json {
+                    println!("{}", serde_json::to_string(&devices)?);
+                } else if devices.is_empty() {
+                    println!("No enrolled devices.");
+                } else {
+                    for d in devices {
+                        let status = if d.revoked_at.is_some() {
+                            "revoked"
+                        } else if d.online {
+                            "online"
+                        } else {
+                            "offline"
+                        };
+                        println!("{}  {}  {}  {}", d.id, d.name, d.role.as_str(), status);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            other => unexpected(other),
+        },
+        ServerCmd::Revoke { id } => {
+            match ipc::request(socket, &Request::DeviceRevoke { id }).await? {
+                Reply::DeviceRevoked { id, revoked } => {
+                    if revoked {
+                        println!("Revoked {id}");
+                        Ok(ExitCode::SUCCESS)
+                    } else {
+                        anyhow::bail!("device `{id}` not found or already revoked");
+                    }
+                }
+                other => unexpected(other),
+            }
+        }
+        ServerCmd::Audit { limit, json } => {
+            match ipc::request(socket, &Request::AuditList { limit: Some(limit) }).await? {
+                Reply::AuditList { events } => {
+                    if json {
+                        println!("{}", serde_json::to_string(&events)?);
+                    } else if events.is_empty() {
+                        println!("No audit events.");
+                    } else {
+                        for e in events {
+                            println!(
+                                "#{}  {}  {}  {}  {}  {}",
+                                e.id,
+                                e.created_at,
+                                e.actor,
+                                e.outcome.as_str(),
+                                e.event_type,
+                                e.summary
+                            );
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => unexpected(other),
+            }
+        }
+        ServerCmd::CaInfo { json } => match ipc::request(socket, &Request::ServerCaInfo).await? {
+            Reply::ServerCaInfo {
+                ca_cert_pem,
+                ca_fingerprint,
+            } => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "ca_cert_pem": ca_cert_pem,
+                            "ca_fingerprint": ca_fingerprint,
+                        }))?
+                    );
+                } else {
+                    println!("CA Fingerprint: {ca_fingerprint}");
+                    print!("{ca_cert_pem}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            other => unexpected(other),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5233,5 +5472,39 @@ mod tests {
                 .contains("  #56  [waiting (coding) 42s · deep] [hey-computer]  Run E2E suite\n"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn server_cli_parses_all_subcommands() {
+        for args in [
+            vec!["hey-computer", "server", "enroll-token", "--name", "laptop"],
+            vec![
+                "hey-computer",
+                "server",
+                "enroll-token",
+                "--name",
+                "phone",
+                "--role",
+                "mobile",
+                "--cap",
+                "push",
+                "--ttl",
+                "300",
+                "--json",
+            ],
+            vec![
+                "hey-computer",
+                "server",
+                "bootstrap-passkey",
+                "--label",
+                "Desk Key",
+            ],
+            vec!["hey-computer", "server", "devices", "--json"],
+            vec!["hey-computer", "server", "revoke", "dev-123"],
+            vec!["hey-computer", "server", "audit", "--limit", "25"],
+            vec!["hey-computer", "server", "ca-info", "--json"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 }

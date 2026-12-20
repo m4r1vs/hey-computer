@@ -85,16 +85,65 @@ pub async fn serve_with_context(
 }
 
 #[derive(Clone)]
-struct DaemonServices {
-    config: Arc<Config>,
-    state_dir: PathBuf,
-    handle: Handle,
-    scheduler: SchedulerHandle,
-    store: Store,
-    coding: Arc<CodingManager>,
-    notify_filter: Arc<NotificationFilter>,
-    messenger: MessengerHandle,
-    presenter: Arc<dyn Presenter>,
+pub(crate) struct DaemonServices {
+    pub(crate) config: Arc<Config>,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) handle: Handle,
+    pub(crate) scheduler: SchedulerHandle,
+    pub(crate) store: Store,
+    pub(crate) coding: Arc<CodingManager>,
+    pub(crate) notify_filter: Arc<NotificationFilter>,
+    pub(crate) messenger: MessengerHandle,
+    pub(crate) presenter: Arc<dyn Presenter>,
+    pub(crate) revoked_device_tx: tokio::sync::broadcast::Sender<String>,
+    pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
+}
+
+impl DaemonServices {
+    pub(crate) async fn get_or_init_ca(&self) -> Result<Arc<crate::server::ca::PrivateCa>> {
+        let pki_dir = self.config.server.effective_pki_dir(&self.state_dir);
+        self.ca
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::server::ca::PrivateCa::load_or_init(&pki_dir)
+                })
+                .await
+                .context("CA initialization task panicked")?
+                .map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+}
+
+/// Trust level established for an incoming RPC request.
+#[derive(Debug, Clone)]
+pub(crate) enum CallerTrust {
+    LocalUnix,
+    MtlsDevice(crate::server::auth::AuthenticatedDevice),
+    WebSession {
+        #[allow(dead_code)]
+        credential_id: String,
+        step_up_active: bool,
+    },
+}
+
+impl CallerTrust {
+    fn is_admin_authorized(&self) -> bool {
+        match self {
+            Self::LocalUnix => true,
+            Self::WebSession { step_up_active, .. } => *step_up_active,
+            Self::MtlsDevice(_) => false,
+        }
+    }
+
+    fn actor_label(&self) -> &'static str {
+        match self {
+            Self::LocalUnix => "local_unix",
+            Self::MtlsDevice(_) => "mtls",
+            Self::WebSession { .. } => "webauthn",
+        }
+    }
 }
 
 /// Serve on `socket` with injectable ambient context provider and keyring
@@ -129,6 +178,32 @@ pub async fn serve_with_full_deps(
     keyring: Arc<dyn KeyringWatcher>,
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
     shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    serve_with_full_deps_and_ready(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        connectivity,
+        shutdown,
+        None,
+    )
+    .await
+}
+
+/// Like [`serve_with_full_deps`], optionally reporting bound HTTPS/WSS server
+/// addresses once listeners are ready.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_full_deps_and_ready(
+    config: Config,
+    socket: &Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: impl Future<Output = ()>,
+    ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
 ) -> Result<()> {
     // `Config::load` validates too, but a config built in code (the tests,
     // another front end) comes here directly.
@@ -205,6 +280,7 @@ pub async fn serve_with_full_deps(
         crate::policy::Policy::new(&config.permissions.deny),
     ));
     handle.set_coding_manager(Arc::clone(&coding));
+    let (revoked_device_tx, _) = tokio::sync::broadcast::channel(64);
     let services = DaemonServices {
         config: Arc::clone(&config),
         state_dir: paths.state_dir.clone(),
@@ -215,6 +291,36 @@ pub async fn serve_with_full_deps(
         notify_filter: Arc::new(NotificationFilter::new(config.notifications.clone())),
         messenger: messenger_handle.clone(),
         presenter,
+        revoked_device_tx,
+        ca: Arc::new(tokio::sync::OnceCell::new()),
+    };
+    let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_task = if config.server.enabled {
+        match crate::server::spawn(services.clone(), server_shutdown_rx).await {
+            Ok((handles, task)) => {
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Some(handles));
+                }
+                Some(task)
+            }
+            Err(e) => {
+                coding.shutdown_all().await;
+                messenger_handle.shutdown();
+                let _ = messenger_task.await;
+                sched_handle.shutdown();
+                let _ = sched_task.await;
+                handle.shutdown();
+                let _ = conductor.await;
+                store.shutdown().await;
+                let _ = std::fs::remove_file(socket);
+                return Err(e.context("starting HTTPS/WSS server listeners"));
+            }
+        }
+    } else {
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(None);
+        }
+        None
     };
     tokio::pin!(shutdown);
     let mut connections = tokio::task::JoinSet::new();
@@ -241,6 +347,10 @@ pub async fn serve_with_full_deps(
             // (a panic), the daemon would accept requests and answer none;
             // exiting with an error lets systemd restart it instead.
             ended = &mut conductor => {
+                let _ = server_shutdown_tx.send(true);
+                if let Some(task) = server_task {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+                }
                 coding.shutdown_all().await;
                 messenger_handle.shutdown();
                 let _ = messenger_task.await;
@@ -259,6 +369,10 @@ pub async fn serve_with_full_deps(
     // Closed at once, so a client that comes now is told the daemon is not
     // running instead of waiting on a socket nobody accepts from.
     drop(listener);
+    let _ = server_shutdown_tx.send(true);
+    if let Some(task) = server_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
     if let Err(e) = std::fs::remove_file(socket) {
         tracing::warn!("cannot remove {}: {e}", socket.display());
     }
@@ -338,10 +452,8 @@ async fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// One request in, one or more replies out.
+/// One request in, one or more replies out over the local Unix socket.
 async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
-    let handle = &svc.handle;
-    let scheduler = &svc.scheduler;
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
 
@@ -366,23 +478,74 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
     };
 
+    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel(32);
+    let svc_c = svc.clone();
+    let task = tokio::spawn(async move {
+        dispatch_request(&svc_c, request, CallerTrust::LocalUnix, reply_tx).await;
+    });
+
+    loop {
+        tokio::select! {
+            item = reply_rx.recv() => {
+                match item {
+                    Some(reply) => {
+                        if let Err(err) = send(&mut write, &reply).await {
+                            drop(reply_rx);
+                            let _ = task.await;
+                            return Err(err);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            () = hung_up(&mut reader) => {
+                drop(reply_rx);
+                let _ = task.await;
+                return Ok(());
+            }
+        }
+    }
+    let _ = task.await;
+    Ok(())
+}
+
+/// Dispatch one parsed [`Request`] through the daemon and stream replies on `reply_tx`.
+/// Dropping the receiving end signals client disconnect (detaching interactive
+/// streams or cancelling waiters).
+pub(crate) async fn dispatch_request(
+    svc: &DaemonServices,
+    request: Request,
+    trust: CallerTrust,
+    reply_tx: tokio::sync::mpsc::Sender<Reply>,
+) {
+    let _ = dispatch_request_inner(svc, request, trust, reply_tx).await;
+}
+
+async fn dispatch_request_inner(
+    svc: &DaemonServices,
+    request: Request,
+    trust: CallerTrust,
+    reply_tx: tokio::sync::mpsc::Sender<Reply>,
+) -> Result<()> {
+    let handle = &svc.handle;
+    let scheduler = &svc.scheduler;
     match request {
         Request::Status => {
             let mut status = handle.status();
             status.running_schedules = scheduler.running_ids();
             status.mcp_oauth_warnings =
                 crate::mcp::inspect_mcp_oauth_warnings(&svc.config, &svc.state_dir);
-            send(&mut write, &Reply::Status(status)).await
+            send_reply(&reply_tx, Reply::Status(status)).await
         }
         Request::Speak { action } => {
             let (enabled, speaking) = handle.control_speak(action);
-            send(&mut write, &Reply::SpeakStatus { enabled, speaking }).await
+            send_reply(&reply_tx, Reply::SpeakStatus { enabled, speaking }).await
         }
         Request::ReadAloud { text } => {
             if text.trim().is_empty() {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: "the text to read aloud is empty".to_string(),
                     },
                 )
@@ -390,14 +553,14 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             }
             let (id, finished_rx) = match handle.read_aloud(text) {
                 Ok(pair) => pair,
-                Err(message) => return send(&mut write, &Reply::Error { message }).await,
+                Err(message) => return send_reply(&reply_tx, Reply::Error { message }).await,
             };
-            send(&mut write, &Reply::SpeakStarted { id }).await?;
+            send_reply(&reply_tx, Reply::SpeakStarted { id }).await?;
             tokio::select! {
                 _ = finished_rx => {
-                    send(&mut write, &Reply::SpeakFinished { id }).await
+                    send_reply(&reply_tx, Reply::SpeakFinished { id }).await
                 }
-                () = hung_up(&mut reader) => {
+                () = reply_tx.closed() => {
                     tracing::debug!("read_aloud client for speech {id} left");
                     handle.stop_speech(Some(id));
                     Ok(())
@@ -406,23 +569,23 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
         Request::ScheduleReload => {
             scheduler.reload();
-            send(
-                &mut write,
-                &Reply::Ok {
+            send_reply(
+                &reply_tx,
+                Reply::Ok {
                     message: "scheduler reloaded".to_string(),
                 },
             )
             .await
         }
         Request::ScheduleRun { target } => match scheduler.run_now(target).await {
-            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::MemoryReload => {
             handle.reload_memory().await;
-            send(
-                &mut write,
-                &Reply::Ok {
+            send_reply(
+                &reply_tx,
+                Reply::Ok {
                     message: "memory reloaded".to_string(),
                 },
             )
@@ -434,14 +597,14 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             if !keep_coding && !cancelled_turns.is_empty() {
                 let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
             }
-            send(&mut write, &Reply::Cancelled { id: cancelled_id }).await
+            send_reply(&reply_tx, Reply::Cancelled { id: cancelled_id }).await
         }
         Request::Ask {
             text, attachments, ..
         } if text.trim().is_empty() && attachments.is_empty() => {
-            send(
-                &mut write,
-                &Reply::Error {
+            send_reply(
+                &reply_tx,
+                Reply::Error {
                     message: "the request is empty".to_string(),
                 },
             )
@@ -473,20 +636,17 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .map(|s| s.len())
                 .unwrap_or(text.len());
             if encoded_text_len > MAX_PROMPT_TEXT_BYTES {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(&reply_tx, Reply::Error {
                         message: format!(
                             "the request text is {encoded_text_len} bytes, more than the {MAX_PROMPT_TEXT_BYTES} allowed"
                         ),
-                    },
-                )
+                    },)
                 .await;
             }
             if caller.is_some() && !wait && !stream {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: "caller requests require `wait: true` or `stream: true`"
                             .to_string(),
                     },
@@ -494,9 +654,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .await;
             }
             if depth >= 2 && !wait && !stream {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("recursion depth limit exceeded (depth {depth} >= 2)"),
                     },
                 )
@@ -505,18 +665,18 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             if let Some(slug) = project.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && let Err(e) = crate::projects::validate_slug(slug)
             {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
                 .await;
             }
             if new && reply_to.is_some() {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: "cannot combine `new` and `reply_to`".to_string(),
                     },
                 )
@@ -525,16 +685,16 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             if let Some(tok) = &suppress_token
                 && tok.trim().is_empty()
             {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: "suppress_token must not be empty".to_string(),
                     },
                 )
                 .await;
             }
             if let Err(message) = handle.validate_profile(profile.as_deref()) {
-                return send(&mut write, &Reply::Error { message }).await;
+                return send_reply(&reply_tx, Reply::Error { message }).await;
             }
             let loaded_attachments = if attachments.is_empty() {
                 Vec::new()
@@ -543,18 +703,18 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 {
                     Ok(Ok(loaded)) => loaded,
                     Ok(Err(e)) => {
-                        return send(
-                            &mut write,
-                            &Reply::Error {
+                        return send_reply(
+                            &reply_tx,
+                            Reply::Error {
                                 message: format!("{e:#}"),
                             },
                         )
                         .await;
                     }
                     Err(e) => {
-                        return send(
-                            &mut write,
-                            &Reply::Error {
+                        return send_reply(
+                            &reply_tx,
+                            Reply::Error {
                                 message: format!("failed to load attachments: {e}"),
                             },
                         )
@@ -589,7 +749,20 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 orchestrated_session_id,
                 interrupt,
                 thread_hop,
-                origin,
+                origin: match &trust {
+                    CallerTrust::MtlsDevice(dev) => {
+                        let mut ctx = origin.unwrap_or_default();
+                        ctx.device_id = Some(dev.id.clone());
+                        if ctx.host.is_none() && !dev.name.is_empty() {
+                            ctx.host = Some(dev.name.clone());
+                        }
+                        if ctx.platform.is_none() && !dev.platform.is_empty() {
+                            ctx.platform = Some(dev.platform.clone());
+                        }
+                        Some(ctx)
+                    }
+                    _ => origin,
+                },
             };
             if stream {
                 // Interactive streaming clients (such as `hey-computer-viewer`)
@@ -607,9 +780,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     },
                 ) {
                     Ok(id) => id,
-                    Err(message) => return send(&mut write, &Reply::Error { message }).await,
+                    Err(message) => return send_reply(&reply_tx, Reply::Error { message }).await,
                 };
-                if let Err(err) = send(&mut write, &Reply::Accepted { id }).await {
+                if let Err(err) = send_reply(&reply_tx, Reply::Accepted { id }).await {
                     if detach_to_present {
                         detach_stream_rx(&mut rx);
                         return Ok(());
@@ -620,7 +793,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 loop {
                     let next = tokio::select! {
                         item = rx.recv() => item,
-                        () = hung_up(&mut reader) => {
+                        () = reply_tx.closed() => {
                             if detach_to_present {
                                 tracing::debug!(
                                     "streaming client of request {id} detached; continuing in background"
@@ -641,7 +814,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         Some(mut item) => {
                             let terminal =
                                 matches!(item.reply, Reply::Answer { .. } | Reply::Failed { .. });
-                            if let Err(err) = send(&mut write, &item.reply).await {
+                            if let Err(err) = send_reply(&reply_tx, item.reply.clone()).await {
                                 if detach_to_present {
                                     tracing::debug!(
                                         "streaming client of request {id} write failed ({err:#}); detaching to background"
@@ -665,9 +838,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                             }
                         }
                         None => {
-                            return send(
-                                &mut write,
-                                &Reply::Failed {
+                            return send_reply(
+                                &reply_tx,
+                                Reply::Failed {
                                     id,
                                     reason: FailReason::AgentDown,
                                     message: "the daemon is shutting down".to_string(),
@@ -680,21 +853,21 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             }
             if !wait {
                 return match handle.ask(params, Sink::Present) {
-                    Ok(id) => send(&mut write, &Reply::Accepted { id }).await,
-                    Err(message) => send(&mut write, &Reply::Error { message }).await,
+                    Ok(id) => send_reply(&reply_tx, Reply::Accepted { id }).await,
+                    Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
                 };
             }
             let (tx, rx) = oneshot::channel();
             let id = match handle.ask(params, Sink::Client(tx)) {
                 Ok(id) => id,
-                Err(message) => return send(&mut write, &Reply::Error { message }).await,
+                Err(message) => return send_reply(&reply_tx, Reply::Error { message }).await,
             };
-            send(&mut write, &Reply::Accepted { id }).await?;
+            send_reply(&reply_tx, Reply::Accepted { id }).await?;
             // The client waits for the answer; if it hangs up first, the
             // request is cancelled, since nobody would see the answer.
             let reply = tokio::select! {
                 reply = rx => reply,
-                () = hung_up(&mut reader) => {
+                () = reply_tx.closed() => {
                     tracing::debug!("the client of request {id} left");
                     let (_, cancelled_turns) =
                         handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
@@ -705,11 +878,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             };
             match reply {
-                Ok(reply) => send(&mut write, &reply).await,
+                Ok(reply) => send_reply(&reply_tx, reply.clone()).await,
                 Err(_) => {
-                    send(
-                        &mut write,
-                        &Reply::Failed {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Failed {
                             id,
                             reason: FailReason::AgentDown,
                             message: "the daemon is shutting down".to_string(),
@@ -721,11 +894,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
         Request::Attach { conversation_id } => match handle.attach(conversation_id).await {
             Ok((snapshot, mut rx)) => {
-                send(&mut write, &snapshot).await?;
+                send_reply(&reply_tx, snapshot.clone()).await?;
                 loop {
                     let next = tokio::select! {
                         item = rx.recv() => item,
-                        () = hung_up(&mut reader) => {
+                        () = reply_tx.closed() => {
                             // Viewer detaches passively without cancelling the live thread.
                             tracing::debug!(
                                 "viewer detached from live conversation {conversation_id}"
@@ -741,7 +914,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                                     | Reply::Failed { .. }
                                     | Reply::Cancelled { .. }
                             );
-                            send(&mut write, &reply).await?;
+                            send_reply(&reply_tx, reply.clone()).await?;
                             if terminal {
                                 return Ok(());
                             }
@@ -750,14 +923,14 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     }
                 }
             }
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::AnswerQuestion {
             conversation_id,
             answer,
         } => match handle.answer_question(conversation_id, answer).await {
-            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadNotify {
             kind,
@@ -768,30 +941,30 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             let (cancel_tx, cancel_rx) = oneshot::channel();
             let reply = tokio::select! {
                 reply = handle.thread_notify(kind, message, question_kind, caller_turn_id, cancel_rx) => reply,
-                () = hung_up(&mut reader) => {
+                () = reply_tx.closed() => {
                     let _ = cancel_tx.send(());
                     tracing::debug!("thread_notify client disconnected while waiting");
                     return Ok(());
                 }
             };
             match reply {
-                Ok(reply) => send(&mut write, &reply).await,
-                Err(message) => send(&mut write, &Reply::Error { message }).await,
+                Ok(reply) => send_reply(&reply_tx, reply.clone()).await,
+                Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
             }
         }
         Request::ThreadList {
             include_recent,
             caller_turn_id,
         } => match handle.thread_list(include_recent, caller_turn_id).await {
-            Ok(reply) => send(&mut write, &reply).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(reply) => send_reply(&reply_tx, reply.clone()).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadRead {
             conversation_id,
             caller_turn_id,
         } => match handle.thread_read(conversation_id, caller_turn_id).await {
-            Ok(reply) => send(&mut write, &reply).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(reply) => send_reply(&reply_tx, reply.clone()).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadAttach {
             target_conversation_id,
@@ -800,8 +973,8 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             .thread_attach(target_conversation_id, caller_turn_id)
             .await
         {
-            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadSendMessage {
             target_conversation_id,
@@ -817,13 +990,13 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             )
             .await
         {
-            Ok(message) => send(&mut write, &Reply::Ok { message }).await,
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadCheckInbox { caller_turn_id } => {
             match handle.thread_check_inbox(caller_turn_id).await {
-                Ok(messages) => send(&mut write, &Reply::ThreadInbox { messages }).await,
-                Err(message) => send(&mut write, &Reply::Error { message }).await,
+                Ok(messages) => send_reply(&reply_tx, Reply::ThreadInbox { messages }).await,
+                Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
             }
         }
         Request::ThreadCancel {
@@ -838,9 +1011,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 if !cancelled_turns.is_empty() {
                     let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
                 }
-                send(&mut write, &Reply::Cancelled { id }).await
+                send_reply(&reply_tx, Reply::Cancelled { id }).await
             }
-            Err(message) => send(&mut write, &Reply::Error { message }).await,
+            Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::ThreadWaitCoding {
             ids,
@@ -850,15 +1023,15 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             let (cancel_tx, cancel_rx) = oneshot::channel();
             let reply = tokio::select! {
                 reply = handle.thread_wait_coding(ids, timeout_ms, caller_turn_id, cancel_rx) => reply,
-                () = hung_up(&mut reader) => {
+                () = reply_tx.closed() => {
                     let _ = cancel_tx.send(());
                     tracing::debug!("thread_wait_coding client disconnected while waiting");
                     return Ok(());
                 }
             };
             match reply {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
-                Err(message) => send(&mut write, &Reply::Error { message }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
+                Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
             }
         }
         Request::NotifyHold {
@@ -875,8 +1048,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         } => {
             handle_notify_hold(
                 svc,
-                &mut reader,
-                &mut write,
+                &reply_tx,
                 IncomingNotification {
                     app_name,
                     desktop_entry: (!desktop_entry.trim().is_empty()).then_some(desktop_entry),
@@ -892,7 +1064,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             .await
         }
         Request::DraftResume { token, action } => {
-            handle_draft_resume(svc, &mut write, token, action).await
+            handle_draft_resume(svc, &reply_tx, token, action).await
         }
         Request::TagConversationProject {
             conversation_id,
@@ -915,12 +1087,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                             "cleared project tag on conversation #{resolved_cid} ({n} turn(s))"
                         ),
                     };
-                    send(&mut write, &Reply::Ok { message }).await
+                    send_reply(&reply_tx, Reply::Ok { message }).await
                 }
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("{e:#}"),
                         },
                     )
@@ -935,27 +1107,27 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 .await
             {
                 Ok(Ok(list)) => {
-                    send(
-                        &mut write,
-                        &Reply::Ok {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Ok {
                             message: format!("reloaded {} project(s)", list.len()),
                         },
                     )
                     .await
                 }
                 Ok(Err(e)) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("{e:#}"),
                         },
                     )
                     .await
                 }
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("projects reload failed: {e}"),
                         },
                     )
@@ -973,23 +1145,21 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             parent_turn_id,
             from_agent_turn,
         } => {
-            let explicit_cli = match cli.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => match CodingCli::parse(raw) {
-                    Some(parsed) => Some(parsed),
-                    None => {
-                        return send(
-                            &mut write,
-                            &Reply::Error {
+            let explicit_cli =
+                match cli.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => match CodingCli::parse(raw) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            return send_reply(&reply_tx, Reply::Error {
                                 message: format!(
                                     "unsupported coding CLI `{raw}` (expected `agy` or `claude`)"
                                 ),
-                            },
-                        )
+                            },)
                         .await;
-                    }
-                },
-                None => None,
-            };
+                        }
+                    },
+                    None => None,
+                };
             let explicit_project = project_slug
                 .as_deref()
                 .map(str::trim)
@@ -998,9 +1168,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             if let Some(slug) = explicit_project.as_deref()
                 && let Err(e) = crate::projects::validate_slug(slug)
             {
-                return send(
-                    &mut write,
-                    &Reply::Error {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1081,12 +1251,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         {
                             obj.insert("warning".to_string(), serde_json::Value::String(warning));
                         }
-                        send(&mut write, &Reply::CodingResult { payload }).await
+                        send_reply(&reply_tx, Reply::CodingResult { payload }).await
                     }
                     Err(e) => {
-                        send(
-                            &mut write,
-                            &Reply::Error {
+                        send_reply(
+                            &reply_tx,
+                            Reply::Error {
                                 message: format!("serializing coding session: {e}"),
                             },
                         )
@@ -1094,9 +1264,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     }
                 },
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("{e:#}"),
                         },
                     )
@@ -1106,11 +1276,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
         Request::CodingSend { id, prompt } => match svc.coding.send_turn(&id, prompt).await {
             Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("serializing coding session: {e}"),
                         },
                     )
@@ -1118,9 +1288,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             },
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1138,11 +1308,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             .await
         {
             Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("serializing coding session: {e}"),
                         },
                     )
@@ -1150,9 +1320,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             },
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1160,11 +1330,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             }
         },
         Request::CodingStatus { id } => match svc.coding.status(id.as_deref()).await {
-            Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+            Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1177,7 +1347,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
             let timeout = timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis);
             let result = tokio::select! {
                 res = svc.coding.wait_sessions(&ids, timeout) => res,
-                () = hung_up(&mut reader) => {
+                () = reply_tx.closed() => {
                     tracing::debug!("coding_wait client disconnected while waiting");
                     return Ok(());
                 }
@@ -1188,12 +1358,12 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         "sessions": sessions,
                         "timed_out": timed_out,
                     });
-                    send(&mut write, &Reply::CodingResult { payload }).await
+                    send_reply(&reply_tx, Reply::CodingResult { payload }).await
                 }
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("{e:#}"),
                         },
                     )
@@ -1203,11 +1373,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         }
         Request::CodingTakeover { id } => match svc.coding.takeover(&id).await {
             Ok(outcome) => match serde_json::to_value(outcome) {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("serializing takeover outcome: {e}"),
                         },
                     )
@@ -1215,9 +1385,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             },
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1226,11 +1396,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         },
         Request::CodingHandback { id, prompt } => match svc.coding.handback(&id, prompt).await {
             Ok(outcome) => match serde_json::to_value(outcome) {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("serializing handback outcome: {e}"),
                         },
                     )
@@ -1238,9 +1408,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             },
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1249,11 +1419,11 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
         },
         Request::CodingStop { id } => match svc.coding.stop(&id).await {
             Ok(rec) => match serde_json::to_value(rec) {
-                Ok(payload) => send(&mut write, &Reply::CodingResult { payload }).await,
+                Ok(payload) => send_reply(&reply_tx, Reply::CodingResult { payload }).await,
                 Err(e) => {
-                    send(
-                        &mut write,
-                        &Reply::Error {
+                    send_reply(
+                        &reply_tx,
+                        Reply::Error {
                             message: format!("serializing coding session: {e}"),
                         },
                     )
@@ -1261,9 +1431,9 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                 }
             },
             Err(e) => {
-                send(
-                    &mut write,
-                    &Reply::Error {
+                send_reply(
+                    &reply_tx,
+                    Reply::Error {
                         message: format!("{e:#}"),
                     },
                 )
@@ -1307,7 +1477,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         message: format!("history feed task failed: {e}"),
                     },
                 };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::TurnGet { id } => {
             let sd = svc.state_dir.clone();
@@ -1322,7 +1492,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("turn lookup task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ConversationGet {
             id,
@@ -1344,7 +1514,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("conversation lookup task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::LastGet { lane } => {
             let sd = svc.state_dir.clone();
@@ -1360,7 +1530,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         message: format!("last answer task failed: {e}"),
                     },
                 };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::RecallSearch {
             query,
@@ -1398,7 +1568,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("recall search task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ScheduleList { include_disabled } => {
             let sd = svc.state_dir.clone();
@@ -1415,7 +1585,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("schedule list task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ScheduleGet {
             target,
@@ -1447,7 +1617,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("schedule lookup task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ScheduleAdd {
             name,
@@ -1502,7 +1672,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("schedule create task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ScheduleSetEnabled { target, enabled } => {
             let sd = svc.state_dir.clone();
@@ -1531,7 +1701,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("schedule toggle task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ScheduleRemove { target } => {
             let sd = svc.state_dir.clone();
@@ -1554,7 +1724,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("schedule remove task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::DraftList { include_all, limit } => {
             let sd = svc.state_dir.clone();
@@ -1571,7 +1741,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("draft list task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::DraftGet { target } => {
             let sd = svc.state_dir.clone();
@@ -1588,7 +1758,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("draft lookup task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::MemoryInspect => {
             let cfg = Arc::clone(&svc.config);
@@ -1605,7 +1775,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("memory inspect task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::MemoryWrite { content } => {
             let cfg = Arc::clone(&svc.config);
@@ -1629,7 +1799,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("memory write task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::MemoryAppend { section, text } => {
             let cfg = Arc::clone(&svc.config);
@@ -1655,7 +1825,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("memory append task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ProjectsList { include_all } => {
             let cfg = Arc::clone(&svc.config);
@@ -1679,7 +1849,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("projects list task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ProjectGet { slug } => {
             let cfg = Arc::clone(&svc.config);
@@ -1702,7 +1872,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("project lookup task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::ProjectMemoryWrite { slug, content } => {
             let cfg = Arc::clone(&svc.config);
@@ -1724,7 +1894,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("project memory write task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
         Request::DeviceList => {
             let sd = svc.state_dir.clone();
@@ -1737,7 +1907,254 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                     message: format!("device list task failed: {e}"),
                 },
             };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
+        }
+        Request::DeviceCreateEnrollToken {
+            name,
+            role,
+            capabilities,
+            ttl_secs,
+        } => {
+            if !trust.is_admin_authorized() {
+                let _ = svc
+                    .store
+                    .append_audit_event(store::NewAuditEvent {
+                        created_at: store::unix_timestamp_ms(),
+                        actor: trust.actor_label().to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "enroll_token_create".to_string(),
+                        summary: "denied enroll token creation".to_string(),
+                        outcome: store::AuditOutcome::Denied,
+                        meta: serde_json::json!({}),
+                    })
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "device enrollment token creation requires local daemon or step-up passkey session".to_string(),
+                    },
+                )
+                .await;
+            }
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "device name must be 1..=64 bytes".to_string(),
+                    },
+                )
+                .await;
+            }
+            let ca = match svc.get_or_init_ca().await {
+                Ok(ca) => ca,
+                Err(e) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("initializing private CA: {e:#}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let ttl = ttl_secs
+                .unwrap_or(svc.config.server.enrollment_ttl_secs)
+                .clamp(60, 3600);
+            let now_ms = store::unix_timestamp_ms();
+            let expires_at_ms = now_ms.saturating_add((ttl as i64).saturating_mul(1000));
+            let token = crate::server::auth::generate_secret_token();
+            let token_hash = crate::server::auth::sha256_hex(token.as_bytes());
+            let reply = match svc
+                .store
+                .create_enrollment_token(store::NewEnrollmentToken {
+                    token_hash,
+                    device_name: trimmed.to_string(),
+                    role,
+                    capabilities,
+                    created_at: now_ms,
+                    expires_at: expires_at_ms,
+                })
+                .await
+            {
+                Ok(_) => {
+                    let _ = svc
+                        .store
+                        .append_audit_event(store::NewAuditEvent {
+                            created_at: now_ms,
+                            actor: trust.actor_label().to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "enroll_token_create".to_string(),
+                            summary: format!("created enrollment token for {trimmed}"),
+                            outcome: store::AuditOutcome::Ok,
+                            meta: serde_json::json!({ "role": role.as_str(), "expires_at_ms": expires_at_ms }),
+                        })
+                        .await;
+                    Reply::EnrollToken {
+                        token,
+                        device_name: trimmed.to_string(),
+                        role,
+                        expires_at_ms,
+                        ca_fingerprint: ca.ca_fingerprint().to_string(),
+                    }
+                }
+                Err(e) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::DeviceRevoke { id } => {
+            if !trust.is_admin_authorized() {
+                let _ = svc
+                    .store
+                    .append_audit_event(store::NewAuditEvent {
+                        created_at: store::unix_timestamp_ms(),
+                        actor: trust.actor_label().to_string(),
+                        device_id: Some(id),
+                        turn_id: None,
+                        event_type: "device_revoke".to_string(),
+                        summary: "denied device revocation".to_string(),
+                        outcome: store::AuditOutcome::Denied,
+                        meta: serde_json::json!({}),
+                    })
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message:
+                            "device revocation requires local daemon or step-up passkey session"
+                                .to_string(),
+                    },
+                )
+                .await;
+            }
+            let now_ms = store::unix_timestamp_ms();
+            let reply = match svc.store.revoke_device(id.clone(), now_ms).await {
+                Ok(revoked) => {
+                    if revoked {
+                        let _ = svc.revoked_device_tx.send(id.clone());
+                    }
+                    let _ = svc
+                        .store
+                        .append_audit_event(store::NewAuditEvent {
+                            created_at: now_ms,
+                            actor: trust.actor_label().to_string(),
+                            device_id: Some(id.clone()),
+                            turn_id: None,
+                            event_type: "device_revoke".to_string(),
+                            summary: if revoked {
+                                "device revoked".to_string()
+                            } else {
+                                "device revoke requested for unknown id".to_string()
+                            },
+                            outcome: if revoked {
+                                store::AuditOutcome::Ok
+                            } else {
+                                store::AuditOutcome::Error
+                            },
+                            meta: serde_json::json!({ "revoked": revoked }),
+                        })
+                        .await;
+                    Reply::DeviceRevoked { id, revoked }
+                }
+                Err(e) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::PasskeyBootstrapCreate { label, ttl_secs } => {
+            if !trust.is_admin_authorized() {
+                let _ = svc
+                    .store
+                    .append_audit_event(store::NewAuditEvent {
+                        created_at: store::unix_timestamp_ms(),
+                        actor: trust.actor_label().to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "passkey_bootstrap_create".to_string(),
+                        summary: "denied passkey bootstrap token creation".to_string(),
+                        outcome: store::AuditOutcome::Denied,
+                        meta: serde_json::json!({}),
+                    })
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "passkey bootstrap creation requires local daemon or step-up passkey session".to_string(),
+                    },
+                )
+                .await;
+            }
+            let trimmed = label.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: "passkey label must be 1..=64 bytes".to_string(),
+                    },
+                )
+                .await;
+            }
+            let ttl = ttl_secs
+                .unwrap_or(svc.config.server.enrollment_ttl_secs)
+                .clamp(60, 3600);
+            let now_ms = store::unix_timestamp_ms();
+            let expires_at_ms = now_ms.saturating_add((ttl as i64).saturating_mul(1000));
+            let token = crate::server::auth::generate_secret_token();
+            let token_hash = crate::server::auth::sha256_hex(token.as_bytes());
+            let reply = match svc
+                .store
+                .create_enrollment_token(store::NewEnrollmentToken {
+                    token_hash,
+                    device_name: trimmed.to_string(),
+                    role: store::DeviceRole::Web,
+                    capabilities: Vec::new(),
+                    created_at: now_ms,
+                    expires_at: expires_at_ms,
+                })
+                .await
+            {
+                Ok(_) => {
+                    let _ = svc
+                        .store
+                        .append_audit_event(store::NewAuditEvent {
+                            created_at: now_ms,
+                            actor: trust.actor_label().to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "passkey_bootstrap_create".to_string(),
+                            summary: format!("created passkey bootstrap token for {trimmed}"),
+                            outcome: store::AuditOutcome::Ok,
+                            meta: serde_json::json!({ "expires_at_ms": expires_at_ms }),
+                        })
+                        .await;
+                    Reply::PasskeyBootstrap {
+                        token,
+                        label: trimmed.to_string(),
+                        expires_at_ms,
+                    }
+                }
+                Err(e) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::ServerCaInfo => {
+            let reply = match svc.get_or_init_ca().await {
+                Ok(ca) => Reply::ServerCaInfo {
+                    ca_cert_pem: ca.ca_cert_pem().to_string(),
+                    ca_fingerprint: ca.ca_fingerprint().to_string(),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("initializing private CA: {e:#}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
         }
         Request::AuditList { limit } => {
             let sd = svc.state_dir.clone();
@@ -1754,7 +2171,7 @@ async fn connection(svc: &DaemonServices, stream: UnixStream) -> Result<()> {
                         message: format!("audit list task failed: {e}"),
                     },
                 };
-            send(&mut write, &reply).await
+            send_reply(&reply_tx, reply.clone()).await
         }
     }
 }
@@ -1861,25 +2278,24 @@ fn show_raw_reply(reason: impl Into<String>) -> Reply {
 
 async fn handle_notify_hold(
     svc: &DaemonServices,
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    reply_tx: &tokio::sync::mpsc::Sender<Reply>,
     incoming: IncomingNotification,
 ) -> Result<()> {
     // Immediate < 1 ms fail-open when keyring is locked so lock-screen toasts
     // are never held.
     if svc.handle.is_locked() {
-        return send(write, &show_raw_reply("keyring_locked")).await;
+        return send_reply(reply_tx, show_raw_reply("keyring_locked")).await;
     }
     // Enrichment is automated work: without an API-key agent the notification
     // is shown as it came, not held for a turn that would be refused.
     if svc.handle.automation_unconfigured() {
-        return send(write, &show_raw_reply("automation_unconfigured")).await;
+        return send_reply(reply_tx, show_raw_reply("automation_unconfigured")).await;
     }
 
     // Tier 2 deterministic AI-less filter (< 50 us).
     let prepared = match svc.notify_filter.evaluate(&incoming) {
         FilterDecision::Drop(reason) => {
-            return send(write, &show_raw_reply(reason.as_str())).await;
+            return send_reply(reply_tx, show_raw_reply(reason.as_str())).await;
         }
         FilterDecision::Allow(prepared) => prepared,
     };
@@ -1892,7 +2308,7 @@ async fn handle_notify_hold(
     }
 
     let max_hold_ms = (svc.config.notifications.max_hold_secs * 1000.0).round() as u64;
-    send(write, &Reply::NotifyAccepted { max_hold_ms }).await?;
+    send_reply(reply_tx, Reply::NotifyAccepted { max_hold_ms }).await?;
 
     // Opportunistically fetch bidirectional recent chat context from the
     // read-only messenger bridge (#36) within 150 ms, failing open to empty.
@@ -1917,7 +2333,7 @@ async fn handle_notify_hold(
             .triage_notification(triage_prompt, Arc::clone(&triage_cancel));
         let triage_res = tokio::select! {
             res = triage_rx => res,
-            () = hung_up(reader) => {
+            () = reply_tx.closed() => {
                 tracing::debug!("notify_hold client disconnected during Stage 1 triage");
                 triage_cancel.cancel(FailReason::Cancelled);
                 return Ok(());
@@ -1926,7 +2342,7 @@ async fn handle_notify_hold(
         match triage_res {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
-                return send(write, &show_raw_reply("triage_skip")).await;
+                return send_reply(reply_tx, show_raw_reply("triage_skip")).await;
             }
             Ok(Err((reason, message))) => {
                 if matches!(reason, FailReason::Timeout | FailReason::NetworkError) {
@@ -1948,10 +2364,10 @@ async fn handle_notify_hold(
                         replaces_id: None,
                     });
                 }
-                return send(write, &show_raw_reply("triage_failed")).await;
+                return send_reply(reply_tx, show_raw_reply("triage_failed")).await;
             }
             Err(_) => {
-                return send(write, &show_raw_reply("triage_failed")).await;
+                return send_reply(reply_tx, show_raw_reply("triage_failed")).await;
             }
         }
     }
@@ -1999,7 +2415,7 @@ async fn handle_notify_hold(
                 body: msg,
                 replaces_id: None,
             });
-            return send(write, &show_raw_reply("queue_full")).await;
+            return send_reply(reply_tx, show_raw_reply("queue_full")).await;
         }
     };
 
@@ -2007,7 +2423,7 @@ async fn handle_notify_hold(
     // socket (notification closed by app, watchdog expired, or SwayNC exited).
     let reply = tokio::select! {
         reply = rx => reply,
-        () = hung_up(reader) => {
+        () = reply_tx.closed() => {
             tracing::debug!("notify_hold client disconnected; cancelling restricted turn {turn_id}");
             svc.handle.cancel(Some(turn_id), FailReason::Cancelled);
             return Ok(());
@@ -2023,7 +2439,7 @@ async fn handle_notify_hold(
         Ok(Reply::Answer {
             suppressed: true, ..
         }) => {
-            return send(write, &show_raw_reply("suppressed")).await;
+            return send_reply(reply_tx, show_raw_reply("suppressed")).await;
         }
         Ok(Reply::Failed {
             reason, message, ..
@@ -2046,10 +2462,10 @@ async fn handle_notify_hold(
                     replaces_id: None,
                 });
             }
-            return send(write, &show_raw_reply("failed")).await;
+            return send_reply(reply_tx, show_raw_reply("failed")).await;
         }
         Ok(_) | Err(_) => {
-            return send(write, &show_raw_reply("suppressed")).await;
+            return send_reply(reply_tx, show_raw_reply("suppressed")).await;
         }
     };
 
@@ -2058,7 +2474,7 @@ async fn handle_notify_hold(
         draft_text,
     } = notify_filter::parse_enrichment_output(&text)
     else {
-        return send(write, &show_raw_reply("suppressed")).await;
+        return send_reply(reply_tx, show_raw_reply("suppressed")).await;
     };
 
     let now_ms = store::unix_timestamp_ms();
@@ -2091,13 +2507,13 @@ async fn handle_notify_hold(
                 body: format!("{e:#}"),
                 replaces_id: None,
             });
-            return send(write, &show_raw_reply("store_error")).await;
+            return send_reply(reply_tx, show_raw_reply("store_error")).await;
         }
     };
 
-    send(
-        write,
-        &Reply::NotifyRelease {
+    send_reply(
+        reply_tx,
+        Reply::NotifyRelease {
             action: NotifyReleaseAction::ShowEnriched,
             turn_id: Some(turn_id),
             token: Some(cp.token),
@@ -2112,16 +2528,16 @@ async fn handle_notify_hold(
 
 async fn handle_draft_resume(
     svc: &DaemonServices,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    reply_tx: &tokio::sync::mpsc::Sender<Reply>,
     token: String,
     action: DraftAction,
 ) -> Result<()> {
     let peeked = match svc.store.get_draft_checkpoint(token.clone()).await {
         Ok(cp) => cp,
         Err(e) => {
-            return send(
-                write,
-                &Reply::Error {
+            return send_reply(
+                reply_tx,
+                Reply::Error {
                     message: format!("reading draft checkpoint: {e:#}"),
                 },
             )
@@ -2146,9 +2562,9 @@ async fn handle_draft_resume(
     {
         Ok(claim) => claim,
         Err(e) => {
-            return send(
-                write,
-                &Reply::Error {
+            return send_reply(
+                reply_tx,
+                Reply::Error {
                     message: format!("claiming draft checkpoint: {e:#}"),
                 },
             )
@@ -2158,18 +2574,18 @@ async fn handle_draft_resume(
 
     match claim {
         CheckpointClaim::NotFound => {
-            send(
-                write,
-                &Reply::Error {
+            send_reply(
+                reply_tx,
+                Reply::Error {
                     message: "draft checkpoint not found".to_string(),
                 },
             )
             .await
         }
         CheckpointClaim::Expired(cp) => {
-            send(
-                write,
-                &Reply::DraftResumed {
+            send_reply(
+                reply_tx,
+                Reply::DraftResumed {
                     id: cp.id,
                     turn_id: cp.turn_id,
                     action: effective_action,
@@ -2195,9 +2611,9 @@ async fn handle_draft_resume(
                     }
                 });
             }
-            send(
-                write,
-                &Reply::DraftResumed {
+            send_reply(
+                reply_tx,
+                Reply::DraftResumed {
                     id: cp.id,
                     turn_id: cp.turn_id,
                     action: effective_action,
@@ -2239,9 +2655,9 @@ async fn handle_draft_resume(
                 }
                 DraftAction::Dismiss => "dismissed draft".to_string(),
             };
-            send(
-                write,
-                &Reply::DraftResumed {
+            send_reply(
+                reply_tx,
+                Reply::DraftResumed {
                     id: cp.id,
                     turn_id: cp.turn_id,
                     action: effective_action,
@@ -2275,6 +2691,12 @@ async fn hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
             Ok(_) => {}
         }
     }
+}
+
+async fn send_reply(tx: &tokio::sync::mpsc::Sender<Reply>, reply: Reply) -> Result<()> {
+    tx.send(reply)
+        .await
+        .map_err(|_| anyhow::anyhow!("client disconnected"))
 }
 
 async fn send(write: &mut tokio::net::unix::OwnedWriteHalf, reply: &Reply) -> Result<()> {

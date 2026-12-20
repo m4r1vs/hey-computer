@@ -43,6 +43,183 @@ pub struct Config {
     pub caller: CallerConfig,
     #[serde(default)]
     pub coding: CodingConfig,
+    #[serde(default)]
+    pub server: ServerConfig,
+}
+
+/// Configuration for the centralized HTTPS/WSS server mode (`[server]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Enable HTTPS/WSS server listeners alongside the local Unix socket.
+    pub enabled: bool,
+    /// Socket address for the mandatory-mTLS API listener (e.g. `127.0.0.1:8443`).
+    pub api_listen: String,
+    /// Socket address for the Passkey-gated dashboard listener (e.g. `127.0.0.1:8444`).
+    pub dashboard_listen: String,
+    /// TLS certificate chain PEM for direct TLS termination on `api_listen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_tls_cert: Option<PathBuf>,
+    /// TLS private key PEM for direct TLS termination on `api_listen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_tls_key: Option<PathBuf>,
+    /// TLS certificate chain PEM for direct TLS termination on `dashboard_listen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_tls_cert: Option<PathBuf>,
+    /// TLS private key PEM for direct TLS termination on `dashboard_listen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_tls_key: Option<PathBuf>,
+    /// Trust `X-SSL-Client-Verify` / `X-SSL-Client-Cert` from a loopback reverse proxy.
+    pub trust_proxy_mtls_headers: bool,
+    /// Directory storing the private CA (`ca.key` / `ca.crt`). Empty defaults to `<state_dir>/pki`.
+    pub pki_dir: PathBuf,
+    /// WebAuthn Relying Party ID (domain without scheme/port).
+    pub rp_id: String,
+    /// WebAuthn Relying Party origin URL (e.g. `https://hc.example.com`).
+    pub rp_origin: String,
+    /// WebAuthn Relying Party display name.
+    pub rp_name: String,
+    /// Validity period in days for signed client certificates.
+    pub cert_validity_days: u32,
+    /// Default TTL in seconds for single-use enrollment and passkey bootstrap tokens.
+    pub enrollment_ttl_secs: u64,
+    /// Session cookie lifetime in seconds for dashboard Passkey logins.
+    pub session_ttl_secs: u64,
+    /// Fresh Passkey step-up lifetime in seconds for sensitive dashboard actions.
+    pub step_up_ttl_secs: u64,
+    /// Emit `Secure` (and `__Host-` prefix) on the dashboard session cookie.
+    pub cookie_secure: bool,
+    /// Per-IP rate limit (requests per minute) on enrollment and auth endpoints.
+    pub auth_rate_limit_per_min: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_listen: String::new(),
+            dashboard_listen: String::new(),
+            api_tls_cert: None,
+            api_tls_key: None,
+            dashboard_tls_cert: None,
+            dashboard_tls_key: None,
+            trust_proxy_mtls_headers: false,
+            pki_dir: PathBuf::new(),
+            rp_id: String::new(),
+            rp_origin: String::new(),
+            rp_name: "Hey Computer".to_string(),
+            cert_validity_days: 90,
+            enrollment_ttl_secs: 600,
+            session_ttl_secs: 86_400,
+            step_up_ttl_secs: 300,
+            cookie_secure: true,
+            auth_rate_limit_per_min: 20,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Resolve the effective PKI directory (`<state_dir>/pki` when empty).
+    pub fn effective_pki_dir(&self, state_dir: &Path) -> PathBuf {
+        if self.pki_dir.as_os_str().is_empty() {
+            state_dir.join("pki")
+        } else {
+            self.pki_dir.clone()
+        }
+    }
+
+    /// Fail-closed validation for `[server]`.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let api_listen = self.api_listen.trim();
+        let dashboard_listen = self.dashboard_listen.trim();
+        if api_listen.is_empty() && dashboard_listen.is_empty() {
+            bail!(
+                "server.enabled requires at least one of server.api_listen or server.dashboard_listen"
+            );
+        }
+        if self.api_tls_cert.is_some() != self.api_tls_key.is_some() {
+            bail!("server.api_tls_cert and server.api_tls_key must be set together");
+        }
+        if self.dashboard_tls_cert.is_some() != self.dashboard_tls_key.is_some() {
+            bail!("server.dashboard_tls_cert and server.dashboard_tls_key must be set together");
+        }
+        if !api_listen.is_empty() {
+            let addr: std::net::SocketAddr = api_listen
+                .parse()
+                .with_context(|| format!("invalid server.api_listen address `{api_listen}`"))?;
+            if self.api_tls_cert.is_none() {
+                if !self.trust_proxy_mtls_headers {
+                    bail!(
+                        "server.api_listen without TLS cert/key requires server.trust_proxy_mtls_headers = true"
+                    );
+                }
+                if !addr.ip().is_loopback() {
+                    bail!(
+                        "server.api_listen without TLS cert/key must bind a loopback address, not {addr}"
+                    );
+                }
+            }
+        }
+        if !dashboard_listen.is_empty() {
+            let addr: std::net::SocketAddr = dashboard_listen.parse().with_context(|| {
+                format!("invalid server.dashboard_listen address `{dashboard_listen}`")
+            })?;
+            if self.dashboard_tls_cert.is_none() && !addr.ip().is_loopback() {
+                bail!(
+                    "server.dashboard_listen without TLS cert/key must bind a loopback address, not {addr}"
+                );
+            }
+            if self.rp_id.trim().is_empty() {
+                bail!("server.rp_id must be set when server.dashboard_listen is enabled");
+            }
+            let origin = url::Url::parse(self.rp_origin.trim()).with_context(|| {
+                format!("invalid server.rp_origin URL `{}`", self.rp_origin.trim())
+            })?;
+            match origin.scheme() {
+                "https" => {}
+                "http" if matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1")) => {}
+                other => {
+                    bail!(
+                        "server.rp_origin must use https (http only allowed for localhost), got `{other}`"
+                    );
+                }
+            }
+        }
+        if !(1..=365).contains(&self.cert_validity_days) {
+            bail!(
+                "server.cert_validity_days must be between 1 and 365, not {}",
+                self.cert_validity_days
+            );
+        }
+        if !(60..=3600).contains(&self.enrollment_ttl_secs) {
+            bail!(
+                "server.enrollment_ttl_secs must be between 60 and 3600, not {}",
+                self.enrollment_ttl_secs
+            );
+        }
+        if !(300..=604_800).contains(&self.session_ttl_secs) {
+            bail!(
+                "server.session_ttl_secs must be between 300 and 604800, not {}",
+                self.session_ttl_secs
+            );
+        }
+        if !(60..=1800).contains(&self.step_up_ttl_secs) {
+            bail!(
+                "server.step_up_ttl_secs must be between 60 and 1800, not {}",
+                self.step_up_ttl_secs
+            );
+        }
+        if !(1..=1000).contains(&self.auth_rate_limit_per_min) {
+            bail!(
+                "server.auth_rate_limit_per_min must be between 1 and 1000, not {}",
+                self.auth_rate_limit_per_min
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Default character cap for per-project mutable `memory.md`.
@@ -1411,6 +1588,7 @@ impl Config {
         self.validate_projects()?;
         self.validate_caller()?;
         self.validate_coding()?;
+        self.server.validate()?;
         Ok(())
     }
 
@@ -2505,6 +2683,63 @@ mod tests {
             "[present]\nremarkable_command = [\"\"]\n",
             "[present]\nremarkable_command = [\"   \"]\n",
             "[present]\nremarkable_dir = \"/Reading/Bad\\nDir\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+    }
+
+    #[test]
+    fn server_config_defaults_and_fail_closed_validation() {
+        let cfg = Config::default();
+        assert!(!cfg.server.enabled);
+        assert_eq!(cfg.server.cert_validity_days, 90);
+        assert_eq!(cfg.server.enrollment_ttl_secs, 600);
+        assert_eq!(cfg.server.session_ttl_secs, 86_400);
+        assert_eq!(cfg.server.step_up_ttl_secs, 300);
+        assert!(cfg.server.cookie_secure);
+        cfg.validate().unwrap();
+
+        let valid_proxy: Config = toml::from_str(
+            r#"
+            [server]
+            enabled = true
+            api_listen = "127.0.0.1:8443"
+            dashboard_listen = "127.0.0.1:8444"
+            trust_proxy_mtls_headers = true
+            rp_id = "hc.example.com"
+            rp_origin = "https://hc.example.com"
+            "#,
+        )
+        .unwrap();
+        valid_proxy.validate().unwrap();
+
+        let valid_local_http: Config = toml::from_str(
+            r#"
+            [server]
+            enabled = true
+            dashboard_listen = "127.0.0.1:8444"
+            rp_id = "localhost"
+            rp_origin = "http://localhost:8444"
+            cookie_secure = false
+            "#,
+        )
+        .unwrap();
+        valid_local_http.validate().unwrap();
+
+        for bad in [
+            "[server]\nenabled = true\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\n",
+            "[server]\nenabled = true\napi_listen = \"0.0.0.0:8443\"\ntrust_proxy_mtls_headers = true\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\napi_tls_cert = \"/tmp/a.crt\"\ntrust_proxy_mtls_headers = true\n",
+            "[server]\nenabled = true\ndashboard_listen = \"0.0.0.0:8444\"\nrp_id = \"hc.example.com\"\nrp_origin = \"https://hc.example.com\"\n",
+            "[server]\nenabled = true\ndashboard_listen = \"127.0.0.1:8444\"\nrp_id = \"hc.example.com\"\nrp_origin = \"http://hc.example.com\"\n",
+            "[server]\nenabled = true\ndashboard_listen = \"127.0.0.1:8444\"\nrp_origin = \"https://hc.example.com\"\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\ncert_validity_days = 0\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nenrollment_ttl_secs = 10\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nsession_ttl_secs = 60\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nstep_up_ttl_secs = 9999\n",
+            "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nauth_rate_limit_per_min = 0\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");
