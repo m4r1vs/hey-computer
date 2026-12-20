@@ -731,9 +731,16 @@ told about Obsidian.
 | `notifications.enable` | `false` | enables Hold-and-Enrich incoming desktop notification drafting (`[notifications]`, restricted lane + `draft_checkpoints` in `history.db`) |
 | `messengerBridge.enable` | `false` | enables the separate hardened `hey-computer-messenger-bridge` systemd user service (strictly read-only WhatsApp & Signal context + verified phone self-chat via `messengerBridge.selfChat.{enable,profile}`) and `[messenger]` subscriber |
 | `service.enable` | true | the systemd user service |
+| `service.memoryHigh` | `"50%"` | soft cgroup memory throttle (`MemoryHigh`) for `hey-computer.service` (`null` omits) |
+| `service.memoryMax` | `"65%"` | hard cgroup memory cap (`MemoryMax`) for `hey-computer.service` (`null` omits) |
+| `service.memorySwapMax` | `"4G"` | hard cgroup swap cap (`MemorySwapMax`) for `hey-computer.service` (`null` omits) |
+| `service.oomPolicy` | `"continue"` | systemd `OOMPolicy` for `hey-computer.service` so cgroup OOM kills only a runaway child command without stopping the daemon |
+| `service.imageMagickLimits.enable` | `true` | exports `MAGICK_MEMORY_LIMIT` (`2GiB`), `MAGICK_MAP_LIMIT` (`4GiB`), `MAGICK_DISK_LIMIT` (`4GiB`), and `MAGICK_THREAD_LIMIT` (`4`) on `hey-computer.service` |
 
 **The service** is bound to `graphical-session.target` (`After`, `PartOf`,
-`WantedBy`), restarts on failure, and runs with `NoNewPrivileges=yes` and a
+`WantedBy`), restarts on failure, and runs with `NoNewPrivileges=yes`, cgroup
+memory bounds (`MemoryHigh=50%`, `MemoryMax=65%`, `MemorySwapMax=4G`,
+`OOMPolicy=continue`), bounded ImageMagick resource env vars, and a
 `PATH` of: the `obsidian` shim (when enabled), `openhue` (when enabled), `tmux`
 (when enabled), the agent package, `hey-computer` itself, `extraPackages`, a set
 of basics (bash, coreutils, findutils, diffutils, grep, sed, awk, procps, curl,

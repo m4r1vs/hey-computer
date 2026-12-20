@@ -2303,10 +2303,68 @@ in {
       };
     };
 
-    service.enable = mkOption {
-      type = types.bool;
-      default = true;
-      description = "Run the daemon as a systemd user service bound to the graphical session.";
+    service = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Run the daemon as a systemd user service bound to the graphical session.";
+      };
+
+      memoryHigh = mkOption {
+        type = types.nullOr types.str;
+        default = "50%";
+        description = "Soft cgroup memory throttle (`MemoryHigh`) for `hey-computer.service`, or `null` to leave unset.";
+      };
+
+      memoryMax = mkOption {
+        type = types.nullOr types.str;
+        default = "65%";
+        description = "Hard cgroup memory cap (`MemoryMax`) for `hey-computer.service`, or `null` to leave unset.";
+      };
+
+      memorySwapMax = mkOption {
+        type = types.nullOr types.str;
+        default = "4G";
+        description = "Hard cgroup swap cap (`MemorySwapMax`) for `hey-computer.service`, or `null` to leave unset.";
+      };
+
+      oomPolicy = mkOption {
+        type = types.nullOr (types.enum ["continue" "stop" "kill"]);
+        default = "continue";
+        description = "Systemd `OOMPolicy` for `hey-computer.service` (`continue` lets the kernel OOM-kill only a runaway child command without stopping the daemon and other threads), or `null` for systemd's default.";
+      };
+
+      imageMagickLimits = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Export `MAGICK_MEMORY_LIMIT`, `MAGICK_MAP_LIMIT`, `MAGICK_DISK_LIMIT`, and `MAGICK_THREAD_LIMIT` on `hey-computer.service` so agent-invoked ImageMagick cannot claim full host RAM and all cores per process.";
+        };
+
+        memory = mkOption {
+          type = types.str;
+          default = "2GiB";
+          description = "Value for `MAGICK_MEMORY_LIMIT` when `service.imageMagickLimits.enable` is true.";
+        };
+
+        map = mkOption {
+          type = types.str;
+          default = "4GiB";
+          description = "Value for `MAGICK_MAP_LIMIT` when `service.imageMagickLimits.enable` is true.";
+        };
+
+        disk = mkOption {
+          type = types.str;
+          default = "4GiB";
+          description = "Value for `MAGICK_DISK_LIMIT` when `service.imageMagickLimits.enable` is true.";
+        };
+
+        threads = mkOption {
+          type = types.ints.positive;
+          default = 4;
+          description = "Value for `MAGICK_THREAD_LIMIT` when `service.imageMagickLimits.enable` is true.";
+        };
+      };
     };
   };
 
@@ -2481,24 +2539,43 @@ in {
         PartOf = ["graphical-session.target"];
         X-Restart-Triggers = ["${configFile}"];
       };
-      Service = {
-        ExecStart = "${lib.getExe cfg.package} daemon";
-        Restart = "on-failure";
-        RestartSec = 2;
-        /*
-        The agent runs every command without confirmation. With no_new_privs
-        set, a setuid program (sudo, su, pkexec, …) that the agent runs itself
-        cannot raise its privileges, however the command is spelled. It is
-        not a sandbox: a command the agent has the systemd user manager or
-        the compositor start runs without the flag (see the README's
-        permission model). The deny list only gives the model a clean
-        refusal.
-        */
-        NoNewPrivileges = true;
-        Environment =
-          ["PATH=${agentPath}"]
-          ++ lib.optional (cfg.tmux.enable && cfg.tmux.tmpDir != null) "TMUX_TMPDIR=${cfg.tmux.tmpDir}";
-      };
+      Service =
+        {
+          ExecStart = "${lib.getExe cfg.package} daemon";
+          Restart = "on-failure";
+          RestartSec = 2;
+          /*
+          The agent runs every command without confirmation. With no_new_privs
+          set, a setuid program (sudo, su, pkexec, …) that the agent runs itself
+          cannot raise its privileges, however the command is spelled. It is
+          not a sandbox: a command the agent has the systemd user manager or
+          the compositor start runs without the flag (see the README's
+          permission model). The deny list only gives the model a clean
+          refusal.
+          */
+          NoNewPrivileges = true;
+          Environment =
+            ["PATH=${agentPath}"]
+            ++ lib.optional (cfg.tmux.enable && cfg.tmux.tmpDir != null) "TMUX_TMPDIR=${cfg.tmux.tmpDir}"
+            ++ lib.optionals cfg.service.imageMagickLimits.enable [
+              "MAGICK_MEMORY_LIMIT=${cfg.service.imageMagickLimits.memory}"
+              "MAGICK_MAP_LIMIT=${cfg.service.imageMagickLimits.map}"
+              "MAGICK_DISK_LIMIT=${cfg.service.imageMagickLimits.disk}"
+              "MAGICK_THREAD_LIMIT=${toString cfg.service.imageMagickLimits.threads}"
+            ];
+        }
+        // lib.optionalAttrs (cfg.service.memoryHigh != null) {
+          MemoryHigh = cfg.service.memoryHigh;
+        }
+        // lib.optionalAttrs (cfg.service.memoryMax != null) {
+          MemoryMax = cfg.service.memoryMax;
+        }
+        // lib.optionalAttrs (cfg.service.memorySwapMax != null) {
+          MemorySwapMax = cfg.service.memorySwapMax;
+        }
+        // lib.optionalAttrs (cfg.service.oomPolicy != null) {
+          OOMPolicy = cfg.service.oomPolicy;
+        };
       Install.WantedBy = ["graphical-session.target"];
     };
 

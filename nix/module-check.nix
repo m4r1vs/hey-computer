@@ -419,11 +419,42 @@
     };
   };
 
+  withoutServiceLimits = evaluate {
+    service = {
+      memoryHigh = null;
+      memoryMax = null;
+      memorySwapMax = null;
+      oomPolicy = null;
+      imageMagickLimits.enable = false;
+    };
+  };
+
   settingsOf = config: config.programs.hey-computer.settings;
   service = full.systemd.user.services.hey-computer.Service;
+  unboundedService = withoutServiceLimits.systemd.user.services.hey-computer.Service;
   bridgeService = full.systemd.user.services.hey-computer-messenger-bridge.Service;
 
   evaluated = assert lib.assertMsg service.NoNewPrivileges "the service must set NoNewPrivileges";
+  assert lib.assertMsg (
+    service.MemoryHigh
+    == "50%"
+    && service.MemoryMax == "65%"
+    && service.MemorySwapMax == "4G"
+    && service.OOMPolicy == "continue"
+    && lib.elem "MAGICK_MEMORY_LIMIT=2GiB" service.Environment
+    && lib.elem "MAGICK_MAP_LIMIT=4GiB" service.Environment
+    && lib.elem "MAGICK_DISK_LIMIT=4GiB" service.Environment
+    && lib.elem "MAGICK_THREAD_LIMIT=4" service.Environment
+  )
+  "the service defaults to bounded cgroup memory/swap, OOMPolicy=continue, and ImageMagick limits";
+  assert lib.assertMsg (
+    !(unboundedService ? MemoryHigh)
+    && !(unboundedService ? MemoryMax)
+    && !(unboundedService ? MemorySwapMax)
+    && !(unboundedService ? OOMPolicy)
+    && !(lib.any (lib.hasPrefix "MAGICK_") unboundedService.Environment)
+  )
+  "setting service memory/oomPolicy to null and imageMagickLimits.enable = false omits those limits";
   assert lib.assertMsg ((settingsOf full).agent.wait_for_keyring == true)
   "agent.waitForKeyring defaults to true";
   assert lib.assertMsg ((settingsOf full).present.allow_silent_completion == true)
@@ -807,6 +838,14 @@ in
       # The service.
       cat ${unit}
       grep -qx 'NoNewPrivileges=true' ${unit}
+      grep -qx 'MemoryHigh=50%' ${unit}
+      grep -qx 'MemoryMax=65%' ${unit}
+      grep -qx 'MemorySwapMax=4G' ${unit}
+      grep -qx 'OOMPolicy=continue' ${unit}
+      grep -qx 'Environment=MAGICK_MEMORY_LIMIT=2GiB' ${unit}
+      grep -qx 'Environment=MAGICK_MAP_LIMIT=4GiB' ${unit}
+      grep -qx 'Environment=MAGICK_DISK_LIMIT=4GiB' ${unit}
+      grep -qx 'Environment=MAGICK_THREAD_LIMIT=4' ${unit}
       grep -qx 'Restart=on-failure' ${unit}
       grep -qx 'WantedBy=graphical-session.target' ${unit}
       grep -q "^ExecStart=$hc daemon" ${unit}
