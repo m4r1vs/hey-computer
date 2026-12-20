@@ -22,6 +22,7 @@ use hey_computer::protocol::{
     WidgetSpec,
 };
 use hey_computer::render::{CodeHighlightCache, render_markdown_cached};
+use hey_computer::transport::{self, Transport, TransportStream};
 
 use super::loader::load_activated_day_plan_dates;
 
@@ -213,6 +214,7 @@ where
 
 pub struct AskStreamParams {
     pub socket: PathBuf,
+    pub transport: Option<Transport>,
     pub state_dir: Option<PathBuf>,
     pub prompt: String,
     pub profile: Option<String>,
@@ -224,13 +226,22 @@ pub struct AskStreamParams {
 
 pub struct AttachStreamParams {
     pub socket: PathBuf,
+    pub transport: Option<Transport>,
     pub state_dir: Option<PathBuf>,
     pub conversation_id: u64,
 }
 
+/// Send one synchronous RPC over `transport` using the viewer's dedicated Tokio runtime.
+pub fn send_rpc_blocking(transport: &Transport, request: &Request) -> Result<Reply> {
+    let rt = viewer_runtime()?;
+    let t = transport.clone();
+    let req = request.clone();
+    rt.block_on(async move { t.request(&req).await })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_stream_loop<F>(
-    mut client: ipc::Client,
+    mut client: TransportStream,
     coalescer: Arc<ChunkCoalescer<F>>,
     state_dir: Option<PathBuf>,
     active_turn_id: u64,
@@ -453,6 +464,17 @@ pub fn spawn_ask_stream(
     };
 
     let handle = rt.spawn(async move {
+        let effective_transport = params
+            .transport
+            .unwrap_or_else(|| Transport::LocalSocket(params.socket.clone()));
+        let origin = if effective_transport.is_remote() {
+            Some(transport::build_origin_context(
+                &hey_computer::config::Config::load(None).unwrap_or_default(),
+                None,
+            ))
+        } else {
+            None
+        };
         let request = Request::Ask {
             text: params.prompt,
             wait: true,
@@ -479,11 +501,11 @@ pub fn spawn_ask_stream(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
-            origin: None,
+            origin,
         };
 
         let started = Instant::now();
-        let (accepted_id, client) = match ipc::ask_request(&params.socket, &request).await {
+        let (accepted_id, client) = match effective_transport.ask_request(&request).await {
             Ok(pair) => pair,
             Err(err) => {
                 coalescer.send_immediate(StreamUiEvent::Error {
@@ -531,18 +553,23 @@ pub fn spawn_attach_stream(
     };
 
     let handle = rt.spawn(async move {
+        let effective_transport = params
+            .transport
+            .unwrap_or_else(|| Transport::LocalSocket(params.socket.clone()));
         let started = Instant::now();
-        let (snapshot, client) =
-            match ipc::attach_request(&params.socket, params.conversation_id).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
-                        conversation_id: params.conversation_id,
-                        message: format!("{err:#}"),
-                    });
-                    return;
-                }
-            };
+        let (snapshot, client) = match effective_transport
+            .attach_request(params.conversation_id)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                coalescer.send_immediate(StreamUiEvent::AttachUnavailable {
+                    conversation_id: params.conversation_id,
+                    message: format!("{err:#}"),
+                });
+                return;
+            }
+        };
 
         let Reply::ThreadSnapshot {
             conversation_id,
@@ -615,6 +642,14 @@ pub fn send_cancel_thread(
     conversation_id: u64,
     deliver: impl FnOnce(Result<Option<u64>>) + 'static,
 ) {
+    send_cancel_thread_with_transport(Transport::LocalSocket(socket), conversation_id, deliver);
+}
+
+pub fn send_cancel_thread_with_transport(
+    transport: Transport,
+    conversation_id: u64,
+    deliver: impl FnOnce(Result<Option<u64>>) + 'static,
+) {
     let rt = match viewer_runtime() {
         Ok(rt) => rt,
         Err(err) => {
@@ -626,14 +661,12 @@ pub fn send_cancel_thread(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     rt.spawn(async move {
-        let res = match ipc::request(
-            &socket,
-            &Request::Cancel {
+        let res = match transport
+            .request(&Request::Cancel {
                 id: Some(conversation_id),
                 keep_coding: false,
-            },
-        )
-        .await
+            })
+            .await
         {
             Ok(Reply::Cancelled { id }) => Ok(id),
             Ok(Reply::Error { message }) => Err(anyhow::anyhow!("{message}")),
@@ -655,6 +688,20 @@ pub fn send_answer_question(
     answer: String,
     deliver: impl FnOnce(Result<()>) + 'static,
 ) {
+    send_answer_question_with_transport(
+        Transport::LocalSocket(socket),
+        conversation_id,
+        answer,
+        deliver,
+    );
+}
+
+pub fn send_answer_question_with_transport(
+    transport: Transport,
+    conversation_id: u64,
+    answer: String,
+    deliver: impl FnOnce(Result<()>) + 'static,
+) {
     let rt = match viewer_runtime() {
         Ok(rt) => rt,
         Err(err) => {
@@ -666,14 +713,12 @@ pub fn send_answer_question(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     rt.spawn(async move {
-        let res = match ipc::request(
-            &socket,
-            &Request::AnswerQuestion {
+        let res = match transport
+            .request(&Request::AnswerQuestion {
                 conversation_id,
                 answer,
-            },
-        )
-        .await
+            })
+            .await
         {
             Ok(Reply::Ok { .. }) => Ok(()),
             Ok(Reply::Error { message }) => Err(anyhow::anyhow!("{message}")),
@@ -697,6 +742,24 @@ pub fn send_queue_prompt(
     project: Option<String>,
     deliver: impl FnOnce(Result<u64>) + 'static,
 ) {
+    send_queue_prompt_with_transport(
+        Transport::LocalSocket(socket),
+        prompt,
+        conversation_id,
+        profile,
+        project,
+        deliver,
+    );
+}
+
+pub fn send_queue_prompt_with_transport(
+    transport: Transport,
+    prompt: String,
+    conversation_id: u64,
+    profile: Option<String>,
+    project: Option<String>,
+    deliver: impl FnOnce(Result<u64>) + 'static,
+) {
     let rt = match viewer_runtime() {
         Ok(rt) => rt,
         Err(err) => {
@@ -708,6 +771,14 @@ pub fn send_queue_prompt(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     rt.spawn(async move {
+        let origin = if transport.is_remote() {
+            Some(transport::build_origin_context(
+                &hey_computer::config::Config::load(None).unwrap_or_default(),
+                None,
+            ))
+        } else {
+            None
+        };
         let req = Request::Ask {
             text: prompt,
             wait: false,
@@ -728,9 +799,9 @@ pub fn send_queue_prompt(
             caller_cwd: None,
             depth: 0,
             orchestrated_session_id: None,
-            origin: None,
+            origin,
         };
-        let res = ipc::ask_request(&socket, &req).await.map(|(id, _)| id);
+        let res = transport.ask_request(&req).await.map(|(id, _)| id);
         let _ = tx.send(res);
     });
     glib::MainContext::default().spawn_local(async move {
@@ -842,16 +913,23 @@ pub fn spawn_tts_stream(
 /// Query currently running schedule IDs from the daemon (gracefully returning
 /// an empty set when the daemon is offline or slow).
 pub fn query_running_schedule_ids(socket: Option<&Path>) -> HashSet<u64> {
-    let Some(path) = socket else {
+    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
+    query_running_schedule_ids_with_transport(t.as_ref())
+}
+
+pub fn query_running_schedule_ids_with_transport(transport: Option<&Transport>) -> HashSet<u64> {
+    let Some(transport) = transport else {
         return HashSet::new();
     };
     let Ok(rt) = viewer_runtime() else {
         return HashSet::new();
     };
+    let t = transport.clone();
+    let timeout_ms = if t.is_remote() { 1500 } else { 250 };
     rt.block_on(async move {
-        let req_fut = ipc::request(path, &Request::Status);
+        let req_fut = t.request(&Request::Status);
         let Ok(Ok(Reply::Status(status))) =
-            tokio::time::timeout(Duration::from_millis(250), req_fut).await
+            tokio::time::timeout(Duration::from_millis(timeout_ms), req_fut).await
         else {
             return HashSet::new();
         };
@@ -861,13 +939,22 @@ pub fn query_running_schedule_ids(socket: Option<&Path>) -> HashSet<u64> {
 
 /// Send `Request::ScheduleRun` to the daemon.
 pub fn send_schedule_run(socket: Option<&Path>, target: &str) -> Result<String> {
-    let Some(path) = socket else {
-        bail!("No daemon socket path configured");
+    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
+    send_schedule_run_with_transport(t.as_ref(), target)
+}
+
+pub fn send_schedule_run_with_transport(
+    transport: Option<&Transport>,
+    target: &str,
+) -> Result<String> {
+    let Some(transport) = transport else {
+        bail!("No daemon transport configured");
     };
     let rt = viewer_runtime()?;
+    let t = transport.clone();
     let target = target.to_string();
     rt.block_on(async move {
-        match ipc::request(path, &Request::ScheduleRun { target }).await? {
+        match t.request(&Request::ScheduleRun { target }).await? {
             Reply::Ok { message } => Ok(message),
             Reply::Error { message } => bail!("{message}"),
             other => bail!("unexpected daemon reply: {other:?}"),
@@ -908,21 +995,22 @@ pub fn send_projects_reload_best_effort(socket: Option<&Path>) {
 
 /// Send `Request::TagConversationProject` to atomically tag (or clear)
 /// `project_slug` across all turns of a conversation.
-pub fn tag_conversation_project(
-    socket: Option<&Path>,
+pub fn tag_conversation_project_with_transport(
+    transport: Option<&Transport>,
     conversation_id: u64,
     project_slug: Option<String>,
 ) -> Result<String> {
-    let Some(path) = socket else {
-        bail!("No daemon socket path configured");
+    let Some(transport) = transport else {
+        bail!("No daemon transport configured");
     };
     let rt = viewer_runtime()?;
+    let t = transport.clone();
     rt.block_on(async move {
         let req = Request::TagConversationProject {
             conversation_id: Some(conversation_id),
             project_slug,
         };
-        match ipc::request(path, &req).await? {
+        match t.request(&req).await? {
             Reply::Ok { message } => Ok(message),
             Reply::Error { message } => bail!("{message}"),
             other => bail!("unexpected daemon reply: {other:?}"),
@@ -932,13 +1020,17 @@ pub fn tag_conversation_project(
 
 /// Send an orchestrated coding-CLI control request (`CodingTakeover` /
 /// `CodingHandback` / etc.) to the daemon.
-pub fn coding_action(socket: Option<&Path>, req: Request) -> Result<serde_json::Value> {
-    let Some(path) = socket else {
-        bail!("No daemon socket path configured");
+pub fn coding_action_with_transport(
+    transport: Option<&Transport>,
+    req: Request,
+) -> Result<serde_json::Value> {
+    let Some(transport) = transport else {
+        bail!("No daemon transport configured");
     };
     let rt = viewer_runtime()?;
+    let t = transport.clone();
     rt.block_on(async move {
-        match ipc::request(path, &req).await? {
+        match t.request(&req).await? {
             Reply::CodingResult { payload } => Ok(payload),
             Reply::Ok { message } => Ok(serde_json::json!({ "ok": true, "message": message })),
             Reply::Error { message } => bail!("{message}"),

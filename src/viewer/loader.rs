@@ -707,6 +707,49 @@ fn build_thread_from_turns(
 /// Includes completed prior turns plus any active (`queued`, `running`,
 /// `needs_attention`) turn in the same conversation so live viewer attach
 /// preserves full thread context.
+pub fn load_thread_for_turn_with_transport(
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    turn_id: u64,
+    drop_cap_flag: bool,
+) -> Result<Option<(ViewerThread, u64)>> {
+    if turn_id == 0 {
+        return Ok(None);
+    }
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        let target = match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::TurnGet { id: turn_id },
+        )? {
+            hey_computer::protocol::Reply::Turn { turn: Some(turn) } => *turn,
+            hey_computer::protocol::Reply::Turn { turn: None } => return Ok(None),
+            other => anyhow::bail!("unexpected reply loading turn #{turn_id}: {other:?}"),
+        };
+        let mut turns = match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::ConversationGet {
+                id: target.conversation_id,
+                include_hidden: true,
+                limit: Some(MAX_THREAD_TURNS),
+            },
+        )? {
+            hey_computer::protocol::Reply::Conversation { turns } => turns,
+            other => anyhow::bail!("unexpected reply loading conversation: {other:?}"),
+        };
+        if turns.is_empty() {
+            turns.push(target);
+        }
+        turns.sort_by_key(|r| r.id);
+        let focus = turns.last().map(|r| r.id).unwrap_or(turn_id);
+        let (thread, _) = build_thread_from_turns(turns, drop_cap_flag, &HashMap::new());
+        return Ok(Some((thread, focus)));
+    }
+    let Some(dir) = state_dir else {
+        return Ok(None);
+    };
+    load_thread_for_turn(dir, turn_id, drop_cap_flag)
+}
+
 pub fn load_thread_for_turn(
     state_dir: &Path,
     turn_id: u64,
@@ -1025,6 +1068,57 @@ fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
 
 /// Query active/queued threads plus collapsed/FTS5 history items from
 /// `history.db` via [`store::history_feed`].
+pub fn query_history_feed_with_transport(
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    query: &str,
+    limit: usize,
+) -> ViewerHistoryFeed {
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        let trimmed = query.trim();
+        let has_query = !trimmed.is_empty();
+        let req = hey_computer::protocol::Request::HistoryFeed {
+            limit: Some(limit.clamp(1, 50)),
+            lane: None,
+            no_threads: false,
+            include_failed: false,
+            include_suppressed: false,
+            include_hidden: false,
+            project_slug: None,
+            since_ms: None,
+            query: has_query.then(|| trimmed.to_string()),
+        };
+        return match super::stream::send_rpc_blocking(t, &req) {
+            Ok(hey_computer::protocol::Reply::HistoryFeed {
+                items,
+                active_threads,
+                ..
+            }) => {
+                let lower_q = trimmed.to_ascii_lowercase();
+                let active_threads = active_threads
+                    .into_iter()
+                    .filter(|at| !has_query || active_thread_matches_query(at, &lower_q))
+                    .map(history_active_to_viewer)
+                    .collect();
+                let items = items.into_iter().map(history_item_to_entry).collect();
+                ViewerHistoryFeed {
+                    active_threads,
+                    items,
+                }
+            }
+            Ok(other) => {
+                tracing::warn!("unexpected remote history feed reply: {other:?}");
+                ViewerHistoryFeed::default()
+            }
+            Err(err) => {
+                tracing::warn!("remote history feed failed: {err:#}");
+                ViewerHistoryFeed::default()
+            }
+        };
+    }
+    query_history_feed(state_dir, query, limit)
+}
+
 pub fn query_history_feed(
     state_dir: Option<&Path>,
     query: &str,
@@ -1207,6 +1301,37 @@ fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
 Projects Loading (Overview, Detail & Safe Sub-Page Preview)
 -------------------------------------------------------------------------- */
 
+pub fn load_project_summaries_with_transport(
+    config: &Config,
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+) -> Vec<ViewerProjectSummary> {
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        return match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::ProjectsList { include_all: true },
+        ) {
+            Ok(hey_computer::protocol::Reply::ProjectsList { projects }) => projects
+                .into_iter()
+                .map(|summary| ViewerProjectSummary {
+                    summary,
+                    thread_count: 0,
+                    active_coding_count: 0,
+                })
+                .collect(),
+            Ok(other) => {
+                tracing::warn!("unexpected remote projects reply: {other:?}");
+                Vec::new()
+            }
+            Err(err) => {
+                tracing::warn!("remote projects list failed: {err:#}");
+                Vec::new()
+            }
+        };
+    }
+    load_project_summaries(config, state_dir)
+}
+
 pub fn load_project_summaries(
     config: &Config,
     state_dir: Option<&Path>,
@@ -1259,6 +1384,59 @@ pub fn load_project_summaries(
             }
         })
         .collect()
+}
+
+pub fn load_project_detail_with_transport(
+    config: &Config,
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    slug: &str,
+) -> Result<Option<ViewerProjectDetail>> {
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        let clean_slug = slug.trim();
+        validate_slug(clean_slug)?;
+        let detail = match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::ProjectGet {
+                slug: clean_slug.to_string(),
+            },
+        )? {
+            hey_computer::protocol::Reply::ProjectDetail { detail: Some(d) } => *d,
+            hey_computer::protocol::Reply::ProjectDetail { detail: None } => return Ok(None),
+            other => anyhow::bail!("unexpected remote project detail reply: {other:?}"),
+        };
+        let hub_html = render_markdown(&detail.hub_body);
+        let threads = match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::HistoryFeed {
+                limit: Some(50),
+                lane: None,
+                no_threads: false,
+                include_failed: false,
+                include_suppressed: false,
+                include_hidden: false,
+                project_slug: Some(clean_slug.to_string()),
+                since_ms: None,
+                query: None,
+            },
+        ) {
+            Ok(hey_computer::protocol::Reply::HistoryFeed { items, .. }) => {
+                items.into_iter().map(history_item_to_entry).collect()
+            }
+            _ => Vec::new(),
+        };
+        return Ok(Some(ViewerProjectDetail {
+            summary: detail.summary,
+            hub_html,
+            subpages: detail.subpages,
+            agent: detail.agent,
+            memory: detail.memory,
+            docs: detail.docs,
+            threads,
+            coding_sessions: Vec::new(),
+        }));
+    }
+    load_project_detail(config, state_dir, slug)
 }
 
 pub fn load_project_detail(
@@ -1484,6 +1662,35 @@ fn build_schedule_summary(
     }
 }
 
+pub fn load_schedule_summaries_with_transport(
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    running_ids: &HashSet<u64>,
+) -> Vec<ViewerScheduleSummary> {
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        return match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::ScheduleList {
+                include_disabled: true,
+            },
+        ) {
+            Ok(hey_computer::protocol::Reply::ScheduleList { schedules }) => schedules
+                .into_iter()
+                .map(|job| build_schedule_summary(&job, running_ids.contains(&job.id), None))
+                .collect(),
+            Ok(other) => {
+                tracing::warn!("unexpected remote schedules reply: {other:?}");
+                Vec::new()
+            }
+            Err(err) => {
+                tracing::warn!("remote schedules list failed: {err:#}");
+                Vec::new()
+            }
+        };
+    }
+    load_schedule_summaries(state_dir, running_ids)
+}
+
 pub fn load_schedule_summaries(
     state_dir: Option<&Path>,
     running_ids: &HashSet<u64>,
@@ -1506,6 +1713,87 @@ pub fn load_schedule_summaries(
             build_schedule_summary(&job, running, latest_turn_id)
         })
         .collect()
+}
+
+pub fn load_schedule_detail_with_transport(
+    state_dir: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    target: &str,
+    running_ids: &HashSet<u64>,
+    drop_cap_flag: bool,
+) -> Result<Option<ViewerScheduleDetail>> {
+    if let Some(t) = transport.filter(|t| t.is_remote()) {
+        let (job, turns) = match super::stream::send_rpc_blocking(
+            t,
+            &hey_computer::protocol::Request::ScheduleGet {
+                target: target.to_string(),
+                recent_turns_limit: Some(MAX_SCHEDULE_RECENT_RUNS),
+            },
+        )? {
+            hey_computer::protocol::Reply::ScheduleDetail {
+                schedule: Some(job),
+                recent_turns,
+            } => (job, recent_turns),
+            hey_computer::protocol::Reply::ScheduleDetail { schedule: None, .. } => {
+                return Ok(None);
+            }
+            other => anyhow::bail!("unexpected remote schedule detail reply: {other:?}"),
+        };
+        let latest_completed = turns
+            .iter()
+            .find(|t| {
+                t.status == TurnStatus::Completed
+                    && (!t.answer.trim().is_empty() || !t.widgets.is_empty())
+            })
+            .or_else(|| turns.first())
+            .cloned();
+        let latest_turn_id = latest_completed.as_ref().map(|t| t.id);
+        let summary = build_schedule_summary(&job, running_ids.contains(&job.id), latest_turn_id);
+        let recent_runs: Vec<ViewerScheduleRun> = turns
+            .iter()
+            .map(|t| {
+                let duration_ms = match (t.started_at_ms, t.finished_at_ms) {
+                    (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
+                    _ => None,
+                };
+                let run_headline = extract_markdown_title(&t.answer).unwrap_or_else(|| {
+                    if !t.answer.trim().is_empty() {
+                        headline(&t.answer, 80)
+                    } else {
+                        headline(&t.request, 80)
+                    }
+                });
+                ViewerScheduleRun {
+                    turn_id: t.id,
+                    status: t.status.as_str().to_string(),
+                    created_at: store::format_local_timestamp(t.created_at_ms),
+                    duration_ms,
+                    headline: run_headline,
+                    suppressed_token: t.suppressed_token.clone(),
+                    fail_reason: t.fail_reason.clone(),
+                    error_message: t.error_message.clone(),
+                    widget_count: t.widgets.len(),
+                }
+            })
+            .collect();
+        let latest_turn = latest_completed.map(|t| {
+            let title = summary.title.clone();
+            turn_record_to_viewer_turn(t, true, &title, drop_cap_flag, Some(job.name.clone()))
+        });
+        return Ok(Some(ViewerScheduleDetail {
+            summary,
+            prompt: job.prompt,
+            script: job.script,
+            no_agent: job.no_agent,
+            suppress_token: job.suppress_token,
+            failure_deliver: job.failure_deliver.as_str().to_string(),
+            max_runs: job.max_runs,
+            expires_at_local: job.expires_at.map(store::format_local_timestamp),
+            recent_runs,
+            latest_turn,
+        }));
+    }
+    load_schedule_detail(state_dir, target, running_ids, drop_cap_flag)
 }
 
 pub fn load_schedule_detail(

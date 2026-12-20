@@ -45,6 +45,77 @@ pub struct Config {
     pub coding: CodingConfig,
     #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
+    pub client: ClientConfig,
+}
+
+/// Configuration for thin-client remote connectivity (`[client]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientConfig {
+    /// Base URL for the mandatory-mTLS API endpoint (e.g. `https://api.hc.example.com`).
+    pub api_url: String,
+    /// Base URL for the enrollment/dashboard endpoint (e.g. `https://hc.example.com`).
+    pub dashboard_url: String,
+    /// Directory storing client mTLS credentials (`client.key`, `client.crt`, `ca.crt`, `device.json`).
+    /// Empty defaults to `<state_dir>/client-pki`.
+    pub cert_dir: PathBuf,
+    /// Optional custom server CA or pinned certificate PEM (for self-signed/tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ca_cert: Option<PathBuf>,
+    /// When a local Unix socket answers, prefer it before dialing `api_url`.
+    pub prefer_local_socket: bool,
+    /// Friendly host name stamped on remote `OriginContext` (empty falls back to OS hostname).
+    pub host_name: String,
+    /// Optional static location tag stamped on remote `OriginContext`.
+    pub location: String,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            dashboard_url: String::new(),
+            cert_dir: PathBuf::new(),
+            server_ca_cert: None,
+            prefer_local_socket: true,
+            host_name: String::new(),
+            location: String::new(),
+        }
+    }
+}
+
+impl ClientConfig {
+    /// Resolve the effective client PKI directory (`<state_dir>/client-pki` when empty).
+    pub fn effective_cert_dir(&self, state_dir: &Path) -> PathBuf {
+        if self.cert_dir.as_os_str().is_empty() {
+            state_dir.join("client-pki")
+        } else {
+            self.cert_dir.clone()
+        }
+    }
+
+    /// Validate configured remote URLs (HTTPS required except loopback HTTP).
+    pub fn validate(&self) -> Result<()> {
+        for (field, raw) in [
+            ("client.api_url", self.api_url.trim()),
+            ("client.dashboard_url", self.dashboard_url.trim()),
+        ] {
+            if raw.is_empty() {
+                continue;
+            }
+            let parsed =
+                url::Url::parse(raw).with_context(|| format!("invalid {field} URL `{raw}`"))?;
+            match parsed.scheme() {
+                "https" => {}
+                "http" if matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1")) => {}
+                other => {
+                    bail!("{field} must use https (http only allowed for loopback), got `{other}`");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for the centralized HTTPS/WSS server mode (`[server]`).
@@ -1589,6 +1660,7 @@ impl Config {
         self.validate_caller()?;
         self.validate_coding()?;
         self.server.validate()?;
+        self.client.validate()?;
         Ok(())
     }
 
@@ -2740,6 +2812,51 @@ mod tests {
             "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nsession_ttl_secs = 60\n",
             "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nstep_up_ttl_secs = 9999\n",
             "[server]\nenabled = true\napi_listen = \"127.0.0.1:8443\"\ntrust_proxy_mtls_headers = true\nauth_rate_limit_per_min = 0\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} should fail validation");
+        }
+    }
+
+    #[test]
+    fn client_config_defaults_roundtrip_and_url_validation() {
+        let cfg = Config::default();
+        assert!(cfg.client.api_url.is_empty());
+        assert!(cfg.client.dashboard_url.is_empty());
+        assert!(cfg.client.prefer_local_socket);
+        cfg.validate().unwrap();
+
+        let parsed: Config = toml::from_str(
+            r#"
+            [client]
+            api_url = "https://api.hc.example.com"
+            dashboard_url = "https://hc.example.com"
+            prefer_local_socket = false
+            host_name = "laptop"
+            location = "office"
+            "#,
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert!(!parsed.client.prefer_local_socket);
+        let serialized = toml::to_string(&parsed).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.client, parsed.client);
+
+        let local_http: Config = toml::from_str(
+            r#"
+            [client]
+            api_url = "http://127.0.0.1:8443"
+            dashboard_url = "http://localhost:8444"
+            "#,
+        )
+        .unwrap();
+        local_http.validate().unwrap();
+
+        for bad in [
+            "[client]\napi_url = \"http://api.hc.example.com\"\n",
+            "[client]\ndashboard_url = \"ftp://hc.example.com\"\n",
+            "[client]\napi_url = \"not a url\"\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");

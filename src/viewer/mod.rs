@@ -64,15 +64,14 @@ use self::instance::{
 use self::loader::{
     ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
     load_project_summaries, load_schedule_detail, load_schedule_summaries, load_thread_for_turn,
-    preview_project_subpage, query_history_feed, resolve_initial_thread,
+    preview_project_subpage, resolve_initial_thread,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
-    AskStreamParams, AttachStreamParams, StreamUiEvent, TtsUiEvent, coding_action,
-    normalize_ask_profile, query_running_schedule_ids, send_answer_question, send_cancel_thread,
+    AskStreamParams, AttachStreamParams, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
+    query_running_schedule_ids, send_answer_question, send_cancel_thread,
     send_projects_reload_best_effort, send_queue_prompt, send_schedule_reload_best_effort,
     send_schedule_run, spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
-    tag_conversation_project,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -302,6 +301,7 @@ struct AppState {
     config: Config,
     state_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
+    transport: Option<hey_computer::transport::Transport>,
     vault: Option<PathBuf>,
     skills_dir: Option<PathBuf>,
     assets_dir: PathBuf,
@@ -1442,6 +1442,8 @@ pub fn run() -> Result<()> {
 
     let state_dir = cli.state_dir.clone().or_else(|| config.state_dir().ok());
     let socket = ipc::socket_path(cli.socket.as_deref()).ok();
+    let transport =
+        hey_computer::transport::Transport::resolve(&config, cli.socket.as_deref(), false).ok();
     let vault = (!config.instructions.vault.as_os_str().is_empty())
         .then(|| config.instructions.vault.clone());
     let skills_dir = config.user_skills_dir();
@@ -1463,9 +1465,10 @@ pub fn run() -> Result<()> {
     let initial_recall_query = cli.recall.as_deref().unwrap_or("");
     let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
     let history_feed = if load_history_eager {
-        query_history_feed_with_live_status(
+        query_history_feed_with_live_status_transport(
             state_dir.as_deref(),
             socket.as_deref(),
+            transport.as_ref(),
             initial_recall_query,
             30,
         )
@@ -1570,6 +1573,7 @@ pub fn run() -> Result<()> {
         config,
         state_dir,
         socket,
+        transport,
         vault,
         skills_dir,
         assets_dir,
@@ -2154,8 +2158,23 @@ fn query_history_feed_with_live_status(
     query: &str,
     limit: usize,
 ) -> ViewerHistoryFeed {
-    let mut feed = query_history_feed(state_dir, query, limit);
+    let mut feed = loader::query_history_feed_with_transport(state_dir, None, query, limit);
     if !feed.active_threads.is_empty() {
+        let live = query_live_active_threads(socket);
+        overlay_live_active_thread_statuses(&mut feed, &live);
+    }
+    feed
+}
+
+fn query_history_feed_with_live_status_transport(
+    state_dir: Option<&Path>,
+    socket: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
+    query: &str,
+    limit: usize,
+) -> ViewerHistoryFeed {
+    let mut feed = loader::query_history_feed_with_transport(state_dir, transport, query, limit);
+    if transport.is_none_or(|t| !t.is_remote()) && !feed.active_threads.is_empty() {
         let live = query_live_active_threads(socket);
         overlay_live_active_thread_statuses(&mut feed, &live);
     }
@@ -2222,11 +2241,20 @@ fn dispatch_startup_warmup(state: &Rc<AppState>, webview: &WebView) {
 fn dispatch_schedules_refresh(state: &Rc<AppState>, webview: &WebView) {
     let state_dir = state.state_dir.clone();
     let socket = state.socket.clone();
+    let transport = state.transport.clone();
     let wv = webview.clone();
     glib::spawn_future_local(async move {
         let schedules = gio::spawn_blocking(move || {
-            let running = query_running_schedule_ids(socket.as_deref());
-            load_schedule_summaries(state_dir.as_deref(), &running)
+            let running = if let Some(ref t) = transport {
+                stream::query_running_schedule_ids_with_transport(Some(t))
+            } else {
+                query_running_schedule_ids(socket.as_deref())
+            };
+            loader::load_schedule_summaries_with_transport(
+                state_dir.as_deref(),
+                transport.as_ref(),
+                &running,
+            )
         })
         .await
         .unwrap_or_default();
@@ -2248,6 +2276,7 @@ fn dispatch_open_schedule(
 ) {
     let state_dir = state.state_dir.clone();
     let socket = state.socket.clone();
+    let transport = state.transport.clone();
     let drop_cap = state.cli.drop_cap;
     let wv = webview.clone();
     let win = window.clone();
@@ -2255,8 +2284,18 @@ fn dispatch_open_schedule(
     let target_for_err = target.clone();
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
-            let running = query_running_schedule_ids(socket.as_deref());
-            load_schedule_detail(state_dir.as_deref(), &target, &running, drop_cap)
+            let running = if let Some(ref t) = transport {
+                stream::query_running_schedule_ids_with_transport(Some(t))
+            } else {
+                query_running_schedule_ids(socket.as_deref())
+            };
+            loader::load_schedule_detail_with_transport(
+                state_dir.as_deref(),
+                transport.as_ref(),
+                &target,
+                &running,
+                drop_cap,
+            )
         })
         .await;
 
@@ -2317,12 +2356,18 @@ fn dispatch_open_schedule(
 fn dispatch_projects_refresh(state: &Rc<AppState>, webview: &WebView, include_all: bool) {
     let config = effective_memory_config(state);
     let state_dir = state.state_dir.clone();
+    let transport = state.transport.clone();
     let wv = webview.clone();
     glib::spawn_future_local(async move {
-        let projects_list =
-            gio::spawn_blocking(move || load_project_summaries(&config, state_dir.as_deref()))
-                .await
-                .unwrap_or_default();
+        let projects_list = gio::spawn_blocking(move || {
+            loader::load_project_summaries_with_transport(
+                &config,
+                state_dir.as_deref(),
+                transport.as_ref(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         dispatch_to_js(
             &wv,
             &json!({
@@ -2342,14 +2387,21 @@ fn dispatch_open_project(
 ) {
     let config = effective_memory_config(state);
     let state_dir = state.state_dir.clone();
+    let transport = state.transport.clone();
     let wv = webview.clone();
     let win = window.clone();
     let state_clone = Rc::clone(state);
     let slug_for_err = slug.clone();
     glib::spawn_future_local(async move {
-        let result =
-            gio::spawn_blocking(move || load_project_detail(&config, state_dir.as_deref(), &slug))
-                .await;
+        let result = gio::spawn_blocking(move || {
+            loader::load_project_detail_with_transport(
+                &config,
+                state_dir.as_deref(),
+                transport.as_ref(),
+                &slug,
+            )
+        })
+        .await;
 
         match result {
             Ok(Ok(Some(detail))) => {
@@ -2925,14 +2977,18 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            let socket = state.socket.clone();
+            let transport = state.transport.clone();
             let state_dir = state.state_dir.clone();
             let wv = webview.clone();
             let state_clone = Rc::clone(state);
             let slug_for_cb = slug.clone();
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || -> Result<String> {
-                    match tag_conversation_project(socket.as_deref(), conv_id, slug.clone()) {
+                    match stream::tag_conversation_project_with_transport(
+                        transport.as_ref(),
+                        conv_id,
+                        slug.clone(),
+                    ) {
                         Ok(msg) => Ok(msg),
                         Err(err) => {
                             if let Some(ref dir) = state_dir {
@@ -3009,12 +3065,12 @@ fn handle_ipc_message(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let socket = state.socket.clone();
             let wv = webview.clone();
             let win = window.clone();
             let state_clone = Rc::clone(state);
             let id_for_cb = session_id.clone();
             let action_name = if is_takeover { "takeover" } else { "handback" };
+            let transport = state.transport.clone();
             glib::spawn_future_local(async move {
                 let req = if is_takeover {
                     Request::CodingTakeover { id: session_id }
@@ -3024,8 +3080,10 @@ fn handle_ipc_message(
                         prompt: handback_prompt,
                     }
                 };
-                let outcome =
-                    gio::spawn_blocking(move || coding_action(socket.as_deref(), req)).await;
+                let outcome = gio::spawn_blocking(move || {
+                    stream::coding_action_with_transport(transport.as_ref(), req)
+                })
+                .await;
                 match outcome {
                     Ok(Ok(payload)) => {
                         let summary = payload
@@ -3088,11 +3146,25 @@ fn handle_ipc_message(
         }
         "load_memory" => {
             let mem_cfg = effective_memory_config(state);
+            let transport = state.transport.clone();
             let wv = webview.clone();
             glib::spawn_future_local(async move {
-                let outcome =
-                    gio::spawn_blocking(move || hey_computer::memory::inspect_memory(&mem_cfg))
-                        .await;
+                let outcome = gio::spawn_blocking(move || {
+                    if let Some(t) = transport.as_ref().filter(|t| t.is_remote()) {
+                        match stream::send_rpc_blocking(
+                            t,
+                            &hey_computer::protocol::Request::MemoryInspect,
+                        )? {
+                            hey_computer::protocol::Reply::MemorySnapshot { snapshot } => {
+                                Ok(snapshot)
+                            }
+                            other => anyhow::bail!("unexpected memory reply: {other:?}"),
+                        }
+                    } else {
+                        hey_computer::memory::inspect_memory(&mem_cfg)
+                    }
+                })
+                .await;
                 match outcome {
                     Ok(Ok(snapshot)) => {
                         dispatch_to_js(&wv, &memory_snapshot_payload(&snapshot));
@@ -3128,10 +3200,31 @@ fn handle_ipc_message(
                 .to_string();
             let mem_cfg = effective_memory_config(state);
             let socket = state.socket.clone();
+            let transport = state.transport.clone();
             let wv = webview.clone();
             glib::spawn_future_local(async move {
                 let outcome =
                     gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
+                        if let Some(t) = transport.as_ref().filter(|t| t.is_remote()) {
+                            match stream::send_rpc_blocking(
+                                t,
+                                &hey_computer::protocol::Request::MemoryWrite { content },
+                            )? {
+                                hey_computer::protocol::Reply::MemoryWritten { .. } => {}
+                                other => {
+                                    anyhow::bail!("unexpected memory write reply: {other:?}")
+                                }
+                            }
+                            return match stream::send_rpc_blocking(
+                                t,
+                                &hey_computer::protocol::Request::MemoryInspect,
+                            )? {
+                                hey_computer::protocol::Reply::MemorySnapshot { snapshot } => {
+                                    Ok(snapshot)
+                                }
+                                other => anyhow::bail!("unexpected memory reply: {other:?}"),
+                            };
+                        }
                         let _ =
                             hey_computer::memory::write_mutable_memory(&mem_cfg, &content, true)?;
                         stream::send_memory_reload_best_effort(socket.as_deref());
@@ -4040,7 +4133,12 @@ fn handle_ipc_message(
 
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
-                    let loaded = load_thread_for_turn(&dir, turn_id, drop_cap)?;
+                    let loaded = loader::load_thread_for_turn_with_transport(
+                        Some(&dir),
+                        None,
+                        turn_id,
+                        drop_cap,
+                    )?;
                     let dates = load_activated_day_plan_dates(Some(&dir));
                     Ok::<_, anyhow::Error>((loaded, dates))
                 })
@@ -7491,6 +7589,7 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
     let abort_handle = spawn_attach_stream(
         AttachStreamParams {
             socket: socket_path,
+            transport: state.transport.clone(),
             state_dir: state.state_dir.clone(),
             conversation_id,
         },
@@ -7586,6 +7685,7 @@ fn start_live_stream(
     let abort_handle = spawn_ask_stream(
         AskStreamParams {
             socket: socket_path,
+            transport: state.transport.clone(),
             state_dir: state.state_dir.clone(),
             prompt,
             profile,
@@ -9670,6 +9770,7 @@ mod tests {
             config: cfg,
             state_dir: Some(dir.clone()),
             socket: None,
+            transport: None,
             vault: None,
             skills_dir: None,
             assets_dir: dir.clone(),
@@ -10015,6 +10116,7 @@ mod tests {
             config: cfg.clone(),
             state_dir: Some(state_dir.clone()),
             socket: None,
+            transport: None,
             vault: Some(vault.clone()),
             skills_dir: None,
             assets_dir: root.clone(),
@@ -10233,6 +10335,7 @@ mod tests {
             config: Config::default(),
             state_dir: None,
             socket: None,
+            transport: None,
             vault: None,
             skills_dir: None,
             assets_dir: PathBuf::new(),
@@ -10310,6 +10413,7 @@ mod tests {
             config: Config::default(),
             state_dir: None,
             socket: None,
+            transport: None,
             vault: None,
             skills_dir: None,
             assets_dir: PathBuf::new(),

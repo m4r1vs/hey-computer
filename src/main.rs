@@ -26,7 +26,9 @@ use hey_computer::protocol::{
     self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_PROMPT_TEXT_BYTES,
     MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request, SpeakAction,
 };
-use hey_computer::{coding, daemon, debug, mcp, memory, mock, projects, scheduler, store};
+use hey_computer::{
+    coding, daemon, debug, mcp, memory, mock, projects, scheduler, store, transport,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "hey-computer", version, about, long_about = None)]
@@ -39,6 +41,11 @@ struct Cli {
     /// $XDG_RUNTIME_DIR/hey-computer.sock).
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
+
+    /// Force connecting to the configured remote HTTPS/WSS server instead of
+    /// preferring a local Unix daemon socket.
+    #[arg(long, global = true)]
+    remote: bool,
 
     /// Increase log verbosity; repeat for more.
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
@@ -345,6 +352,42 @@ enum Command {
         lane: LaneFilter,
         /// Print the record as JSON.
         #[arg(long, conflicts_with_all = ["copy", "open"])]
+        json: bool,
+    },
+    /// Enroll this client with a remote server using a single-use bootstrap token.
+    Enroll {
+        /// Dashboard/enrollment base URL (defaults to [client].dashboard_url).
+        #[arg(long)]
+        url: Option<String>,
+        /// Single-use bootstrap token issued by the server.
+        #[arg(long)]
+        token: String,
+        /// Directory to store client mTLS credentials (defaults to [client].cert_dir).
+        #[arg(long)]
+        cert_dir: Option<PathBuf>,
+        /// Optional custom server CA / pinned certificate PEM.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Platform label recorded with the enrolled device (defaults to current OS).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Renew this client's mTLS certificate over its active remote session.
+    RenewCert {
+        /// Remote API base URL (defaults to [client].api_url).
+        #[arg(long)]
+        api_url: Option<String>,
+        /// Directory storing client mTLS credentials (defaults to [client].cert_dir).
+        #[arg(long)]
+        cert_dir: Option<PathBuf>,
+        /// Optional custom server CA / pinned certificate PEM.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Emit structured JSON.
+        #[arg(long)]
         json: bool,
     },
     /// Manage the centralized HTTPS/WSS server (devices, tokens, CA, audit log).
@@ -1247,11 +1290,27 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             positional_id,
             id_flag,
             keep_coding,
-        } => {
+        } if !cli.remote
+            && cli.config.is_none()
+            && std::env::var_os("HEY_COMPUTER_API_URL").is_none()
+            && (cli.socket.is_some()
+                || ipc::socket_path(None)
+                    .ok()
+                    .is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok())) =>
+        {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
-            return cancel_id(&socket, positional_id.or(*id_flag), *keep_coding).await;
+            let t = transport::Transport::LocalSocket(socket);
+            return cancel_id(&t, positional_id.or(*id_flag), *keep_coding).await;
         }
-        Command::Status { json } => {
+        Command::Status { json }
+            if !cli.remote
+                && cli.config.is_none()
+                && std::env::var_os("HEY_COMPUTER_API_URL").is_none()
+                && (cli.socket.is_some()
+                    || ipc::socket_path(None)
+                        .ok()
+                        .is_some_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok())) =>
+        {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             return match ipc::request(&socket, &Request::Status).await? {
                 Reply::Status(status) => {
@@ -1322,6 +1381,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             | Command::Projects { .. }
             | Command::Coding { .. }
             | Command::Server { .. }
+            | Command::Enroll { .. }
+            | Command::RenewCert { .. }
             | Command::Browser { .. }
             | Command::Debug {
                 what: DebugCommand::BrowserContext,
@@ -1364,7 +1425,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             images,
             text,
         } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
             let input_source = if voice {
                 InputSource::Voice
             } else {
@@ -1374,7 +1436,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             };
             ask(
                 &config,
-                &socket,
+                &transport,
                 text,
                 print,
                 new,
@@ -1398,17 +1460,24 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             id_flag,
             keep_coding,
         } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            cancel_id(&socket, positional_id.or(id_flag), keep_coding).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            cancel_id(&transport, positional_id.or(id_flag), keep_coding).await
         }
         Command::Tasks { action } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             tasks(&config, &socket, action).await
         }
         Command::Schedule { action } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            let socket = transport
+                .local_socket()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
             schedule_cmd(
                 &config,
+                &transport,
                 cli.config.as_deref(),
                 cli.socket.as_deref(),
                 &socket,
@@ -1417,8 +1486,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             .await
         }
         Command::Draft { action } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            draft_cmd(&config, &socket, action).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            draft_cmd(&config, &transport, action).await
         }
         Command::History {
             limit,
@@ -1431,19 +1501,25 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             since,
             json,
             query,
-        } => history_cmd(
-            &config,
-            limit,
-            lane.into_lane(),
-            no_threads,
-            include_failed,
-            all,
-            include_hidden,
-            project,
-            since,
-            json,
-            query,
-        ),
+        } => {
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            history_cmd(
+                &config,
+                &transport,
+                limit,
+                lane.into_lane(),
+                no_threads,
+                include_failed,
+                all,
+                include_hidden,
+                project,
+                since,
+                json,
+                query,
+            )
+            .await
+        }
         Command::Recall {
             since,
             until,
@@ -1462,26 +1538,32 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             json,
             plain,
             query,
-        } => recall_cmd(
-            &config,
-            since,
-            until,
-            on,
-            user_only,
-            project,
-            id,
-            thread,
-            limit,
-            lane.into_lane(),
-            sort.into_sort(),
-            any,
-            full,
-            max_chars,
-            raw_fts,
-            json,
-            plain,
-            query,
-        ),
+        } => {
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            recall_cmd(
+                &config,
+                &transport,
+                since,
+                until,
+                on,
+                user_only,
+                project,
+                id,
+                thread,
+                limit,
+                lane.into_lane(),
+                sort.into_sort(),
+                any,
+                full,
+                max_chars,
+                raw_fts,
+                json,
+                plain,
+                query,
+            )
+            .await
+        }
         Command::Distill {
             since,
             limit,
@@ -1509,27 +1591,45 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             .await
         }
         Command::Projects { action } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            projects_cmd(&config, &socket, action).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            projects_cmd(&config, &transport, action).await
         }
         Command::Coding { action } => {
             let socket = ipc::socket_path(cli.socket.as_deref())?;
             coding_cmd(&config, &socket, action).await
         }
+        Command::Enroll {
+            url,
+            token,
+            cert_dir,
+            ca_cert,
+            platform,
+            json,
+        } => enroll_cmd(&config, url, token, cert_dir, ca_cert, platform, json).await,
+        Command::RenewCert {
+            api_url,
+            cert_dir,
+            ca_cert,
+            json,
+        } => renew_cert_cmd(&config, api_url, cert_dir, ca_cert, json).await,
         Command::Server { cmd } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            server_cmd(&socket, cmd).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            server_cmd(&transport, cmd).await
         }
         Command::Memory { action, json } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            memory_cmd(&config, &socket, action, json).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            memory_cmd(&config, &transport, action, json).await
         }
         Command::Speak { .. } | Command::View { .. } | Command::McpUi | Command::McpThreads => {
             unreachable!("handled above")
         }
         Command::Status { json } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            match ipc::request(&socket, &Request::Status).await? {
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            match transport.request(&Request::Status).await? {
                 Reply::Status(status) => {
                     if json {
                         println!("{}", serde_json::to_string(&status)?);
@@ -1546,7 +1646,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             open,
             lane,
             json,
-        } => last(&config, copy, open, lane.into_lane(), json).await,
+        } => {
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            last(&config, &transport, copy, open, lane.into_lane(), json).await
+        }
         Command::Browser { action } => {
             browser::run_command(&config, action).await?;
             Ok(ExitCode::SUCCESS)
@@ -1974,13 +2078,29 @@ async fn view_cmd(
 
 async fn last(
     config: &Config,
+    transport: &transport::Transport,
     copy: bool,
     open: bool,
     lane: Option<store::Lane>,
     json: bool,
 ) -> Result<ExitCode> {
-    let state_dir = config.state_dir()?;
-    let Some(answer) = store::load_last_for_lane(&state_dir, lane)? else {
+    let fetched = if transport.is_remote() {
+        match transport.request(&Request::LastGet { lane }).await? {
+            Reply::LastAnswer { answer } => answer,
+            other => return unexpected(other),
+        }
+    } else {
+        match transport.request(&Request::LastGet { lane }).await {
+            Ok(Reply::LastAnswer { answer }) => answer,
+            Ok(other) => return unexpected(other),
+            Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                let state_dir = config.state_dir()?;
+                store::load_last_for_lane(&state_dir, lane)?
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let Some(answer) = fetched else {
         eprintln!("hey-computer: no answer recorded yet");
         if copy || open {
             present::notify(
@@ -2041,8 +2161,9 @@ fn resolve_attachments(files: Vec<PathBuf>, images: Vec<PathBuf>) -> Result<Vec<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn history_cmd(
+async fn history_cmd(
     config: &Config,
+    transport: &transport::Transport,
     limit: usize,
     lane: Option<store::Lane>,
     no_threads: bool,
@@ -2064,21 +2185,64 @@ fn history_cmd(
     } else {
         Some(words.join(" "))
     };
-    let state_dir = config.state_dir()?;
-    let feed = store::history_feed(
-        &state_dir,
-        &store::HistoryFeedOptions {
-            query,
-            lane,
-            since_ms,
-            limit,
-            no_threads,
-            include_failed: include_failed || all,
-            include_suppressed: all,
-            include_hidden,
-            project,
-        },
-    )?;
+    let req = Request::HistoryFeed {
+        limit: Some(limit),
+        lane,
+        no_threads,
+        include_failed: include_failed || all,
+        include_suppressed: all,
+        include_hidden,
+        project_slug: project.clone(),
+        since_ms,
+        query: query.clone(),
+    };
+    let feed = if transport.is_remote() {
+        match transport.request(&req).await? {
+            Reply::HistoryFeed {
+                now_ms,
+                items,
+                active_threads,
+            } => store::HistoryFeed {
+                now_ms,
+                query,
+                items,
+                active_threads,
+            },
+            other => return unexpected(other),
+        }
+    } else {
+        match transport.request(&req).await {
+            Ok(Reply::HistoryFeed {
+                now_ms,
+                items,
+                active_threads,
+            }) => store::HistoryFeed {
+                now_ms,
+                query,
+                items,
+                active_threads,
+            },
+            Ok(other) => return unexpected(other),
+            Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                let state_dir = config.state_dir()?;
+                store::history_feed(
+                    &state_dir,
+                    &store::HistoryFeedOptions {
+                        query,
+                        lane,
+                        since_ms,
+                        limit,
+                        no_threads,
+                        include_failed: include_failed || all,
+                        include_suppressed: all,
+                        include_hidden,
+                        project,
+                    },
+                )?
+            }
+            Err(e) => return Err(e),
+        }
+    };
     if json {
         println!("{}", serde_json::to_string(&feed)?);
         return Ok(ExitCode::SUCCESS);
@@ -2138,8 +2302,9 @@ fn history_cmd(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recall_cmd(
+async fn recall_cmd(
     config: &Config,
+    transport: &transport::Transport,
     since: Option<String>,
     until: Option<String>,
     on: Option<String>,
@@ -2158,9 +2323,66 @@ fn recall_cmd(
     plain: bool,
     words: Vec<String>,
 ) -> Result<ExitCode> {
-    let state_dir = config.state_dir()?;
     if let Some(target_id) = id.or(thread) {
         let full_thread = thread.is_some();
+        if transport.is_remote() {
+            if full_thread {
+                let mut turns = match transport
+                    .request(&Request::ConversationGet {
+                        id: target_id,
+                        include_hidden: true,
+                        limit: None,
+                    })
+                    .await?
+                {
+                    Reply::Conversation { turns } => turns,
+                    other => return unexpected(other),
+                };
+                if turns.is_empty()
+                    && let Reply::Turn { turn: Some(single) } = transport
+                        .request(&Request::TurnGet { id: target_id })
+                        .await?
+                {
+                    turns.push(*single);
+                }
+                if turns.is_empty() {
+                    eprintln!("hey-computer: turn #{target_id} not found");
+                    return Ok(ExitCode::FAILURE);
+                }
+                if json {
+                    println!("{}", serde_json::to_string(&turns)?);
+                } else {
+                    for t in turns {
+                        println!(
+                            "#{} ({})\n{}\n---\n{}\n",
+                            t.id, t.profile, t.request, t.answer
+                        );
+                    }
+                }
+            } else {
+                let turn = match transport
+                    .request(&Request::TurnGet { id: target_id })
+                    .await?
+                {
+                    Reply::Turn { turn: Some(t) } => *t,
+                    Reply::Turn { turn: None } => {
+                        eprintln!("hey-computer: turn #{target_id} not found");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    other => return unexpected(other),
+                };
+                if json {
+                    println!("{}", serde_json::to_string(&turn)?);
+                } else {
+                    println!(
+                        "#{} ({})\n{}\n---\n{}",
+                        turn.id, turn.profile, turn.request, turn.answer
+                    );
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        let state_dir = config.state_dir()?;
         if json {
             if full_thread {
                 let mut turns = store::conversation_turns(&state_dir, target_id, true, 0)?;
@@ -2214,21 +2436,50 @@ fn recall_cmd(
     } else {
         Some(words.join(" "))
     };
-    let hits = store::recall(
-        &state_dir,
-        &store::RecallOptions {
-            query,
-            lane,
-            since_ms,
-            until_ms,
-            limit,
-            sort,
-            match_any,
-            raw_fts,
-            user_only,
-            project,
-        },
-    )?;
+    let req = Request::RecallSearch {
+        query: query.clone(),
+        since_ms,
+        until_ms,
+        user_only,
+        project_slug: project.clone(),
+        lane,
+        sort: Some(sort),
+        match_any,
+        full,
+        max_chars: Some(max_chars),
+        raw_fts,
+        limit: Some(limit),
+    };
+    let hits = if transport.is_remote() {
+        match transport.request(&req).await? {
+            Reply::RecallHits { hits } => hits,
+            other => return unexpected(other),
+        }
+    } else {
+        match transport.request(&req).await {
+            Ok(Reply::RecallHits { hits }) => hits,
+            Ok(other) => return unexpected(other),
+            Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                let state_dir = config.state_dir()?;
+                store::recall(
+                    &state_dir,
+                    &store::RecallOptions {
+                        query,
+                        lane,
+                        since_ms,
+                        until_ms,
+                        limit,
+                        sort,
+                        match_any,
+                        raw_fts,
+                        user_only,
+                        project,
+                    },
+                )?
+            }
+            Err(e) => return Err(e),
+        }
+    };
     if json {
         println!("{}", serde_json::to_string(&hits)?);
     } else {
@@ -2240,8 +2491,15 @@ fn recall_cmd(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cancel_id(socket: &Path, id: Option<u64>, keep_coding: bool) -> Result<ExitCode> {
-    match ipc::request(socket, &Request::Cancel { id, keep_coding }).await? {
+async fn cancel_id(
+    transport: &transport::Transport,
+    id: Option<u64>,
+    keep_coding: bool,
+) -> Result<ExitCode> {
+    match transport
+        .request(&Request::Cancel { id, keep_coding })
+        .await?
+    {
         Reply::Cancelled { id: Some(id) } => {
             println!("cancelled request {id}");
             Ok(ExitCode::SUCCESS)
@@ -2256,9 +2514,14 @@ async fn cancel_id(socket: &Path, id: Option<u64>, keep_coding: bool) -> Result<
 
 async fn draft_cmd(
     config: &Config,
-    socket: &Path,
+    transport: &transport::Transport,
     action: Option<DraftCommand>,
 ) -> Result<ExitCode> {
+    let socket = transport
+        .local_socket()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let socket = socket.as_path();
     let action = action.unwrap_or(DraftCommand::List {
         all: false,
         limit: 20,
@@ -2266,8 +2529,26 @@ async fn draft_cmd(
     });
     match action {
         DraftCommand::List { all, limit, json } => {
-            let state_dir = config.state_dir()?;
-            let rows = store::list_draft_checkpoints(&state_dir, all, limit)?;
+            let req = Request::DraftList {
+                include_all: all,
+                limit: Some(limit),
+            };
+            let rows = if transport.is_remote() {
+                match transport.request(&req).await? {
+                    Reply::DraftList { drafts } => drafts,
+                    other => return unexpected(other),
+                }
+            } else {
+                match transport.request(&req).await {
+                    Ok(Reply::DraftList { drafts }) => drafts,
+                    Ok(other) => return unexpected(other),
+                    Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                        let state_dir = config.state_dir()?;
+                        store::list_draft_checkpoints(&state_dir, all, limit)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             if json {
                 println!("{}", serde_json::to_string(&rows)?);
                 return Ok(ExitCode::SUCCESS);
@@ -2295,8 +2576,26 @@ async fn draft_cmd(
             Ok(ExitCode::SUCCESS)
         }
         DraftCommand::Show { target, json } => {
-            let state_dir = config.state_dir()?;
-            let Some(row) = store::get_draft_checkpoint(&state_dir, &target)? else {
+            let req = Request::DraftGet {
+                target: target.clone(),
+            };
+            let fetched = if transport.is_remote() {
+                match transport.request(&req).await? {
+                    Reply::Draft { draft } => draft,
+                    other => return unexpected(other),
+                }
+            } else {
+                match transport.request(&req).await {
+                    Ok(Reply::Draft { draft }) => draft,
+                    Ok(other) => return unexpected(other),
+                    Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                        let state_dir = config.state_dir()?;
+                        store::get_draft_checkpoint(&state_dir, &target)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let Some(row) = fetched else {
                 eprintln!("hey-computer: draft `{target}` not found");
                 return Ok(ExitCode::FAILURE);
             };
@@ -2504,7 +2803,10 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
         json: false,
     });
     match action {
-        TasksCommand::Cancel { id } => cancel_id(socket, Some(id), false).await,
+        TasksCommand::Cancel { id } => {
+            let t = transport::Transport::LocalSocket(socket.to_path_buf());
+            cancel_id(&t, Some(id), false).await
+        }
         TasksCommand::List {
             lane,
             status,
@@ -2771,14 +3073,33 @@ async fn edit_memory_cmd(config: &Config, socket: &Path) -> Result<ExitCode> {
 
 async fn memory_cmd(
     config: &Config,
-    socket: &Path,
+    transport: &transport::Transport,
     action: Option<MemoryCommand>,
     top_json: bool,
 ) -> Result<ExitCode> {
+    let socket = transport
+        .local_socket()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let socket = socket.as_path();
     match action.unwrap_or(MemoryCommand::Show { json: top_json }) {
         MemoryCommand::Show { json } => {
             let as_json = json || top_json;
-            let snapshot = memory::inspect_memory(config)?;
+            let snapshot = if transport.is_remote() {
+                match transport.request(&Request::MemoryInspect).await? {
+                    Reply::MemorySnapshot { snapshot } => snapshot,
+                    other => return unexpected(other),
+                }
+            } else {
+                match transport.request(&Request::MemoryInspect).await {
+                    Ok(Reply::MemorySnapshot { snapshot }) => snapshot,
+                    Ok(other) => return unexpected(other),
+                    Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                        memory::inspect_memory(config)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             if as_json {
                 println!("{}", serde_json::to_string(&snapshot)?);
             } else {
@@ -2811,6 +3132,11 @@ async fn memory_cmd(
             Ok(ExitCode::SUCCESS)
         }
         MemoryCommand::Path => {
+            if transport.is_remote() {
+                anyhow::bail!(
+                    "`memory path` is only available on the server host; use `memory show`, `memory add`, or `memory edit`"
+                );
+            }
             let snapshot = memory::inspect_memory(config)?;
             println!("{}", snapshot.target_file.display());
             Ok(ExitCode::SUCCESS)
@@ -2821,6 +3147,25 @@ async fn memory_cmd(
             text,
         } => {
             let entry = read_memory_entry_input(stdin, text).await?;
+            if transport.is_remote() {
+                match transport
+                    .request(&Request::MemoryAppend {
+                        section,
+                        text: entry,
+                    })
+                    .await?
+                {
+                    Reply::MemoryWritten {
+                        total_chars,
+                        max_chars,
+                        ..
+                    } => {
+                        println!("added to remote memory ({total_chars}/{max_chars} chars)");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
             let outcome = memory::append_memory_entry(config, section.as_deref(), &entry)?;
             if outcome.deduplicated {
                 println!(
@@ -2841,8 +3186,47 @@ async fn memory_cmd(
             }
             Ok(ExitCode::SUCCESS)
         }
-        MemoryCommand::Edit => edit_memory_cmd(config, socket).await,
-        MemoryCommand::Reload => match ipc::request(socket, &Request::MemoryReload).await? {
+        MemoryCommand::Edit => {
+            if transport.is_remote() {
+                let snapshot = match transport.request(&Request::MemoryInspect).await? {
+                    Reply::MemorySnapshot { snapshot } => snapshot,
+                    other => return unexpected(other),
+                };
+                let tmp = std::env::temp_dir()
+                    .join(format!("hc-remote-memory-{}.md", std::process::id()));
+                std::fs::write(&tmp, &snapshot.target_content)?;
+                let editor = std::env::var("VISUAL")
+                    .or_else(|_| std::env::var("EDITOR"))
+                    .unwrap_or_else(|_| "vi".to_string());
+                let status = tokio::process::Command::new(&editor)
+                    .arg(&tmp)
+                    .status()
+                    .await
+                    .with_context(|| format!("launching editor `{editor}`"))?;
+                if !status.success() {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::bail!("editor exited with {status}");
+                }
+                let updated = std::fs::read_to_string(&tmp)?;
+                let _ = std::fs::remove_file(&tmp);
+                match transport
+                    .request(&Request::MemoryWrite { content: updated })
+                    .await?
+                {
+                    Reply::MemoryWritten {
+                        total_chars,
+                        max_chars,
+                        ..
+                    } => {
+                        println!("saved remote memory ({total_chars}/{max_chars} chars)");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
+            edit_memory_cmd(config, socket).await
+        }
+        MemoryCommand::Reload => match transport.request(&Request::MemoryReload).await? {
             Reply::Ok { message } => {
                 println!("{message}");
                 Ok(ExitCode::SUCCESS)
@@ -3028,6 +3412,7 @@ fn enrich_schedule(
 
 async fn schedule_cmd(
     config: &Config,
+    transport: &transport::Transport,
     config_path: Option<&Path>,
     cli_socket: Option<&Path>,
     socket: &Path,
@@ -3039,9 +3424,38 @@ async fn schedule_cmd(
     });
     match action {
         ScheduleCommand::List { all, json } => {
-            let state_dir = config.state_dir()?;
-            let jobs = store::list_schedules(&state_dir, all)?;
+            let jobs = if transport.is_remote() {
+                match transport
+                    .request(&Request::ScheduleList {
+                        include_disabled: all,
+                    })
+                    .await?
+                {
+                    Reply::ScheduleList { schedules } => schedules,
+                    other => return unexpected(other),
+                }
+            } else {
+                match transport
+                    .request(&Request::ScheduleList {
+                        include_disabled: all,
+                    })
+                    .await
+                {
+                    Ok(Reply::ScheduleList { schedules }) => schedules,
+                    Ok(other) => return unexpected(other),
+                    Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                        let state_dir = config.state_dir()?;
+                        store::list_schedules(&state_dir, all)?
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             if json {
+                if transport.is_remote() {
+                    println!("{}", serde_json::to_string(&jobs)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let state_dir = config.state_dir()?;
                 let running_ids = query_running_schedules(socket).await;
                 let now_ms = store::unix_timestamp_ms();
                 let enriched: Vec<ScheduleListEntry> = jobs
@@ -3070,6 +3484,46 @@ async fn schedule_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Show { target, json } => {
+            if transport.is_remote() {
+                let (schedule, recent_turns) = match transport
+                    .request(&Request::ScheduleGet {
+                        target: target.clone(),
+                        recent_turns_limit: Some(20),
+                    })
+                    .await?
+                {
+                    Reply::ScheduleDetail {
+                        schedule,
+                        recent_turns,
+                    } => (schedule, recent_turns),
+                    other => return unexpected(other),
+                };
+                let Some(job) = schedule else {
+                    eprintln!("hey-computer: schedule `{target}` not found");
+                    return Ok(ExitCode::FAILURE);
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "schedule": job,
+                            "recent_turns": recent_turns,
+                        }))?
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                println!(
+                    "#{} {} [{}]",
+                    job.id,
+                    job.name,
+                    if job.enabled { "active" } else { "paused" }
+                );
+                println!("Schedule:        {}", job.schedule_spec);
+                if !job.prompt.is_empty() {
+                    println!("Prompt:          {}", job.prompt);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let state_dir = config.state_dir()?;
             let Some(job) = store::get_schedule(&state_dir, &target)? else {
                 eprintln!("hey-computer: schedule `{target}` not found");
@@ -3147,6 +3601,39 @@ async fn schedule_cmd(
             max_runs,
             expires,
         } => {
+            if transport.is_remote() {
+                let expires_at = expires
+                    .as_deref()
+                    .map(|s| scheduler::parse_expires_at(s, store::unix_timestamp_ms()))
+                    .transpose()?;
+                let req = Request::ScheduleAdd {
+                    name,
+                    schedule_spec: schedule.trim().to_string(),
+                    prompt,
+                    profile: profile.filter(|p| p != "default").unwrap_or_default(),
+                    script: script.unwrap_or_default(),
+                    no_agent,
+                    suppress_token,
+                    failure_deliver: failure_deliver.into_deliver(),
+                    max_runs,
+                    expires_at,
+                };
+                match transport.request(&req).await? {
+                    Reply::Schedule { schedule: created } => {
+                        println!(
+                            "scheduled #{} ({}) — next run: {}",
+                            created.id,
+                            created.name,
+                            created
+                                .next_run_at
+                                .map(store::format_local_timestamp)
+                                .unwrap_or_else(|| "-".to_string())
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
             validate_schedule_name(&name)?;
             let parsed = scheduler::ScheduleSpec::parse(&schedule)?;
             parsed.check_min_interval(config.scheduler.min_interval_secs)?;
@@ -3275,6 +3762,21 @@ async fn schedule_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Pause { target } => {
+            if transport.is_remote() {
+                match transport
+                    .request(&Request::ScheduleSetEnabled {
+                        target,
+                        enabled: false,
+                    })
+                    .await?
+                {
+                    Reply::Schedule { schedule: job } => {
+                        println!("paused schedule #{} ({})", job.id, job.name);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
             let state_dir = config.state_dir()?;
             let job = store::set_schedule_enabled(&state_dir, &target, false, None)?;
             notify_scheduler_reload(socket).await;
@@ -3282,6 +3784,21 @@ async fn schedule_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Resume { target } => {
+            if transport.is_remote() {
+                match transport
+                    .request(&Request::ScheduleSetEnabled {
+                        target,
+                        enabled: true,
+                    })
+                    .await?
+                {
+                    Reply::Schedule { schedule: job } => {
+                        println!("resumed schedule #{} ({})", job.id, job.name);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
             let state_dir = config.state_dir()?;
             let Some(existing) = store::get_schedule(&state_dir, &target)? else {
                 eprintln!("hey-computer: schedule `{target}` not found");
@@ -3300,6 +3817,18 @@ async fn schedule_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Remove { target } => {
+            if transport.is_remote() {
+                match transport
+                    .request(&Request::ScheduleRemove { target })
+                    .await?
+                {
+                    Reply::Ok { message } => {
+                        println!("{message}");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => return unexpected(other),
+                }
+            }
             let state_dir = config.state_dir()?;
             let Some(removed) = store::delete_schedule(&state_dir, &target)? else {
                 eprintln!("hey-computer: schedule `{target}` not found");
@@ -3310,7 +3839,7 @@ async fn schedule_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Run { target } => {
-            match ipc::request(socket, &Request::ScheduleRun { target }).await? {
+            match transport.request(&Request::ScheduleRun { target }).await? {
                 Reply::Ok { message } => {
                     println!("{message}");
                     Ok(ExitCode::SUCCESS)
@@ -3344,7 +3873,7 @@ async fn schedule_cmd(
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     config: &Config,
-    socket: &Path,
+    transport: &transport::Transport,
     words: Vec<String>,
     print: bool,
     new: bool,
@@ -3420,7 +3949,20 @@ async fn ask(
     }
 
     let accepted = match (text, resolve_attachments(files, images)) {
-        (Ok(text), Ok(attachments)) => {
+        (Ok(text), Ok(mut attachments)) => {
+            let origin = if transport.is_remote() {
+                let mut inlined = Vec::with_capacity(attachments.len());
+                for att in &attachments {
+                    match attachments::inline_from_path(att) {
+                        Ok(inline) => inlined.push(inline),
+                        Err(e) => return Err(e),
+                    }
+                }
+                attachments = inlined;
+                Some(transport::build_origin_context(config, None))
+            } else {
+                None
+            };
             let req = Request::Ask {
                 text,
                 wait,
@@ -3441,10 +3983,10 @@ async fn ask(
                 caller_cwd,
                 depth,
                 orchestrated_session_id,
-                origin: None,
+                origin,
             };
             match request_size(&req) {
-                Ok(()) => ipc::ask_request(socket, &req).await,
+                Ok(()) => transport.ask_request(&req).await,
                 Err(e) => Err(e),
             }
         }
@@ -3553,16 +4095,52 @@ struct ProjectListItem {
 
 async fn projects_cmd(
     config: &Config,
-    socket: &Path,
+    transport: &transport::Transport,
     action: Option<ProjectsCommand>,
 ) -> Result<ExitCode> {
+    let socket = transport
+        .local_socket()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let socket = socket.as_path();
+    let state_dir = if transport.is_remote() {
+        PathBuf::new()
+    } else {
+        config.state_dir()?
+    };
     let action = action.unwrap_or(ProjectsCommand::List {
         all: false,
         json: false,
     });
-    let state_dir = config.state_dir()?;
     match action {
         ProjectsCommand::List { all, json } => {
+            if transport.is_remote() {
+                let list = match transport
+                    .request(&Request::ProjectsList { include_all: all })
+                    .await?
+                {
+                    Reply::ProjectsList { projects } => projects,
+                    other => return unexpected(other),
+                };
+                if json {
+                    println!("{}", serde_json::to_string(&list)?);
+                } else if list.is_empty() {
+                    println!("no projects found");
+                } else {
+                    for p in list {
+                        let pin = if p.pinned { " *" } else { "" };
+                        println!(
+                            "{:<24}  [{:<8}{}]  {}",
+                            p.slug,
+                            p.status.as_str(),
+                            pin,
+                            p.title
+                        );
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let state_dir = config.state_dir()?;
             let today = projects::local_today_ymd();
             let items: Vec<ProjectListItem> = projects::list_projects(config, &state_dir)?
                 .into_iter()
@@ -3604,7 +4182,21 @@ async fn projects_cmd(
             Ok(ExitCode::SUCCESS)
         }
         ProjectsCommand::Show { slug, json } => {
-            let detail = projects::load_project_detail(config, &state_dir, &slug)?;
+            let detail = if transport.is_remote() {
+                match transport
+                    .request(&Request::ProjectGet { slug: slug.clone() })
+                    .await?
+                {
+                    Reply::ProjectDetail { detail: Some(d) } => *d,
+                    Reply::ProjectDetail { detail: None } => {
+                        anyhow::bail!("project `{slug}` not found");
+                    }
+                    other => return unexpected(other),
+                }
+            } else {
+                let state_dir = config.state_dir()?;
+                projects::load_project_detail(config, &state_dir, &slug)?
+            };
             if json {
                 println!("{}", serde_json::to_string(&detail)?);
                 return Ok(ExitCode::SUCCESS);
@@ -3907,6 +4499,27 @@ async fn projects_cmd(
                     }
                     None => read_memory_entry_input(true, Vec::new()).await?,
                 };
+                if transport.is_remote() {
+                    match transport
+                        .request(&Request::ProjectMemoryWrite {
+                            slug: slug.clone(),
+                            content,
+                        })
+                        .await?
+                    {
+                        Reply::MemoryWritten {
+                            total_chars,
+                            max_chars,
+                            ..
+                        } => {
+                            println!(
+                                "saved project `{slug}` memory ({total_chars}/{max_chars} chars)"
+                            );
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        other => return unexpected(other),
+                    }
+                }
                 let outcome =
                     projects::write_project_memory(config, &state_dir, &slug, &content, true)?;
                 println!(
@@ -4595,7 +5208,83 @@ async fn text_or_stdin(words: Vec<String>) -> Result<String> {
     String::from_utf8(bytes).context("the request on stdin is not UTF-8")
 }
 
-async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
+async fn enroll_cmd(
+    config: &Config,
+    url: Option<String>,
+    token: String,
+    cert_dir: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    platform: Option<String>,
+    json: bool,
+) -> Result<ExitCode> {
+    let dashboard_url = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| config.client.dashboard_url.trim().to_string());
+    if dashboard_url.is_empty() {
+        anyhow::bail!("provide --url or configure [client].dashboard_url");
+    }
+    let state_dir = config.state_dir()?;
+    let target_dir = cert_dir.unwrap_or_else(|| config.client.effective_cert_dir(&state_dir));
+    let extra_ca = ca_cert.or_else(|| config.client.server_ca_cert.clone());
+    let plat = platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(std::env::consts::OS);
+    let creds = transport::enroll_device(
+        &dashboard_url,
+        &token,
+        plat,
+        &target_dir,
+        extra_ca.as_deref(),
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string(&creds)?);
+    } else {
+        println!("Enrolled device: {}", creds.device_id);
+        println!("Cert dir:        {}", target_dir.display());
+        println!("CA fingerprint:  {}", creds.ca_fingerprint);
+        println!("Expires (ms):    {}", creds.expires_at_ms);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn renew_cert_cmd(
+    config: &Config,
+    api_url: Option<String>,
+    cert_dir: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+    json: bool,
+) -> Result<ExitCode> {
+    let effective_url = api_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| config.client.api_url.trim().to_string());
+    if effective_url.is_empty() {
+        anyhow::bail!("provide --api-url or configure [client].api_url");
+    }
+    let state_dir = config.state_dir()?;
+    let target_dir = cert_dir.unwrap_or_else(|| config.client.effective_cert_dir(&state_dir));
+    let extra_ca = ca_cert.or_else(|| config.client.server_ca_cert.clone());
+    let client = transport::RemoteClient::new(&effective_url, &target_dir, extra_ca.as_deref())?;
+    let creds = client.renew_cert().await?;
+    if json {
+        println!("{}", serde_json::to_string(&creds)?);
+    } else {
+        println!("Renewed device:  {}", creds.device_id);
+        println!("Cert dir:        {}", target_dir.display());
+        println!("Expires (ms):    {}", creds.expires_at_ms);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn server_cmd(transport: &transport::Transport, cmd: ServerCmd) -> Result<ExitCode> {
     match cmd {
         ServerCmd::EnrollToken {
             name,
@@ -4604,16 +5293,14 @@ async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
             ttl,
             json,
         } => {
-            let reply = ipc::request(
-                socket,
-                &Request::DeviceCreateEnrollToken {
+            let reply = transport
+                .request(&Request::DeviceCreateEnrollToken {
                     name,
                     role: role.into_role(),
                     capabilities,
                     ttl_secs: ttl,
-                },
-            )
-            .await?;
+                })
+                .await?;
             match reply {
                 Reply::EnrollToken {
                     token,
@@ -4645,14 +5332,12 @@ async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
             }
         }
         ServerCmd::BootstrapPasskey { label, ttl, json } => {
-            let reply = ipc::request(
-                socket,
-                &Request::PasskeyBootstrapCreate {
+            let reply = transport
+                .request(&Request::PasskeyBootstrapCreate {
                     label,
                     ttl_secs: ttl,
-                },
-            )
-            .await?;
+                })
+                .await?;
             match reply {
                 Reply::PasskeyBootstrap {
                     token,
@@ -4678,7 +5363,7 @@ async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
                 other => unexpected(other),
             }
         }
-        ServerCmd::Devices { json } => match ipc::request(socket, &Request::DeviceList).await? {
+        ServerCmd::Devices { json } => match transport.request(&Request::DeviceList).await? {
             Reply::DeviceList { devices } => {
                 if json {
                     println!("{}", serde_json::to_string(&devices)?);
@@ -4700,21 +5385,22 @@ async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
             }
             other => unexpected(other),
         },
-        ServerCmd::Revoke { id } => {
-            match ipc::request(socket, &Request::DeviceRevoke { id }).await? {
-                Reply::DeviceRevoked { id, revoked } => {
-                    if revoked {
-                        println!("Revoked {id}");
-                        Ok(ExitCode::SUCCESS)
-                    } else {
-                        anyhow::bail!("device `{id}` not found or already revoked");
-                    }
+        ServerCmd::Revoke { id } => match transport.request(&Request::DeviceRevoke { id }).await? {
+            Reply::DeviceRevoked { id, revoked } => {
+                if revoked {
+                    println!("Revoked {id}");
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    anyhow::bail!("device `{id}` not found or already revoked");
                 }
-                other => unexpected(other),
             }
-        }
+            other => unexpected(other),
+        },
         ServerCmd::Audit { limit, json } => {
-            match ipc::request(socket, &Request::AuditList { limit: Some(limit) }).await? {
+            match transport
+                .request(&Request::AuditList { limit: Some(limit) })
+                .await?
+            {
                 Reply::AuditList { events } => {
                     if json {
                         println!("{}", serde_json::to_string(&events)?);
@@ -4738,7 +5424,7 @@ async fn server_cmd(socket: &Path, cmd: ServerCmd) -> Result<ExitCode> {
                 other => unexpected(other),
             }
         }
-        ServerCmd::CaInfo { json } => match ipc::request(socket, &Request::ServerCaInfo).await? {
+        ServerCmd::CaInfo { json } => match transport.request(&Request::ServerCaInfo).await? {
             Reply::ServerCaInfo {
                 ca_cert_pem,
                 ca_fingerprint,
@@ -5503,6 +6189,17 @@ mod tests {
             vec!["hey-computer", "server", "revoke", "dev-123"],
             vec!["hey-computer", "server", "audit", "--limit", "25"],
             vec!["hey-computer", "server", "ca-info", "--json"],
+            vec![
+                "hey-computer",
+                "enroll",
+                "--url",
+                "https://hc.example.com",
+                "--token",
+                "abc",
+                "--json",
+            ],
+            vec!["hey-computer", "renew-cert", "--json"],
+            vec!["hey-computer", "--remote", "status", "--json"],
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }

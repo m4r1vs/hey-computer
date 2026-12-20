@@ -1182,3 +1182,278 @@ async fn sec2_rate_limiter_enforces_429() {
 
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1c_thin_cli_and_transport_work_with_zero_local_state() {
+    use hey_computer::transport::{self, Transport};
+    use std::os::unix::fs::PermissionsExt;
+
+    let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let (server_cert_pem, server_key_pem) =
+        generate_self_signed_server_cert(&["localhost"], &[ip]).unwrap();
+    let cert_for_cfg = server_cert_pem.clone();
+    let key_for_cfg = server_key_pem.clone();
+
+    let server_mem_dir =
+        std::env::temp_dir().join(format!("hc-srv-m1c-mem-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&server_mem_dir);
+    std::fs::create_dir_all(&server_mem_dir).unwrap();
+    let server_mem_file = server_mem_dir.join("memory.md");
+    std::fs::write(&server_mem_file, "# Memory\n- server seed\n").unwrap();
+    let mem_for_cfg = server_mem_file.clone();
+
+    let h = ServerHarness::start(|cfg, dir| {
+        let cert_path = dir.join("api.crt");
+        let key_path = dir.join("api.key");
+        std::fs::write(&cert_path, &cert_for_cfg).unwrap();
+        std::fs::write(&key_path, &key_for_cfg).unwrap();
+        cfg.instructions.memory_file = mem_for_cfg;
+        cfg.server.api_listen = "127.0.0.1:0".to_string();
+        cfg.server.api_tls_cert = Some(cert_path);
+        cfg.server.api_tls_key = Some(key_path);
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+        cfg.server.auth_rate_limit_per_min = 60;
+    })
+    .await;
+
+    let api_base = format!("https://127.0.0.1:{}", h.handles.api_addr.unwrap().port());
+    let dash_base = format!(
+        "http://127.0.0.1:{}",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let server_ca_path = h.dir.join("api.crt");
+
+    // Mint enrollment token on the server's Unix socket.
+    let enroll_token = match ipc::request(
+        &h.socket,
+        &Request::DeviceCreateEnrollToken {
+            name: "thin-laptop".to_string(),
+            role: DeviceRole::HostNode,
+            capabilities: vec!["notify".to_string()],
+            ttl_secs: Some(300),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::EnrollToken { token, .. } => token,
+        other => panic!("expected EnrollToken, got {other:?}"),
+    };
+
+    // Completely empty client directory (no history.db, no socket, no memory.md).
+    let client_dir = std::env::temp_dir().join(format!("hc-thin-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&client_dir);
+    let client_state = client_dir.join("state");
+    let client_pki = client_dir.join("pki");
+    std::fs::create_dir_all(&client_state).unwrap();
+
+    let local_note = client_dir.join("snippet.txt");
+    std::fs::write(&local_note, "inline remote text").unwrap();
+    let local_png = client_dir.join("pixel.png");
+    let png_bytes: [u8; 67] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(&local_png, png_bytes).unwrap();
+
+    let client_cfg_path = client_dir.join("config.toml");
+    std::fs::write(
+        &client_cfg_path,
+        format!(
+            "state_dir = \"{}\"\n\n[client]\napi_url = \"{api_base}\"\ndashboard_url = \"{dash_base}\"\ncert_dir = \"{}\"\nserver_ca_cert = \"{}\"\nprefer_local_socket = false\nhost_name = \"thin-laptop\"\nlocation = \"travel\"\n",
+            client_state.display(),
+            client_pki.display(),
+            server_ca_path.display(),
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_hey-computer");
+    let run_cli = |args: &[&str]| -> std::process::Output {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env("HEY_COMPUTER_SOCKET", client_dir.join("nonexistent.sock"))
+            .env_remove("HEY_COMPUTER_API_URL")
+            .args(args);
+        cmd.output().expect("running hey-computer CLI")
+    };
+    let run_ok = |args: &[&str]| -> String {
+        let out = run_cli(args);
+        assert!(
+            out.status.success(),
+            "CLI {args:?} failed ({:?}):\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. Enroll over dashboard HTTP endpoint.
+    let cfg_str = client_cfg_path.display().to_string();
+    let pki_str = client_pki.display().to_string();
+    let enroll_out = run_ok(&[
+        "--config",
+        &cfg_str,
+        "enroll",
+        "--url",
+        &dash_base,
+        "--token",
+        &enroll_token,
+        "--cert-dir",
+        &pki_str,
+        "--json",
+    ]);
+    let enroll_json: serde_json::Value = serde_json::from_str(&enroll_out).unwrap();
+    let device_id = enroll_json["device_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        std::fs::metadata(client_pki.join("client.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(client_pki.join("client.crt").exists());
+    assert!(client_pki.join("ca.crt").exists());
+    assert!(client_pki.join("device.json").exists());
+
+    // 2. status
+    let status_out = run_ok(&["--config", &cfg_str, "status", "--json"]);
+    let status_json: serde_json::Value = serde_json::from_str(&status_out).unwrap();
+    assert!(status_json.get("agent").is_some(), "{status_out}");
+
+    // 3. ask with inline --file and --image
+    let note_str = local_note.display().to_string();
+    let png_str = local_png.display().to_string();
+    let ask_out = run_ok(&[
+        "--config",
+        &cfg_str,
+        "ask",
+        "--print",
+        "--file",
+        &note_str,
+        "--image",
+        &png_str,
+        "thin remote prompt",
+    ]);
+    assert!(ask_out.contains("thin remote prompt"), "{ask_out}");
+    assert!(
+        ask_out.contains("resource:inline://snippet.txt"),
+        "{ask_out}"
+    );
+    assert!(ask_out.contains("image:image/png"), "{ask_out}");
+
+    // Verify server persisted OriginContext with server-stamped device_id.
+    let turn = store::get_turn(&h.state_dir, 1).unwrap().unwrap();
+    assert_eq!(turn.origin_device_id.as_deref(), Some(device_id.as_str()));
+    assert_eq!(turn.origin_host.as_deref(), Some("thin-laptop"));
+    assert_eq!(turn.origin_location.as_deref(), Some("travel"));
+
+    // 4. last / history / recall
+    let last_out = run_ok(&["--config", &cfg_str, "last"]);
+    assert!(last_out.contains("thin remote prompt"), "{last_out}");
+
+    let hist_out = run_ok(&["--config", &cfg_str, "history", "--json"]);
+    let hist_json: serde_json::Value = serde_json::from_str(&hist_out).unwrap();
+    assert!(!hist_json["items"].as_array().unwrap().is_empty());
+
+    let recall_out = run_ok(&[
+        "--config",
+        &cfg_str,
+        "recall",
+        "--json",
+        "thin remote prompt",
+    ]);
+    let recall_json: serde_json::Value = serde_json::from_str(&recall_out).unwrap();
+    assert!(!recall_json.as_array().unwrap().is_empty());
+
+    // 5. schedule CRUD
+    let _ = run_ok(&[
+        "--config",
+        &cfg_str,
+        "schedule",
+        "add",
+        "remote-job",
+        "--schedule",
+        "every 24h",
+        "--prompt",
+        "ping",
+    ]);
+    let sched_list = run_ok(&["--config", &cfg_str, "schedule", "list", "--all", "--json"]);
+    assert!(sched_list.contains("remote-job"), "{sched_list}");
+    let _ = run_ok(&["--config", &cfg_str, "schedule", "pause", "remote-job"]);
+    let _ = run_ok(&["--config", &cfg_str, "schedule", "resume", "remote-job"]);
+    let _ = run_ok(&["--config", &cfg_str, "schedule", "remove", "remote-job"]);
+
+    // 6. memory show / add
+    let mem_show1 = run_ok(&["--config", &cfg_str, "memory", "show", "--json"]);
+    assert!(mem_show1.contains("server seed"), "{mem_show1}");
+    let _ = run_ok(&["--config", &cfg_str, "memory", "add", "remote fact"]);
+    let mem_show2 = run_ok(&["--config", &cfg_str, "memory", "show", "--json"]);
+    assert!(mem_show2.contains("remote fact"), "{mem_show2}");
+
+    // 7. draft list & projects list
+    let _ = run_ok(&["--config", &cfg_str, "draft", "list", "--json"]);
+    let _ = run_ok(&["--config", &cfg_str, "projects", "list", "--json"]);
+
+    // 8. renew-cert rotates cert and subsequent status succeeds.
+    let _ = run_ok(&["--config", &cfg_str, "renew-cert", "--json"]);
+    let _ = run_ok(&["--config", &cfg_str, "status", "--json"]);
+
+    // 9. Transport streaming ask + attach over remote mTLS WSS.
+    let client_cfg = Config::load(Some(&client_cfg_path)).unwrap();
+    let t = Transport::resolve(&client_cfg, None, false).unwrap();
+    assert!(t.is_remote());
+    let (stream_id, mut stream) = t
+        .ask_request(&Request::Ask {
+            text: "slow".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Typed,
+            reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
+            stream: true,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            origin: Some(transport::build_origin_context(&client_cfg, None)),
+        })
+        .await
+        .unwrap();
+    let (snap, attach_stream) = t.attach_request(stream_id).await.unwrap();
+    assert!(matches!(snap, Reply::ThreadSnapshot { .. }));
+    drop(attach_stream);
+    let _ = t
+        .request(&Request::Cancel {
+            id: Some(stream_id),
+            keep_coding: false,
+        })
+        .await
+        .unwrap();
+    let _ = stream.next(Some(Duration::from_secs(5))).await;
+
+    // Zero local history DB was created on the thin client!
+    assert!(
+        !client_state.join("history.db").exists(),
+        "thin client must never create a local history.db"
+    );
+
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&client_dir);
+    let _ = std::fs::remove_dir_all(&server_mem_dir);
+}

@@ -18,7 +18,12 @@ fn scratch(name: &str) -> PathBuf {
 fn hc_command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hey-computer"));
     cmd.env_remove("HEY_COMPUTER_AGENT_TURN")
-        .env_remove("HEY_COMPUTER_DEPTH");
+        .env_remove("HEY_COMPUTER_DEPTH")
+        .env_remove("HEY_COMPUTER_API_URL")
+        .env(
+            "HEY_COMPUTER_SOCKET",
+            std::env::temp_dir().join(format!("hc-cli-isolated-{}.sock", std::process::id())),
+        );
     cmd
 }
 

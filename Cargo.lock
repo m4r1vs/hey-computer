@@ -1604,6 +1604,7 @@ dependencies = [
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "webkit6",
+ "webpki-roots 1.0.12",
  "x509-parser 0.17.0",
 ]
 

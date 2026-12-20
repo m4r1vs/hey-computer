@@ -58,6 +58,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = "0.6"
 webkit6 = "0.6"
+webpki-roots = "1"
 x509-parser = { version = "0.17", features = ["verify"] }
 
 [dev-dependencies]
