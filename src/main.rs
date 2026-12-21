@@ -1411,6 +1411,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             return view_cmd(
                 cli.config.as_deref(),
                 cli.socket.as_deref(),
+                cli.remote,
                 target.as_deref(),
                 *turn_id,
                 schedule.as_deref(),
@@ -2058,6 +2059,7 @@ fn exec_viewer(opts: &ViewerLaunchArgs<'_>) -> Result<ExitCode> {
 async fn view_cmd(
     config_path: Option<&Path>,
     socket_path: Option<&Path>,
+    remote: bool,
     target: Option<&str>,
     turn_id: Option<u64>,
     schedule: Option<&str>,
@@ -2105,11 +2107,30 @@ async fn view_cmd(
         Some(path) => Config::load(Some(path))?,
         None => Config::load(None).unwrap_or_default(),
     };
-    let state_dir = config.state_dir()?;
+    let is_remote_mode = remote || config.is_remote_mode();
+    let transport = if is_remote_mode {
+        Some(transport::Transport::resolve(&config, socket_path, remote)?)
+    } else {
+        transport::Transport::resolve(&config, socket_path, false).ok()
+    };
 
     let mut fallback_turn_owned: Option<(u64, String, Vec<String>)> = None;
     if let Some(id) = resolved_turn_id {
-        let Some(turn) = store::get_turn(&state_dir, id)? else {
+        let fetched = if let Some(ref t) = transport {
+            match t.request(&Request::TurnGet { id }).await {
+                Ok(Reply::Turn { turn }) => turn.map(|b| *b),
+                Ok(other) => return unexpected(other),
+                Err(e) if !t.is_remote() && e.downcast_ref::<NotRunning>().is_some() => {
+                    let state_dir = config.state_dir()?;
+                    store::get_turn(&state_dir, id)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let state_dir = config.state_dir()?;
+            store::get_turn(&state_dir, id)?
+        };
+        let Some(turn) = fetched else {
             eprintln!("hey-computer: turn #{id} not found");
             return Ok(ExitCode::FAILURE);
         };
@@ -2119,11 +2140,31 @@ async fn view_cmd(
         }
         fallback_turn_owned = Some((turn.id, turn.answer, turn.denied));
     }
-    if let Some(sched_target) = schedule
-        && store::get_schedule(&state_dir, sched_target)?.is_none()
-    {
-        eprintln!("hey-computer: schedule `{sched_target}` not found");
-        return Ok(ExitCode::FAILURE);
+    if let Some(sched_target) = schedule {
+        let exists = if let Some(ref t) = transport {
+            match t
+                .request(&Request::ScheduleGet {
+                    target: sched_target.to_string(),
+                    recent_turns_limit: Some(0),
+                })
+                .await
+            {
+                Ok(Reply::ScheduleDetail { schedule, .. }) => schedule.is_some(),
+                Ok(other) => return unexpected(other),
+                Err(e) if !t.is_remote() && e.downcast_ref::<NotRunning>().is_some() => {
+                    let state_dir = config.state_dir()?;
+                    store::get_schedule(&state_dir, sched_target)?.is_some()
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let state_dir = config.state_dir()?;
+            store::get_schedule(&state_dir, sched_target)?.is_some()
+        };
+        if !exists {
+            eprintln!("hey-computer: schedule `{sched_target}` not found");
+            return Ok(ExitCode::FAILURE);
+        }
     }
     if let Some(path) = file.as_deref()
         && !path.exists()
@@ -3471,15 +3512,24 @@ async fn query_running_schedules(socket: &Path) -> Vec<u64> {
     }
 }
 
-fn enrich_schedule(
-    state_dir: &Path,
+async fn query_running_schedules_with_transport(transport: &transport::Transport) -> Vec<u64> {
+    let timeout = if transport.is_remote() {
+        std::time::Duration::from_millis(1500)
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    match tokio::time::timeout(timeout, transport.request(&Request::Status)).await {
+        Ok(Ok(Reply::Status(status))) => status.running_schedules,
+        _ => Vec::new(),
+    }
+}
+
+fn enrich_schedule_from_turns(
     job: store::ScheduleRecord,
+    turns: Vec<store::TurnRecord>,
     running_ids: &[u64],
     now_ms: i64,
-    recent_limit: usize,
 ) -> (ScheduleListEntry, Vec<ScheduleTurnSummary>) {
-    let turns =
-        store::list_turns_for_schedule_job(state_dir, &job, recent_limit).unwrap_or_default();
     let latest_turn_id = turns
         .iter()
         .find(|t| {
@@ -3557,6 +3607,18 @@ fn enrich_schedule(
     (entry, recent_turns)
 }
 
+fn enrich_schedule(
+    state_dir: &Path,
+    job: store::ScheduleRecord,
+    running_ids: &[u64],
+    now_ms: i64,
+    recent_limit: usize,
+) -> (ScheduleListEntry, Vec<ScheduleTurnSummary>) {
+    let turns =
+        store::list_turns_for_schedule_job(state_dir, &job, recent_limit).unwrap_or_default();
+    enrich_schedule_from_turns(job, turns, running_ids, now_ms)
+}
+
 async fn schedule_cmd(
     config: &Config,
     transport: &transport::Transport,
@@ -3599,7 +3661,15 @@ async fn schedule_cmd(
             };
             if json {
                 if transport.is_remote() {
-                    println!("{}", serde_json::to_string(&jobs)?);
+                    let running_ids = query_running_schedules_with_transport(transport).await;
+                    let now_ms = store::unix_timestamp_ms();
+                    let enriched: Vec<ScheduleListEntry> = jobs
+                        .into_iter()
+                        .map(|job| {
+                            enrich_schedule_from_turns(job, Vec::new(), &running_ids, now_ms).0
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string(&enriched)?);
                     return Ok(ExitCode::SUCCESS);
                 }
                 let state_dir = config.state_dir()?;
@@ -3998,6 +4068,7 @@ async fn schedule_cmd(
             view_cmd(
                 config_path,
                 cli_socket,
+                transport.is_direct_remote(),
                 None,
                 None,
                 target.as_deref(),
@@ -4097,7 +4168,7 @@ async fn ask(
 
     let accepted = match (text, resolve_attachments(files, images)) {
         (Ok(text), Ok(mut attachments)) => {
-            let origin = if transport.is_remote() {
+            let origin = if transport.is_direct_remote() {
                 attachments = attachments::inline_all(&attachments)?;
                 Some(transport::build_origin_context(config, None))
             } else {
@@ -5324,8 +5395,7 @@ async fn coding_cmd(
             let final_prompt = prompt_flag
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| (!prompt.is_empty()).then(|| prompt.join(" ")));
-            let is_remote_or_node =
-                transport.is_remote() || !transport::effective_api_url(config).is_empty();
+            let is_remote_or_node = transport.is_remote() || config.is_remote_mode();
             if is_remote_or_node {
                 let session_id = resolve_handback_id_without_db(id.as_deref(), pane.as_deref())?;
                 match transport
@@ -5524,7 +5594,7 @@ async fn coding_attach_cmd(
     coding::validate_managed_session_id(session_id)?;
     let remote = match transport {
         transport::Transport::Remote(r) => std::sync::Arc::clone(r),
-        transport::Transport::LocalSocket(_) => {
+        transport::Transport::LocalSocket(_) | transport::Transport::NodeProxySocket(_) => {
             std::sync::Arc::new(transport::RemoteClient::from_config(config).context(
                 "coding attach requires [client].api_url (or HEY_COMPUTER_API_URL) and enrolled mTLS credentials",
             )?)

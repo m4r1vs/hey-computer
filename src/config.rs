@@ -239,6 +239,12 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
+    /// Returns true when a remote server API URL is configured via
+    /// `[client].api_url` or the `HEY_COMPUTER_API_URL` environment variable.
+    pub fn is_remote(&self) -> bool {
+        !crate::transport::effective_api_url_from_client(self).is_empty()
+    }
+
     /// Resolve the effective client PKI directory (`<state_dir>/client-pki` when empty).
     pub fn effective_cert_dir(&self, state_dir: &Path) -> PathBuf {
         if self.cert_dir.as_os_str().is_empty() {
@@ -2017,6 +2023,15 @@ pub fn secs(value: f64) -> Option<Duration> {
 }
 
 impl Config {
+    /// Returns true when this host operates in remote thin-client or Host Node
+    /// mode (either `[client].api_url` / `HEY_COMPUTER_API_URL` is configured, or
+    /// `[node].enabled` is true). In remote mode, authoritative history/schedule/
+    /// project/memory state lives on the remote server and callers must never
+    /// silently fall back to a stale local `<state_dir>/history.db`.
+    pub fn is_remote_mode(&self) -> bool {
+        self.client.is_remote() || self.node.enabled
+    }
+
     /// `$XDG_CONFIG_HOME/hey-computer/config.toml` (or `~/.config/hey-computer/config.toml`
     /// on macOS before falling back to `dirs::config_dir()`).
     pub fn default_path() -> Option<PathBuf> {

@@ -18,8 +18,8 @@ use gtk4::glib;
 use hey_computer::config::Speak as SpeakConfig;
 use hey_computer::ipc;
 use hey_computer::protocol::{
-    InboxMessage, InputSource, PendingQuestion, Reply, Request, StatusNote, ThreadRunState,
-    WidgetSpec,
+    ActiveThreadSummary, InboxMessage, InputSource, PendingQuestion, Reply, Request, StatusNote,
+    ThreadRunState, WidgetSpec,
 };
 use hey_computer::render::{CodeHighlightCache, render_markdown_cached};
 use hey_computer::transport::{self, Transport, TransportStream};
@@ -467,7 +467,7 @@ pub fn spawn_ask_stream(
         let effective_transport = params
             .transport
             .unwrap_or_else(|| Transport::LocalSocket(params.socket.clone()));
-        let origin = if effective_transport.is_remote() {
+        let origin = if effective_transport.is_direct_remote() {
             Some(transport::build_origin_context(
                 &hey_computer::config::Config::load(None).unwrap_or_default(),
                 None,
@@ -637,14 +637,6 @@ pub fn spawn_attach_stream(
     Some(handle.abort_handle())
 }
 
-pub fn send_cancel_thread(
-    socket: PathBuf,
-    conversation_id: u64,
-    deliver: impl FnOnce(Result<Option<u64>>) + 'static,
-) {
-    send_cancel_thread_with_transport(Transport::LocalSocket(socket), conversation_id, deliver);
-}
-
 pub fn send_cancel_thread_with_transport(
     transport: Transport,
     conversation_id: u64,
@@ -680,20 +672,6 @@ pub fn send_cancel_thread_with_transport(
             deliver(res);
         }
     });
-}
-
-pub fn send_answer_question(
-    socket: PathBuf,
-    conversation_id: u64,
-    answer: String,
-    deliver: impl FnOnce(Result<()>) + 'static,
-) {
-    send_answer_question_with_transport(
-        Transport::LocalSocket(socket),
-        conversation_id,
-        answer,
-        deliver,
-    );
 }
 
 pub fn send_answer_question_with_transport(
@@ -734,24 +712,6 @@ pub fn send_answer_question_with_transport(
     });
 }
 
-pub fn send_queue_prompt(
-    socket: PathBuf,
-    prompt: String,
-    conversation_id: u64,
-    profile: Option<String>,
-    project: Option<String>,
-    deliver: impl FnOnce(Result<u64>) + 'static,
-) {
-    send_queue_prompt_with_transport(
-        Transport::LocalSocket(socket),
-        prompt,
-        conversation_id,
-        profile,
-        project,
-        deliver,
-    );
-}
-
 pub fn send_queue_prompt_with_transport(
     transport: Transport,
     prompt: String,
@@ -771,7 +731,7 @@ pub fn send_queue_prompt_with_transport(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     rt.spawn(async move {
-        let origin = if transport.is_remote() {
+        let origin = if transport.is_direct_remote() {
             Some(transport::build_origin_context(
                 &hey_computer::config::Config::load(None).unwrap_or_default(),
                 None,
@@ -912,11 +872,6 @@ pub fn spawn_tts_stream(
 
 /// Query currently running schedule IDs from the daemon (gracefully returning
 /// an empty set when the daemon is offline or slow).
-pub fn query_running_schedule_ids(socket: Option<&Path>) -> HashSet<u64> {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    query_running_schedule_ids_with_transport(t.as_ref())
-}
-
 pub fn query_running_schedule_ids_with_transport(transport: Option<&Transport>) -> HashSet<u64> {
     let Some(transport) = transport else {
         return HashSet::new();
@@ -937,12 +892,31 @@ pub fn query_running_schedule_ids_with_transport(transport: Option<&Transport>) 
     })
 }
 
-/// Send `Request::ScheduleRun` to the daemon.
-pub fn send_schedule_run(socket: Option<&Path>, target: &str) -> Result<String> {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    send_schedule_run_with_transport(t.as_ref(), target)
+/// Query live active thread states from the daemon over `transport` (used to
+/// overlay transient in-memory states like `waiting_coding` onto history feeds).
+pub fn query_live_active_threads_with_transport(
+    transport: Option<&Transport>,
+) -> Vec<ActiveThreadSummary> {
+    let Some(transport) = transport else {
+        return Vec::new();
+    };
+    let Ok(rt) = viewer_runtime() else {
+        return Vec::new();
+    };
+    let t = transport.clone();
+    let timeout_ms = if t.is_remote() { 1500 } else { 250 };
+    rt.block_on(async move {
+        let req_fut = t.request(&Request::Status);
+        let Ok(Ok(Reply::Status(status))) =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), req_fut).await
+        else {
+            return Vec::new();
+        };
+        status.active_threads
+    })
 }
 
+/// Send `Request::ScheduleRun` to the daemon.
 pub fn send_schedule_run_with_transport(
     transport: Option<&Transport>,
     target: &str,

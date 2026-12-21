@@ -62,16 +62,13 @@ use self::instance::{
     normalize_state_dir, resolve_initial_target, resolve_thread_target, try_focus_existing,
 };
 use self::loader::{
-    ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, load_project_detail,
-    load_project_summaries, load_schedule_detail, load_schedule_summaries, load_thread_for_turn,
-    preview_project_subpage, resolve_initial_thread,
+    ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, preview_project_subpage,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
     AskStreamParams, AttachStreamParams, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
-    query_running_schedule_ids, send_answer_question, send_cancel_thread,
-    send_projects_reload_best_effort, send_queue_prompt, send_schedule_reload_best_effort,
-    send_schedule_run, spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
+    send_projects_reload_best_effort, send_schedule_reload_best_effort, spawn_ask_stream,
+    spawn_attach_stream, spawn_tts_stream,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -337,6 +334,41 @@ struct AppState {
     external_editor_active: Cell<bool>,
     instance_handle: Option<ViewerInstanceHandle>,
     focus_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<FocusRequest>>>,
+}
+
+impl AppState {
+    fn is_remote_mode(&self) -> bool {
+        self.config.is_remote_mode()
+            || self
+                .transport
+                .as_ref()
+                .is_some_and(hey_computer::transport::Transport::is_remote)
+    }
+
+    /// Local `<state_dir>` eligible for direct `history.db` / local store reads
+    /// and writes. Always `None` in remote / Host Node mode so stale local
+    /// databases can never be read or mutated.
+    fn local_store_dir(&self) -> Option<&Path> {
+        (!self.is_remote_mode())
+            .then_some(self.state_dir.as_deref())
+            .flatten()
+    }
+
+    fn effective_transport(&self) -> Option<hey_computer::transport::Transport> {
+        self.transport.clone().or_else(|| {
+            (!self.is_remote_mode())
+                .then(|| {
+                    self.socket
+                        .clone()
+                        .map(hey_computer::transport::Transport::LocalSocket)
+                })
+                .flatten()
+        })
+    }
+}
+
+fn is_local_daemon_not_running(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ipc::NotRunning>().is_some()
 }
 
 const START_BRIDGE_JS: &str = r#"
@@ -1064,12 +1096,21 @@ fn absolutize_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn resolve_startup(
+fn resolve_startup_with_transport(
     cli: &Cli,
     config: &Config,
     state_dir: Option<&Path>,
     socket: Option<&Path>,
+    transport: Option<&hey_computer::transport::Transport>,
 ) -> Result<ResolvedStartup> {
+    let is_remote_mode = config.is_remote_mode()
+        || transport.is_some_and(hey_computer::transport::Transport::is_remote);
+    let local_db_dir = (!is_remote_mode).then_some(state_dir).flatten();
+    let fallback_socket_transport = (transport.is_none() && !is_remote_mode)
+        .then(|| socket.map(|p| hey_computer::transport::Transport::LocalSocket(p.to_path_buf())))
+        .flatten();
+    let effective_transport = transport.or(fallback_socket_transport.as_ref());
+
     let explicit_target = cli.turn_id.is_some()
         || cli.file.is_some()
         || cli.schedule.is_some()
@@ -1116,8 +1157,9 @@ fn resolve_startup(
         }
     }
 
-    let (initial_thread, mut latest_turn_id) = resolve_initial_thread(
-        state_dir,
+    let (initial_thread, mut latest_turn_id) = loader::resolve_initial_thread_with_transport(
+        local_db_dir,
+        effective_transport,
         effective_turn_id,
         effective_file.as_deref(),
         cli.drop_cap,
@@ -1146,17 +1188,21 @@ fn resolve_startup(
     let load_projects_eager = eager_all || effective_projects || effective_project.is_some();
 
     let running_ids = if effective_schedules || effective_schedule.is_some() {
-        query_running_schedule_ids(socket)
+        stream::query_running_schedule_ids_with_transport(effective_transport)
     } else {
         Default::default()
     };
     let schedules = if load_schedules_eager {
-        load_schedule_summaries(state_dir, &running_ids)
+        loader::load_schedule_summaries_with_transport(
+            local_db_dir,
+            effective_transport,
+            &running_ids,
+        )
     } else {
         Vec::new()
     };
     let projects_list = if load_projects_eager {
-        load_project_summaries(config, state_dir)
+        loader::load_project_summaries_with_transport(config, local_db_dir, effective_transport)
     } else {
         Vec::new()
     };
@@ -1168,7 +1214,12 @@ fn resolve_startup(
     let mut initial_project_slug = None;
 
     if let Some(ref slug) = effective_project {
-        match load_project_detail(config, state_dir, slug) {
+        match loader::load_project_detail_with_transport(
+            config,
+            local_db_dir,
+            effective_transport,
+            slug,
+        ) {
             Ok(Some(detail)) => {
                 initial_project_slug = Some(detail.summary.slug.clone());
                 project_detail = Some(detail);
@@ -1190,7 +1241,13 @@ fn resolve_startup(
     } else if effective_projects {
         initial_view = "projects_overview";
     } else if let Some(ref target) = effective_schedule {
-        match load_schedule_detail(state_dir, target, &running_ids, cli.drop_cap) {
+        match loader::load_schedule_detail_with_transport(
+            local_db_dir,
+            effective_transport,
+            target,
+            &running_ids,
+            cli.drop_cap,
+        ) {
             Ok(Some(detail)) => {
                 if let Some(lt_id) = detail.latest_turn.as_ref().and_then(|t| t.turn_id) {
                     latest_turn_id = Some(lt_id);
@@ -1277,8 +1334,7 @@ fn persist_view_state(state: &AppState) {
             Some(v) => v,
             None => {
                 let queried = state
-                    .state_dir
-                    .as_deref()
+                    .local_store_dir()
                     .and_then(|dir| store::is_turn_hidden(dir, turn_id).ok())
                     .unwrap_or(false);
                 state
@@ -1382,13 +1438,14 @@ fn persist_view_state_async(state: &Rc<AppState>) {
                 continue;
             }
             let state_dir = state_clone.state_dir.clone();
+            let local_db_dir = state_clone.local_store_dir().map(Path::to_path_buf);
             let to_save = next_state.clone();
             let outcome = gio::spawn_blocking(move || -> (Option<(u64, bool)>, Result<bool>) {
                 let mut learned_hidden = None;
                 if let Some(tid) = turn_id_for_check
                     && cached_hidden.is_none()
                 {
-                    let hidden = state_dir
+                    let hidden = local_db_dir
                         .as_deref()
                         .and_then(|dir| store::is_turn_hidden(dir, tid).ok())
                         .unwrap_or(false);
@@ -1442,14 +1499,32 @@ pub fn run() -> Result<()> {
 
     let state_dir = cli.state_dir.clone().or_else(|| config.state_dir().ok());
     let socket = ipc::socket_path(cli.socket.as_deref()).ok();
+    let is_remote_mode = config.is_remote_mode();
     let transport =
-        hey_computer::transport::Transport::resolve(&config, cli.socket.as_deref(), false).ok();
+        match hey_computer::transport::Transport::resolve(&config, cli.socket.as_deref(), false) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                if is_remote_mode {
+                    eprintln!(
+                        "hey-computer-viewer: warning initializing remote transport: {err:#}"
+                    );
+                }
+                None
+            }
+        };
+    let local_store_dir = (!is_remote_mode).then_some(state_dir.as_deref()).flatten();
     let vault = (!config.instructions.vault.as_os_str().is_empty())
         .then(|| config.instructions.vault.clone());
     let skills_dir = config.user_skills_dir();
     let assets_dir = resolve_assets_dir();
 
-    let startup = resolve_startup(&cli, &config, state_dir.as_deref(), socket.as_deref())?;
+    let startup = resolve_startup_with_transport(
+        &cli,
+        &config,
+        state_dir.as_deref(),
+        socket.as_deref(),
+        transport.as_ref(),
+    )?;
     let initial_thread = startup.thread;
     let latest_turn_id = startup.latest_turn_id;
     let initial_view = startup.initial_view;
@@ -1466,8 +1541,7 @@ pub fn run() -> Result<()> {
     let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
     let history_feed = if load_history_eager {
         query_history_feed_with_live_status_transport(
-            state_dir.as_deref(),
-            socket.as_deref(),
+            local_store_dir,
             transport.as_ref(),
             initial_recall_query,
             30,
@@ -1481,7 +1555,7 @@ pub fn run() -> Result<()> {
     let theme_mode_str = cli.force_theme.map_or("auto", ForceTheme::as_str);
     let initial_palette = load_wallpaper_palette();
     let today_journal = format!("Journal/{}.md", store::local_today_ymd());
-    let activated_day_plan_dates = load_activated_day_plan_dates(state_dir.as_deref());
+    let activated_day_plan_dates = load_activated_day_plan_dates(local_store_dir);
     let available_profiles = build_available_profiles(&config);
     let profile_thinking_labels = build_profile_thinking_labels(&config);
     let remarkable_available = is_remarkable_available(&config.present);
@@ -1930,11 +2004,12 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             while let Some(req) = focus_rx.recv().await {
                 if let ViewerTarget::Thread { conversation_id } = req.target
                     && state_focus.active_stream_abort.borrow().is_none()
-                    && let Some(dir) = state_focus.state_dir.clone()
                 {
                     let target_tid = req.turn_id.unwrap_or(conversation_id);
                     let cur_tid = state_focus.latest_turn_id.get();
                     if cur_tid != Some(target_tid) {
+                        let local_dir = state_focus.local_store_dir().map(Path::to_path_buf);
+                        let transport = state_focus.effective_transport();
                         let drop_cap = state_focus.cli.drop_cap;
                         let st = Rc::clone(&state_focus);
                         let wv = wv_focus.clone();
@@ -1943,8 +2018,13 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
                         st.thread_load_gen.set(load_gen);
                         glib::spawn_future_local(async move {
                             let outcome = gio::spawn_blocking(move || {
-                                let loaded = load_thread_for_turn(&dir, target_tid, drop_cap)?;
-                                let dates = load_activated_day_plan_dates(Some(&dir));
+                                let loaded = loader::load_thread_for_turn_with_transport(
+                                    local_dir.as_deref(),
+                                    transport.as_ref(),
+                                    target_tid,
+                                    drop_cap,
+                                )?;
+                                let dates = load_activated_day_plan_dates(local_dir.as_deref());
                                 Ok::<_, anyhow::Error>((loaded, dates))
                             })
                             .await;
@@ -2058,49 +2138,6 @@ fn start_tts(state: &Rc<AppState>, webview: &WebView, text: String) {
     );
 }
 
-const LIVE_STATUS_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_LIVE_STATUS_REPLY_BYTES: u64 = 4 * 1024 * 1024;
-
-fn thread_run_state_as_str(state: ThreadRunState) -> &'static str {
-    match state {
-        ThreadRunState::NeedsAttention => "needs_attention",
-        ThreadRunState::Running => "running",
-        ThreadRunState::WaitingCoding => "waiting_coding",
-        ThreadRunState::Queued => "queued",
-    }
-}
-
-/// Query live active thread states from the daemon via `Request::Status` with a
-/// short timeout so an offline or slow daemon never slows the viewer.
-fn query_live_active_threads(socket: Option<&Path>) -> Vec<ActiveThreadSummary> {
-    let Some(path) = socket else {
-        return Vec::new();
-    };
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else {
-        return Vec::new();
-    };
-    let _ = stream.set_write_timeout(Some(LIVE_STATUS_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(LIVE_STATUS_TIMEOUT));
-
-    let mut payload = hey_computer::protocol::encode(&Request::Status);
-    payload.push('\n');
-    if std::io::Write::write_all(&mut stream, payload.as_bytes()).is_err() {
-        return Vec::new();
-    }
-
-    let mut line = String::new();
-    let mut reader =
-        std::io::BufReader::new(std::io::Read::take(stream, MAX_LIVE_STATUS_REPLY_BYTES));
-    if std::io::BufRead::read_line(&mut reader, &mut line).is_err() {
-        return Vec::new();
-    }
-
-    match serde_json::from_str::<Reply>(line.trim()) {
-        Ok(Reply::Status(status)) => status.active_threads,
-        _ => Vec::new(),
-    }
-}
-
 /// Overlay live daemon `ThreadRunState` onto SQLite-backed `ViewerHistoryFeed`
 /// active threads so transient in-memory states like `waiting_coding` (which
 /// intentionally keep SQLite `turns.status = 'running'`) appear accurately in
@@ -2152,30 +2189,24 @@ fn overlay_live_active_thread_statuses(feed: &mut ViewerHistoryFeed, live: &[Act
         });
 }
 
-fn query_history_feed_with_live_status(
-    state_dir: Option<&Path>,
-    socket: Option<&Path>,
-    query: &str,
-    limit: usize,
-) -> ViewerHistoryFeed {
-    let mut feed = loader::query_history_feed_with_transport(state_dir, None, query, limit);
-    if !feed.active_threads.is_empty() {
-        let live = query_live_active_threads(socket);
-        overlay_live_active_thread_statuses(&mut feed, &live);
+fn thread_run_state_as_str(state: ThreadRunState) -> &'static str {
+    match state {
+        ThreadRunState::NeedsAttention => "needs_attention",
+        ThreadRunState::Running => "running",
+        ThreadRunState::WaitingCoding => "waiting_coding",
+        ThreadRunState::Queued => "queued",
     }
-    feed
 }
 
 fn query_history_feed_with_live_status_transport(
     state_dir: Option<&Path>,
-    socket: Option<&Path>,
     transport: Option<&hey_computer::transport::Transport>,
     query: &str,
     limit: usize,
 ) -> ViewerHistoryFeed {
     let mut feed = loader::query_history_feed_with_transport(state_dir, transport, query, limit);
-    if transport.is_none_or(|t| !t.is_remote()) && !feed.active_threads.is_empty() {
-        let live = query_live_active_threads(socket);
+    if !feed.active_threads.is_empty() {
+        let live = stream::query_live_active_threads_with_transport(transport);
         overlay_live_active_thread_statuses(&mut feed, &live);
     }
     feed
@@ -2194,16 +2225,16 @@ fn dispatch_history_refresh(
     } else {
         state.history_search_gen.get()
     };
-    let state_dir = state.state_dir.clone();
-    let socket = state.socket.clone();
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
     let wv = webview.clone();
     let state_clone = Rc::clone(state);
     glib::spawn_future_local(async move {
         let query_for_bg = query.clone();
         let feed = gio::spawn_blocking(move || {
-            query_history_feed_with_live_status(
-                state_dir.as_deref(),
-                socket.as_deref(),
+            query_history_feed_with_live_status_transport(
+                local_dir.as_deref(),
+                transport.as_ref(),
                 &query_for_bg,
                 30,
             )
@@ -2239,19 +2270,14 @@ fn dispatch_startup_warmup(state: &Rc<AppState>, webview: &WebView) {
 }
 
 fn dispatch_schedules_refresh(state: &Rc<AppState>, webview: &WebView) {
-    let state_dir = state.state_dir.clone();
-    let socket = state.socket.clone();
-    let transport = state.transport.clone();
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
     let wv = webview.clone();
     glib::spawn_future_local(async move {
         let schedules = gio::spawn_blocking(move || {
-            let running = if let Some(ref t) = transport {
-                stream::query_running_schedule_ids_with_transport(Some(t))
-            } else {
-                query_running_schedule_ids(socket.as_deref())
-            };
+            let running = stream::query_running_schedule_ids_with_transport(transport.as_ref());
             loader::load_schedule_summaries_with_transport(
-                state_dir.as_deref(),
+                local_dir.as_deref(),
                 transport.as_ref(),
                 &running,
             )
@@ -2274,9 +2300,8 @@ fn dispatch_open_schedule(
     window: &gtk4::ApplicationWindow,
     target: String,
 ) {
-    let state_dir = state.state_dir.clone();
-    let socket = state.socket.clone();
-    let transport = state.transport.clone();
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
     let drop_cap = state.cli.drop_cap;
     let wv = webview.clone();
     let win = window.clone();
@@ -2284,13 +2309,9 @@ fn dispatch_open_schedule(
     let target_for_err = target.clone();
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
-            let running = if let Some(ref t) = transport {
-                stream::query_running_schedule_ids_with_transport(Some(t))
-            } else {
-                query_running_schedule_ids(socket.as_deref())
-            };
+            let running = stream::query_running_schedule_ids_with_transport(transport.as_ref());
             loader::load_schedule_detail_with_transport(
-                state_dir.as_deref(),
+                local_dir.as_deref(),
                 transport.as_ref(),
                 &target,
                 &running,
@@ -2355,14 +2376,14 @@ fn dispatch_open_schedule(
 
 fn dispatch_projects_refresh(state: &Rc<AppState>, webview: &WebView, include_all: bool) {
     let config = effective_memory_config(state);
-    let state_dir = state.state_dir.clone();
-    let transport = state.transport.clone();
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
     let wv = webview.clone();
     glib::spawn_future_local(async move {
         let projects_list = gio::spawn_blocking(move || {
             loader::load_project_summaries_with_transport(
                 &config,
-                state_dir.as_deref(),
+                local_dir.as_deref(),
                 transport.as_ref(),
             )
         })
@@ -2386,8 +2407,8 @@ fn dispatch_open_project(
     slug: String,
 ) {
     let config = effective_memory_config(state);
-    let state_dir = state.state_dir.clone();
-    let transport = state.transport.clone();
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
     let wv = webview.clone();
     let win = window.clone();
     let state_clone = Rc::clone(state);
@@ -2396,7 +2417,7 @@ fn dispatch_open_project(
         let result = gio::spawn_blocking(move || {
             loader::load_project_detail_with_transport(
                 &config,
-                state_dir.as_deref(),
+                local_dir.as_deref(),
                 transport.as_ref(),
                 &slug,
             )
@@ -2686,28 +2707,77 @@ fn handle_ipc_message(
                 .unwrap_or("")
                 .to_string();
             let config = effective_memory_config(state);
-            let Some(dir) = state.state_dir.clone() else {
+            let is_remote_mode = state.is_remote_mode();
+            let local_dir = state.local_store_dir().map(Path::to_path_buf);
+            let transport = state.effective_transport();
+            let socket = state.socket.clone();
+            if transport.is_none() && local_dir.is_none() {
                 dispatch_to_js(
                     webview,
                     &json!({
                         "type": "project_memory_error",
                         "slug": slug,
-                        "message": "No state directory configured",
+                        "message": if is_remote_mode {
+                            "No remote transport available"
+                        } else {
+                            "No state directory configured"
+                        },
                     }),
                 );
                 return;
-            };
-            let socket = state.socket.clone();
+            }
             let wv = webview.clone();
             let slug_for_cb = slug.clone();
             glib::spawn_future_local(async move {
                 let outcome =
                     gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
                         projects::validate_slug(&slug)?;
+                        if let Some(ref t) = transport {
+                            match stream::send_rpc_blocking(
+                                t,
+                                &Request::ProjectMemoryWrite {
+                                    slug: slug.clone(),
+                                    content: content.clone(),
+                                },
+                            ) {
+                                Ok(Reply::MemoryWritten { .. }) => {
+                                    return match stream::send_rpc_blocking(
+                                        t,
+                                        &Request::ProjectGet { slug: slug.clone() },
+                                    )? {
+                                        Reply::ProjectDetail { detail: Some(d) } => Ok(d.memory),
+                                        Reply::ProjectDetail { detail: None } => {
+                                            anyhow::bail!("project `{slug}` not found")
+                                        }
+                                        Reply::Error { message } => anyhow::bail!("{message}"),
+                                        other => {
+                                            anyhow::bail!("unexpected project reply: {other:?}")
+                                        }
+                                    };
+                                }
+                                Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
+                                Ok(other) => {
+                                    anyhow::bail!(
+                                        "unexpected project memory write reply: {other:?}"
+                                    )
+                                }
+                                Err(err) => {
+                                    if is_remote_mode
+                                        || t.is_remote()
+                                        || !is_local_daemon_not_running(&err)
+                                    {
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                        }
+                        let Some(dir) = local_dir.as_deref() else {
+                            anyhow::bail!("No state directory configured");
+                        };
                         let _ =
-                            projects::write_project_memory(&config, &dir, &slug, &content, true)?;
+                            projects::write_project_memory(&config, dir, &slug, &content, true)?;
                         send_projects_reload_best_effort(socket.as_deref());
-                        projects::inspect_project_memory(&config, &dir, &slug)
+                        projects::inspect_project_memory(&config, dir, &slug)
                     })
                     .await;
                 match outcome {
@@ -2977,8 +3047,9 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            let transport = state.transport.clone();
-            let state_dir = state.state_dir.clone();
+            let transport = state.effective_transport();
+            let is_remote_mode = state.is_remote_mode();
+            let local_dir = state.local_store_dir().map(Path::to_path_buf);
             let wv = webview.clone();
             let state_clone = Rc::clone(state);
             let slug_for_cb = slug.clone();
@@ -2991,7 +3062,10 @@ fn handle_ipc_message(
                     ) {
                         Ok(msg) => Ok(msg),
                         Err(err) => {
-                            if let Some(ref dir) = state_dir {
+                            if !is_remote_mode
+                                && is_local_daemon_not_running(&err)
+                                && let Some(ref dir) = local_dir
+                            {
                                 let _ =
                                     store::tag_conversation_project(dir, conv_id, slug.as_deref())?;
                                 Ok(match slug {
@@ -3070,7 +3144,7 @@ fn handle_ipc_message(
             let state_clone = Rc::clone(state);
             let id_for_cb = session_id.clone();
             let action_name = if is_takeover { "takeover" } else { "handback" };
-            let transport = state.transport.clone();
+            let transport = state.effective_transport();
             glib::spawn_future_local(async move {
                 let req = if is_takeover {
                     Request::CodingTakeover { id: session_id }
@@ -3146,23 +3220,36 @@ fn handle_ipc_message(
         }
         "load_memory" => {
             let mem_cfg = effective_memory_config(state);
-            let transport = state.transport.clone();
+            let is_remote_mode = state.is_remote_mode();
+            let transport = state.effective_transport();
             let wv = webview.clone();
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
-                    if let Some(t) = transport.as_ref().filter(|t| t.is_remote()) {
+                    if let Some(ref t) = transport {
                         match stream::send_rpc_blocking(
                             t,
                             &hey_computer::protocol::Request::MemoryInspect,
-                        )? {
-                            hey_computer::protocol::Reply::MemorySnapshot { snapshot } => {
-                                Ok(snapshot)
+                        ) {
+                            Ok(hey_computer::protocol::Reply::MemorySnapshot { snapshot }) => {
+                                return Ok(snapshot);
                             }
-                            other => anyhow::bail!("unexpected memory reply: {other:?}"),
+                            Ok(hey_computer::protocol::Reply::Error { message }) => {
+                                anyhow::bail!("{message}");
+                            }
+                            Ok(other) => anyhow::bail!("unexpected memory reply: {other:?}"),
+                            Err(err) => {
+                                if is_remote_mode
+                                    || t.is_remote()
+                                    || !is_local_daemon_not_running(&err)
+                                {
+                                    return Err(err);
+                                }
+                            }
                         }
-                    } else {
-                        hey_computer::memory::inspect_memory(&mem_cfg)
+                    } else if is_remote_mode {
+                        anyhow::bail!("No remote transport available");
                     }
+                    hey_computer::memory::inspect_memory(&mem_cfg)
                 })
                 .await;
                 match outcome {
@@ -3199,31 +3286,53 @@ fn handle_ipc_message(
                 .unwrap_or("")
                 .to_string();
             let mem_cfg = effective_memory_config(state);
+            let is_remote_mode = state.is_remote_mode();
             let socket = state.socket.clone();
-            let transport = state.transport.clone();
+            let transport = state.effective_transport();
             let wv = webview.clone();
             glib::spawn_future_local(async move {
                 let outcome =
                     gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
-                        if let Some(t) = transport.as_ref().filter(|t| t.is_remote()) {
+                        if let Some(ref t) = transport {
                             match stream::send_rpc_blocking(
                                 t,
-                                &hey_computer::protocol::Request::MemoryWrite { content },
-                            )? {
-                                hey_computer::protocol::Reply::MemoryWritten { .. } => {}
-                                other => {
-                                    anyhow::bail!("unexpected memory write reply: {other:?}")
+                                &hey_computer::protocol::Request::MemoryWrite {
+                                    content: content.clone(),
+                                },
+                            ) {
+                                Ok(hey_computer::protocol::Reply::MemoryWritten { .. }) => {
+                                    return match stream::send_rpc_blocking(
+                                        t,
+                                        &hey_computer::protocol::Request::MemoryInspect,
+                                    )? {
+                                        hey_computer::protocol::Reply::MemorySnapshot {
+                                            snapshot,
+                                        } => Ok(snapshot),
+                                        hey_computer::protocol::Reply::Error { message } => {
+                                            anyhow::bail!("{message}")
+                                        }
+                                        other => {
+                                            anyhow::bail!("unexpected memory reply: {other:?}")
+                                        }
+                                    };
+                                }
+                                Ok(hey_computer::protocol::Reply::Error { message }) => {
+                                    anyhow::bail!("{message}");
+                                }
+                                Ok(other) => {
+                                    anyhow::bail!("unexpected memory write reply: {other:?}");
+                                }
+                                Err(err) => {
+                                    if is_remote_mode
+                                        || t.is_remote()
+                                        || !is_local_daemon_not_running(&err)
+                                    {
+                                        return Err(err);
+                                    }
                                 }
                             }
-                            return match stream::send_rpc_blocking(
-                                t,
-                                &hey_computer::protocol::Request::MemoryInspect,
-                            )? {
-                                hey_computer::protocol::Reply::MemorySnapshot { snapshot } => {
-                                    Ok(snapshot)
-                                }
-                                other => anyhow::bail!("unexpected memory reply: {other:?}"),
-                            };
+                        } else if is_remote_mode {
+                            anyhow::bail!("No remote transport available");
                         }
                         let _ =
                             hey_computer::memory::write_mutable_memory(&mem_cfg, &content, true)?;
@@ -3282,8 +3391,10 @@ fn handle_ipc_message(
             if target.is_empty() {
                 return;
             }
-            let state_dir = state.state_dir.clone();
+            let is_remote_mode = state.is_remote_mode();
+            let local_dir = state.local_store_dir().map(Path::to_path_buf);
             let socket = state.socket.clone();
+            let transport = state.effective_transport();
             let wv = webview.clone();
             let win = window.clone();
             let state_clone = Rc::clone(state);
@@ -3293,14 +3404,51 @@ fn handle_ipc_message(
                 let outcome = gio::spawn_blocking(move || -> Result<(String, bool)> {
                     match action_clone.as_str() {
                         "run" => {
-                            let message = send_schedule_run(socket.as_deref(), &target_clone)?;
+                            let message = stream::send_schedule_run_with_transport(
+                                transport.as_ref(),
+                                &target_clone,
+                            )?;
                             Ok((message, false))
                         }
                         "pause" | "resume" => {
-                            let Some(dir) = state_dir.as_deref() else {
+                            let enable = action_clone == "resume";
+                            if let Some(ref t) = transport {
+                                match stream::send_rpc_blocking(
+                                    t,
+                                    &Request::ScheduleSetEnabled {
+                                        target: target_clone.clone(),
+                                        enabled: enable,
+                                    },
+                                ) {
+                                    Ok(Reply::Schedule { schedule: job }) => {
+                                        return Ok((
+                                            format!(
+                                                "{} schedule `{}`",
+                                                if enable { "Resumed" } else { "Paused" },
+                                                job.name
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                    Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
+                                    Ok(other) => {
+                                        anyhow::bail!("unexpected schedule toggle reply: {other:?}")
+                                    }
+                                    Err(err) => {
+                                        if is_remote_mode
+                                            || t.is_remote()
+                                            || !is_local_daemon_not_running(&err)
+                                        {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            } else if is_remote_mode {
+                                anyhow::bail!("No remote transport available");
+                            }
+                            let Some(dir) = local_dir.as_deref() else {
                                 anyhow::bail!("No state directory configured");
                             };
-                            let enable = action_clone == "resume";
                             let next_run_at = if enable {
                                 let Some(existing) = store::get_schedule(dir, &target_clone)?
                                 else {
@@ -3330,7 +3478,31 @@ fn handle_ipc_message(
                             ))
                         }
                         "remove" => {
-                            let Some(dir) = state_dir.as_deref() else {
+                            if let Some(ref t) = transport {
+                                match stream::send_rpc_blocking(
+                                    t,
+                                    &Request::ScheduleRemove {
+                                        target: target_clone.clone(),
+                                    },
+                                ) {
+                                    Ok(Reply::Ok { message }) => return Ok((message, true)),
+                                    Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
+                                    Ok(other) => {
+                                        anyhow::bail!("unexpected schedule remove reply: {other:?}")
+                                    }
+                                    Err(err) => {
+                                        if is_remote_mode
+                                            || t.is_remote()
+                                            || !is_local_daemon_not_running(&err)
+                                        {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            } else if is_remote_mode {
+                                anyhow::bail!("No remote transport available");
+                            }
+                            let Some(dir) = local_dir.as_deref() else {
                                 anyhow::bail!("No state directory configured");
                             };
                             let Some(job) = store::get_schedule(dir, &target_clone)? else {
@@ -3666,8 +3838,8 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            let Some(socket_path) = state.socket.clone() else {
-                let err_msg = "No daemon socket path configured".to_string();
+            let Some(transport) = state.effective_transport() else {
+                let err_msg = "No daemon transport configured".to_string();
                 dispatch_to_js(
                     webview,
                     &json!({
@@ -3684,8 +3856,8 @@ fn handle_ipc_message(
             };
             let wv = webview.clone();
             let state_clone = Rc::clone(state);
-            send_queue_prompt(
-                socket_path,
+            stream::send_queue_prompt_with_transport(
+                transport,
                 prompt,
                 conv_id,
                 profile,
@@ -3808,8 +3980,8 @@ fn handle_ipc_message(
                 );
                 return;
             };
-            let Some(socket_path) = state.socket.clone() else {
-                let err_msg = "No daemon socket path configured";
+            let Some(transport) = state.effective_transport() else {
+                let err_msg = "No daemon transport configured";
                 dispatch_to_js(
                     webview,
                     &json!({
@@ -3831,7 +4003,7 @@ fn handle_ipc_message(
             let wv = webview.clone();
             let win = window.clone();
             let state_clone = Rc::clone(state);
-            send_cancel_thread(socket_path, target_id, move |res| match res {
+            stream::send_cancel_thread_with_transport(transport, target_id, move |res| match res {
                 Ok(Some(_cancelled_id)) => {
                     if state_clone.active_stream_seq.get() == 0 {
                         reload_current_thread_best_effort(&state_clone, &wv, &win);
@@ -3929,8 +4101,8 @@ fn handle_ipc_message(
                 );
                 return;
             }
-            let Some(socket_path) = state.socket.clone() else {
-                let err_msg = "No daemon socket path configured".to_string();
+            let Some(transport) = state.effective_transport() else {
+                let err_msg = "No daemon transport configured".to_string();
                 dispatch_to_js(
                     webview,
                     &json!({
@@ -3947,31 +4119,33 @@ fn handle_ipc_message(
             };
             let wv = webview.clone();
             let state_clone = Rc::clone(state);
-            send_answer_question(socket_path, conv_id, answer, move |res| match res {
-                Ok(()) => {
-                    if state_clone.active_stream_seq.get() == 0 {
-                        start_attach_stream(&state_clone, &wv, conv_id);
+            stream::send_answer_question_with_transport(transport, conv_id, answer, move |res| {
+                match res {
+                    Ok(()) => {
+                        if state_clone.active_stream_seq.get() == 0 {
+                            start_attach_stream(&state_clone, &wv, conv_id);
+                        }
+                        dispatch_history_refresh(&state_clone, &wv, String::new(), false);
                     }
-                    dispatch_history_refresh(&state_clone, &wv, String::new(), false);
-                }
-                Err(err) => {
-                    let err_msg = format!("{err:#}");
-                    dispatch_to_js(
-                        &wv,
-                        &json!({
-                            "type": "question_answer_error",
-                            "conversationId": conv_id,
-                            "message": &err_msg,
-                        }),
-                    );
-                    dispatch_to_js(
-                        &wv,
-                        &json!({
-                            "type": "toast",
-                            "kind": "error",
-                            "message": format!("Failed sending reply: {err_msg}"),
-                        }),
-                    );
+                    Err(err) => {
+                        let err_msg = format!("{err:#}");
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "question_answer_error",
+                                "conversationId": conv_id,
+                                "message": &err_msg,
+                            }),
+                        );
+                        dispatch_to_js(
+                            &wv,
+                            &json!({
+                                "type": "toast",
+                                "kind": "error",
+                                "message": format!("Failed sending reply: {err_msg}"),
+                            }),
+                        );
+                    }
                 }
             });
         }
@@ -4121,9 +4295,11 @@ fn handle_ipc_message(
             let Some(turn_id) = parse_optional_u64(msg.turn_id.as_ref().or(msg.id.as_ref())) else {
                 return;
             };
-            let Some(dir) = state.state_dir.clone() else {
+            let local_dir = state.local_store_dir().map(Path::to_path_buf);
+            let transport = state.effective_transport();
+            if local_dir.is_none() && transport.is_none() {
                 return;
-            };
+            }
             let load_gen = state.thread_load_gen.get().wrapping_add(1);
             state.thread_load_gen.set(load_gen);
             let drop_cap = state.cli.drop_cap;
@@ -4134,12 +4310,12 @@ fn handle_ipc_message(
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
                     let loaded = loader::load_thread_for_turn_with_transport(
-                        Some(&dir),
-                        None,
+                        local_dir.as_deref(),
+                        transport.as_ref(),
                         turn_id,
                         drop_cap,
                     )?;
-                    let dates = load_activated_day_plan_dates(Some(&dir));
+                    let dates = load_activated_day_plan_dates(local_dir.as_deref());
                     Ok::<_, anyhow::Error>((loaded, dates))
                 })
                 .await;
@@ -6369,7 +6545,7 @@ fn update_active_widget_data_async(
 ) {
     let updated_turn = update_active_widget_data_in_memory(state, widget_kind, target_id, new_data);
     if let Some((Some(turn_id), widgets)) = updated_turn
-        && let Some(state_dir) = state.state_dir.clone()
+        && let Some(state_dir) = state.local_store_dir().map(Path::to_path_buf)
         && let Ok(turn_id_i64) = i64::try_from(turn_id)
     {
         glib::spawn_future_local(async move {
@@ -6984,17 +7160,24 @@ fn reload_current_thread_best_effort(
     else {
         return;
     };
-    let Some(dir) = state.state_dir.clone() else {
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
+    if local_dir.is_none() && transport.is_none() {
         return;
-    };
+    }
     let drop_cap = state.cli.drop_cap;
     let wv = webview.clone();
     let win = window.clone();
     let state_clone = Rc::clone(state);
     glib::spawn_future_local(async move {
         let outcome = gio::spawn_blocking(move || {
-            let loaded = load_thread_for_turn(&dir, turn_id, drop_cap)?;
-            let dates = load_activated_day_plan_dates(Some(&dir));
+            let loaded = loader::load_thread_for_turn_with_transport(
+                local_dir.as_deref(),
+                transport.as_ref(),
+                turn_id,
+                drop_cap,
+            )?;
+            let dates = load_activated_day_plan_dates(local_dir.as_deref());
             Ok::<_, anyhow::Error>((loaded, dates))
         })
         .await;
@@ -7466,7 +7649,9 @@ fn handle_stream_ui_event(
         } => {
             clear_stream_slot_if_current(state, seq);
             let target_turn_id = state.latest_turn_id.get().unwrap_or(conversation_id);
-            let Some(dir) = state.state_dir.clone() else {
+            let local_dir = state.local_store_dir().map(Path::to_path_buf);
+            let transport = state.effective_transport();
+            if local_dir.is_none() && transport.is_none() {
                 state.active_conversation_id.set(None);
                 dispatch_to_js(
                     webview,
@@ -7477,14 +7662,19 @@ fn handle_stream_ui_event(
                     }),
                 );
                 return;
-            };
+            }
             let drop_cap = state.cli.drop_cap;
             let wv = webview.clone();
             let state_clone = Rc::clone(state);
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
-                    let loaded = load_thread_for_turn(&dir, target_turn_id, drop_cap)?;
-                    let dates = load_activated_day_plan_dates(Some(&dir));
+                    let loaded = loader::load_thread_for_turn_with_transport(
+                        local_dir.as_deref(),
+                        transport.as_ref(),
+                        target_turn_id,
+                        drop_cap,
+                    )?;
+                    let dates = load_activated_day_plan_dates(local_dir.as_deref());
                     Ok::<_, anyhow::Error>((loaded, dates))
                 })
                 .await;
@@ -7529,9 +7719,10 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
     if state.cli.snapshot.is_some() {
         return;
     }
-    let Some(socket_path) = state.socket.clone() else {
+    let Some(transport) = state.effective_transport() else {
         return;
     };
+    let socket_path = state.socket.clone().unwrap_or_default();
 
     detach_active_stream(state);
 
@@ -7589,8 +7780,8 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
     let abort_handle = spawn_attach_stream(
         AttachStreamParams {
             socket: socket_path,
-            transport: state.transport.clone(),
-            state_dir: state.state_dir.clone(),
+            transport: Some(transport),
+            state_dir: state.local_store_dir().map(Path::to_path_buf),
             conversation_id,
         },
         move |ev| {
@@ -7631,8 +7822,8 @@ fn start_live_stream(
         dispatch_to_js(webview, &start_ev);
     }
 
-    let Some(socket_path) = state.socket.clone() else {
-        let msg = "No daemon socket path available (set --socket or XDG_RUNTIME_DIR)";
+    let Some(transport) = state.effective_transport() else {
+        let msg = "No daemon transport available (configure [client].api_url or set --socket / XDG_RUNTIME_DIR)";
         if let Some(ref origin) = origin_widget_action
             && origin.is_day_plan_confirm()
         {
@@ -7655,6 +7846,7 @@ fn start_live_stream(
         );
         return;
     };
+    let socket_path = state.socket.clone().unwrap_or_default();
 
     detach_active_stream(state);
 
@@ -7685,8 +7877,8 @@ fn start_live_stream(
     let abort_handle = spawn_ask_stream(
         AskStreamParams {
             socket: socket_path,
-            transport: state.transport.clone(),
-            state_dir: state.state_dir.clone(),
+            transport: Some(transport),
+            state_dir: state.local_store_dir().map(Path::to_path_buf),
             prompt,
             profile,
             reply_to,
@@ -8369,6 +8561,22 @@ pub fn escape_json_for_inline_script(json_str: &str) -> String {
     }
     out.push_str(&json_str[last..]);
     out
+}
+
+#[cfg(test)]
+fn resolve_startup(
+    cli: &Cli,
+    config: &Config,
+    state_dir: Option<&Path>,
+    socket: Option<&Path>,
+) -> Result<ResolvedStartup> {
+    resolve_startup_with_transport(cli, config, state_dir, socket, None)
+}
+
+#[cfg(test)]
+fn query_live_active_threads(socket: Option<&Path>) -> Vec<ActiveThreadSummary> {
+    let t = socket.map(|p| hey_computer::transport::Transport::LocalSocket(p.to_path_buf()));
+    stream::query_live_active_threads_with_transport(t.as_ref())
 }
 
 #[cfg(test)]
@@ -12429,5 +12637,393 @@ date: 2026-12-07
                 .unwrap()
                 .contains("edit_prompt_external")
         );
+    }
+
+    #[test]
+    fn viewer_remote_mode_never_reads_stale_local_history_db() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use hey_computer::config::History as HistoryConfig;
+        use hey_computer::protocol::{AgentState, Reply, Request, Status};
+        use hey_computer::store::{
+            FailureDeliver, HistoryItem, Lane, NewSchedule, NewTurn, ScheduleRecord, Store,
+            TurnOrigin, TurnRecord, TurnStatus,
+        };
+        use hey_computer::transport::Transport;
+
+        let root = std::env::temp_dir().join(format!(
+            "hc-viewer-remote-regression-{}-{}",
+            std::process::id(),
+            super::NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale_state = root.join("stale-state");
+        std::fs::create_dir_all(&stale_state).unwrap();
+
+        // 1. Populate a stale local history.db with turn #1 and a stale local schedule.
+        let now_ms = hey_computer::store::unix_timestamp_ms();
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (st, _) = Store::open(&stale_state, &HistoryConfig::default()).unwrap();
+                st.create_turn(NewTurn {
+                    id: 1,
+                    lane: Lane::Thread,
+                    status: TurnStatus::Queued,
+                    profile: "default".to_string(),
+                    conversation_id: 1,
+                    created_at_ms: now_ms - 60_000,
+                    request: "stale local question".to_string(),
+                    attachments: Vec::new(),
+                    origin: TurnOrigin::Typed,
+                    schedule_id: None,
+                    hidden: false,
+                    caller: None,
+                    project_slug: None,
+                    thread_hop: 0,
+                    origin_device_id: None,
+                    origin_host: None,
+                    origin_platform: None,
+                    origin_location: None,
+                });
+                st.mark_running(
+                    1,
+                    Lane::Thread,
+                    "s1".to_string(),
+                    1,
+                    "default".to_string(),
+                    now_ms - 60_000,
+                );
+                st.finish_completed_with_widgets(
+                    1,
+                    "# STALE LOCAL TURN\nThis old local answer must NEVER be loaded.".to_string(),
+                    Vec::new(),
+                    Vec::new(),
+                    now_ms - 59_000,
+                );
+                st.flush().await;
+            });
+            hey_computer::store::create_schedule(
+                &stale_state,
+                &NewSchedule {
+                    name: "local-stale-schedule".to_string(),
+                    schedule_spec: "every 24h".to_string(),
+                    prompt: "stale".to_string(),
+                    profile: String::new(),
+                    script: String::new(),
+                    no_agent: false,
+                    suppress_token: None,
+                    failure_deliver: FailureDeliver::Notify,
+                    max_runs: None,
+                    expires_at: None,
+                    next_run_at: now_ms + 3_600_000,
+                },
+                32,
+            )
+            .unwrap();
+        }
+
+        // 2. Start a mock Host Node compatibility proxy socket returning REMOTE turn #1,
+        //    active follow-up turn #2, and a remote schedule.
+        let proxy_sock = root.join("node-proxy.sock");
+        let listener = UnixListener::bind(&proxy_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let remote_turn_1 = TurnRecord {
+            id: 1,
+            lane: Lane::Thread,
+            status: TurnStatus::Completed,
+            profile: "deep".to_string(),
+            session_id: None,
+            conversation_id: 1,
+            created_at_ms: now_ms - 5_000,
+            started_at_ms: Some(now_ms - 5_000),
+            finished_at_ms: Some(now_ms - 4_000),
+            request: "remote server question".to_string(),
+            answer: "# REMOTE SERVER TURN\nFresh thread fetched via RPC.".to_string(),
+            denied: Vec::new(),
+            attachments: Vec::new(),
+            fail_reason: None,
+            error_message: None,
+            suppressed_token: None,
+            widgets: Vec::new(),
+            origin: TurnOrigin::Typed,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+            status_notes: Vec::new(),
+            pending_question: None,
+            tool_icons: Vec::new(),
+            thread_hop: 0,
+            origin_device_id: None,
+            origin_host: Some("remote-node".to_string()),
+            origin_platform: None,
+            origin_location: None,
+        };
+        let remote_turn_2 = TurnRecord {
+            id: 2,
+            status: TurnStatus::Running,
+            conversation_id: 1,
+            created_at_ms: now_ms - 1_000,
+            started_at_ms: Some(now_ms - 1_000),
+            finished_at_ms: None,
+            request: "remote live follow-up".to_string(),
+            answer: String::new(),
+            ..remote_turn_1.clone()
+        };
+        let remote_sched = ScheduleRecord {
+            id: 77,
+            name: "remote-morning-brief".to_string(),
+            enabled: true,
+            managed: false,
+            schedule_spec: "every 24h".to_string(),
+            prompt: "remote brief".to_string(),
+            profile: "deep".to_string(),
+            script: String::new(),
+            no_agent: false,
+            suppress_token: None,
+            failure_deliver: FailureDeliver::Notify,
+            max_runs: None,
+            expires_at: None,
+            run_count: 3,
+            consecutive_failures: 0,
+            next_run_at: Some(now_ms + 3_600_000),
+            last_run_at: Some(now_ms - 10_000),
+            last_status: Some("completed".to_string()),
+            last_error: None,
+            created_at: now_ms - 100_000,
+            updated_at: now_ms - 10_000,
+        };
+
+        let t1_bg = remote_turn_1.clone();
+        let t2_bg = remote_turn_2.clone();
+        let sched_bg = remote_sched.clone();
+        let server_thread = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<Request>(line.trim()) else {
+                    continue;
+                };
+                let reply = match req {
+                    Request::TurnGet { id: 1 } => Reply::Turn {
+                        turn: Some(Box::new(t1_bg.clone())),
+                    },
+                    Request::TurnGet { id: 2 } => Reply::Turn {
+                        turn: Some(Box::new(t2_bg.clone())),
+                    },
+                    Request::TurnGet { .. } => Reply::Turn { turn: None },
+                    Request::ConversationGet { id: 1 | 2, .. } => Reply::Conversation {
+                        // Mirrors `store::conversation_turns`, which returns completed turns only.
+                        turns: vec![t1_bg.clone()],
+                    },
+                    Request::ConversationGet { .. } => Reply::Conversation { turns: Vec::new() },
+                    Request::HistoryFeed { .. } => Reply::HistoryFeed {
+                        now_ms,
+                        items: vec![HistoryItem {
+                            id: 1,
+                            conversation_id: 1,
+                            turn_count: 1,
+                            lane: Lane::Thread,
+                            status: TurnStatus::Completed,
+                            origin: TurnOrigin::Typed,
+                            root_origin: None,
+                            profile: "deep".to_string(),
+                            schedule_id: None,
+                            schedule_name: None,
+                            created_at_ms: now_ms - 5_000,
+                            created_local: "2026-12-21 12:00".to_string(),
+                            created_date: "2026-12-21".to_string(),
+                            relative_time: "just now".to_string(),
+                            title: "REMOTE SERVER TURN".to_string(),
+                            request_preview: "remote server question".to_string(),
+                            answer_preview: "Fresh thread fetched via RPC.".to_string(),
+                            widget_count: 0,
+                            has_answer: true,
+                            error_preview: None,
+                            project_slug: None,
+                        }],
+                        active_threads: Vec::new(),
+                    },
+                    Request::ScheduleList { .. } => Reply::ScheduleList {
+                        schedules: vec![sched_bg.clone()],
+                    },
+                    Request::ScheduleGet { ref target, .. }
+                        if target == "remote-morning-brief" || target == "77" =>
+                    {
+                        Reply::ScheduleDetail {
+                            schedule: Some(sched_bg.clone()),
+                            recent_turns: vec![t1_bg.clone()],
+                        }
+                    }
+                    Request::ScheduleGet { .. } => Reply::ScheduleDetail {
+                        schedule: None,
+                        recent_turns: Vec::new(),
+                    },
+                    Request::Status => Reply::Status(Status {
+                        agent: AgentState::Ready,
+                        automated_agent: None,
+                        active_threads: Vec::new(),
+                        queued_threads: 0,
+                        needs_attention_count: 0,
+                        handled: 1,
+                        speak: false,
+                        speaking: false,
+                        speaking_turn_id: None,
+                        running_schedules: Vec::new(),
+                        mcp_oauth_warnings: Vec::new(),
+                    }),
+                    other => Reply::Error {
+                        message: format!("unexpected mock request: {other:?}"),
+                    },
+                };
+                let encoded = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                let _ = stream.write_all(encoded.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut cfg = Config {
+            state_dir: stale_state.clone(),
+            ..Config::default()
+        };
+        cfg.client.api_url = "https://api.hc.example.com".to_string();
+        cfg.client.prefer_local_socket = true;
+        cfg.node.enabled = true;
+        cfg.node.socket = proxy_sock.clone();
+
+        // A. Transport::resolve selects NodeProxySocket and reports is_remote() == true.
+        let transport = Transport::resolve(&cfg, None, false).expect("resolve proxy transport");
+        assert!(matches!(transport, Transport::NodeProxySocket(_)));
+        assert!(transport.is_remote());
+
+        // B. Startup with `--turn-id 1` loads REMOTE turn #1, never stale local turn #1.
+        let cli_turn1 = Cli::try_parse_from(["hey-computer-viewer", "--turn-id", "1"]).unwrap();
+        let startup1 = super::resolve_startup_with_transport(
+            &cli_turn1,
+            &cfg,
+            Some(&stale_state),
+            Some(&proxy_sock),
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(startup1.thread.title, "REMOTE SERVER TURN");
+        assert_eq!(startup1.latest_turn_id, Some(1));
+        assert!(
+            startup1.thread.turns[0]
+                .markdown
+                .contains("REMOTE SERVER TURN")
+        );
+        assert!(
+            !startup1.thread.turns[0]
+                .markdown
+                .contains("STALE LOCAL TURN")
+        );
+
+        // C. Startup without `--turn-id` (latest thread) loads REMOTE turn #1 via RPC.
+        let cli_latest = Cli::try_parse_from(["hey-computer-viewer"]).unwrap();
+        let startup_latest = super::resolve_startup_with_transport(
+            &cli_latest,
+            &cfg,
+            Some(&stale_state),
+            Some(&proxy_sock),
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(startup_latest.thread.title, "REMOTE SERVER TURN");
+        assert_eq!(startup_latest.latest_turn_id, Some(1));
+
+        // D. Startup with `--turn-id 2` (active follow-up) keeps prior completed turn #1 AND active turn #2.
+        let cli_turn2 = Cli::try_parse_from(["hey-computer-viewer", "--turn-id", "2"]).unwrap();
+        let startup2 = super::resolve_startup_with_transport(
+            &cli_turn2,
+            &cfg,
+            Some(&stale_state),
+            Some(&proxy_sock),
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(startup2.thread.turns.len(), 2);
+        assert_eq!(startup2.thread.turns[0].turn_id, Some(1));
+        assert_eq!(startup2.thread.turns[1].turn_id, Some(2));
+        assert_eq!(startup2.thread.active_conversation_id, Some(1));
+        assert_eq!(startup2.latest_turn_id, Some(2));
+
+        // E. History feed and schedules load from RPC, never stale local history.db.
+        let feed = super::loader::query_history_feed_with_transport(
+            Some(&stale_state),
+            Some(&transport),
+            "",
+            20,
+        );
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].title, "REMOTE SERVER TURN");
+
+        let cli_scheds = Cli::try_parse_from(["hey-computer-viewer", "--schedules"]).unwrap();
+        let startup_scheds = super::resolve_startup_with_transport(
+            &cli_scheds,
+            &cfg,
+            Some(&stale_state),
+            Some(&proxy_sock),
+            Some(&transport),
+        )
+        .unwrap();
+        assert_eq!(startup_scheds.schedules.len(), 1);
+        assert_eq!(startup_scheds.schedules[0].name, "remote-morning-brief");
+
+        // F. Even with a live LocalSocket (no client.api_url), loader prefers the live socket over stale local DB.
+        let local_sock_t = Transport::LocalSocket(proxy_sock.clone());
+        let (local_sock_thread, _) = super::loader::load_thread_for_turn_with_transport(
+            Some(&stale_state),
+            Some(&local_sock_t),
+            1,
+            false,
+        )
+        .unwrap()
+        .expect("live socket must return remote turn");
+        assert_eq!(local_sock_thread.title, "REMOTE SERVER TURN");
+
+        // G. When remote proxy is offline (or transport failed to initialize) in remote mode,
+        //    viewer MUST NOT fall back to stale local history.db!
+        let dead_proxy = Transport::NodeProxySocket(root.join("missing.sock"));
+        assert!(
+            super::loader::load_thread_for_turn_with_transport(
+                Some(&stale_state),
+                Some(&dead_proxy),
+                1,
+                false,
+            )
+            .is_err(),
+            "remote mode must return RPC error rather than falling back to stale local DB"
+        );
+        let offline_startup =
+            super::resolve_startup_with_transport(&cli_turn1, &cfg, Some(&stale_state), None, None)
+                .unwrap();
+        assert!(
+            offline_startup.thread.turns.is_empty(),
+            "remote mode with no transport must render empty thread, never STALE LOCAL TURN"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&proxy_sock);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

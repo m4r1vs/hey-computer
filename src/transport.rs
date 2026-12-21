@@ -418,11 +418,16 @@ impl RemoteStream {
     }
 }
 
-/// Unified client transport targeting either a local Unix daemon socket or a
-/// remote mTLS HTTPS/WSS server.
+/// Unified client transport targeting either a local Unix daemon socket, a
+/// Host Node local compatibility proxy socket, or a remote mTLS HTTPS/WSS server.
 #[derive(Clone, Debug)]
 pub enum Transport {
     LocalSocket(PathBuf),
+    /// Local compatibility Unix socket exposed by `hey-computer node`, which
+    /// proxies all RPCs over mTLS WSS to the centralized remote server.
+    /// Unlike `LocalSocket`, authoritative state lives remotely (`is_remote() == true`),
+    /// so callers must never fall back to a stale local `<state_dir>/history.db`.
+    NodeProxySocket(PathBuf),
     Remote(Arc<RemoteClient>),
 }
 
@@ -442,33 +447,52 @@ impl TransportStream {
     }
 }
 
+fn resolve_node_compat_socket(config: &Config) -> Result<PathBuf> {
+    if std::env::var_os("HEY_COMPUTER_SOCKET").is_some_and(|v| !v.is_empty()) {
+        return ipc::socket_path(None);
+    }
+    if !config.node.socket.as_os_str().is_empty() {
+        return Ok(config.node.socket.clone());
+    }
+    ipc::socket_path(None)
+}
+
 impl Transport {
     /// Resolve the transport for CLI or viewer calls:
-    /// - Explicit `--socket` (unless `--remote`) always uses `LocalSocket`.
-    /// - When `[client].api_url` or `$HEY_COMPUTER_API_URL` is configured:
-    ///   uses `LocalSocket` if `!force_remote && prefer_local_socket` and the
-    ///   local socket is connectable, else connects via mTLS `Remote`.
-    /// - Otherwise falls back to `LocalSocket`.
+    /// - Explicit `--socket` (unless `--remote`) uses `NodeProxySocket` when
+    ///   remote/Host Node mode is configured, else `LocalSocket`.
+    /// - When `[client].api_url`, `$HEY_COMPUTER_API_URL`, or `[node].enabled`
+    ///   is configured: uses `NodeProxySocket` if `!force_remote && prefer_local_socket`
+    ///   and the compat socket is connectable, else connects directly via mTLS `Remote`.
+    /// - Otherwise falls back to standalone `LocalSocket`.
     pub fn resolve(
         config: &Config,
         explicit_socket: Option<&Path>,
         force_remote: bool,
     ) -> Result<Self> {
+        let api_url = effective_api_url(config);
+        let remote_configured = !api_url.is_empty() || config.node.enabled;
         if let Some(sock) = explicit_socket
             && !force_remote
         {
-            return Ok(Self::LocalSocket(sock.to_path_buf()));
+            return Ok(if remote_configured {
+                Self::NodeProxySocket(sock.to_path_buf())
+            } else {
+                Self::LocalSocket(sock.to_path_buf())
+            });
         }
-        let api_url = effective_api_url(config);
-        if !api_url.is_empty() {
+        if remote_configured {
             if !force_remote
                 && config.client.prefer_local_socket
-                && let Ok(sock) = ipc::socket_path(None)
+                && let Ok(sock) = resolve_node_compat_socket(config)
                 && std::os::unix::net::UnixStream::connect(&sock).is_ok()
             {
-                return Ok(Self::LocalSocket(sock));
+                return Ok(Self::NodeProxySocket(sock));
             }
-            return Ok(Self::Remote(Arc::new(RemoteClient::from_config(config)?)));
+            if !api_url.is_empty() {
+                return Ok(Self::Remote(Arc::new(RemoteClient::from_config(config)?)));
+            }
+            return Ok(Self::NodeProxySocket(resolve_node_compat_socket(config)?));
         }
         if force_remote {
             bail!("--remote requires [client].api_url or HEY_COMPUTER_API_URL");
@@ -476,13 +500,22 @@ impl Transport {
         Ok(Self::LocalSocket(ipc::socket_path(None)?))
     }
 
+    /// Returns `true` whenever authoritative state lives on a remote server
+    /// (both direct mTLS `Remote` and Host Node `NodeProxySocket`).
     pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_) | Self::NodeProxySocket(_))
+    }
+
+    /// Returns `true` only for direct HTTPS/WSS connections (not routed through
+    /// the local Host Node compatibility proxy, which enriches `OriginContext`
+    /// and attachments itself).
+    pub fn is_direct_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
     }
 
     pub fn local_socket(&self) -> Option<&Path> {
         match self {
-            Self::LocalSocket(p) => Some(p.as_path()),
+            Self::LocalSocket(p) | Self::NodeProxySocket(p) => Some(p.as_path()),
             Self::Remote(_) => None,
         }
     }
@@ -490,7 +523,7 @@ impl Transport {
     /// Execute a single request/reply RPC.
     pub async fn request(&self, req: &Request) -> Result<Reply> {
         match self {
-            Self::LocalSocket(path) => ipc::request(path, req).await,
+            Self::LocalSocket(path) | Self::NodeProxySocket(path) => ipc::request(path, req).await,
             Self::Remote(remote) => remote.request(req).await,
         }
     }
@@ -498,7 +531,7 @@ impl Transport {
     /// Send a request and return a live streaming reply handle.
     pub async fn send(&self, req: &Request) -> Result<TransportStream> {
         match self {
-            Self::LocalSocket(path) => {
+            Self::LocalSocket(path) | Self::NodeProxySocket(path) => {
                 Ok(TransportStream::Local(ipc::Client::send(path, req).await?))
             }
             Self::Remote(remote) => Ok(TransportStream::Remote(Box::new(
@@ -546,14 +579,18 @@ pub fn build_origin_context(config: &Config, ambient_context: Option<String>) ->
     }
 }
 
-pub fn effective_api_url(config: &Config) -> String {
+pub fn effective_api_url_from_client(client: &crate::config::ClientConfig) -> String {
     if let Ok(env_url) = std::env::var("HEY_COMPUTER_API_URL") {
         let trimmed = env_url.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    config.client.api_url.trim().to_string()
+    client.api_url.trim().to_string()
+}
+
+pub fn effective_api_url(config: &Config) -> String {
+    effective_api_url_from_client(&config.client)
 }
 
 pub(crate) fn normalize_base_url(raw: &str) -> Result<String> {
@@ -760,6 +797,44 @@ mod tests {
         let loaded: EnrolledCredentials =
             serde_json::from_slice(&fs::read(dir.join(DEVICE_META_FILE)).unwrap()).unwrap();
         assert_eq!(loaded, creds);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_returns_node_proxy_socket_when_compat_socket_is_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-transport-proxy-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("node-compat.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.client.api_url = "https://api.hc.example.com".to_string();
+        cfg.client.prefer_local_socket = true;
+        cfg.node.enabled = true;
+        cfg.node.socket = sock.clone();
+
+        let resolved = Transport::resolve(&cfg, None, false).unwrap();
+        assert!(matches!(resolved, Transport::NodeProxySocket(ref p) if p == &sock));
+        assert!(resolved.is_remote());
+        assert!(!resolved.is_direct_remote());
+        assert_eq!(resolved.local_socket(), Some(sock.as_path()));
+
+        // Explicit --socket in remote mode also resolves as NodeProxySocket.
+        let explicit = Transport::resolve(&cfg, Some(&sock), false).unwrap();
+        assert!(matches!(explicit, Transport::NodeProxySocket(ref p) if p == &sock));
+        assert!(explicit.is_remote());
+
+        // Standalone config with explicit --socket stays LocalSocket.
+        let standalone_cfg = Config::default();
+        let standalone = Transport::resolve(&standalone_cfg, Some(&sock), false).unwrap();
+        assert!(matches!(standalone, Transport::LocalSocket(ref p) if p == &sock));
+        assert!(!standalone.is_remote());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

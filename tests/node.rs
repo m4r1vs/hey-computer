@@ -2240,3 +2240,273 @@ async fn node_exec_timeout_kills_background_grandchild_end_to_end() {
     task_a.await.unwrap().unwrap();
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn host_node_compat_proxy_never_reads_stale_local_history_db() {
+    use hey_computer::config::History as HistoryConfig;
+    use hey_computer::protocol::InputSource;
+    use hey_computer::store::{
+        FailureDeliver, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus,
+    };
+    use hey_computer::transport::Transport;
+    use tokio::process::Command;
+
+    let remote_script = r##"{
+        "turns": [],
+        "default": [{"chunk": "# REMOTE SERVER TURN\nAuthoritative remote answer."}]
+    }"##;
+    let srv = ServerHarness::start_with_script_and_config(remote_script, |_| {}).await;
+    let cert_a = srv.dir.join("node-stale-pki");
+    let dev_a = srv
+        .enroll("node-stale", DeviceRole::HostNode, &cert_a)
+        .await;
+
+    let node_sock = srv.dir.join("node-stale.sock");
+    let mut cfg_a = node_config(&srv, &cert_a, &node_sock);
+    cfg_a.client.host_name = "node-stale".to_string();
+    let (mut h_a, sd_a, task_a) = start_node(
+        cfg_a,
+        Some(node_sock.clone()),
+        Arc::new(MockPlatform::new("office", None)),
+    )
+    .await;
+    wait_connected(&mut h_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    // 1. Create REAL remote server turn #1 via the Host Node compat proxy, plus a remote schedule.
+    let now_ms = store::unix_timestamp_ms();
+    let ask_req = Request::Ask {
+        text: "remote host turn prompt".to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: InputSource::Typed,
+        reply_to: None,
+        interrupt: false,
+        thread_hop: 0,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+        origin: None,
+    };
+    let mut ask_client = ipc::Client::send(&node_sock, &ask_req).await.unwrap();
+    let remote_turn_id = match ask_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap()
+    {
+        Reply::Accepted { id } => id,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    assert_eq!(remote_turn_id, 1);
+    match ask_client
+        .next(Some(Duration::from_secs(15)))
+        .await
+        .unwrap()
+    {
+        Reply::Answer { text, .. } => {
+            assert!(text.contains("Authoritative remote answer"), "{text}");
+        }
+        other => panic!("expected Answer, got {other:?}"),
+    }
+    store::create_schedule(
+        &srv.state_dir,
+        &NewSchedule {
+            name: "remote-daily-check".to_string(),
+            schedule_spec: "every 24h".to_string(),
+            prompt: "check remote".to_string(),
+            profile: String::new(),
+            script: String::new(),
+            no_agent: false,
+            suppress_token: None,
+            failure_deliver: FailureDeliver::Notify,
+            max_runs: None,
+            expires_at: None,
+            next_run_at: now_ms + 3_600_000,
+        },
+        32,
+    )
+    .unwrap();
+
+    // 2. Seed a STALE LOCAL history.db on the workstation with a different turn #1,
+    //    a local-only turn #999, and a local-only schedule.
+    let stale_state = srv.dir.join("workstation-stale-state");
+    std::fs::create_dir_all(&stale_state).unwrap();
+    {
+        let (local_store, _) = Store::open(&stale_state, &HistoryConfig::default()).unwrap();
+        for (id, req, ans) in [
+            (
+                1u64,
+                "stale local prompt",
+                "# STALE LOCAL TURN\nStale local answer that must never appear.",
+            ),
+            (
+                999u64,
+                "stale local only prompt",
+                "# STALE LOCAL ONLY\nDoes not exist on server.",
+            ),
+        ] {
+            local_store.create_turn(NewTurn {
+                id,
+                lane: Lane::Thread,
+                status: TurnStatus::Queued,
+                profile: "default".to_string(),
+                conversation_id: id,
+                created_at_ms: now_ms - 100_000,
+                request: req.to_string(),
+                attachments: Vec::new(),
+                origin: TurnOrigin::Typed,
+                schedule_id: None,
+                hidden: false,
+                caller: None,
+                project_slug: None,
+                thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
+            });
+            local_store.mark_running(
+                id,
+                Lane::Thread,
+                format!("local-sess-{id}"),
+                id,
+                "default".to_string(),
+                now_ms - 100_000,
+            );
+            local_store.finish_completed_with_widgets(
+                id,
+                ans.to_string(),
+                Vec::new(),
+                Vec::new(),
+                now_ms - 99_000,
+            );
+        }
+        local_store.flush().await;
+        store::create_schedule(
+            &stale_state,
+            &NewSchedule {
+                name: "stale-local-schedule".to_string(),
+                schedule_spec: "every 24h".to_string(),
+                prompt: "stale".to_string(),
+                profile: String::new(),
+                script: String::new(),
+                no_agent: false,
+                suppress_token: None,
+                failure_deliver: FailureDeliver::Notify,
+                max_runs: None,
+                expires_at: None,
+                next_run_at: now_ms + 3_600_000,
+            },
+            32,
+        )
+        .unwrap();
+    }
+
+    // 3. Write a Host Node workstation config pointing to stale_state + live node_sock.
+    let ws_cfg_path = srv.dir.join("workstation.toml");
+    let ws_cfg_toml = format!(
+        concat!(
+            "state_dir = \"{state}\"\n\n",
+            "[client]\n",
+            "api_url = \"{api}\"\n",
+            "cert_dir = \"{cert}\"\n",
+            "server_ca_cert = \"{ca}\"\n",
+            "prefer_local_socket = true\n\n",
+            "[node]\n",
+            "enabled = true\n",
+            "socket = \"{sock}\"\n\n",
+            "[present]\n",
+            "viewer = [\"true\"]\n",
+        ),
+        state = stale_state.display(),
+        api = srv.api_url,
+        cert = cert_a.display(),
+        ca = srv.server_ca_cert.display(),
+        sock = node_sock.display(),
+    );
+    std::fs::write(&ws_cfg_path, ws_cfg_toml).unwrap();
+
+    let loaded_ws_cfg = Config::load(Some(&ws_cfg_path)).unwrap();
+    let resolved = Transport::resolve(&loaded_ws_cfg, None, false).unwrap();
+    assert!(matches!(resolved, Transport::NodeProxySocket(ref p) if p == &node_sock));
+    assert!(resolved.is_remote());
+
+    let bin = env!("CARGO_BIN_EXE_hey-computer");
+    let cfg_arg = ws_cfg_path.to_str().unwrap();
+    let run_cli = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        async move {
+            Command::new(bin)
+                .env_remove("HEY_COMPUTER_SOCKET")
+                .env_remove("HEY_COMPUTER_API_URL")
+                .args(&owned)
+                .output()
+                .await
+                .expect("spawn hey-computer")
+        }
+    };
+
+    // 4. `history --json` returns remote turn #1.
+    let hist_out = run_cli(&["--config", cfg_arg, "history", "--json"]).await;
+    assert!(hist_out.status.success(), "{:?}", hist_out);
+    let hist_str = String::from_utf8_lossy(&hist_out.stdout);
+    assert!(hist_str.contains("remote host turn prompt"), "{hist_str}");
+    assert!(!hist_str.contains("STALE LOCAL"), "{hist_str}");
+
+    // 5. `recall --id 1 --json` and `recall --thread 1 --json` return REMOTE turn #1 (used by rofi Alt+c).
+    let recall_id = run_cli(&["--config", cfg_arg, "recall", "--id", "1", "--json"]).await;
+    assert!(recall_id.status.success(), "{:?}", recall_id);
+    let recall_id_str = String::from_utf8_lossy(&recall_id.stdout);
+    assert!(
+        recall_id_str.contains("Authoritative remote answer"),
+        "{recall_id_str}"
+    );
+    assert!(!recall_id_str.contains("STALE LOCAL"), "{recall_id_str}");
+
+    let recall_thread = run_cli(&["--config", cfg_arg, "recall", "--thread", "1", "--json"]).await;
+    assert!(recall_thread.status.success(), "{:?}", recall_thread);
+    let recall_thread_str = String::from_utf8_lossy(&recall_thread.stdout);
+    assert!(
+        recall_thread_str.contains("Authoritative remote answer"),
+        "{recall_thread_str}"
+    );
+    assert!(
+        !recall_thread_str.contains("STALE LOCAL"),
+        "{recall_thread_str}"
+    );
+
+    // 6. `schedule list --all --json` returns enriched remote schedule (never stale local schedule).
+    let sched_out = run_cli(&["--config", cfg_arg, "schedule", "list", "--all", "--json"]).await;
+    assert!(sched_out.status.success(), "{:?}", sched_out);
+    let sched_str = String::from_utf8_lossy(&sched_out.stdout);
+    assert!(sched_str.contains("remote-daily-check"), "{sched_str}");
+    assert!(sched_str.contains("Remote Daily Check"), "{sched_str}");
+    assert!(!sched_str.contains("stale-local-schedule"), "{sched_str}");
+
+    // 7. `view --turn-id 999 --detach` fails (turn #999 only exists in stale local DB, not on server),
+    //    whereas `view --turn-id 1 --detach` succeeds against remote server!
+    let view_stale = run_cli(&["--config", cfg_arg, "view", "--turn-id", "999", "--detach"]).await;
+    assert!(
+        !view_stale.status.success(),
+        "detached view must not find stale local-only turn #999"
+    );
+    let view_remote = run_cli(&["--config", cfg_arg, "view", "--turn-id", "1", "--detach"]).await;
+    assert!(
+        view_remote.status.success(),
+        "detached view for remote turn #1 failed: {}",
+        String::from_utf8_lossy(&view_remote.stderr)
+    );
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
