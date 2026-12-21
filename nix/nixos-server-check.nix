@@ -36,6 +36,7 @@
     }).config;
 
   full = evalServer {
+    users.users.hey-computer.uid = 1000;
     services.hey-computer = {
       enable = true;
       vaultDir = "/var/lib/hey-computer/vault";
@@ -197,17 +198,38 @@
     };
   };
 
+  unpinnedKeyring = evalServer {
+    services.hey-computer = {
+      enable = true;
+      server = {
+        rpId = "hc.example.com";
+        rpOrigin = "https://hc.example.com";
+      };
+      headlessKeyring = {
+        enable = true;
+        passwordFile = "/run/agenix/hc-keyring-password";
+      };
+    };
+  };
+
   failedAssertionsOf = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
   initPkiSvc = full.systemd.services.hey-computer-init-pki;
   keyringSvc = full.systemd.services.hey-computer-keyring;
   mainSvc = full.systemd.services.hey-computer;
+  unpinnedKeyringSvc = unpinnedKeyring.systemd.services.hey-computer-keyring;
+  unpinnedMainSvc = unpinnedKeyring.systemd.services.hey-computer;
   bridgeSvc = full.systemd.services.hey-computer-messenger-bridge;
   obsidianSvc = full.systemd.services.hey-computer-obsidian-sync;
   sandboxSvc = full.systemd.services.hc-sandbox-runner;
   sandboxSlice = full.systemd.slices.hc-sandbox;
   apiVhost = full.services.nginx.virtualHosts."api.hc.example.com";
   dashVhost = full.services.nginx.virtualHosts."hc.example.com";
+
+  pinnedKeyringUnit = pkgs.writeText "pinned-keyring.service" full.systemd.units."hey-computer-keyring.service".text;
+  pinnedMainUnit = pkgs.writeText "pinned-main.service" full.systemd.units."hey-computer.service".text;
+  unpinnedKeyringUnit = pkgs.writeText "unpinned-keyring.service" unpinnedKeyring.systemd.units."hey-computer-keyring.service".text;
+  unpinnedMainUnit = pkgs.writeText "unpinned-main.service" unpinnedKeyring.systemd.units."hey-computer.service".text;
 
   configFile = lib.head mainSvc.restartTriggers;
   bridgeConfigFile = lib.head bridgeSvc.restartTriggers;
@@ -217,6 +239,8 @@
   "full NixOS server config must pass all assertions, failed: ${lib.concatStringsSep "; " (failedAssertionsOf full)}";
   assert lib.assertMsg (failedAssertionsOf customPki == [])
   "customPki NixOS server config must pass all assertions, failed: ${lib.concatStringsSep "; " (failedAssertionsOf customPki)}";
+  assert lib.assertMsg (failedAssertionsOf unpinnedKeyring == [])
+  "unpinnedKeyring NixOS server config must pass all assertions, failed: ${lib.concatStringsSep "; " (failedAssertionsOf unpinnedKeyring)}";
   assert lib.assertMsg (lib.any (lib.hasInfix "SEC-9") (failedAssertionsOf badBridgeWrite))
   "messengerBridge.settings.read_only = false must fail SEC-9 assertion";
   assert lib.assertMsg (lib.any (lib.hasInfix "distinct hostnames") (failedAssertionsOf badSharedDomain))
@@ -246,17 +270,22 @@
     && lib.hasInfix "server init-pki --export-ca /var/lib/hey-computer-ca/ca.crt" initPkiSvc.serviceConfig.ExecStart
   )
   "hey-computer-init-pki.service must run oneshot Before=nginx.service, include pkiDir in ReadWritePaths, and export public ca.crt";
-  # Headless keyring (including writable -/run/user/%U under ProtectSystem = strict)
+  # Headless keyring with pinned UID 1000 (never `%U`, which expands to PID 1 UID 0 in system units)
   assert lib.assertMsg (
     keyringSvc.serviceConfig.User
     == "hey-computer"
     && keyringSvc.serviceConfig.LoadCredential == "keyring_pw:/run/agenix/hc-keyring-password"
-    && lib.elem "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus" keyringSvc.serviceConfig.Environment
-    && lib.elem "-/run/user/%U" keyringSvc.serviceConfig.ReadWritePaths
+    && keyringSvc.serviceConfig.Restart == "always"
+    && lib.elem "user@1000.service" keyringSvc.after
+    && lib.elem "user@1000.service" keyringSvc.wants
+    && lib.elem "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" keyringSvc.serviceConfig.Environment
+    && lib.elem "XDG_RUNTIME_DIR=/run/user/1000" keyringSvc.serviceConfig.Environment
+    && lib.elem "-/run/user/1000" keyringSvc.serviceConfig.ReadWritePaths
+    && !(lib.hasInfix "%U" full.systemd.units."hey-computer-keyring.service".text)
     && full.users.users.hey-computer.linger == true
   )
-  "hey-computer-keyring.service must use LoadCredential, user session D-Bus, and writable -/run/user/%U";
-  # Main server service (including RuntimeDirectoryPreserve and -/run/user/%U)
+  "hey-computer-keyring.service with pinned uid=1000 must use /run/user/1000, user@1000.service ordering, Restart=always, LoadCredential, and zero %U";
+  # Main server service with pinned UID 1000
   assert lib.assertMsg (
     mainSvc.serviceConfig.User
     == "hey-computer"
@@ -264,12 +293,27 @@
     && mainSvc.serviceConfig.ProtectSystem == "strict"
     && mainSvc.serviceConfig.RuntimeDirectory == "hey-computer"
     && mainSvc.serviceConfig.RuntimeDirectoryPreserve == "yes"
-    && lib.elem "-/run/user/%U" mainSvc.serviceConfig.ReadWritePaths
+    && lib.elem "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" mainSvc.serviceConfig.Environment
+    && lib.elem "XDG_RUNTIME_DIR=/run/user/1000" mainSvc.serviceConfig.Environment
+    && lib.elem "-/run/user/1000" mainSvc.serviceConfig.ReadWritePaths
+    && !(lib.hasInfix "%U" full.systemd.units."hey-computer.service".text)
     && mainSvc.onFailure == ["alert-unit-failed@%n.service"]
     && lib.elem "hey-computer-init-pki.service" mainSvc.after
     && lib.elem "hey-computer-keyring.service" mainSvc.after
   )
-  "hey-computer.service must enforce hardening, RuntimeDirectoryPreserve, -/run/user/%U, dependencies, and onFailureUnits";
+  "hey-computer.service with pinned uid=1000 must enforce hardening, RuntimeDirectoryPreserve, /run/user/1000, zero %U, dependencies, and onFailureUnits";
+  # Unpinned UID fallback: resolves UID via ExecStart wrapper and uses -/run/user without %U
+  assert lib.assertMsg (
+    !(unpinnedKeyringSvc.serviceConfig ? Environment)
+    && !(unpinnedMainSvc.serviceConfig ? Environment)
+    && !(lib.any (lib.hasPrefix "user@") unpinnedKeyringSvc.after)
+    && !(lib.any (lib.hasPrefix "user@") unpinnedKeyringSvc.wants)
+    && lib.elem "-/run/user" unpinnedKeyringSvc.serviceConfig.ReadWritePaths
+    && lib.elem "-/run/user" unpinnedMainSvc.serviceConfig.ReadWritePaths
+    && !(lib.hasInfix "%U" unpinnedKeyring.systemd.units."hey-computer-keyring.service".text)
+    && !(lib.hasInfix "%U" unpinnedKeyring.systemd.units."hey-computer.service".text)
+  )
+  "unpinned UID fallback must avoid %U, use -/run/user ReadWritePaths, omit static user@ ordering, and resolve UID inside ExecStart";
   # Bridge service hardening & isolation from stateDir / custom pkiDir
   assert lib.assertMsg (
     bridgeSvc.serviceConfig.NoNewPrivileges
@@ -383,6 +427,28 @@ in
     pkgs.runCommand "hey-computer-nixos-server-module-check" {} ''
       set -euo pipefail
       hc=${lib.getExe package}
+
+      # Default server package is headless: provides hey-computer and hc-sandbox-runner without desktop viewer.
+      test -x ${package}/bin/hey-computer
+      test -x ${package}/bin/hc-sandbox-runner
+      test ! -e ${package}/bin/hey-computer-viewer
+
+      # Rendered systemd units contain zero %U specifiers.
+      ! grep -q '%U' ${pinnedKeyringUnit}
+      ! grep -q '%U' ${pinnedMainUnit}
+      ! grep -q '%U' ${unpinnedKeyringUnit}
+      ! grep -q '%U' ${unpinnedMainUnit}
+
+      # Unpinned ExecStart wrappers resolve runtime UID via id -u and exec cleanly.
+      grep -q 'id -u' ${unpinnedKeyringSvc.serviceConfig.ExecStart}
+      grep -q 'export XDG_RUNTIME_DIR="/run/user/\$uid"' ${unpinnedKeyringSvc.serviceConfig.ExecStart}
+      grep -q 'export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$uid/bus"' ${unpinnedKeyringSvc.serviceConfig.ExecStart}
+      grep -q 'exec .*gnome-keyring-daemon' ${unpinnedKeyringSvc.serviceConfig.ExecStart}
+
+      grep -q 'id -u' ${unpinnedMainSvc.serviceConfig.ExecStart}
+      grep -q 'export XDG_RUNTIME_DIR="/run/user/\$uid"' ${unpinnedMainSvc.serviceConfig.ExecStart}
+      grep -q 'export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$uid/bus"' ${unpinnedMainSvc.serviceConfig.ExecStart}
+      grep -q 'exec .*hey-computer' ${unpinnedMainSvc.serviceConfig.ExecStart}
 
       # Generated server config.toml passes strict Rust validation.
       $hc --config ${configFile} debug config > /dev/null

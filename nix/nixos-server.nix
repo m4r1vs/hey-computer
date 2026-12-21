@@ -210,14 +210,58 @@
 
   bridgeConfigFile = tomlFormat.generate "hey-computer-bridge.toml" bridgeSettings;
 
+  # In systemd *system* units, `%U` expands to PID 1's UID (`0`), not `User=`.
+  # Prefer the configured numeric UID when pinned on `users.users.<user>.uid`;
+  # otherwise resolve `$(id -u)` at runtime inside the ExecStart wrapper.
+  userUid = (config.users.users.${cfg.user} or {}).uid or null;
+  userRuntimeDir =
+    if userUid != null
+    then "/run/user/${toString userUid}"
+    else null;
+  userRuntimeReadWritePath =
+    if userRuntimeDir != null
+    then "-${userRuntimeDir}"
+    else "-/run/user";
+  userDbusEnv = lib.optionals (userRuntimeDir != null) [
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=${userRuntimeDir}/bus"
+    "XDG_RUNTIME_DIR=${userRuntimeDir}"
+  ];
+
   keyringUnlockScript = pkgs.writeShellScript "hey-computer-keyring-unlock" ''
     set -euo pipefail
+    ${lib.optionalString (userRuntimeDir == null) ''
+      uid="$(${pkgs.coreutils}/bin/id -u)"
+      export XDG_RUNTIME_DIR="/run/user/$uid"
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+    ''}
+    if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+      echo "hey-computer-keyring: runtime directory $XDG_RUNTIME_DIR does not exist" >&2
+      exit 1
+    fi
+    if [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then
+      echo "hey-computer-keyring: user session D-Bus socket $XDG_RUNTIME_DIR/bus does not exist" >&2
+      exit 1
+    fi
     exec ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon \
+      --replace \
       --unlock \
       --foreground \
       --components=secrets \
       < "$CREDENTIALS_DIRECTORY/keyring_pw"
   '';
+
+  mainDaemonStartScript = pkgs.writeShellScript "hey-computer-server-start" ''
+    set -euo pipefail
+    uid="$(${pkgs.coreutils}/bin/id -u)"
+    export XDG_RUNTIME_DIR="/run/user/$uid"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+    exec ${lib.getExe cfg.package} --config ${configFile} --socket ${cfg.runtimeDir}/hey-computer.sock daemon
+  '';
+
+  mainDaemonExecStart =
+    if cfg.headlessKeyring.enable && userRuntimeDir == null
+    then "${mainDaemonStartScript}"
+    else "${lib.getExe cfg.package} --config ${configFile} --socket ${cfg.runtimeDir}/hey-computer.sock daemon";
 
   publicCaDir = builtins.dirOf cfg.server.publicCaCertPath;
 
@@ -265,8 +309,8 @@ in {
 
     package = mkOption {
       type = types.package;
-      default = self.packages.${system}.default;
-      defaultText = literalExpression "hey-computer.packages.\${system}.default";
+      default = self.packages.${system}.server;
+      defaultText = literalExpression "hey-computer.packages.\${system}.server";
       description = "The hey-computer server package (providing `hey-computer` and `hc-sandbox-runner`).";
     };
 
@@ -920,28 +964,32 @@ in {
 
       hey-computer-keyring = mkIf cfg.headlessKeyring.enable {
         description = "hey-computer boot-unlocked headless GNOME Keyring (OAuth lane)";
-        after = ["dbus.service" "systemd-logind.service"];
-        wants = ["dbus.service"];
+        after =
+          ["dbus.service" "systemd-logind.service"]
+          ++ lib.optional (userUid != null) "user@${toString userUid}.service";
+        wants =
+          ["dbus.service"]
+          ++ lib.optional (userUid != null) "user@${toString userUid}.service";
         before = ["hey-computer.service"];
         wantedBy = ["multi-user.target"];
         onFailure = cfg.onFailureUnits;
-        serviceConfig = {
-          User = cfg.user;
-          Group = cfg.group;
-          LoadCredential = "keyring_pw:${cfg.headlessKeyring.passwordFile}";
-          Environment = [
-            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus"
-            "XDG_RUNTIME_DIR=/run/user/%U"
-          ];
-          ExecStart = "${keyringUnlockScript}";
-          Restart = "on-failure";
-          RestartSec = 2;
-          UMask = "0077";
-          NoNewPrivileges = true;
-          PrivateTmp = true;
-          ProtectSystem = "strict";
-          ReadWritePaths = lib.unique ["/var/lib/hey-computer" cfg.stateDir "-/run/user/%U"];
-        };
+        serviceConfig =
+          {
+            User = cfg.user;
+            Group = cfg.group;
+            LoadCredential = "keyring_pw:${cfg.headlessKeyring.passwordFile}";
+            ExecStart = "${keyringUnlockScript}";
+            Restart = "always";
+            RestartSec = 2;
+            UMask = "0077";
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            ProtectSystem = "strict";
+            ReadWritePaths = lib.unique ["/var/lib/hey-computer" cfg.stateDir userRuntimeReadWritePath];
+          }
+          // lib.optionalAttrs (userDbusEnv != []) {
+            Environment = userDbusEnv;
+          };
       };
 
       hey-computer = {
@@ -972,7 +1020,7 @@ in {
           {
             User = cfg.user;
             Group = cfg.group;
-            ExecStart = "${lib.getExe cfg.package} --config ${configFile} --socket ${cfg.runtimeDir}/hey-computer.sock daemon";
+            ExecStart = mainDaemonExecStart;
             Restart = "on-failure";
             RestartSec = 3;
             UMask = "0077";
@@ -981,7 +1029,7 @@ in {
             ProtectSystem = "strict";
             ReadWritePaths = lib.unique (
               ["/var/lib/hey-computer" cfg.stateDir cfg.server.pkiDir cfg.runtimeDir]
-              ++ lib.optional cfg.headlessKeyring.enable "-/run/user/%U"
+              ++ lib.optional cfg.headlessKeyring.enable userRuntimeReadWritePath
               ++ lib.optional (effectiveVaultDir != null) effectiveVaultDir
               ++ lib.optional cfg.sandboxRunner.enable (builtins.dirOf cfg.sandboxRunner.socketPath)
             );
@@ -991,11 +1039,8 @@ in {
             RuntimeDirectoryMode = "0750";
             RuntimeDirectoryPreserve = "yes";
           }
-          // lib.optionalAttrs cfg.headlessKeyring.enable {
-            Environment = [
-              "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus"
-              "XDG_RUNTIME_DIR=/run/user/%U"
-            ];
+          // lib.optionalAttrs (cfg.headlessKeyring.enable && userDbusEnv != []) {
+            Environment = userDbusEnv;
           }
           // lib.optionalAttrs (cfg.environmentFiles != []) {
             EnvironmentFile = cfg.environmentFiles;

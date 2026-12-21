@@ -200,6 +200,55 @@
         }
       );
 
+    mkServerPackage = pkgs:
+      pkgs.rustPlatform.buildRustPackage {
+        pname = "hey-computer-server";
+        version = "0.1.0";
+        src = srcFor pkgs false;
+        outputs = ["out" "bridge"];
+
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [
+          "--no-default-features"
+          "--bin"
+          "hey-computer"
+          "--bin"
+          "hc-sandbox-runner"
+          "--bin"
+          "hey-computer-bridge"
+        ];
+        doCheck = false;
+
+        nativeBuildInputs = [
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.sqlite
+        ];
+
+        preBuild = ''
+          rm -rf dashboard/dist
+          cp -r ${mkDashboard pkgs} dashboard/dist
+          chmod -R u+w dashboard/dist
+        '';
+
+        postInstall = ''
+          mkdir -p $bridge/bin
+          mv $out/bin/hey-computer-bridge $bridge/bin/hey-computer-bridge
+          mkdir -p $out/share/hey-computer
+          cp -r skills $out/share/hey-computer/skills
+          cp -r assets $out/share/hey-computer/assets
+        '';
+
+        meta = with pkgs.lib; {
+          description = "Headless server daemon and sandbox runner for hey-computer (without desktop viewer dependencies)";
+          homepage = "https://github.com/m4r1vs/hey-computer";
+          license = licenses.mit;
+          platforms = platforms.linux;
+          mainProgram = "hey-computer";
+        };
+      };
+
     mkBaileysReader = pkgs:
       pkgs.buildNpmPackage {
         pname = "hey-computer-baileys-reader";
@@ -230,7 +279,7 @@
       };
 
     mkBridgePackage = pkgs: let
-      base = mkPackage pkgs;
+      base = mkServerPackage pkgs;
       baileysReader = mkBaileysReader pkgs;
     in
       pkgs.runCommand "hey-computer-messenger-bridge-0.1.0" {
@@ -293,6 +342,7 @@
         hey-computer = mkPackage final;
       }
       // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
+        hey-computer-server = mkServerPackage final;
         hey-computer-messenger-bridge = mkBridgePackage final;
         hey-computer-tts = mkTtsPackage final;
       };
@@ -305,6 +355,7 @@
         default = mkPackage pkgs;
       }
       // pkgs.lib.optionalAttrs isLinux {
+        server = mkServerPackage pkgs;
         dashboard = mkDashboard pkgs;
         messenger-bridge = mkBridgePackage pkgs;
         tts = mkTtsPackage pkgs;
