@@ -923,7 +923,10 @@ in {
       ]
       ++ lib.optional cfg.nginx.enable "d ${publicCaDir} 0755 ${cfg.user} ${cfg.group} -"
       ++ lib.optional cfg.messengerBridge.enable "d ${cfg.messengerBridge.stateDir} 0700 ${cfg.user} ${cfg.group} -"
-      ++ lib.optional cfg.googleWorkspace.enable "d ${cfg.googleWorkspace.credentialsDir} 0700 ${cfg.user} ${cfg.group} -"
+      ++ lib.optionals cfg.googleWorkspace.enable [
+        "d ${builtins.dirOf cfg.googleWorkspace.credentialsDir} 0700 ${cfg.user} ${cfg.group} -"
+        "d ${cfg.googleWorkspace.credentialsDir} 0700 ${cfg.user} ${cfg.group} -"
+      ]
       ++ lib.optional cfg.obsidianSync.enable "d ${cfg.obsidianSync.stateDir} 0700 ${cfg.user} ${cfg.group} -"
       ++ lib.optional (cfg.obsidianSync.enable && cfg.obsidianSync.vaultDir != null) "d ${cfg.obsidianSync.vaultDir} 0700 ${cfg.user} ${cfg.group} -"
       ++ lib.optional cfg.sandboxRunner.enable "d ${cfg.sandboxRunner.stateRoot} 0700 ${cfg.sandboxRunner.user} ${cfg.sandboxRunner.group} -"

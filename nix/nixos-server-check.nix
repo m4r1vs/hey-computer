@@ -251,13 +251,15 @@
   "messengerBridge.stateDir overlapping stateDir must fail assertion";
   assert lib.assertMsg (lib.any (lib.hasInfix "obsidianSync.stateDir must not overlap") (failedAssertionsOf badObsidianOverlapState))
   "obsidianSync.stateDir overlapping stateDir must fail assertion";
-  # tmpfiles.rules: always emit runtimeDir, pkiDir, and obsidianSync.stateDir
+  # tmpfiles.rules: always emit runtimeDir, pkiDir, googleWorkspace parent + credentialsDir, and obsidianSync.stateDir
   assert lib.assertMsg (
     lib.elem "d /run/hey-computer 0750 hey-computer hey-computer -" full.systemd.tmpfiles.rules
     && lib.elem "d /var/lib/hey-computer/state/pki 0700 hey-computer hey-computer -" full.systemd.tmpfiles.rules
+    && lib.elem "d /var/lib/hey-computer/state/google-workspace-mcp 0700 hey-computer hey-computer -" full.systemd.tmpfiles.rules
+    && lib.elem "d /var/lib/hey-computer/state/google-workspace-mcp/credentials 0700 hey-computer hey-computer -" full.systemd.tmpfiles.rules
     && lib.elem "d /var/lib/hey-computer/obsidian 0700 hey-computer hey-computer -" full.systemd.tmpfiles.rules
   )
-  "systemd.tmpfiles.rules must always include /run/hey-computer, pkiDir, and obsidianSync.stateDir";
+  "systemd.tmpfiles.rules must always include /run/hey-computer, pkiDir, googleWorkspace parent + credentialsDir, and obsidianSync.stateDir";
   # Init PKI ordering, ReadWritePaths (including custom pkiDir), & export
   assert lib.assertMsg (
     initPkiSvc.serviceConfig.Type

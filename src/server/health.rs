@@ -6,7 +6,7 @@
 //! [`IntegrationStatus`] payloads or logs.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -147,13 +147,7 @@ pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<Integrat
     ) = tokio::join!(
         probe_agy(svc, now_ms),
         probe_claude(svc, now_ms),
-        probe_oauth_integration(
-            svc,
-            IntegrationId::GoogleWorkspace,
-            "Google Workspace",
-            &["google_workspace", "google-workspace"],
-            now_ms,
-        ),
+        probe_google_workspace(svc, now_ms),
         probe_oauth_integration(svc, IntegrationId::Linear, "Linear", &["linear"], now_ms),
         probe_oauth_integration(svc, IntegrationId::Spotify, "Spotify", &["spotify"], now_ms),
         probe_messengers(svc, now_ms),
@@ -276,6 +270,160 @@ async fn probe_claude(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
         action_kind: IntegrationActionKind::ClaudeToken,
         action_url: None,
         last_checked_ms: now_ms,
+    }
+}
+
+const GOOGLE_WORKSPACE_KEYS: &[&str] = &["google_workspace", "google-workspace"];
+
+fn resolve_google_workspace_credentials_dir(
+    config: &crate::config::Config,
+    state_dir: &Path,
+) -> (PathBuf, bool) {
+    let mcp_server = GOOGLE_WORKSPACE_KEYS
+        .iter()
+        .find_map(|k| config.mcp.get(*k))
+        .filter(|s| s.enabled);
+
+    let configured_via_mcp = mcp_server.is_some();
+    let creds_dir = mcp_server
+        .and_then(|s| s.env.get("WORKSPACE_MCP_CREDENTIALS_DIR"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("google-workspace-mcp").join("credentials"));
+
+    (creds_dir, configured_via_mcp)
+}
+
+async fn probe_google_workspace(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
+    if GOOGLE_WORKSPACE_KEYS
+        .iter()
+        .any(|k| svc.config.server.oauth.contains_key(*k))
+    {
+        return probe_oauth_integration(
+            svc,
+            IntegrationId::GoogleWorkspace,
+            "Google Workspace",
+            GOOGLE_WORKSPACE_KEYS,
+            now_ms,
+        )
+        .await;
+    }
+
+    let (creds_dir, configured_via_mcp) =
+        resolve_google_workspace_credentials_dir(&svc.config, &svc.state_dir);
+
+    tokio::task::spawn_blocking(move || {
+        inspect_google_workspace_credentials_dir(&creds_dir, configured_via_mcp, now_ms)
+    })
+    .await
+    .unwrap_or_else(|_| IntegrationStatus {
+        id: IntegrationId::GoogleWorkspace,
+        name: "Google Workspace".to_string(),
+        state: IntegrationState::Warn,
+        summary: "Credentials directory unreadable".to_string(),
+        expires_at_ms: None,
+        action_kind: IntegrationActionKind::None,
+        action_url: None,
+        last_checked_ms: now_ms,
+    })
+}
+
+/// Strictly read-only inspection of a `google-workspace-mcp` credentials
+/// directory. NEVER returns or logs token strings, client secrets, or
+/// account email addresses (`SEC-10`).
+fn inspect_google_workspace_credentials_dir(
+    dir: &Path,
+    configured_via_mcp: bool,
+    now_ms: i64,
+) -> IntegrationStatus {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (state, summary) = if configured_via_mcp {
+                (
+                    IntegrationState::AuthRequired,
+                    "Run google-workspace-auth to connect accounts",
+                )
+            } else {
+                (IntegrationState::Unconfigured, "Not configured")
+            };
+            return IntegrationStatus {
+                id: IntegrationId::GoogleWorkspace,
+                name: "Google Workspace".to_string(),
+                state,
+                summary: summary.to_string(),
+                expires_at_ms: None,
+                action_kind: IntegrationActionKind::None,
+                action_url: None,
+                last_checked_ms: now_ms,
+            };
+        }
+        Err(_) => {
+            return IntegrationStatus {
+                id: IntegrationId::GoogleWorkspace,
+                name: "Google Workspace".to_string(),
+                state: IntegrationState::Warn,
+                summary: "Credentials directory unreadable".to_string(),
+                expires_at_ms: None,
+                action_kind: IntegrationActionKind::None,
+                action_url: None,
+                last_checked_ms: now_ms,
+            };
+        }
+    };
+
+    let mut account_count: usize = 0;
+    let mut earliest_expiry_ms: Option<i64> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Skip hidden/temp files and google-workspace-mcp's transient PKCE state file.
+        if name.starts_with('.') || name == "oauth_states.json" || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if let TokenFileInspection::Json { expires_at_ms, .. } = inspect_token_file(&path) {
+            account_count += 1;
+            if let Some(exp) = expires_at_ms {
+                earliest_expiry_ms = Some(match earliest_expiry_ms {
+                    Some(prev) => prev.min(exp),
+                    None => exp,
+                });
+            }
+        }
+    }
+
+    if account_count > 0 {
+        IntegrationStatus {
+            id: IntegrationId::GoogleWorkspace,
+            name: "Google Workspace".to_string(),
+            state: IntegrationState::Ok,
+            summary: format!("{account_count} account(s) authenticated"),
+            expires_at_ms: earliest_expiry_ms,
+            action_kind: IntegrationActionKind::None,
+            action_url: None,
+            last_checked_ms: now_ms,
+        }
+    } else {
+        IntegrationStatus {
+            id: IntegrationId::GoogleWorkspace,
+            name: "Google Workspace".to_string(),
+            state: IntegrationState::AuthRequired,
+            summary: "Run google-workspace-auth to connect accounts".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::None,
+            action_url: None,
+            last_checked_ms: now_ms,
+        }
     }
 }
 
@@ -500,22 +648,12 @@ async fn probe_tablet(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
 
     if !status_cmd.is_empty() {
         let ok = run_bounded_status_cmd(status_cmd).await;
-        let (state, summary) = match ok {
-            Some(true) => (IntegrationState::Ok, "Tablet bridge healthy".to_string()),
-            Some(false) => (
-                IntegrationState::Warn,
-                "Tablet pairing required or disconnected".to_string(),
-            ),
-            None => (
-                IntegrationState::Offline,
-                "Tablet status check timed out or failed".to_string(),
-            ),
-        };
+        let (state, summary) = classify_tablet_status_cmd(ok);
         return IntegrationStatus {
             id: IntegrationId::Tablet,
             name: "Tablet Companion".to_string(),
             state,
-            summary,
+            summary: summary.to_string(),
             expires_at_ms: None,
             action_kind,
             action_url: None,
@@ -849,6 +987,9 @@ fn inspect_token_file(path: &Path) -> TokenFileInspection {
     let Some(obj) = parsed.as_object() else {
         return TokenFileInspection::Opaque;
     };
+    if obj.is_empty() {
+        return TokenFileInspection::Empty;
+    }
 
     let has_refresh_token = obj
         .get("refresh_token")
@@ -876,17 +1017,11 @@ fn extract_expiry_ms(
     if let Some(ms) = obj.get("expiry_date").and_then(|v| v.as_i64()) {
         return Some(normalize_epoch_ms(ms));
     }
-    if let Some(val) = obj.get("expires_at") {
-        if let Some(num) = val.as_i64() {
-            return Some(normalize_epoch_ms(num));
-        }
-        if let Some(s) = val.as_str()
-            && let Ok(dt) = time::OffsetDateTime::parse(
-                s.trim(),
-                &time::format_description::well_known::Rfc3339,
-            )
+    for key in ["expires_at", "expiry"] {
+        if let Some(val) = obj.get(key)
+            && let Some(ms) = parse_expiry_value(val)
         {
-            return Some((dt.unix_timestamp_nanos() / 1_000_000) as i64);
+            return Some(ms);
         }
     }
     if let Some(expires_in) = obj.get("expires_in").and_then(|v| v.as_i64()) {
@@ -897,6 +1032,39 @@ fn extract_expiry_ms(
         return Some(base_ms.saturating_add(expires_in.saturating_mul(1000)));
     }
     None
+}
+
+fn parse_expiry_value(val: &serde_json::Value) -> Option<i64> {
+    if let Some(num) = val.as_i64() {
+        return Some(normalize_epoch_ms(num));
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339) {
+        return Some((dt.unix_timestamp_nanos() / 1_000_000) as i64);
+    }
+    // `google-auth` / `google-workspace-mcp` may serialize naive UTC ISO-8601
+    // timestamps without a trailing `Z` (e.g. `2026-12-21T13:00:00.123456`).
+    let with_z = format!("{s}Z");
+    if let Ok(dt) =
+        time::OffsetDateTime::parse(&with_z, &time::format_description::well_known::Rfc3339)
+    {
+        return Some((dt.unix_timestamp_nanos() / 1_000_000) as i64);
+    }
+    None
+}
+
+fn classify_tablet_status_cmd(result: Option<bool>) -> (IntegrationState, &'static str) {
+    match result {
+        Some(true) => (IntegrationState::Ok, "Tablet bridge healthy"),
+        Some(false) => (IntegrationState::AuthRequired, "Tablet pairing required"),
+        None => (
+            IntegrationState::Offline,
+            "Tablet status check timed out or failed",
+        ),
+    }
 }
 
 fn normalize_epoch_ms(val: i64) -> i64 {
@@ -1048,5 +1216,146 @@ mod tests {
         assert!(!summary.contains("SUPER-SECRET"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn google_workspace_credentials_dir_probe_states_and_secret_hygiene() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-health-gw-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let now_ms = store::unix_timestamp_ms();
+
+        // Missing directory without MCP config -> Unconfigured; with MCP config -> AuthRequired.
+        let uncfg = inspect_google_workspace_credentials_dir(&dir, false, now_ms);
+        assert_eq!(uncfg.state, IntegrationState::Unconfigured);
+        let missing_mcp = inspect_google_workspace_credentials_dir(&dir, true, now_ms);
+        assert_eq!(missing_mcp.state, IntegrationState::AuthRequired);
+        assert!(missing_mcp.summary.contains("google-workspace-auth"));
+
+        // Existing empty directory (plus transient/empty/non-json files) -> AuthRequired.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("oauth_states.json"), r#"{"state":"transient"}"#).unwrap();
+        fs::write(dir.join("empty.json"), "").unwrap();
+        fs::write(dir.join("blank_obj.json"), "{}").unwrap();
+        fs::write(dir.join("notes.txt"), "not json").unwrap();
+        let zero_creds = inspect_google_workspace_credentials_dir(&dir, true, now_ms);
+        assert_eq!(zero_creds.state, IntegrationState::AuthRequired);
+        assert_eq!(zero_creds.expires_at_ms, None);
+
+        // Two valid credential JSON files -> Ok with account count, earliest expiry, zero leaked secrets/emails.
+        let token_canary_1 = "GW-ACCESS-CANARY-ALPHA-999";
+        let refresh_canary_1 = "GW-REFRESH-CANARY-ALPHA-888";
+        let secret_canary_1 = "GW-CLIENT-SECRET-CANARY-777";
+        let token_canary_2 = "GW-ACCESS-CANARY-BETA-666";
+        let refresh_canary_2 = "GW-REFRESH-CANARY-BETA-555";
+
+        fs::write(
+            dir.join("alice@example.com.json"),
+            serde_json::json!({
+                "token": token_canary_1,
+                "refresh_token": refresh_canary_1,
+                "client_secret": secret_canary_1,
+                "expiry": "2027-06-15T12:00:00Z",
+                "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bob@example.com.json"),
+            serde_json::json!({
+                "token": token_canary_2,
+                "refresh_token": refresh_canary_2,
+                "expiry": "2027-01-10T08:30:00.500000",
+                "scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ok_status = inspect_google_workspace_credentials_dir(&dir, true, now_ms);
+        assert_eq!(ok_status.state, IntegrationState::Ok);
+        assert_eq!(ok_status.summary, "2 account(s) authenticated");
+
+        let expected_earliest = (time::OffsetDateTime::parse(
+            "2027-01-10T08:30:00.500000Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp_nanos()
+            / 1_000_000) as i64;
+        assert_eq!(ok_status.expires_at_ms, Some(expected_earliest));
+
+        let serialized = serde_json::to_string(&ok_status).unwrap();
+        for forbidden in [
+            token_canary_1,
+            refresh_canary_1,
+            secret_canary_1,
+            token_canary_2,
+            refresh_canary_2,
+            "alice@example.com",
+            "bob@example.com",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "SEC-10 violation: {forbidden} leaked into Google Workspace health status"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_google_workspace_credentials_dir_respects_mcp_env_and_fallback() {
+        let state_dir = PathBuf::from("/var/lib/example-state");
+        let mut cfg = crate::config::Config::default();
+
+        let (default_dir, via_mcp) = resolve_google_workspace_credentials_dir(&cfg, &state_dir);
+        assert_eq!(
+            default_dir,
+            state_dir.join("google-workspace-mcp").join("credentials")
+        );
+        assert!(!via_mcp);
+
+        let mut srv = crate::config::McpServer {
+            enabled: true,
+            command: "workspace-mcp".to_string(),
+            ..Default::default()
+        };
+        srv.env.insert(
+            "WORKSPACE_MCP_CREDENTIALS_DIR".to_string(),
+            "/custom/gw/creds".to_string(),
+        );
+        cfg.mcp.insert("google-workspace".to_string(), srv);
+
+        let (custom_dir, via_mcp) = resolve_google_workspace_credentials_dir(&cfg, &state_dir);
+        assert_eq!(custom_dir, PathBuf::from("/custom/gw/creds"));
+        assert!(via_mcp);
+
+        cfg.mcp.get_mut("google-workspace").unwrap().enabled = false;
+        let (disabled_dir, via_mcp) = resolve_google_workspace_credentials_dir(&cfg, &state_dir);
+        assert_eq!(
+            disabled_dir,
+            state_dir.join("google-workspace-mcp").join("credentials")
+        );
+        assert!(!via_mcp);
+    }
+
+    #[test]
+    fn tablet_status_cmd_exit_codes_map_to_ok_auth_required_offline() {
+        assert_eq!(
+            classify_tablet_status_cmd(Some(true)).0,
+            IntegrationState::Ok
+        );
+        assert_eq!(
+            classify_tablet_status_cmd(Some(false)).0,
+            IntegrationState::AuthRequired
+        );
+        assert_eq!(
+            classify_tablet_status_cmd(None).0,
+            IntegrationState::Offline
+        );
     }
 }
