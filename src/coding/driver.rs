@@ -697,7 +697,7 @@ impl AcpCodingDriver {
             None
         };
 
-        let (mut cmd, bin_label, log_tag) = match cli {
+        let (cmd, bin_label, log_tag) = match cli {
             CodingCli::Agy => (
                 build_agy_command_with_env(&cfg, direnv_env.as_ref()),
                 cfg.coding_config.agy_bin.clone(),
@@ -709,6 +709,8 @@ impl AcpCodingDriver {
                 "coding-claude",
             ),
         };
+        #[cfg(target_os = "linux")]
+        let mut cmd = cmd;
         if no_new_privs {
             #[cfg(target_os = "linux")]
             // SAFETY: `apply_no_new_privs` only invokes async-signal-safe `prctl`.

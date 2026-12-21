@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+#[cfg(not(target_os = "macos"))]
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -31,6 +32,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_URL_BYTES: usize = 4096;
 const PLATFORM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "macos"))]
 const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Validate that a URL passed to `NodeRpc::OpenUrl` uses strictly `http://` or

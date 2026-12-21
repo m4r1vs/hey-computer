@@ -505,16 +505,23 @@ impl PtySession {
 pub fn open_local_pty(cmd: &mut Command, cols: u16, rows: u16) -> Result<PtySession> {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
+    #[cfg(target_os = "linux")]
     let ws = clamped_winsize(cols, rows);
+    #[cfg(not(target_os = "linux"))]
+    let mut ws = clamped_winsize(cols, rows);
     // SAFETY: `openpty` writes two newly created valid FDs into `master_raw` and `slave_raw`
     // when it returns 0, using `ws` as the initial window size.
     let rc = unsafe {
+        #[cfg(target_os = "linux")]
+        let winp: *const libc::winsize = &ws;
+        #[cfg(not(target_os = "linux"))]
+        let winp: *mut libc::winsize = &mut ws;
         libc::openpty(
             &mut master_raw,
             &mut slave_raw,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &ws,
+            winp,
         )
     };
     if rc != 0 {

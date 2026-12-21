@@ -6,7 +6,7 @@
 //! `hey-computer recall`, the scheduler, and `hey-computer-viewer`.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5399,30 +5399,10 @@ const DRAFT_CHECKPOINT_COLUMNS: &str = "id, turn_id, token, channel, app_name, s
     consumed_action, created_at, expires_at, consumed_at";
 
 fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let rc =
-            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
-        if rc > 0 {
-            filled += rc as usize;
-        } else if rc == -1 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    if filled < buf.len() {
-        let mut urandom = std::fs::File::open("/dev/urandom")
-            .context("opening /dev/urandom fallback for draft token")?;
-        urandom
-            .read_exact(&mut buf[filled..])
-            .context("reading random bytes from /dev/urandom")?;
-    }
-    Ok(())
+    use rand::RngCore;
+    rand::rngs::OsRng
+        .try_fill_bytes(buf)
+        .context("reading random bytes from OS CSPRNG")
 }
 
 /// Generate a 128-bit single-use draft resume token (`hc_d_<32hex>`).
