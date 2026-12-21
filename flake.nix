@@ -328,6 +328,91 @@
         };
       };
 
+    darwinViewerSrc = pkgs:
+      pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset =
+          pkgs.lib.fileset.difference
+          (pkgs.lib.fileset.unions [
+            ./macos/HeyComputerViewer
+            ./assets
+          ])
+          (pkgs.lib.fileset.unions [
+            (pkgs.lib.fileset.maybeMissing ./macos/HeyComputerViewer/.build)
+            (pkgs.lib.fileset.maybeMissing ./macos/HeyComputerViewer/.swiftpm)
+          ]);
+      };
+
+    mkDarwinViewerPackage = pkgs:
+      pkgs.stdenv.mkDerivation {
+        pname = "hey-computer-viewer-darwin";
+        version = "0.1.0";
+        src = darwinViewerSrc pkgs;
+
+        # Preserve ad-hoc codesign signatures on HeyComputerViewer.app and CLI.
+        dontFixup = true;
+
+        buildPhase = ''
+          runHook preBuild
+          export HOME="$TMPDIR/home"
+          mkdir -p "$HOME"
+          env -u LD -u CC -u CXX -u DEVELOPER_DIR -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u NIX_LDFLAGS -u NIX_CFLAGS_COMPILE \
+            HOME="$HOME" \
+            PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH" \
+            /usr/bin/swift build \
+            -c release \
+            --disable-sandbox \
+            --package-path macos/HeyComputerViewer \
+            --scratch-path "$TMPDIR/swift-build"
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          export HOME="$TMPDIR/home"
+          BIN_DIR="$(
+            env -u LD -u CC -u CXX -u DEVELOPER_DIR -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u NIX_LDFLAGS -u NIX_CFLAGS_COMPILE \
+              HOME="$HOME" \
+              PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH" \
+              /usr/bin/swift build \
+              -c release \
+              --disable-sandbox \
+              --package-path macos/HeyComputerViewer \
+              --scratch-path "$TMPDIR/swift-build" \
+              --show-bin-path
+          )"
+
+          APP_DIR="$out/Applications/HeyComputerViewer.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/fonts" "$out/bin"
+
+          cp "$BIN_DIR/HeyComputerViewer" "$APP_DIR/Contents/MacOS/HeyComputerViewer"
+          chmod +x "$APP_DIR/Contents/MacOS/HeyComputerViewer"
+          cp macos/HeyComputerViewer/Info.plist.template "$APP_DIR/Contents/Info.plist"
+
+          for asset in viewer.css macos-canvas.css widgets.js canvas.js; do
+            cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
+          done
+          cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"
+
+          /usr/bin/codesign --force --deep --sign - \
+            --identifier io.github.m4r1vs.hey-computer-viewer \
+            "$APP_DIR"
+          /usr/bin/codesign --verify --deep --strict "$APP_DIR"
+
+          cp "$BIN_DIR/hey-computer-viewer" "$out/bin/hey-computer-viewer"
+          chmod +x "$out/bin/hey-computer-viewer"
+          runHook postInstall
+        '';
+
+        meta = with pkgs.lib; {
+          description = "Native macOS SwiftUI + Liquid Glass viewer for hey-computer";
+          homepage = "https://github.com/m4r1vs/hey-computer";
+          license = licenses.mit;
+          platforms = platforms.darwin;
+          mainProgram = "hey-computer-viewer";
+        };
+      };
+
     homeManagerModule = import ./nix/home-manager.nix {
       inherit self;
       obsidianSkills = obsidian-skills;
@@ -337,14 +422,17 @@
       inherit self obsidian-skills;
     };
   in {
-    overlays.default = final: _prev:
+    overlays.default = final: prev:
       {
         hey-computer = mkPackage final;
       }
-      // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
+      // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
         hey-computer-server = mkServerPackage final;
         hey-computer-messenger-bridge = mkBridgePackage final;
         hey-computer-tts = mkTtsPackage final;
+      }
+      // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isDarwin {
+        hey-computer-viewer-darwin = mkDarwinViewerPackage final;
       };
 
     packages = forAllSystems (system: let
@@ -359,6 +447,9 @@
         dashboard = mkDashboard pkgs;
         messenger-bridge = mkBridgePackage pkgs;
         tts = mkTtsPackage pkgs;
+      }
+      // pkgs.lib.optionalAttrs (!isLinux) {
+        viewer = mkDarwinViewerPackage pkgs;
       });
 
     homeManagerModules.default = homeManagerModule;
@@ -388,7 +479,8 @@
             dontFixup = true;
           }
           // pkgs.lib.optionalAttrs (!isLinux) {
-            cargoCheckFlags = ["--no-default-features" "--lib" "--bin" "hey-computer"];
+            cargoCheckNoDefaultFeatures = true;
+            cargoTestFlags = ["--lib" "--bin" "hey-computer"];
           });
 
         clippy = (mkPackage pkgs).overrideAttrs (old: {

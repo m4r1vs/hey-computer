@@ -3427,6 +3427,9 @@ mod tests {
     #[test]
     fn clipboard_config_defaults_and_validates() {
         let default = Config::default();
+        #[cfg(target_os = "macos")]
+        assert_eq!(default.present.clipboard, vec!["pbcopy"]);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(default.present.clipboard, vec!["wl-copy"]);
         default.validate().unwrap();
 

@@ -1906,9 +1906,10 @@ in {
         default = null;
         defaultText = literalExpression "null";
         description = ''
-          Optional external viewer package installed into `home.packages`. Null
-          uses the built-in GTK4 + WebKitGTK 6.0 `hey-computer-viewer` shipped
-          in {option}`package`.
+          Optional external viewer package installed into `home.packages` (for
+          example `hey-computer-viewer-darwin` on macOS). Null uses the built-in
+          GTK4 + WebKitGTK 6.0 `hey-computer-viewer` shipped in {option}`package`
+          on Linux.
         '';
       };
 
@@ -1923,19 +1924,40 @@ in {
               "{id}"
               "{file}"
             ]
+          else if (cfg.viewer.package.meta.mainProgram or "") == "hey-computer-viewer"
+          then [
+            (lib.getExe cfg.viewer.package)
+            "--turn-id"
+            "{id}"
+            "{file}"
+          ]
           else [
             (lib.getExe cfg.viewer.package)
             "{file}"
           ];
         defaultText = literalExpression ''
-          Linux: ["''${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]; Darwin: []
+          Linux (viewer.package == null): ["''${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"];
+          when viewer.package provides hey-computer-viewer: ["''${lib.getExe cfg.viewer.package}" "--turn-id" "{id}" "{file}"];
+          otherwise: ["''${lib.getExe cfg.viewer.package}" "{file}"] (or [] on Darwin when viewer.package == null)
         '';
         description = ''
           Opens a long or rich answer: program and arguments (`{file}` is the
           HTML-disarmed Markdown file and `{id}` is the SQLite turn ID). Started
-          in a systemd user scope of its own so the window outlives daemon
-          restarts. Empty shows the file's path in a notification instead. With
-          the built-in viewer, the Wayland app id is `hey_computer.answer`.
+          in a systemd user scope of its own on Linux so the window outlives
+          daemon restarts. Empty shows the file's path in a notification
+          instead. With the built-in Linux viewer, the Wayland app id is
+          `hey_computer.answer`.
+        '';
+      };
+
+      launchd.enable = mkOption {
+        type = types.bool;
+        default = isDarwin && cfg.viewer.package != null && (cfg.viewer.package.meta.mainProgram or "") == "hey-computer-viewer";
+        defaultText = literalExpression "true on Darwin when viewer.package provides hey-computer-viewer";
+        description = ''
+          Run the native macOS `HeyComputerViewer.app` as a resident `launchd`
+          agent (`--background`) for instant window toggling and native
+          `UNUserNotificationCenter` notification delivery.
         '';
       };
     };
@@ -2987,6 +3009,30 @@ in {
         };
         StandardOutPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-node.out.log";
         StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-node.err.log";
+      };
+    };
+
+    launchd.agents.hey-computer-viewer = mkIf (isDarwin && cfg.viewer.package != null && cfg.viewer.launchd.enable) {
+      enable = true;
+      config = {
+        Label = "org.nix-community.home.hey-computer-viewer";
+        ProgramArguments = [
+          "${cfg.viewer.package}/Applications/HeyComputerViewer.app/Contents/MacOS/HeyComputerViewer"
+          "--background"
+        ];
+        RunAtLoad = true;
+        KeepAlive = true;
+        ThrottleInterval = 5;
+        ProcessType = "Interactive";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          HEY_COMPUTER_BIN = lib.getExe cfg.package;
+          LANG = "en_US.UTF-8";
+          XDG_CONFIG_HOME = config.xdg.configHome;
+          XDG_STATE_HOME = config.xdg.stateHome;
+        };
+        StandardOutPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-viewer.out.log";
+        StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-viewer.err.log";
       };
     };
   };

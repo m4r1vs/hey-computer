@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 #[cfg(not(target_os = "macos"))]
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-#[cfg(not(target_os = "macos"))]
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -48,6 +47,12 @@ const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_NOTIFICATION_SLOTS: usize = 64;
 #[cfg(not(target_os = "macos"))]
 const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const VIEWER_CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_VIEWER_CONTROL_REPLY_LINE: usize = 64 * 1024;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_VIEWER_VERIFY_GRACE: Duration = Duration::from_millis(150);
 
 /// Validate that a URL passed to `NodeRpc::OpenUrl` uses strictly `http://` or
 /// `https://`, contains no control characters, and includes a host.
@@ -764,6 +769,193 @@ fn resolve_notification_content(item: &NodePresentation) -> (String, Option<Stri
     (summary, body)
 }
 
+/// Resolve the macOS native viewer control socket path (`<runtime_dir>/viewer.sock`,
+/// e.g. `/tmp/hey-computer-<uid>/viewer.sock` inside the `0700`-verified runtime dir).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn viewer_control_socket_path() -> anyhow::Result<PathBuf> {
+    Ok(crate::ipc::runtime_dir()?.join("viewer.sock"))
+}
+
+/// NDJSON control frame sent from the Host Node to the running native macOS viewer
+/// over `viewer.sock`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ViewerControlRequest {
+    PresentNotification {
+        title: String,
+        body: String,
+        urgency: crate::protocol::NodeUrgency,
+        kind: crate::protocol::NodePresentationKind,
+        conversation_id: Option<u64>,
+        turn_id: Option<u64>,
+    },
+    DismissNotification {
+        conversation_id: Option<u64>,
+        turn_id: Option<u64>,
+    },
+}
+
+/// Single-line JSON reply returned by the viewer control socket (`{"ok":true}`
+/// or `{"ok":false,"error":"..."}`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct ViewerControlReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Send one NDJSON control frame to `socket_path` and read one JSON reply line
+/// within `timeout`, refusing symlinked sockets or non-private parent directories.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) async fn send_viewer_control_frame(
+    socket_path: &Path,
+    frame: &ViewerControlRequest,
+    timeout: Duration,
+) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    // SAFETY: geteuid cannot fail and touches no memory.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(parent) = socket_path.parent() {
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("stat viewer control dir {}: {e}", parent.display()))?;
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.file_type().is_dir()
+            || parent_meta.uid() != uid
+            || (parent_meta.mode() & 0o077) != 0
+        {
+            return Err(format!(
+                "refusing unsafe viewer control directory {}",
+                parent.display()
+            ));
+        }
+    }
+    let sock_meta = std::fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("stat viewer control socket {}: {e}", socket_path.display()))?;
+    if sock_meta.file_type().is_symlink()
+        || !sock_meta.file_type().is_socket()
+        || sock_meta.uid() != uid
+        || (sock_meta.mode() & 0o077) != 0
+    {
+        return Err(format!(
+            "refusing unsafe viewer control socket {}",
+            socket_path.display()
+        ));
+    }
+
+    let mut payload =
+        serde_json::to_vec(frame).map_err(|e| format!("encoding viewer control frame: {e}"))?;
+    payload.push(b'\n');
+
+    let exchange = async {
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| format!("connecting to {}: {e}", socket_path.display()))?;
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(&payload)
+            .await
+            .map_err(|e| format!("writing viewer control frame: {e}"))?;
+        write_half
+            .flush()
+            .await
+            .map_err(|e| format!("flushing viewer control frame: {e}"))?;
+
+        let mut reader = BufReader::new(read_half);
+        match crate::lines::read(&mut reader, MAX_VIEWER_CONTROL_REPLY_LINE)
+            .await
+            .map_err(|e| format!("reading viewer control reply: {e}"))?
+        {
+            crate::lines::Line::Text(line) => {
+                let reply: ViewerControlReply = serde_json::from_str(line.trim())
+                    .map_err(|e| format!("decoding viewer control reply: {e}"))?;
+                if reply.ok {
+                    Ok(())
+                } else {
+                    Err(reply
+                        .error
+                        .unwrap_or_else(|| "viewer control rejected request".to_string()))
+                }
+            }
+            crate::lines::Line::Eof => {
+                Err("viewer control socket closed without reply".to_string())
+            }
+            crate::lines::Line::TooLong(n) => {
+                Err(format!("viewer control reply too long ({n} bytes)"))
+            }
+            crate::lines::Line::NotUtf8 => Err("viewer control reply was not UTF-8".to_string()),
+        }
+    };
+
+    tokio::time::timeout(timeout, exchange).await.map_err(|_| {
+        format!(
+            "viewer control socket timed out after {}ms",
+            timeout.as_millis()
+        )
+    })?
+}
+
+/// Try delivering a macOS notification over `viewer.sock` first; if unavailable,
+/// timed out, or rejected, fall back to running `fallback` with safe `osascript` argv.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+async fn present_macos_with_fallback<F, Fut>(
+    item: &NodePresentation,
+    socket_path: Option<&Path>,
+    timeout: Duration,
+    fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let (summary, body_opt) = resolve_notification_content(item);
+    if let Some(sock) = socket_path {
+        let frame = ViewerControlRequest::PresentNotification {
+            title: summary.clone(),
+            body: body_opt.clone().unwrap_or_default(),
+            urgency: item.urgency,
+            kind: item.kind,
+            conversation_id: item.conversation_id,
+            turn_id: item.turn_id,
+        };
+        match send_viewer_control_frame(sock, &frame, timeout).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::debug!(
+                    "viewer control socket present handoff unavailable ({err}); falling back to osascript"
+                );
+            }
+        }
+    }
+    let args = build_macos_osascript_notification_args(&summary, body_opt.as_deref());
+    fallback(args).await
+}
+
+/// Best-effort macOS notification dismiss over `viewer.sock` (ignores missing
+/// socket, timeout, or rejection and always returns `Ok(())`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+async fn dismiss_macos_notification(
+    socket_path: Option<&Path>,
+    conversation_id: u64,
+    turn_id: Option<u64>,
+    timeout: Duration,
+) -> Result<(), String> {
+    if let Some(sock) = socket_path {
+        let frame = ViewerControlRequest::DismissNotification {
+            conversation_id: Some(conversation_id),
+            turn_id,
+        };
+        if let Err(err) = send_viewer_control_frame(sock, &frame, timeout).await {
+            tracing::debug!("viewer control socket dismiss ignored ({err})");
+        }
+    }
+    Ok(())
+}
+
 /// Build `/usr/bin/osascript` argv for a macOS notification passing `summary`
 /// and optional `body` strictly via AppleScript `on run argv` arguments (zero
 /// AppleScript string interpolation).
@@ -945,12 +1137,10 @@ pub(crate) async fn run_speak_command(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 const MAX_VIEWER_TEMP_FILES: usize = 32;
 
 /// Atomically write `markdown` to a private (`0600`), symlink-safe file
 /// (`viewer-<ts>-<rand>.md`) inside `dir` for `hey-computer-viewer [FILE]`.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn write_viewer_markdown_file(dir: &Path, markdown: &str) -> Result<PathBuf, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1024,7 +1214,6 @@ pub(crate) fn write_viewer_markdown_file(dir: &Path, markdown: &str) -> Result<P
     Err("failed to allocate unique viewer markdown file".to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
 fn prune_viewer_markdown_files(dir: &Path, keep_path: &Path, max_files: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1418,6 +1607,152 @@ pub(crate) fn build_linux_dismiss_args(notif_id: u32) -> Vec<String> {
     ]
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_macos_native_viewer_cmd(
+    configured_viewer: &[String],
+    detected_viewer_bin: Option<PathBuf>,
+) -> Option<Vec<String>> {
+    if let Some(prog) = configured_viewer.first()
+        && crate::distill::find_executable(Path::new(prog)).is_some()
+    {
+        return Some(configured_viewer.to_vec());
+    }
+    detected_viewer_bin.map(|p| vec![p.to_string_lossy().into_owned()])
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_viewer_argv(
+    cmd: &[String],
+    turn_id: Option<u64>,
+    md_file: Option<&Path>,
+    focus_composer: bool,
+) -> (String, Vec<String>) {
+    let id_str = turn_id.map(|id| id.to_string()).unwrap_or_default();
+    let file_str = md_file
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let had_id_placeholder = cmd.iter().any(|a| a.contains("{id}"));
+    let had_file_placeholder = cmd.iter().any(|a| a.contains("{file}"));
+
+    let program = cmd[0].replace("{file}", &file_str).replace("{id}", &id_str);
+    let mut args = Vec::new();
+    let tail = &cmd[1..];
+    let mut i = 0;
+    while i < tail.len() {
+        let raw = &tail[i];
+        if raw == "--turn-id"
+            && tail.get(i + 1).is_some_and(|next| next.contains("{id}"))
+            && id_str.is_empty()
+        {
+            i += 2;
+            continue;
+        }
+        if (raw.contains("{file}") && file_str.is_empty())
+            || (raw.contains("{id}") && id_str.is_empty())
+        {
+            i += 1;
+            continue;
+        }
+        args.push(raw.replace("{file}", &file_str).replace("{id}", &id_str));
+        i += 1;
+    }
+
+    if !had_id_placeholder && !id_str.is_empty() {
+        args.push("--turn-id".to_string());
+        args.push(id_str);
+    }
+    if focus_composer && !args.iter().any(|a| a == "--focus-composer") {
+        args.push("--focus-composer".to_string());
+    }
+    if !had_file_placeholder && !file_str.is_empty() {
+        args.push(file_str);
+    }
+    (program, args)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+async fn spawn_macos_viewer(
+    cmd: &[String],
+    turn_id: Option<u64>,
+    markdown: &str,
+    focus_composer: bool,
+    runtime_dir_override: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if cmd.is_empty() {
+        return Err("empty macOS viewer command".to_string());
+    }
+    let has_file_placeholder = cmd.iter().any(|a| a.contains("{file}"));
+    let written_file = if (turn_id.is_none() || has_file_placeholder) && !markdown.is_empty() {
+        let rt_dir = match runtime_dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => crate::ipc::runtime_dir()
+                .map_err(|e| format!("resolving runtime dir for viewer: {e:#}"))?,
+        };
+        Some(write_viewer_markdown_file(&rt_dir, markdown)?)
+    } else {
+        None
+    };
+
+    let (program, args) =
+        build_macos_viewer_argv(cmd, turn_id, written_file.as_deref(), focus_composer);
+    let mut child = Command::new(&program)
+        .args(&args)
+        .env_remove("HEY_COMPUTER_AGENT_TURN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("viewer `{program}` failed to spawn: {e}"))?;
+
+    match tokio::time::timeout(MACOS_VIEWER_VERIFY_GRACE, child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(written_file),
+        Ok(Ok(status)) => Err(format!("viewer `{program}` exited with {status}")),
+        Ok(Err(e)) => Err(format!("waiting for viewer `{program}`: {e}")),
+        Err(_) => {
+            // Still running cleanly after grace window: reap detached child in background.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            Ok(written_file)
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+async fn open_macos_viewer_with<F, Fut>(
+    configured_viewer: &[String],
+    detected_viewer_bin: Option<PathBuf>,
+    dashboard_url: Option<&str>,
+    turn_id: Option<u64>,
+    markdown: &str,
+    focus_composer: bool,
+    runtime_dir_override: Option<&Path>,
+    open_url_fn: F,
+) -> Result<(), (NodeErrorCode, String)>
+where
+    F: FnOnce(Url) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    if let Some(cmd) = resolve_macos_native_viewer_cmd(configured_viewer, detected_viewer_bin) {
+        return spawn_macos_viewer(
+            &cmd,
+            turn_id,
+            markdown,
+            focus_composer,
+            runtime_dir_override,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|msg| (NodeErrorCode::Failed, msg));
+    }
+    let url = build_macos_viewer_url(dashboard_url, turn_id)?;
+    open_url_fn(url)
+        .await
+        .map_err(|msg| (NodeErrorCode::Failed, msg))
+}
+
 /// Default workstation platform implementation using standard desktop tools.
 #[derive(Debug, Clone)]
 pub struct SystemNodePlatform {
@@ -1427,6 +1762,8 @@ pub struct SystemNodePlatform {
     speak_config: Option<SpeakConfig>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     dashboard_url: Option<String>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    present_viewer_cmd: Vec<String>,
     allow_present: bool,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     allow_tts: bool,
@@ -1461,6 +1798,7 @@ impl SystemNodePlatform {
             speak_cmd,
             speak_config: None,
             dashboard_url,
+            present_viewer_cmd: Vec::new(),
             allow_present: true,
             allow_tts: true,
             #[cfg(not(target_os = "macos"))]
@@ -1478,7 +1816,8 @@ impl SystemNodePlatform {
     }
 
     /// Create a system node platform from full [`Config`], preserving EN/DE
-    /// TTS command selection, pronunciations from `[present.speak]`, and
+    /// TTS command selection, pronunciations from `[present.speak]`, viewer
+    /// command from `[present].viewer`, and
     /// `node.capabilities.{present,tts,open_viewer}` defense-in-depth guards.
     pub fn from_config(config: &Config) -> Self {
         let speak_cmd = if !config.present.speak.command.is_empty() {
@@ -1492,6 +1831,7 @@ impl SystemNodePlatform {
             .then(|| config.client.dashboard_url.trim().to_string());
         let mut plat = Self::new(speak_cmd, dashboard_url);
         plat.speak_config = Some(config.present.speak.clone());
+        plat.present_viewer_cmd = config.present.viewer.clone();
         plat.allow_present = config.node.capabilities.present;
         plat.allow_tts = config.node.capabilities.tts;
         #[cfg(not(target_os = "macos"))]
@@ -1567,25 +1907,32 @@ impl NodePlatform for SystemNodePlatform {
         #[cfg(target_os = "macos")]
         {
             Box::pin(async move {
-                let (summary, body_opt) = resolve_notification_content(&item);
-                let args = build_macos_osascript_notification_args(&summary, body_opt.as_deref());
-                let mut child = Command::new("/usr/bin/osascript")
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| format!("osascript failed to spawn: {e}"))?;
-                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
-                    .await
-                    .map_err(|_| "osascript timed out after 5s".to_string())?
-                    .map_err(|e| format!("osascript failed: {e}"))?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(format!("osascript exited with {status}"))
-                }
+                let sock = viewer_control_socket_path().ok();
+                present_macos_with_fallback(
+                    &item,
+                    sock.as_deref(),
+                    VIEWER_CONTROL_TIMEOUT,
+                    |args| async move {
+                        let mut child = Command::new("/usr/bin/osascript")
+                            .args(&args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .map_err(|e| format!("osascript failed to spawn: {e}"))?;
+                        let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
+                            .await
+                            .map_err(|_| "osascript timed out after 5s".to_string())?
+                            .map_err(|e| format!("osascript failed: {e}"))?;
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(format!("osascript exited with {status}"))
+                        }
+                    },
+                )
+                .await
             })
         }
 
@@ -1824,8 +2171,16 @@ impl NodePlatform for SystemNodePlatform {
     ) -> BoxFuture<'a, Result<(), String>> {
         #[cfg(target_os = "macos")]
         {
-            let _ = (conversation_id, turn_id);
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                let sock = viewer_control_socket_path().ok();
+                dismiss_macos_notification(
+                    sock.as_deref(),
+                    conversation_id,
+                    turn_id,
+                    VIEWER_CONTROL_TIMEOUT,
+                )
+                .await
+            })
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1983,12 +2338,19 @@ impl NodePlatform for SystemNodePlatform {
     ) -> BoxFuture<'a, Result<(), String>> {
         #[cfg(target_os = "macos")]
         {
-            let _ = (markdown, focus_composer);
-            let dashboard_url = self.dashboard_url.clone();
             Box::pin(async move {
-                let url = build_macos_viewer_url(dashboard_url.as_deref(), turn_id)
-                    .map_err(|(_, msg)| msg)?;
-                self.open_url(url).await
+                open_macos_viewer_with(
+                    &self.present_viewer_cmd,
+                    crate::distill::find_viewer_binary(),
+                    self.dashboard_url.as_deref(),
+                    turn_id,
+                    &markdown,
+                    focus_composer,
+                    None,
+                    |url| self.open_url(url),
+                )
+                .await
+                .map_err(|(_, msg)| msg)
             })
         }
 
@@ -2023,14 +2385,22 @@ impl NodePlatform for SystemNodePlatform {
     ) -> BoxFuture<'a, NodeRpcResult> {
         #[cfg(target_os = "macos")]
         {
-            let _ = (markdown, focus_composer);
-            let dashboard_url = self.dashboard_url.clone();
             Box::pin(async move {
-                let url = match build_macos_viewer_url(dashboard_url.as_deref(), turn_id) {
-                    Ok(u) => u,
-                    Err((code, message)) => return NodeRpcResult::Error { code, message },
-                };
-                ok_or_failed(self.open_url(url).await)
+                match open_macos_viewer_with(
+                    &self.present_viewer_cmd,
+                    crate::distill::find_viewer_binary(),
+                    self.dashboard_url.as_deref(),
+                    turn_id,
+                    &markdown,
+                    focus_composer,
+                    None,
+                    |url| self.open_url(url),
+                )
+                .await
+                {
+                    Ok(()) => NodeRpcResult::Ok,
+                    Err((code, message)) => NodeRpcResult::Error { code, message },
+                }
             })
         }
 
@@ -2743,6 +3113,247 @@ printf 'default\n'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn temp_private_socket_dir(tag: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let name = format!("hc-{tag}-{:08x}", rand::random::<u32>());
+        let tmp = std::env::temp_dir();
+        let dir = if tmp.as_os_str().len() + name.len() + 24 > 96 {
+            let short = PathBuf::from("/tmp").join(&name);
+            if std::fs::create_dir_all(&short).is_ok() {
+                short
+            } else {
+                let fallback = tmp.join(&name);
+                let _ = std::fs::remove_dir_all(&fallback);
+                std::fs::create_dir_all(&fallback).unwrap();
+                fallback
+            }
+        } else {
+            let candidate = tmp.join(&name);
+            let _ = std::fs::remove_dir_all(&candidate);
+            std::fs::create_dir_all(&candidate).unwrap();
+            candidate
+        };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn bind_private_unix_listener(path: &Path) -> tokio::net::UnixListener {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener
+    }
+
+    #[tokio::test]
+    async fn viewer_control_socket_present_handoff_skips_osascript_and_validates_payload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::BufReader;
+
+        let dir = temp_private_socket_dir("vc-ok");
+        let sock = dir.join("viewer.sock");
+        let listener = bind_private_unix_listener(&sock);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let crate::lines::Line::Text(line) =
+                crate::lines::read(&mut reader, 64 * 1024).await.unwrap()
+            else {
+                panic!("expected NDJSON line");
+            };
+            let val: serde_json::Value = serde_json::from_str(&line).unwrap();
+            write.write_all(b"{\"ok\":true}\n").await.unwrap();
+            write.flush().await.unwrap();
+            val
+        });
+
+        let item = NodePresentation {
+            title: "Build Complete".to_string(),
+            body: "All checks passed.".to_string(),
+            urgency: crate::protocol::NodeUrgency::Low,
+            conversation_id: Some(11),
+            turn_id: None,
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: false,
+        };
+        let fallback_called = Arc::new(AtomicBool::new(false));
+        let fb_flag = Arc::clone(&fallback_called);
+
+        present_macos_with_fallback(&item, Some(&sock), VIEWER_CONTROL_TIMEOUT, move |_args| {
+            fb_flag.store(true, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await
+        .expect("viewer.sock handoff should succeed");
+
+        assert!(
+            !fallback_called.load(Ordering::SeqCst),
+            "osascript fallback must not run when viewer.sock accepts notification"
+        );
+        let received = server.await.unwrap();
+        assert_eq!(received["type"], "present_notification");
+        assert_eq!(received["title"], "Build Complete");
+        assert_eq!(received["body"], "All checks passed.");
+        assert_eq!(received["urgency"], "low");
+        assert_eq!(received["kind"], "completion");
+        assert_eq!(received["conversation_id"], 11);
+        assert!(
+            received
+                .get("turn_id")
+                .is_some_and(serde_json::Value::is_null),
+            "turn_id should serialize explicitly as null: {received}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn viewer_control_socket_present_falls_back_on_missing_timeout_rejection_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::BufReader;
+        use tokio::net::UnixListener;
+
+        let dir = temp_private_socket_dir("vc-fb");
+        let item = sample_spoken_item();
+        let fallback_runs = Arc::new(AtomicUsize::new(0));
+
+        // 1. Missing socket -> falls back cleanly to osascript argv.
+        let missing = dir.join("missing.sock");
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&missing),
+            Duration::from_millis(200),
+            move |args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(args[7], "Done");
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 1);
+
+        // 2. Rejected (`{"ok":false,"error":"..."}`) -> falls back cleanly.
+        let reject_sock = dir.join("reject.sock");
+        let reject_listener = bind_private_unix_listener(&reject_sock);
+        let reject_server = tokio::spawn(async move {
+            let (stream, _) = reject_listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let _ = crate::lines::read(&mut reader, 64 * 1024).await;
+            write
+                .write_all(b"{\"ok\":false,\"error\":\"notifications paused\"}\n")
+                .await
+                .unwrap();
+            write.flush().await.unwrap();
+        });
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&reject_sock),
+            Duration::from_millis(500),
+            move |_args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        reject_server.await.unwrap();
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 2);
+
+        // 3. Hung viewer socket -> times out cleanly and falls back.
+        let hang_sock = dir.join("hang.sock");
+        let hang_listener = bind_private_unix_listener(&hang_sock);
+        let hang_server = tokio::spawn(async move {
+            let (_stream, _) = hang_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let started = std::time::Instant::now();
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&hang_sock),
+            Duration::from_millis(120),
+            move |_args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "hung viewer.sock must fail fast within timeout"
+        );
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 3);
+        hang_server.abort();
+
+        // 4. Symlinked socket path -> rejected before connecting, falls back cleanly.
+        let real_sock = dir.join("real.sock");
+        let _real_listener = bind_private_unix_listener(&real_sock);
+        let link_sock = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real_sock, &link_sock).unwrap();
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&link_sock),
+            Duration::from_millis(200),
+            move |_args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 4);
+
+        // 5. Non-0700 parent dir -> rejected before connecting, falls back cleanly.
+        let unsafe_dir = dir.join("unsafe");
+        std::fs::create_dir_all(&unsafe_dir).unwrap();
+        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let unsafe_sock = unsafe_dir.join("viewer.sock");
+        let _unsafe_listener = bind_private_unix_listener(&unsafe_sock);
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&unsafe_sock),
+            Duration::from_millis(200),
+            move |_args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 5);
+
+        // 6. Group/world-accessible socket mode (non-0600) inside 0700 dir -> rejected before connecting.
+        let loose_sock = dir.join("loose.sock");
+        let _loose_listener = UnixListener::bind(&loose_sock).unwrap();
+        std::fs::set_permissions(&loose_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let runs = Arc::clone(&fallback_runs);
+        present_macos_with_fallback(
+            &item,
+            Some(&loose_sock),
+            Duration::from_millis(200),
+            move |_args| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_runs.load(Ordering::SeqCst), 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn linux_present_long_completion_clicks_to_open_and_speaks_full_unsummarized_body() {
@@ -3132,6 +3743,72 @@ wait
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn viewer_control_socket_dismiss_sends_frame_and_ignores_missing_or_timeout() {
+        use tokio::io::BufReader;
+
+        let dir = temp_private_socket_dir("vc-dis");
+        let sock = dir.join("viewer.sock");
+        let listener = bind_private_unix_listener(&sock);
+
+        let server = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let crate::lines::Line::Text(line) =
+                    crate::lines::read(&mut reader, 64 * 1024).await.unwrap()
+                else {
+                    panic!("expected dismiss line");
+                };
+                frames.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+                write.write_all(b"{\"ok\":true}\n").await.unwrap();
+                write.flush().await.unwrap();
+            }
+            frames
+        });
+
+        dismiss_macos_notification(Some(&sock), 42, Some(7), VIEWER_CONTROL_TIMEOUT)
+            .await
+            .unwrap();
+        dismiss_macos_notification(Some(&sock), 99, None, VIEWER_CONTROL_TIMEOUT)
+            .await
+            .unwrap();
+
+        let frames = server.await.unwrap();
+        assert_eq!(frames[0]["type"], "dismiss_notification");
+        assert_eq!(frames[0]["conversation_id"], 42);
+        assert_eq!(frames[0]["turn_id"], 7);
+        assert_eq!(frames[1]["type"], "dismiss_notification");
+        assert_eq!(frames[1]["conversation_id"], 99);
+        assert!(frames[1]["turn_id"].is_null());
+
+        // Missing socket still succeeds cleanly.
+        dismiss_macos_notification(
+            Some(&dir.join("absent.sock")),
+            42,
+            Some(7),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+
+        // Hung socket times out cleanly and still returns Ok(()).
+        let hang_sock = dir.join("hang.sock");
+        let hang_listener = bind_private_unix_listener(&hang_sock);
+        let hang_server = tokio::spawn(async move {
+            let (_stream, _) = hang_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        dismiss_macos_notification(Some(&hang_sock), 42, None, Duration::from_millis(100))
+            .await
+            .unwrap();
+        hang_server.abort();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn notification_slot_map_caps_entries_at_max_slots() {
@@ -3159,5 +3836,142 @@ wait
         assert_eq!(map.slots.get(&key).and_then(|s| s.notif_id), Some(43));
         map.remove_if_generation(key, gen2);
         assert!(!map.slots.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn macos_open_viewer_prefers_native_viewer_and_falls_back_to_dashboard_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_private_socket_dir("mac-v");
+        let rt_dir = dir.join("rt");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let args_log_cfg = dir.join("cfg-args.txt");
+        let cfg_viewer = dir.join("cfg-viewer");
+        std::fs::write(
+            &cfg_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_log_cfg.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let args_log_det = dir.join("det-args.txt");
+        let det_viewer = dir.join("hey-computer-viewer");
+        std::fs::write(
+            &det_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_log_det.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&det_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Configured `present.viewer` takes precedence over detected binary and dashboard_url,
+        //    and writes private 0600 temp `.md` file when `turn_id` is None.
+        let opened_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let urls_ref = Arc::clone(&opened_urls);
+        open_macos_viewer_with(
+            &[cfg_viewer.to_string_lossy().into_owned()],
+            Some(det_viewer.clone()),
+            Some("https://hc.example.com"),
+            None,
+            "# Ad-hoc note\n\nBody text.",
+            true,
+            Some(&rt_dir),
+            move |u| {
+                urls_ref.lock().unwrap().push(u.to_string());
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("configured native viewer should succeed");
+        assert!(opened_urls.lock().unwrap().is_empty());
+
+        let logged = std::fs::read_to_string(&args_log_cfg).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "unexpected args: {lines:?}");
+        assert_eq!(lines[0], "--focus-composer");
+        let md_path = PathBuf::from(lines[1]);
+        assert_eq!(md_path.parent(), Some(rt_dir.as_path()));
+        let meta = std::fs::symlink_metadata(&md_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&md_path).unwrap(),
+            "# Ad-hoc note\n\nBody text."
+        );
+
+        // 2. Empty `present.viewer` uses auto-detected `hey-computer-viewer` with `--turn-id`.
+        let urls_ref = Arc::clone(&opened_urls);
+        open_macos_viewer_with(
+            &[],
+            Some(det_viewer.clone()),
+            Some("https://hc.example.com"),
+            Some(42),
+            "ignored because turn_id present",
+            false,
+            Some(&rt_dir),
+            move |u| {
+                urls_ref.lock().unwrap().push(u.to_string());
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("detected native viewer should succeed");
+        assert!(opened_urls.lock().unwrap().is_empty());
+        let det_lines: Vec<String> = std::fs::read_to_string(&args_log_det)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(det_lines, vec!["--turn-id", "42"]);
+
+        // 3. No native viewer -> falls back cleanly to `build_macos_viewer_url`.
+        let urls_ref = Arc::clone(&opened_urls);
+        open_macos_viewer_with(
+            &[],
+            None,
+            Some("https://hc.example.com/"),
+            Some(77),
+            "",
+            false,
+            Some(&rt_dir),
+            move |u| {
+                urls_ref.lock().unwrap().push(u.to_string());
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("dashboard fallback should succeed");
+        assert_eq!(
+            opened_urls.lock().unwrap().as_slice(),
+            &["https://hc.example.com/#/threads/77"]
+        );
+
+        // 4. No native viewer and no dashboard URL -> UnsupportedCapability.
+        let err = open_macos_viewer_with(
+            &[],
+            None,
+            None,
+            Some(77),
+            "",
+            false,
+            Some(&rt_dir),
+            |_u| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, NodeErrorCode::UnsupportedCapability);
+
+        // 5. Symlinked runtime directory is rejected by `write_viewer_markdown_file`.
+        let link_dir = dir.join("symlink-rt");
+        std::os::unix::fs::symlink(&rt_dir, &link_dir).unwrap();
+        assert!(write_viewer_markdown_file(&link_dir, "hello").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

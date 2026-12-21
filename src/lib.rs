@@ -42,3 +42,5 @@ pub mod scheduler;
 pub mod server;
 pub mod store;
 pub mod transport;
+pub mod viewer_bridge;
+pub mod viewer_core;

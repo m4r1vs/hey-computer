@@ -4,3 +4,5 @@
 .direnv/
 /dashboard/build
 /dashboard/node_modules
+/macos/HeyComputerViewer/.build
+/macos/HeyComputerViewer/.swiftpm

@@ -997,6 +997,39 @@ pub fn present_config_for_turn(present: &PresentConfig, turn_id: u64) -> Present
     cfg
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+/// Resolve `program` to an existing executable file, checking directly when it
+/// contains a path separator or scanning `path_env` (`$PATH`) for bare names.
+pub(crate) fn find_executable_in_path(
+    program: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if program.as_os_str().is_empty() {
+        return None;
+    }
+    if program.components().count() > 1 {
+        return is_executable_file(program).then(|| program.to_path_buf());
+    }
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        let cand = dir.join(program);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolve `program` to an existing executable file on disk or `$PATH`.
+pub fn find_executable(program: &Path) -> Option<PathBuf> {
+    find_executable_in_path(program, std::env::var_os("PATH").as_deref())
+}
+
 /// Locate the sibling `hey-computer-viewer` binary next to `current_exe()`,
 /// checking `CARGO_BIN_EXE_hey-computer-viewer` first and falling back to
 /// `"hey-computer-viewer"` on `PATH`.
@@ -1016,9 +1049,45 @@ pub fn resolve_viewer_binary() -> PathBuf {
     PathBuf::from("hey-computer-viewer")
 }
 
-fn has_graphical_display() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+/// Return the path to an installed `hey-computer-viewer` executable if present
+/// (`CARGO_BIN_EXE_hey-computer-viewer`, sibling binary, or on `$PATH`).
+pub fn find_viewer_binary() -> Option<PathBuf> {
+    let resolved = resolve_viewer_binary();
+    find_executable(&resolved)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn has_graphical_display_macos(
+    ssh_connection: Option<&std::ffi::OsStr>,
+    term_program: Option<&std::ffi::OsStr>,
+) -> bool {
+    ssh_connection.is_none_or(|v| v.is_empty()) || term_program.is_some_and(|v| !v.is_empty())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn has_graphical_display_unix(
+    wayland_display: Option<&std::ffi::OsStr>,
+    x_display: Option<&std::ffi::OsStr>,
+) -> bool {
+    wayland_display.is_some_and(|v| !v.is_empty()) || x_display.is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn has_graphical_display() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        has_graphical_display_macos(
+            std::env::var_os("SSH_CONNECTION").as_deref(),
+            std::env::var_os("TERM_PROGRAM").as_deref(),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        has_graphical_display_unix(
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+        )
+    }
 }
 
 /// Try opening turn `id` in the configured viewer (or sibling
@@ -1841,6 +1910,87 @@ mod tests {
         assert_eq!(logged_lines[0], "--turn-id");
         assert_eq!(logged_lines[1], "88");
         assert!(logged_lines[2].ends_with("-88.md"), "{logged}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn graphical_display_detection_handles_macos_and_unix_sessions() {
+        use std::ffi::OsStr;
+
+        // macOS: local GUI session works without WAYLAND_DISPLAY / DISPLAY.
+        assert!(has_graphical_display_macos(None, None));
+        assert!(has_graphical_display_macos(Some(OsStr::new("")), None));
+        assert!(has_graphical_display_macos(
+            None,
+            Some(OsStr::new("Apple_Terminal"))
+        ));
+        // Headless SSH session without TERM_PROGRAM is non-graphical.
+        assert!(!has_graphical_display_macos(
+            Some(OsStr::new("10.0.0.1 54321 10.0.0.2 22")),
+            None
+        ));
+        assert!(!has_graphical_display_macos(
+            Some(OsStr::new("10.0.0.1 54321 10.0.0.2 22")),
+            Some(OsStr::new(""))
+        ));
+        // SSH session with TERM_PROGRAM set counts as graphical.
+        assert!(has_graphical_display_macos(
+            Some(OsStr::new("10.0.0.1 54321 10.0.0.2 22")),
+            Some(OsStr::new("ghostty"))
+        ));
+
+        // Linux/Unix: requires non-empty WAYLAND_DISPLAY or DISPLAY.
+        assert!(!has_graphical_display_unix(None, None));
+        assert!(!has_graphical_display_unix(
+            Some(OsStr::new("")),
+            Some(OsStr::new(""))
+        ));
+        assert!(has_graphical_display_unix(
+            Some(OsStr::new("wayland-1")),
+            None
+        ));
+        assert!(has_graphical_display_unix(None, Some(OsStr::new(":0"))));
+    }
+
+    #[test]
+    fn find_executable_in_path_checks_absolute_and_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("find-exec");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let exe_path = bin_dir.join("hey-computer-viewer");
+        std::fs::write(&exe_path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exe = bin_dir.join("not-exec");
+        std::fs::write(&non_exe, "data").unwrap();
+        std::fs::set_permissions(&non_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Direct path checks executable bit.
+        assert_eq!(
+            find_executable_in_path(&exe_path, None),
+            Some(exe_path.clone())
+        );
+        assert_eq!(find_executable_in_path(&non_exe, None), None);
+        assert_eq!(find_executable_in_path(&dir.join("missing"), None), None);
+
+        // Bare command name scans PATH.
+        let path_env = std::env::join_paths([dir.join("empty"), bin_dir.clone()]).unwrap();
+        assert_eq!(
+            find_executable_in_path(Path::new("hey-computer-viewer"), Some(path_env.as_os_str())),
+            Some(exe_path)
+        );
+        assert_eq!(
+            find_executable_in_path(Path::new("not-exec"), Some(path_env.as_os_str())),
+            None
+        );
+        assert_eq!(
+            find_executable_in_path(Path::new("hey-computer-viewer"), None),
+            None
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

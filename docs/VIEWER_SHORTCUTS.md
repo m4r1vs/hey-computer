@@ -1,0 +1,95 @@
+# Viewer Keyboard Shortcuts
+
+Canonical reference for keyboard shortcuts across both the **macOS Liquid Glass Viewer** (`HeyComputerViewer.app`) and the **Linux GTK4 / WebKitGTK Viewer** (`hey-computer-viewer`).
+
+> **Normal Mode vs. Input Mode:** Single-letter Vim shortcuts (`j`, `k`, `i`, `h`, `y`, `?`, `q`, …) are active only in **Normal Mode**—when no composer, search input, memory editor, or in-page editable widget has focus. Press `Esc` once to leave any text input and return to Normal Mode.
+
+---
+
+## Escape Precedence (Exact 5-Step Chain)
+
+Pressing `Esc` peels back one layer at a time in strict order:
+
+1. **Blur active input** — unfocus the bottom composer, search/find field, memory editor, or any editable element inside a rendered widget.
+2. **Close active modal overlay or sheet** — dismiss Shortcuts (`?`), Export, or Code Snippet confirmation dialogs.
+3. **Close the sidebar / drawer** — collapse History, Projects, Schedules, Memory, or Coding navigation.
+4. **Close the Find bar** — dismiss in-page search and clear active match highlights.
+5. **Dismiss the window** — hides the resident viewer window on macOS (for instant scratchpad reopen) or closes the window on Linux.
+
+> `Esc` **never** cancels an actively streaming assistant turn. Use the explicit **Cancel** control on the turn card or composer to stop a running request.
+
+---
+
+## Navigation & Scrolling (Normal Mode)
+
+| macOS | Linux | Action |
+| :--- | :--- | :--- |
+| `j` / `k` | `j` / `k` | Scroll down / up smoothly |
+| `Ctrl+d` / `Ctrl+u` | `Ctrl+d` / `Ctrl+u` | Scroll half-page down / up |
+| `Ctrl+y` | `Ctrl+y` | Scroll one line up |
+| `gg` / `G` | `gg` / `G` | Jump to top / bottom of the document |
+| `Ctrl+o` / `Ctrl+i` | `Ctrl+o` / `Ctrl+i` | Jump back / forward in scroll and view history |
+
+---
+
+## Search & Find
+
+| macOS | Linux | Action |
+| :--- | :--- | :--- |
+| `/` or `⌘F` or `Ctrl+f` | `/` or `Ctrl+f` | Open Find in page (or focus sidebar search when the sidebar is open) |
+| `n` / `N` | `n` / `N` | Jump to next / previous find match |
+| `⌘K` | `h` then `/` | Open sidebar and focus FTS5 Recall history search |
+
+---
+
+## Composer & Actions (Normal Mode)
+
+| macOS | Linux | Action |
+| :--- | :--- | :--- |
+| `i`, `c`, or `⌘L` | `i` or `c` | Focus the bottom prompt composer |
+| `⌘N` | — | Start a new conversation thread |
+| `y` or `⌘⇧C` | `y` | Copy current selection (or latest answer) as Markdown |
+| `Y` | `Y` | Copy current selection (or latest answer) as plain text |
+| `#` | `#` | Copy active thread / turn reference (`#<id>`) |
+| `v` | `v` | Save latest answer to the configured Obsidian vault |
+| `⌘E` or `Ctrl+e` | `Ctrl+e` | Open Export sheet (`.md`, `.txt`, `.html`, `.pdf`) |
+| `I` | `I` | Toggle per-turn metadata info strip |
+| `D` | `D` | Toggle editorial drop caps |
+| `?` | `?` | Toggle this Keyboard Shortcuts cheat-sheet |
+| `q`, `Ctrl+q`, `Ctrl+w`, `⌘W` | `q`, `Ctrl+q`, `Ctrl+w` | Hide viewer window (macOS) / close viewer window (Linux) |
+| — | `Ctrl+g` | Open prompt in external `$EDITOR` (composer focused, Linux) |
+
+---
+
+## Sidebar Navigation
+
+| macOS | Linux | Action |
+| :--- | :--- | :--- |
+| `h` | `h` | Toggle History & Recall sidebar / drawer |
+| `p` | `p` | Open Projects view |
+| `s` | `s` | Open Scheduled Actions view |
+| `m` or `M` | `m` or `M` | Open durable Memory editor |
+| `⌘1` – `⌘5` | — | Switch sidebar tab: Threads (`1`), Projects (`2`), Schedules (`3`), Memory (`4`), Coding (`5`) |
+| `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | Move selection down / up in the open sidebar list |
+| `Enter` | `Enter` | Open the selected sidebar item |
+
+---
+
+## Composer & Memory Editing (Input Mode)
+
+| macOS | Linux | Action |
+| :--- | :--- | :--- |
+| `Enter` | `Enter` | Send prompt (or queue a follow-up while a turn is streaming) |
+| `Shift+Enter` | `Shift+Enter` | Insert a newline in the composer |
+| `⌥Enter` | `Alt+Enter` | Interrupt and steer the active stream immediately |
+| `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |
+| `⌘V` | `Ctrl+v` | Paste text, local files, or clipboard screenshots into the composer |
+| `⌘S` or `Ctrl+s` | `Ctrl+s` | Save durable Memory or Project Memory |
+
+---
+
+## Platform Notes
+
+- **Appearance:** The macOS viewer automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette.
+- **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping the viewer resident for instant scratchpad reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
+- **Single source of truth:** The macOS `?` Shortcuts sheet renders directly from `macos/HeyComputerViewer/Sources/App/KeyboardShortcuts.swift`, which mirrors this document.

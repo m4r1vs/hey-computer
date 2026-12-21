@@ -3671,16 +3671,16 @@ async fn watch_viewer(
 }
 
 /// Return a `PresentConfig` ready to open turn `turn_id` in a viewer: uses
-/// `config.viewer` (with `{id}` expanded) when configured, falling back to the
-/// sibling `hey-computer-viewer` binary when `WAYLAND_DISPLAY` or `DISPLAY` is set.
+/// `config.viewer` (with `{id}` expanded) when configured, falling back to an
+/// installed `hey-computer-viewer` binary when a graphical display is available.
 pub fn viewer_config_with_fallback(config: &PresentConfig, turn_id: u64) -> PresentConfig {
     let mut cfg = crate::distill::present_config_for_turn(config, turn_id);
-    if cfg.viewer.is_empty() && has_graphical_display() {
-        let bin = crate::distill::resolve_viewer_binary()
-            .to_string_lossy()
-            .into_owned();
+    if cfg.viewer.is_empty()
+        && has_graphical_display()
+        && let Some(bin) = crate::distill::find_viewer_binary()
+    {
         cfg.viewer = vec![
-            bin,
+            bin.to_string_lossy().into_owned(),
             "--turn-id".to_string(),
             turn_id.to_string(),
             "{file}".to_string(),
@@ -3690,8 +3690,7 @@ pub fn viewer_config_with_fallback(config: &PresentConfig, turn_id: u64) -> Pres
 }
 
 fn has_graphical_display() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    crate::distill::has_graphical_display()
 }
 
 /// Spawn the native viewer detached from the caller's process group (and via
@@ -3814,6 +3813,11 @@ async fn open_viewer_detached_with(
         let bin = crate::distill::resolve_viewer_binary();
         (bin.into_os_string(), viewer_args.to_vec())
     } else {
+        #[cfg(target_os = "macos")]
+        anyhow::bail!(
+            "no viewer is configured (set present.viewer) and no graphical display is available"
+        );
+        #[cfg(not(target_os = "macos"))]
         anyhow::bail!(
             "no viewer is configured (set present.viewer) and no graphical display (WAYLAND_DISPLAY/DISPLAY) is available"
         );

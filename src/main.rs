@@ -28,6 +28,7 @@ use hey_computer::protocol::{
 };
 use hey_computer::{
     coding, daemon, debug, mcp, memory, mock, node, projects, scheduler, store, transport,
+    viewer_bridge,
 };
 
 #[derive(Debug, Parser)]
@@ -406,6 +407,9 @@ enum Command {
     /// Internal stdio MCP server exposing connected host node tools.
     #[command(hide = true, name = "mcp-hosts")]
     McpHosts,
+    /// Internal stdio NDJSON bridge for the native macOS viewer.
+    #[command(hide = true, name = "viewer-bridge")]
+    ViewerBridge,
     /// Check one part of the program on its own.
     #[command(hide = true)]
     Debug {
@@ -1462,7 +1466,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             }
             | Command::Draft {
                 action: None | Some(DraftCommand::List { .. } | DraftCommand::Show { .. }),
-            },
+            }
+            | Command::ViewerBridge,
             None,
         ) => match Config::load(None) {
             Ok(cfg) => cfg,
@@ -1542,8 +1547,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             cancel_id(&transport, positional_id.or(id_flag), keep_coding).await
         }
         Command::Tasks { action } => {
-            let socket = ipc::socket_path(cli.socket.as_deref())?;
-            tasks(&config, &socket, action).await
+            let transport =
+                transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
+            tasks(&config, &transport, action).await
         }
         Command::Schedule { action } => {
             let transport =
@@ -1710,6 +1716,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         | Command::McpThreads
         | Command::McpHosts => {
             unreachable!("handled above")
+        }
+        Command::ViewerBridge => {
+            viewer_bridge::run(&config, cli.socket.as_deref(), cli.remote).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Status { json } => {
             let transport =
@@ -2045,14 +2055,145 @@ fn should_detach_viewer(detach: bool, foreground: bool) -> bool {
                 .is_some_and(|v| v == "1"))
 }
 
-fn exec_viewer(opts: &ViewerLaunchArgs<'_>) -> Result<ExitCode> {
-    let viewer_bin = distill::resolve_viewer_binary();
-    let args = build_viewer_args(opts);
-    let err = std::process::Command::new(&viewer_bin)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_dashboard_view_url(
+    dashboard_url: &str,
+    opts: &ViewerLaunchArgs<'_>,
+) -> Result<url::Url> {
+    if let Some(file) = opts.file {
+        anyhow::bail!(
+            "cannot open local file {} in the web dashboard; install hey-computer-viewer or set [present].viewer",
+            file.display()
+        );
+    }
+    let base = dashboard_url.trim();
+    if base.is_empty() {
+        anyhow::bail!(
+            "no native viewer found (install hey-computer-viewer or set [present].viewer) and [client].dashboard_url is not configured"
+        );
+    }
+    node::handlers::validate_open_url(base)
+        .map_err(|msg| anyhow::anyhow!("invalid [client].dashboard_url: {msg}"))?;
+    let trimmed = base.trim_end_matches('/');
+    let route = if let Some(id) = opts.turn_id {
+        format!("/#/threads/{id}")
+    } else if opts.schedule.is_some() || opts.schedules {
+        "/#/schedules".to_string()
+    } else if opts.memory {
+        "/#/memory".to_string()
+    } else if let Some(slug) = opts.project {
+        projects::validate_slug(slug)?;
+        format!("/#/projects/{slug}")
+    } else {
+        "/#/threads".to_string()
+    };
+    let target = format!("{trimmed}{route}");
+    node::handlers::validate_open_url(&target)
+        .map_err(|msg| anyhow::anyhow!("invalid dashboard viewer URL: {msg}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn open_macos_dashboard_url(url: &url::Url) -> Result<()> {
+    use std::process::Stdio;
+    let status = tokio::process::Command::new("/usr/bin/open")
+        .arg(url.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .with_context(|| format!("launching /usr/bin/open for {}", url.as_str()))?;
+    if !status.success() {
+        anyhow::bail!("/usr/bin/open exited with {status}");
+    }
+    Ok(())
+}
+
+fn build_foreground_viewer_command(
+    present_viewer: &[String],
+    resolved_bin: &Path,
+    opts: &ViewerLaunchArgs<'_>,
+) -> (OsString, Vec<OsString>) {
+    let viewer_args = build_viewer_args(opts);
+    if present_viewer.is_empty() {
+        return (resolved_bin.as_os_str().to_os_string(), viewer_args);
+    }
+
+    let is_shell_c = present_viewer.get(1).is_some_and(|s| s == "-c");
+    if let Some(hc_idx) = (!is_shell_c)
+        .then(|| {
+            present_viewer.iter().position(|arg| {
+                Path::new(arg)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "hey-computer-viewer")
+            })
+        })
+        .flatten()
+    {
+        let program = OsString::from(&present_viewer[0]);
+        let mut args: Vec<OsString> = present_viewer[1..=hc_idx]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        args.extend(viewer_args);
+        return (program, args);
+    }
+
+    let had_file_placeholder = present_viewer.iter().any(|a| a.contains("{file}"));
+    let had_id_placeholder = present_viewer.iter().any(|a| a.contains("{id}"));
+    if !had_file_placeholder && !had_id_placeholder {
+        let program = OsString::from(&present_viewer[0]);
+        let mut args: Vec<OsString> = present_viewer[1..].iter().map(OsString::from).collect();
+        args.extend(viewer_args);
+        return (program, args);
+    }
+
+    let file_str = opts
+        .file
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let id_str = opts.turn_id.map(|id| id.to_string()).unwrap_or_default();
+    let program = OsString::from(
+        present_viewer[0]
+            .replace("{file}", &file_str)
+            .replace("{id}", &id_str),
+    );
+    let mut args = Vec::new();
+    let tail = &present_viewer[1..];
+    let mut i = 0;
+    while i < tail.len() {
+        let raw = &tail[i];
+        if raw == "--turn-id"
+            && tail.get(i + 1).is_some_and(|next| next.contains("{id}"))
+            && id_str.is_empty()
+        {
+            i += 2;
+            continue;
+        }
+        if (raw.contains("{file}") && file_str.is_empty())
+            || (raw.contains("{id}") && id_str.is_empty())
+        {
+            i += 1;
+            continue;
+        }
+        args.push(OsString::from(
+            raw.replace("{file}", &file_str).replace("{id}", &id_str),
+        ));
+        i += 1;
+    }
+    (program, args)
+}
+
+fn exec_viewer(config: &Config, opts: &ViewerLaunchArgs<'_>) -> Result<ExitCode> {
+    let resolved_bin = distill::resolve_viewer_binary();
+    let (program, args) =
+        build_foreground_viewer_command(&config.present.viewer, &resolved_bin, opts);
+    let err = std::process::Command::new(&program)
         .args(&args)
         .env_remove("HEY_COMPUTER_AGENT_TURN")
         .exec();
-    Err(err).with_context(|| format!("launching {}", viewer_bin.display()))
+    Err(err).with_context(|| format!("launching {}", Path::new(&program).display()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2074,6 +2215,11 @@ async fn view_cmd(
     detach: bool,
     foreground: bool,
 ) -> Result<ExitCode> {
+    let config = match config_path {
+        Some(path) => Config::load(Some(path))?,
+        None => Config::load(None).unwrap_or_default(),
+    };
+
     let has_other_mode = schedule.is_some()
         || schedules
         || project.is_some()
@@ -2099,14 +2245,22 @@ async fn view_cmd(
         focus_composer,
     };
 
-    if !should_detach_viewer(detach, foreground) {
-        return exec_viewer(&launch_args);
+    #[cfg(target_os = "macos")]
+    {
+        let native_viewer_available =
+            !config.present.viewer.is_empty() || distill::find_viewer_binary().is_some();
+        if !native_viewer_available {
+            let url = build_macos_dashboard_view_url(&config.client.dashboard_url, &launch_args)?;
+            open_macos_dashboard_url(&url).await?;
+            println!("opened {} in dashboard", url.as_str());
+            return Ok(ExitCode::SUCCESS);
+        }
     }
 
-    let config = match config_path {
-        Some(path) => Config::load(Some(path))?,
-        None => Config::load(None).unwrap_or_default(),
-    };
+    if !should_detach_viewer(detach, foreground) {
+        return exec_viewer(&config, &launch_args);
+    }
+
     let is_remote_mode = remote || config.is_remote_mode();
     let transport = if is_remote_mode {
         Some(transport::Transport::resolve(&config, socket_path, remote)?)
@@ -2917,7 +3071,149 @@ async fn draft_resume_cli(
     }
 }
 
-async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> Result<ExitCode> {
+fn tasks_from_history_feed(
+    active_threads: Vec<store::HistoryActiveThread>,
+    items: Vec<store::HistoryItem>,
+    lane: Option<store::Lane>,
+    status: Option<store::TurnStatus>,
+    limit: usize,
+) -> Vec<store::TurnRecord> {
+    let mut rows: Vec<store::TurnRecord> = Vec::with_capacity(active_threads.len() + items.len());
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for active in active_threads {
+        if lane.is_some_and(|l| active.lane != l) {
+            continue;
+        }
+        if status.is_some_and(|st| active.status != st) {
+            continue;
+        }
+        if !seen_ids.insert(active.id) {
+            continue;
+        }
+        rows.push(store::TurnRecord {
+            id: active.id,
+            lane: active.lane,
+            status: active.status,
+            profile: active.profile,
+            session_id: None,
+            conversation_id: active.conversation_id,
+            created_at_ms: active.created_at_ms,
+            started_at_ms: active.started_at_ms,
+            finished_at_ms: None,
+            request: active.request,
+            answer: String::new(),
+            denied: Vec::new(),
+            attachments: Vec::new(),
+            fail_reason: None,
+            error_message: None,
+            suppressed_token: None,
+            widgets: Vec::new(),
+            origin: active.origin,
+            schedule_id: active.schedule_id,
+            hidden: false,
+            caller: None,
+            project_slug: active.project_slug,
+            status_notes: Vec::new(),
+            pending_question: active.pending_question,
+            tool_icons: Vec::new(),
+            thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
+        });
+    }
+
+    for item in items {
+        if lane.is_some_and(|l| item.lane != l) {
+            continue;
+        }
+        if status.is_some_and(|st| item.status != st) {
+            continue;
+        }
+        if !seen_ids.insert(item.id) {
+            continue;
+        }
+        rows.push(store::TurnRecord {
+            id: item.id,
+            lane: item.lane,
+            status: item.status,
+            profile: item.profile,
+            session_id: None,
+            conversation_id: item.conversation_id,
+            created_at_ms: item.created_at_ms,
+            started_at_ms: None,
+            finished_at_ms: None,
+            request: item.request_preview,
+            answer: item.answer_preview,
+            denied: Vec::new(),
+            attachments: Vec::new(),
+            fail_reason: None,
+            error_message: item.error_preview,
+            suppressed_token: None,
+            widgets: Vec::new(),
+            origin: item.origin,
+            schedule_id: item.schedule_id,
+            hidden: false,
+            caller: None,
+            project_slug: item.project_slug,
+            status_notes: Vec::new(),
+            pending_question: None,
+            tool_icons: Vec::new(),
+            thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
+        });
+    }
+
+    rows.sort_by_key(|a| std::cmp::Reverse(a.id));
+    rows.truncate(limit.clamp(1, 200));
+    rows
+}
+
+enum FetchedTurn {
+    Found(Box<store::TurnRecord>),
+    NotFound,
+    Unexpected(Box<Reply>),
+}
+
+async fn fetch_turn_for_tasks(
+    config: &Config,
+    transport: &transport::Transport,
+    id: u64,
+) -> Result<FetchedTurn> {
+    let req = Request::TurnGet { id };
+    if transport.is_remote() {
+        match transport.request(&req).await? {
+            Reply::Turn { turn: Some(t) } => Ok(FetchedTurn::Found(t)),
+            Reply::Turn { turn: None } => Ok(FetchedTurn::NotFound),
+            other => Ok(FetchedTurn::Unexpected(Box::new(other))),
+        }
+    } else {
+        match transport.request(&req).await {
+            Ok(Reply::Turn { turn: Some(t) }) => Ok(FetchedTurn::Found(t)),
+            Ok(Reply::Turn { turn: None }) => Ok(FetchedTurn::NotFound),
+            Ok(other) => Ok(FetchedTurn::Unexpected(Box::new(other))),
+            Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                let state_dir = config.state_dir()?;
+                match store::get_turn(&state_dir, id)? {
+                    Some(t) => Ok(FetchedTurn::Found(Box::new(t))),
+                    None => Ok(FetchedTurn::NotFound),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+async fn tasks(
+    config: &Config,
+    transport: &transport::Transport,
+    action: Option<TasksCommand>,
+) -> Result<ExitCode> {
     let action = action.unwrap_or(TasksCommand::List {
         lane: LaneFilter::All,
         status: None,
@@ -2928,10 +3224,7 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
         json: false,
     });
     match action {
-        TasksCommand::Cancel { id } => {
-            let t = transport::Transport::LocalSocket(socket.to_path_buf());
-            cancel_id(&t, Some(id), false).await
-        }
+        TasksCommand::Cancel { id } => cancel_id(transport, Some(id), false).await,
         TasksCommand::List {
             lane,
             status,
@@ -2950,18 +3243,68 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
                 },
                 None => None,
             };
-            let state_dir = config.state_dir()?;
-            let rows = store::list_turns(
-                &state_dir,
-                &store::ListFilter {
-                    lane: lane.into_lane(),
-                    status: parsed_status,
-                    include_suppressed: all,
-                    include_hidden,
-                    project,
-                    limit,
-                },
-            )?;
+            let lane_filter = lane.into_lane();
+            let req = Request::HistoryFeed {
+                limit: Some(if parsed_status.is_some() {
+                    200
+                } else {
+                    limit.clamp(1, 200)
+                }),
+                lane: lane_filter,
+                no_threads: true,
+                include_failed: true,
+                include_suppressed: all || parsed_status == Some(store::TurnStatus::Suppressed),
+                include_hidden,
+                project_slug: project.clone(),
+                since_ms: None,
+                query: None,
+            };
+            let rows = if transport.is_remote() {
+                match transport.request(&req).await? {
+                    Reply::HistoryFeed {
+                        items,
+                        active_threads,
+                        ..
+                    } => tasks_from_history_feed(
+                        active_threads,
+                        items,
+                        lane_filter,
+                        parsed_status,
+                        limit,
+                    ),
+                    other => return unexpected(other),
+                }
+            } else {
+                match transport.request(&req).await {
+                    Ok(Reply::HistoryFeed {
+                        items,
+                        active_threads,
+                        ..
+                    }) => tasks_from_history_feed(
+                        active_threads,
+                        items,
+                        lane_filter,
+                        parsed_status,
+                        limit,
+                    ),
+                    Ok(other) => return unexpected(other),
+                    Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
+                        let state_dir = config.state_dir()?;
+                        store::list_turns(
+                            &state_dir,
+                            &store::ListFilter {
+                                lane: lane_filter,
+                                status: parsed_status,
+                                include_suppressed: all,
+                                include_hidden,
+                                project,
+                                limit,
+                            },
+                        )?
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             if json {
                 println!("{}", serde_json::to_string(&rows)?);
                 return Ok(ExitCode::SUCCESS);
@@ -2991,10 +3334,13 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
             Ok(ExitCode::SUCCESS)
         }
         TasksCommand::Show { id, json } => {
-            let state_dir = config.state_dir()?;
-            let Some(row) = store::get_turn(&state_dir, id)? else {
-                eprintln!("hey-computer: task {id} not found");
-                return Ok(ExitCode::FAILURE);
+            let row = match fetch_turn_for_tasks(config, transport, id).await? {
+                FetchedTurn::Found(row) => *row,
+                FetchedTurn::NotFound => {
+                    eprintln!("hey-computer: task {id} not found");
+                    return Ok(ExitCode::FAILURE);
+                }
+                FetchedTurn::Unexpected(other) => return unexpected(*other),
             };
             if json {
                 println!("{}", serde_json::to_string(&row)?);
@@ -3023,25 +3369,43 @@ async fn tasks(config: &Config, socket: &Path, action: Option<TasksCommand>) -> 
             Ok(ExitCode::SUCCESS)
         }
         TasksCommand::Open { id } => {
-            let state_dir = config.state_dir()?;
-            let Some(row) = store::get_turn(&state_dir, id)? else {
-                eprintln!("hey-computer: task {id} not found");
-                return Ok(ExitCode::FAILURE);
+            let row = match fetch_turn_for_tasks(config, transport, id).await? {
+                FetchedTurn::Found(row) => *row,
+                FetchedTurn::NotFound => {
+                    eprintln!("hey-computer: task {id} not found");
+                    return Ok(ExitCode::FAILURE);
+                }
+                FetchedTurn::Unexpected(other) => return unexpected(*other),
             };
             if row.answer.trim().is_empty() && row.widgets.is_empty() {
                 eprintln!("hey-computer: task {id} has no answer to open");
                 return Ok(ExitCode::FAILURE);
             }
-            let answers = ipc::runtime_dir()?.join("hey-computer");
             let viewer_cfg = present::viewer_config_with_fallback(&config.present, row.id);
+            #[cfg(target_os = "macos")]
+            if viewer_cfg.viewer.is_empty() {
+                let url = build_macos_dashboard_view_url(
+                    &config.client.dashboard_url,
+                    &ViewerLaunchArgs {
+                        turn_id: Some(row.id),
+                        ..ViewerLaunchArgs::default()
+                    },
+                )?;
+                open_macos_dashboard_url(&url).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let answers = ipc::runtime_dir()?.join("hey-computer");
             present::open_answer(&viewer_cfg, &answers, row.id, &row.answer, &row.denied).await?;
             Ok(ExitCode::SUCCESS)
         }
         TasksCommand::Copy { id } => {
-            let state_dir = config.state_dir()?;
-            let Some(row) = store::get_turn(&state_dir, id)? else {
-                eprintln!("hey-computer: task {id} not found");
-                return Ok(ExitCode::FAILURE);
+            let row = match fetch_turn_for_tasks(config, transport, id).await? {
+                FetchedTurn::Found(row) => *row,
+                FetchedTurn::NotFound => {
+                    eprintln!("hey-computer: task {id} not found");
+                    return Ok(ExitCode::FAILURE);
+                }
+                FetchedTurn::Unexpected(other) => return unexpected(*other),
             };
             if row.answer.trim().is_empty() {
                 eprintln!("hey-computer: task {id} has no answer to copy");
@@ -6910,5 +7274,511 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_dashboard_view_url_maps_routes_and_rejects_local_files() {
+        let base = "https://hc.example.com/";
+
+        let thread_url = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                turn_id: Some(42),
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(thread_url.as_str(), "https://hc.example.com/#/threads/42");
+
+        let sched_url = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                schedule: Some("morning"),
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sched_url.as_str(), "https://hc.example.com/#/schedules");
+
+        let scheds_url = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                schedules: true,
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scheds_url.as_str(), "https://hc.example.com/#/schedules");
+
+        let mem_url = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                memory: true,
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mem_url.as_str(), "https://hc.example.com/#/memory");
+
+        let proj_url = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                project: Some("demo-app"),
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proj_url.as_str(),
+            "https://hc.example.com/#/projects/demo-app"
+        );
+
+        let default_url =
+            build_macos_dashboard_view_url(base, &ViewerLaunchArgs::default()).unwrap();
+        assert_eq!(default_url.as_str(), "https://hc.example.com/#/threads");
+
+        // Local file cannot be opened in web dashboard.
+        let file_err = build_macos_dashboard_view_url(
+            base,
+            &ViewerLaunchArgs {
+                file: Some(Path::new("/tmp/note.md")),
+                ..ViewerLaunchArgs::default()
+            },
+        )
+        .unwrap_err();
+        assert!(file_err.to_string().contains("local file"), "{file_err:#}");
+
+        // Invalid project slug is rejected.
+        assert!(
+            build_macos_dashboard_view_url(
+                base,
+                &ViewerLaunchArgs {
+                    project: Some("../escape"),
+                    ..ViewerLaunchArgs::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Missing or disallowed dashboard URL is rejected.
+        assert!(build_macos_dashboard_view_url("", &ViewerLaunchArgs::default()).is_err());
+        assert!(
+            build_macos_dashboard_view_url("javascript:alert(1)", &ViewerLaunchArgs::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn foreground_viewer_command_prefers_configured_viewer_over_resolved_binary() {
+        let opts = ViewerLaunchArgs {
+            turn_id: Some(15),
+            focus_composer: true,
+            ..ViewerLaunchArgs::default()
+        };
+        let fallback_bin = Path::new("/fallback/hey-computer-viewer");
+
+        // Empty `present.viewer` uses resolved binary.
+        let (prog, args) = build_foreground_viewer_command(&[], fallback_bin, &opts);
+        assert_eq!(prog, OsString::from("/fallback/hey-computer-viewer"));
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--turn-id"),
+                OsString::from("15"),
+                OsString::from("--focus-composer"),
+            ]
+        );
+
+        // Configured `present.viewer` pointing to `hey-computer-viewer` (wrapped or direct)
+        // takes precedence and forwards `build_viewer_args`.
+        let configured = vec![
+            "systemd-run".to_string(),
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--".to_string(),
+            "/opt/bin/hey-computer-viewer".to_string(),
+            "--turn-id".to_string(),
+            "{id}".to_string(),
+            "{file}".to_string(),
+        ];
+        let (prog2, args2) = build_foreground_viewer_command(&configured, fallback_bin, &opts);
+        assert_eq!(prog2, OsString::from("systemd-run"));
+        assert_eq!(
+            args2,
+            vec![
+                OsString::from("--user"),
+                OsString::from("--scope"),
+                OsString::from("--"),
+                OsString::from("/opt/bin/hey-computer-viewer"),
+                OsString::from("--turn-id"),
+                OsString::from("15"),
+                OsString::from("--focus-composer"),
+            ]
+        );
+
+        // Custom launcher without placeholders forwards viewer args cleanly.
+        let mac_app = vec![
+            "/usr/bin/open".to_string(),
+            "-a".to_string(),
+            "Hey Computer".to_string(),
+            "--args".to_string(),
+        ];
+        let (prog3, args3) = build_foreground_viewer_command(&mac_app, fallback_bin, &opts);
+        assert_eq!(prog3, OsString::from("/usr/bin/open"));
+        assert_eq!(
+            args3,
+            vec![
+                OsString::from("-a"),
+                OsString::from("Hey Computer"),
+                OsString::from("--args"),
+                OsString::from("--turn-id"),
+                OsString::from("15"),
+                OsString::from("--focus-composer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tasks_from_history_feed_merges_active_and_past_turns_with_filters() {
+        let active = vec![
+            store::HistoryActiveThread {
+                id: 30,
+                conversation_id: 30,
+                lane: store::Lane::Thread,
+                status: store::TurnStatus::Running,
+                profile: "deep".to_string(),
+                project_slug: Some("demo".to_string()),
+                created_at_ms: 3000,
+                started_at_ms: Some(3010),
+                elapsed_secs: 5,
+                title: "Active".to_string(),
+                request: "run build".to_string(),
+                origin: store::TurnOrigin::Cli,
+                root_origin: None,
+                schedule_id: None,
+                schedule_name: None,
+                latest_status: None,
+                pending_question: None,
+            },
+            store::HistoryActiveThread {
+                id: 25,
+                conversation_id: 25,
+                lane: store::Lane::Automated,
+                status: store::TurnStatus::Queued,
+                profile: String::new(),
+                project_slug: None,
+                created_at_ms: 2500,
+                started_at_ms: None,
+                elapsed_secs: 1,
+                title: "Queued".to_string(),
+                request: "nightly digest".to_string(),
+                origin: store::TurnOrigin::Schedule,
+                root_origin: None,
+                schedule_id: Some(1),
+                schedule_name: None,
+                latest_status: None,
+                pending_question: None,
+            },
+        ];
+        let items = vec![
+            // Duplicate of id=30 should be deduplicated cleanly.
+            store::HistoryItem {
+                id: 30,
+                conversation_id: 30,
+                turn_count: 1,
+                lane: store::Lane::Thread,
+                status: store::TurnStatus::Running,
+                origin: store::TurnOrigin::Cli,
+                root_origin: None,
+                profile: "deep".to_string(),
+                schedule_id: None,
+                schedule_name: None,
+                created_at_ms: 3000,
+                created_local: String::new(),
+                created_date: String::new(),
+                relative_time: String::new(),
+                title: "Active".to_string(),
+                request_preview: "run build".to_string(),
+                answer_preview: String::new(),
+                widget_count: 0,
+                has_answer: false,
+                error_preview: None,
+                project_slug: Some("demo".to_string()),
+            },
+            store::HistoryItem {
+                id: 20,
+                conversation_id: 20,
+                turn_count: 1,
+                lane: store::Lane::Thread,
+                status: store::TurnStatus::Completed,
+                origin: store::TurnOrigin::Cli,
+                root_origin: None,
+                profile: String::new(),
+                schedule_id: None,
+                schedule_name: None,
+                created_at_ms: 2000,
+                created_local: String::new(),
+                created_date: String::new(),
+                relative_time: String::new(),
+                title: "Done".to_string(),
+                request_preview: "check tests".to_string(),
+                answer_preview: "all green".to_string(),
+                widget_count: 0,
+                has_answer: true,
+                error_preview: None,
+                project_slug: None,
+            },
+        ];
+
+        // All lanes, newest id first, deduplicated.
+        let all = tasks_from_history_feed(active.clone(), items.clone(), None, None, 10);
+        let ids: Vec<u64> = all.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![30, 25, 20]);
+
+        // Lane filter excludes automated active thread.
+        let thread_only = tasks_from_history_feed(
+            active.clone(),
+            items.clone(),
+            Some(store::Lane::Thread),
+            None,
+            10,
+        );
+        assert_eq!(
+            thread_only.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![30, 20]
+        );
+
+        // Status filter narrows to running only.
+        let running =
+            tasks_from_history_feed(active, items, None, Some(store::TurnStatus::Running), 10);
+        assert_eq!(running.iter().map(|r| r.id).collect::<Vec<_>>(), vec![30]);
+    }
+
+    #[tokio::test]
+    async fn tasks_uses_transport_and_view_detached_validates_without_local_db() {
+        use hey_computer::lines::{self, Line};
+        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-tv-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("empty-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let viewer_log = dir.join("viewer-args.txt");
+        let mock_viewer = dir.join("hey-computer-viewer");
+        std::fs::write(
+            &mock_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                viewer_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_viewer, Permissions::from_mode(0o755)).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "state_dir = {state_dir:?}\n\
+                 [present]\n\
+                 viewer = [{mock_viewer:?}]\n"
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&cfg_path)).unwrap();
+
+        let sock = dir.join("node.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let sample_turn = store::TurnRecord {
+            id: 42,
+            lane: store::Lane::Thread,
+            status: store::TurnStatus::Completed,
+            profile: "fast".to_string(),
+            session_id: None,
+            conversation_id: 42,
+            created_at_ms: 1_700_000_000_000,
+            started_at_ms: None,
+            finished_at_ms: None,
+            request: "check status".to_string(),
+            answer: "Everything looks good.".to_string(),
+            denied: Vec::new(),
+            attachments: Vec::new(),
+            fail_reason: None,
+            error_message: None,
+            suppressed_token: None,
+            widgets: Vec::new(),
+            origin: store::TurnOrigin::Cli,
+            schedule_id: None,
+            hidden: false,
+            caller: None,
+            project_slug: None,
+            status_notes: Vec::new(),
+            pending_question: None,
+            tool_icons: Vec::new(),
+            thread_hop: 0,
+            origin_device_id: None,
+            origin_host: None,
+            origin_platform: None,
+            origin_location: None,
+        };
+        let turn_for_server = sample_turn.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let Line::Text(line) = lines::read(&mut reader, MAX_REQUEST_LINE).await.unwrap()
+                else {
+                    panic!("expected request line");
+                };
+                let req: Request = serde_json::from_str(&line).unwrap();
+                let reply = match req {
+                    Request::HistoryFeed { .. } => Reply::HistoryFeed {
+                        now_ms: 1_700_000_001_000,
+                        items: vec![store::HistoryItem {
+                            id: 42,
+                            conversation_id: 42,
+                            turn_count: 1,
+                            lane: store::Lane::Thread,
+                            status: store::TurnStatus::Completed,
+                            origin: store::TurnOrigin::Cli,
+                            root_origin: None,
+                            profile: "fast".to_string(),
+                            schedule_id: None,
+                            schedule_name: None,
+                            created_at_ms: 1_700_000_000_000,
+                            created_local: String::new(),
+                            created_date: String::new(),
+                            relative_time: String::new(),
+                            title: "check status".to_string(),
+                            request_preview: "check status".to_string(),
+                            answer_preview: "Everything looks good.".to_string(),
+                            widget_count: 0,
+                            has_answer: true,
+                            error_preview: None,
+                            project_slug: None,
+                        }],
+                        active_threads: Vec::new(),
+                    },
+                    Request::TurnGet { id: 42 } => Reply::Turn {
+                        turn: Some(Box::new(turn_for_server.clone())),
+                    },
+                    Request::TurnGet { id: 999 } => Reply::Turn { turn: None },
+                    Request::Cancel { id: Some(42), .. } => Reply::Cancelled { id: Some(42) },
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let mut encoded = protocol::encode(&reply);
+                encoded.push('\n');
+                write.write_all(encoded.as_bytes()).await.unwrap();
+            }
+        });
+
+        let transport = transport::Transport::LocalSocket(sock.clone());
+
+        // 1. `tasks list` over transport (no local history.db needed).
+        assert_eq!(
+            tasks(&cfg, &transport, None).await.unwrap(),
+            ExitCode::SUCCESS
+        );
+        // 2. `tasks show 42` over transport.
+        assert_eq!(
+            tasks(
+                &cfg,
+                &transport,
+                Some(TasksCommand::Show { id: 42, json: true })
+            )
+            .await
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        // 3. `tasks cancel 42` over transport.
+        assert_eq!(
+            tasks(&cfg, &transport, Some(TasksCommand::Cancel { id: 42 }))
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        // 4. `view --detach 999` with no local history.db validates via transport and exits FAILURE.
+        assert_eq!(
+            view_cmd(
+                Some(&cfg_path),
+                Some(&sock),
+                false,
+                Some("999"),
+                None,
+                None,
+                false,
+                None,
+                false,
+                false,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        // 5. `view --detach 42` with no local history.db validates via transport and launches viewer.
+        assert_eq!(
+            view_cmd(
+                Some(&cfg_path),
+                Some(&sock),
+                false,
+                Some("42"),
+                None,
+                None,
+                false,
+                None,
+                false,
+                false,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+            )
+            .await
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        server.await.unwrap();
+        let vlog = std::fs::read_to_string(&viewer_log).unwrap();
+        assert!(vlog.contains("--turn-id 42"), "{vlog}");
+
+        // 6. Offline fallback when socket is absent uses local SQLite cleanly.
+        let offline = transport::Transport::LocalSocket(dir.join("absent.sock"));
+        assert_eq!(
+            tasks(
+                &cfg,
+                &offline,
+                Some(TasksCommand::Show {
+                    id: 42,
+                    json: false
+                })
+            )
+            .await
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2657,6 +2657,7 @@ async fn handle_runner_connection(
                     .await;
                 }
             };
+            drop(tokio_cmd);
             let pid = child.id().unwrap_or(0);
             let _ = attach_pid_to_delegated_cgroup(
                 runtime.delegated_cgroup.as_deref(),
@@ -2726,8 +2727,13 @@ async fn handle_runner_connection(
                 let _ = runtime.close_handle(&handle_id);
                 return Err(e);
             }
-            // Drop runner copies of parent endpoints immediately so EOF reaches the child
-            // when the daemon closes its adopted streams.
+            // Wait for the client to finish `recvmsg(SCM_RIGHTS)` and close `stream`
+            // (bounded by a short timeout) before dropping the runner's copies of
+            // `parent_stdin`/`parent_stdout`. On macOS/XNU, closing the last local FD
+            // of an in-flight AF_UNIX socket before `recvmsg` can trigger `unp_gc` ->
+            // `sorflush()`, marking the adopted socket `SS_CANTRCVMORE` (immediate EOF).
+            let mut ack_eof = [0u8; 1];
+            let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut ack_eof)).await;
             drop(parent_stdin);
             drop(parent_stdout);
             Ok(())
@@ -3414,10 +3420,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    struct ShortSocketDir {
+        path: PathBuf,
+    }
+
+    impl ShortSocketDir {
+        fn new(tag: &str) -> Self {
+            let short_id = &Uuid::new_v4().simple().to_string()[..8];
+            let name = format!("hc-{tag}-{short_id}");
+            let tmp = std::env::temp_dir();
+            // Keep Unix domain socket paths well below macOS's 104-byte sun_path limit
+            // even under long Nix build TMPDIR paths, while falling back to TMPDIR if
+            // `/tmp` is unavailable inside a strict sandbox.
+            let path = if tmp.as_os_str().len() + name.len() + 24 > 96 {
+                let short_tmp = PathBuf::from("/tmp").join(&name);
+                if std::fs::create_dir_all(&short_tmp).is_ok() {
+                    short_tmp
+                } else {
+                    let fallback = tmp.join(&name);
+                    let _ = std::fs::remove_dir_all(&fallback);
+                    std::fs::create_dir_all(&fallback).unwrap();
+                    fallback
+                }
+            } else {
+                let candidate = tmp.join(&name);
+                let _ = std::fs::remove_dir_all(&candidate);
+                std::fs::create_dir_all(&candidate).unwrap();
+                candidate
+            };
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ShortSocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[tokio::test]
     async fn runner_socket_protocol_and_fd_passing_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("hc-sb-runner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = ShortSocketDir::new("run");
+        let dir = dir_guard.path().to_path_buf();
         let state_root = dir.join("sandboxes");
         std::fs::create_dir_all(state_root.join("secrets/sb-wipe")).unwrap();
         std::fs::create_dir_all(state_root.join("worktrees/sb-wipe")).unwrap();
@@ -3750,14 +3798,10 @@ mod tests {
 
     #[tokio::test]
     async fn runner_socket_open_acp_scm_rights_and_cleanup() {
-        let dir = std::env::temp_dir().join(format!(
-            "hc-sb-openacp-{}-{}",
-            std::process::id(),
-            Uuid::new_v4().simple()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = ShortSocketDir::new("acp");
+        let dir = dir_guard.path().to_path_buf();
         let state_root = dir.join("sandboxes");
-        let sock = dir.join("run/runner.sock");
+        let sock = dir.join("run/r.sock");
         let worktree = state_root.join("worktrees/sb-acp-1");
         let worktree_home = state_root.join("worktrees/sb-acp-1.home");
         let secret_dir = state_root.join("secrets/sb-acp-1");
@@ -4059,14 +4103,10 @@ done
 
     #[tokio::test]
     async fn runner_socket_delivers_ephemeral_claude_token_without_reading_host_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "hc-sb-tok-runner-{}-{}",
-            std::process::id(),
-            Uuid::new_v4().simple()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_guard = ShortSocketDir::new("tok");
+        let dir = dir_guard.path().to_path_buf();
         let state_root = dir.join("sandboxes");
-        let sock = dir.join("run/runner.sock");
+        let sock = dir.join("run/r.sock");
         let worktree = state_root.join("worktrees/sb-tok-1");
         let worktree_home = state_root.join("worktrees/sb-tok-1.home");
         let secret_dir = state_root.join("secrets/sb-tok-1");

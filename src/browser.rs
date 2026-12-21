@@ -656,15 +656,59 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Resolve the browser bridge directory from `$NIXOS_BROWSER_BRIDGE_DIR` or
-/// `$XDG_RUNTIME_DIR/nixos-browser-bridge`.
-pub fn bridge_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("NIXOS_BROWSER_BRIDGE_DIR").filter(|v| !v.is_empty()) {
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bridge_dir_from(
+    env_override: Option<&std::ffi::OsStr>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+    uid: u32,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_override.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    ipc::runtime_dir()
-        .ok()
-        .map(|d| d.join("nixos-browser-bridge"))
+    let macos_tmp_dir = temp_dir.join(format!("nixos-browser-bridge-{uid}"));
+    match xdg_runtime_dir.filter(|v| !v.is_empty()) {
+        None => Some(macos_tmp_dir),
+        Some(xdg) => {
+            let xdg_dir = PathBuf::from(xdg).join("nixos-browser-bridge");
+            let macos_exists =
+                std::fs::symlink_metadata(&macos_tmp_dir).is_ok_and(|m| m.file_type().is_dir());
+            let xdg_exists = std::fs::symlink_metadata(&xdg_dir).is_ok();
+            if macos_exists && !xdg_exists {
+                Some(macos_tmp_dir)
+            } else {
+                Some(xdg_dir)
+            }
+        }
+    }
+}
+
+/// Resolve the browser bridge directory from `$NIXOS_BROWSER_BRIDGE_DIR`,
+/// `$TMPDIR/nixos-browser-bridge-<uid>` (on macOS), or
+/// `$XDG_RUNTIME_DIR/nixos-browser-bridge`.
+pub fn bridge_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let env_override = std::env::var_os("NIXOS_BROWSER_BRIDGE_DIR");
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        let temp_dir = std::env::temp_dir();
+        bridge_dir_from(
+            env_override.as_deref(),
+            xdg_runtime_dir.as_deref(),
+            &temp_dir,
+            current_euid(),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(dir) = std::env::var_os("NIXOS_BROWSER_BRIDGE_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        ipc::runtime_dir()
+            .ok()
+            .map(|d| d.join("nixos-browser-bridge"))
+    }
 }
 
 /// Verify that `dir` is a private `0700` directory owned by `uid` (without
@@ -2906,6 +2950,74 @@ mod tests {
         assert!(discover_bridge_sockets_in(&dir, uid).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_dir_from_supports_override_macos_tmpdir_and_xdg_precedence() {
+        use std::ffi::OsStr;
+
+        let base = temp_private_dir("bridge-dir");
+        let temp_dir = base.join("tmp");
+        let xdg_dir = base.join("xdg");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::create_dir_all(&xdg_dir).unwrap();
+
+        let uid = 501u32;
+        let expected_macos = temp_dir.join("nixos-browser-bridge-501");
+        let expected_xdg = xdg_dir.join("nixos-browser-bridge");
+
+        // 1. Explicit $NIXOS_BROWSER_BRIDGE_DIR always wins.
+        assert_eq!(
+            bridge_dir_from(
+                Some(OsStr::new("/custom/bridge")),
+                Some(xdg_dir.as_os_str()),
+                &temp_dir,
+                uid
+            ),
+            Some(PathBuf::from("/custom/bridge"))
+        );
+
+        // 2. Empty override is ignored; unset or empty $XDG_RUNTIME_DIR uses macOS $TMPDIR layout.
+        assert_eq!(
+            bridge_dir_from(Some(OsStr::new("")), None, &temp_dir, uid),
+            Some(expected_macos.clone())
+        );
+        assert_eq!(
+            bridge_dir_from(None, Some(OsStr::new("")), &temp_dir, uid),
+            Some(expected_macos.clone())
+        );
+
+        // 3. $XDG_RUNTIME_DIR set when neither directory exists -> keeps $XDG_RUNTIME_DIR/nixos-browser-bridge.
+        assert_eq!(
+            bridge_dir_from(None, Some(xdg_dir.as_os_str()), &temp_dir, uid),
+            Some(expected_xdg.clone())
+        );
+
+        // 4. Symlink at macOS temp dir does NOT hijack $XDG_RUNTIME_DIR.
+        let decoy = base.join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, &expected_macos).unwrap();
+        assert_eq!(
+            bridge_dir_from(None, Some(xdg_dir.as_os_str()), &temp_dir, uid),
+            Some(expected_xdg.clone())
+        );
+        std::fs::remove_file(&expected_macos).unwrap();
+
+        // 5. Real macOS temp dir exists while $XDG_RUNTIME_DIR subdir does not -> prefers macOS temp dir.
+        std::fs::create_dir_all(&expected_macos).unwrap();
+        assert_eq!(
+            bridge_dir_from(None, Some(xdg_dir.as_os_str()), &temp_dir, uid),
+            Some(expected_macos.clone())
+        );
+
+        // 6. Both exist -> keeps $XDG_RUNTIME_DIR/nixos-browser-bridge.
+        std::fs::create_dir_all(&expected_xdg).unwrap();
+        assert_eq!(
+            bridge_dir_from(None, Some(xdg_dir.as_os_str()), &temp_dir, uid),
+            Some(expected_xdg)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
