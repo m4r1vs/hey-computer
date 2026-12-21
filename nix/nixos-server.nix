@@ -865,6 +865,11 @@ in {
       };
     };
 
+    environment.etc."hey-computer/bridge.toml" = mkIf cfg.messengerBridge.enable {
+      source = bridgeConfigFile;
+      mode = "0444";
+    };
+
     systemd.tmpfiles.rules = lib.unique (
       [
         "d /var/lib/hey-computer 0700 ${cfg.user} ${cfg.group} -"
@@ -1018,7 +1023,7 @@ in {
             ProtectHome = "tmpfs";
             InaccessiblePaths = lib.unique (
               [cfg.stateDir]
-              ++ lib.optional (!(pathsOverlap cfg.server.pkiDir cfg.stateDir)) cfg.server.pkiDir
+              ++ lib.optional (!(lib.hasPrefix "${stripTrailingSlashes cfg.stateDir}/" (stripTrailingSlashes cfg.server.pkiDir))) cfg.server.pkiDir
             );
             ReadWritePaths = [cfg.messengerBridge.stateDir cfg.runtimeDir];
           }
@@ -1056,7 +1061,7 @@ in {
           ProtectHome = "tmpfs";
           InaccessiblePaths = lib.unique (
             [cfg.stateDir]
-            ++ lib.optional (!(pathsOverlap cfg.server.pkiDir cfg.stateDir)) cfg.server.pkiDir
+            ++ lib.optional (!(lib.hasPrefix "${stripTrailingSlashes cfg.stateDir}/" (stripTrailingSlashes cfg.server.pkiDir))) cfg.server.pkiDir
           );
           ReadWritePaths = [cfg.obsidianSync.vaultDir cfg.obsidianSync.stateDir];
         };
@@ -1085,9 +1090,9 @@ in {
           ProtectSystem = "strict";
           ProtectHome = true;
           InaccessiblePaths = lib.unique (
-            ["/var/lib/hey-computer" cfg.stateDir cfg.server.pkiDir "-/run/agenix" "-/run/secrets"]
+            ["/var/lib/hey-computer" cfg.stateDir cfg.server.pkiDir "-/run/agenix" "-/run/agenix.d" "-/run/secrets"]
             ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.stateDir
-            ++ lib.optional (effectiveVaultDir != null) effectiveVaultDir
+            ++ lib.optional (effectiveVaultDir != null) "-${effectiveVaultDir}"
             ++ lib.optional cfg.obsidianSync.enable cfg.obsidianSync.stateDir
           );
           ReadWritePaths = [cfg.sandboxRunner.stateRoot];

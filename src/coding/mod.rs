@@ -881,6 +881,7 @@ impl CodingManager {
 
         let (repo_url, branch, credential_scope) =
             self.resolve_sandbox_repo(repo_arg, params.project_slug.as_deref(), project_repos)?;
+        let claude_oauth_token = self.load_sandbox_claude_oauth_token(cli)?;
         let model = self.effective_model(cli, params.model.as_deref());
         let id = generate_coding_session_id();
         let sandbox_id = format!("sb-{id}");
@@ -913,7 +914,7 @@ impl CodingManager {
             expires_at_ms: now_ms.saturating_add(ttl_ms),
         });
 
-        let spec = SandboxSpec {
+        let mut spec = SandboxSpec {
             sandbox_id: sandbox_id.clone(),
             session_id: id.clone(),
             cli,
@@ -923,7 +924,7 @@ impl CodingManager {
             project_slug: rec.project_slug.clone(),
             model: model.clone(),
             caller_token,
-            claude_oauth_token: None,
+            claude_oauth_token,
             resume_conv_id: None,
         };
 
@@ -1004,6 +1005,9 @@ impl CodingManager {
         rec.conv_id = driver.conv_id().map(ToOwned::to_owned);
         rec.status = CodingSessionStatus::Running;
         rec.updated_at_ms = store::unix_timestamp_ms();
+        // Do not retain ephemeral OAuth tokens in long-lived pool state; subsequent
+        // handback / PTY / driver-resume calls re-read `claude_oauth_token_file` fresh.
+        spec.claude_oauth_token = None;
         let handle = Arc::new(ManagedSession::new(driver, params.parent_turn_id));
         {
             let mut pool = self
@@ -1042,6 +1046,16 @@ impl CodingManager {
         self.notify_state_changed();
         self.spawn_turn_task(id, handle, prompt, rec.project_slug.clone());
         Ok(rec)
+    }
+
+    fn load_sandbox_claude_oauth_token(&self, cli: CodingCli) -> Result<Option<String>> {
+        if cli != CodingCli::Claude {
+            return Ok(None);
+        }
+        let Some(ref path) = self.config.sandbox.claude_oauth_token_file else {
+            return Ok(None);
+        };
+        sandbox::read_claude_oauth_token_file(path).map(Some)
     }
 
     fn resolve_sandbox_repo(
@@ -2195,6 +2209,7 @@ impl CodingManager {
             .ok_or_else(|| {
                 anyhow!("sandbox coding session `{id}` is no longer active and cannot hand back")
             })?;
+            let claude_oauth_token = self.load_sandbox_claude_oauth_token(cli)?;
 
             self.store
                 .update_coding_session_state(
@@ -2215,6 +2230,7 @@ impl CodingManager {
             let _ = self.close_live_driver(&rec.id).await;
             let mut spec = live_sb.spec.clone();
             spec.resume_conv_id = Some(conv_id.clone());
+            spec.claude_oauth_token = claude_oauth_token;
             let acp_transport = match sandbox.open_acp(&spec, &live_sb.handle).await {
                 Ok(t) => t,
                 Err(err) => {
@@ -3408,7 +3424,8 @@ impl CodingManager {
             .ok_or_else(|| anyhow!("sandbox `{}` is no longer active", rec.id))?;
             let mut spec = live_sb.spec.clone();
             spec.resume_conv_id = Some(conv_id.clone());
-            let plan = sandbox.build_spawn_plan(&spec, &live_sb.handle).await?;
+            spec.claude_oauth_token = self.load_sandbox_claude_oauth_token(cli)?;
+            let acp_transport = sandbox.open_acp(&spec, &live_sb.handle).await?;
             let spawn_cfg = DriverSpawnConfig {
                 session_id: rec.id.clone(),
                 cwd: live_sb.handle.worktree_path.clone(),
@@ -3417,7 +3434,18 @@ impl CodingManager {
                 coding_config: self.config.clone(),
                 deny_policy: self.deny_policy.with_mandatory_node_exec_deny(),
             };
-            let driver = CodingDriver::spawn_from_plan(cli, &plan, spawn_cfg).await?;
+            let driver = match acp_transport {
+                SandboxAcpTransport::LocalPlan(plan) => {
+                    CodingDriver::spawn_from_plan(cli, &plan, spawn_cfg).await?
+                }
+                SandboxAcpTransport::RunnerStreams {
+                    stdin,
+                    stdout,
+                    cancel,
+                } => {
+                    CodingDriver::spawn_from_streams(cli, stdin, stdout, cancel, spawn_cfg).await?
+                }
+            };
             let handle = Arc::new(ManagedSession::new(driver, rec.parent_turn_id));
             self.pool
                 .lock()
@@ -3880,6 +3908,7 @@ impl PtyAttachBackend for CodingManager {
                 pool.sandboxes.get(session_id).cloned()
             }
             .ok_or_else(|| anyhow!("sandbox coding session `{session_id}` is not active"))?;
+            let claude_oauth_token = self.load_sandbox_claude_oauth_token(live_sb.spec.cli)?;
 
             let prev_owner = rec.owner;
             let prev_status = rec.status;
@@ -3937,6 +3966,7 @@ impl PtyAttachBackend for CodingManager {
 
             let mut spec = live_sb.spec.clone();
             spec.resume_conv_id = Some(conv_id.clone());
+            spec.claude_oauth_token = claude_oauth_token;
             let pty = match sandbox.open_pty(&spec, &live_sb.handle, cols, rows).await {
                 Ok(p) => p,
                 Err(err) => {
@@ -5307,6 +5337,244 @@ done
             views2[0].record.last_output_path.as_deref(),
             Some(artifact_path.as_str())
         );
+
+        mgr.shutdown_all().await;
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sandbox_claude_oauth_token_populated_in_daemon_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-sb-token-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+
+        let mock_claude = dir.join("mock-claude-acp.sh");
+        std::fs::write(
+            &mock_claude,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  rest="${line#*\"id\":}"
+  id="${rest%%[!0-9]*}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"33333333-4444-5555-6666-777777777777"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"33333333-4444-5555-6666-777777777777","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"SANDBOX_CLAUDE_OK"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let token_file = dir.join("claude-oauth-token");
+        let tok_v1 = "sk-ant-daemon-secret-v1";
+        std::fs::write(&token_file, format!("{tok_v1}\r\n")).unwrap();
+
+        // Backend config deliberately has `claude_oauth_token_file: None` to simulate
+        // `hc-sandbox-runner` running under `InaccessiblePaths = ["/var/lib/hey-computer"]`.
+        let mut runner_sb_cfg = crate::config::SandboxConfig {
+            enabled: true,
+            state_root: dir.join("sandboxes"),
+            caller_socket: dir.join("run/caller.sock"),
+            runner_socket: dir.join("run/runner.sock"),
+            allowed_repo_hosts: vec!["github.com".to_string()],
+            claude_oauth_token_file: None,
+            ..crate::config::SandboxConfig::default()
+        };
+        runner_sb_cfg.repos.insert(
+            "demo".to_string(),
+            crate::config::SandboxRepoConfig {
+                url: "https://github.com/example/demo.git".to_string(),
+                default_branch: Some("main".to_string()),
+                credential_scope: CredentialScope::None,
+            },
+        );
+        let fake_sb = Arc::new(
+            sandbox::FakeSandboxBackend::new(runner_sb_cfg.clone())
+                .with_acp_command(vec![mock_claude.to_string_lossy().into_owned()])
+                .with_pty_command(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 5".to_string(),
+                ]),
+        );
+
+        let mut daemon_sb_cfg = runner_sb_cfg;
+        daemon_sb_cfg.claude_oauth_token_file = Some(token_file.clone());
+        let coding_cfg = CodingConfig {
+            claude_acp_bin: mock_claude.to_string_lossy().into_owned(),
+            claude_permission_mode: String::new(),
+            sandbox: daemon_sb_cfg,
+            ..CodingConfig::default()
+        };
+
+        let mgr = Arc::new(
+            CodingManager::new(
+                store.clone(),
+                coding_cfg,
+                dir.clone(),
+                dir.clone(),
+                6000,
+                Policy::default(),
+            )
+            .with_sandbox(fake_sb.clone(), Arc::new(CallerTokenRegistry::new())),
+        );
+
+        // Agy must never load the Claude OAuth token even when configured.
+        assert_eq!(
+            mgr.load_sandbox_claude_oauth_token(CodingCli::Agy).unwrap(),
+            None
+        );
+
+        // 1. start_sandbox_session populates SandboxSpec.claude_oauth_token from file.
+        let rec = mgr
+            .start_session_with_routing(
+                StartCodingSessionParams {
+                    cli: Some(CodingCli::Claude),
+                    cwd: PathBuf::new(),
+                    prompt: "Initial sandbox turn".to_string(),
+                    project_slug: Some("demo".to_string()),
+                    title: Some("Claude sandbox token test".to_string()),
+                    model: None,
+                    parent_turn_id: None,
+                },
+                StartRoutingContext {
+                    target: Some("sandbox".to_string()),
+                    repo: Some("demo".to_string()),
+                    ..StartRoutingContext::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (views, timed_out) = mgr
+            .wait_sessions(std::slice::from_ref(&rec.id), Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(!timed_out);
+        assert_eq!(views[0].record.status, CodingSessionStatus::Idle);
+
+        {
+            let st = fake_sb.state.lock().unwrap();
+            assert_eq!(st.prepared_specs.len(), 1);
+            assert_eq!(
+                st.prepared_specs[0].claude_oauth_token.as_deref(),
+                Some(tok_v1)
+            );
+            assert_eq!(st.acp_specs.len(), 1);
+            assert_eq!(st.acp_specs[0].claude_oauth_token.as_deref(), Some(tok_v1));
+            assert_eq!(
+                st.spawn_plans[0]
+                    .env
+                    .get("CLAUDE_CODE_OAUTH_TOKEN")
+                    .map(String::as_str),
+                Some(tok_v1)
+            );
+            // SEC-10: Debug formatting must never leak the token.
+            assert!(!format!("{:?}", st.acp_specs[0]).contains(tok_v1));
+            assert!(!format!("{:?}", st.spawn_plans[0]).contains(tok_v1));
+        }
+        {
+            let pool = mgr.pool.lock().unwrap();
+            assert_eq!(
+                pool.sandboxes.get(&rec.id).unwrap().spec.claude_oauth_token,
+                None,
+                "LiveSandbox should not retain OAuth token in memory after start"
+            );
+        }
+
+        // 2. Rotate token file -> attach_pty loads fresh token into SandboxSpec.
+        let tok_v2 = "sk-ant-daemon-secret-v2";
+        std::fs::write(&token_file, format!("{tok_v2}\n")).unwrap();
+        let reservation = mgr.reserve_pty(&rec.id).await.unwrap();
+        let mut pty = mgr.attach_pty(&rec.id, 80, 24, reservation).await.unwrap();
+        {
+            let st = fake_sb.state.lock().unwrap();
+            assert_eq!(st.pty_specs.len(), 1);
+            assert_eq!(st.pty_specs[0].claude_oauth_token.as_deref(), Some(tok_v2));
+            assert!(!format!("{:?}", st.pty_specs[0]).contains(tok_v2));
+        }
+        pty.terminate().await;
+        drop(pty);
+
+        // 3. Rotate token file -> handback_with_auth loads fresh token into SandboxSpec.
+        let tok_v3 = "sk-ant-daemon-secret-v3";
+        std::fs::write(&token_file, format!("{tok_v3}\r\n")).unwrap();
+        let handback = mgr.handback_with_auth(&rec.id, None, None).await.unwrap();
+        assert_eq!(handback.session.owner, CodingSessionOwner::Orchestrator);
+        assert_eq!(handback.session.status, CodingSessionStatus::Idle);
+        {
+            let st = fake_sb.state.lock().unwrap();
+            assert_eq!(st.acp_specs.len(), 2);
+            assert_eq!(st.acp_specs[1].claude_oauth_token.as_deref(), Some(tok_v3));
+            assert_eq!(
+                st.spawn_plans[1]
+                    .env
+                    .get("CLAUDE_CODE_OAUTH_TOKEN")
+                    .map(String::as_str),
+                Some(tok_v3)
+            );
+            assert!(!format!("{:?}", st.acp_specs[1]).contains(tok_v3));
+        }
+
+        // 4. Replace token file with symlink -> start_sandbox_session & attach_pty fail closed.
+        let outside = dir.join("outside-token");
+        std::fs::write(&outside, "sk-ant-symlink-secret\n").unwrap();
+        std::fs::remove_file(&token_file).unwrap();
+        symlink(&outside, &token_file).unwrap();
+
+        let sym_start_err = mgr
+            .start_session_with_routing(
+                StartCodingSessionParams {
+                    cli: Some(CodingCli::Claude),
+                    cwd: PathBuf::new(),
+                    prompt: "Should refuse symlink".to_string(),
+                    project_slug: Some("demo".to_string()),
+                    title: None,
+                    model: None,
+                    parent_turn_id: None,
+                },
+                StartRoutingContext {
+                    target: Some("sandbox".to_string()),
+                    repo: Some("demo".to_string()),
+                    ..StartRoutingContext::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let sym_start_msg = format!("{sym_start_err:#}");
+        assert!(sym_start_msg.contains("symlink"), "{sym_start_msg}");
+        assert!(!sym_start_msg.contains("sk-ant-symlink-secret"));
+
+        let res2 = mgr.reserve_pty(&rec.id).await.unwrap();
+        let sym_pty_err = mgr
+            .attach_pty(&rec.id, 80, 24, res2)
+            .await
+            .err()
+            .expect("symlinked token file must fail attach_pty");
+        assert!(format!("{sym_pty_err:#}").contains("symlink"));
+        // Session state must remain untouched (Orchestrator / Idle, not Transitioning).
+        let still_idle = store::get_coding_session(&dir, &rec.id).unwrap().unwrap();
+        assert_eq!(still_idle.owner, CodingSessionOwner::Orchestrator);
+        assert_eq!(still_idle.status, CodingSessionStatus::Idle);
 
         mgr.shutdown_all().await;
         store.shutdown().await;

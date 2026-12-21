@@ -246,6 +246,7 @@
         mkdir -p $out/bin
         makeWrapper ${base.bridge}/bin/hey-computer-bridge $out/bin/hey-computer-bridge \
           --prefix PATH : "${pkgs.lib.makeBinPath [baileysReader pkgs.signal-cli pkgs.qrencode pkgs.sqlcipher]}"
+        ln -s ${baileysReader}/bin/hey-computer-baileys-reader $out/bin/hey-computer-baileys-reader
       '';
 
     mkTtsPackage = pkgs:

@@ -49,6 +49,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Maximum framed JSON payload size on the `hc-sandbox-runner` Unix socket (1 MiB).
 pub const MAX_RUNNER_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum allowed size in bytes for a Claude OAuth token file (`SEC-7`, `SEC-10`).
+pub const MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES: usize = 8192;
 /// Default RPC timeout for `hc-sandbox-runner` control calls.
 pub const RUNNER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -788,15 +790,58 @@ pub fn build_bwrap_args(
     Ok(args)
 }
 
+/// Read and validate a Claude OAuth token file (`SEC-7`, `SEC-10`).
+///
+/// Refuses symlinks and non-regular files via `symlink_metadata` + `O_NOFOLLOW`,
+/// bounds reads to [`MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES`] (8192 bytes), trims
+/// trailing `\r\n`, and rejects empty or control-character values without ever
+/// including token contents in errors or logs.
+pub fn read_claude_oauth_token_file(path: &Path) -> Result<String> {
+    read_secret_file_trimmed(path, "coding.sandbox.claude_oauth_token_file")
+}
+
 fn read_secret_file_trimmed(path: &Path, label: &str) -> Result<String> {
-    ensure_not_symlink_any(path, label)?;
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {label} at {}", path.display()))?;
-    let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {label} at {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlink for {label}: {}", path.display());
+    }
+    if !meta.file_type().is_file() {
+        bail!("{label} at {} is not a regular file", path.display());
+    }
+    if meta.len() > MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES as u64 {
+        bail!(
+            "{label} at {} exceeds maximum size ({MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES} bytes)",
+            path.display()
+        );
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("opening {label} at {}", path.display()))?;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(file, (MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES + 1) as u64),
+        &mut buf,
+    )
+    .with_context(|| format!("reading {label} at {}", path.display()))?;
+    if buf.len() > MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES {
+        bail!(
+            "{label} at {} exceeds maximum size ({MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES} bytes)",
+            path.display()
+        );
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|_| anyhow!("{label} at {} is not valid UTF-8", path.display()))?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.trim().is_empty() {
         bail!("{label} at {} is empty", path.display());
     }
-    Ok(trimmed)
+    if trimmed.chars().any(char::is_control) {
+        bail!("{label} at {} contains control characters", path.display());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Build the sandbox child environment strictly from an explicit allowlist.
@@ -847,17 +892,18 @@ pub fn build_sandbox_env(
 
     if spec.cli == CodingCli::Claude {
         let oauth_token = if let Some(ref tok) = spec.claude_oauth_token {
-            let trimmed = tok.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
+            let trimmed = tok.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() || trimmed.trim().is_empty() {
+                bail!("SandboxSpec.claude_oauth_token must not be empty");
             }
+            if trimmed.len() > MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                bail!("SandboxSpec.claude_oauth_token is invalid or exceeds maximum size");
+            }
+            Some(trimmed.to_string())
         } else if let Some(ref file) = cfg.claude_oauth_token_file {
-            Some(read_secret_file_trimmed(
-                file,
-                "coding.sandbox.claude_oauth_token_file",
-            )?)
+            Some(read_claude_oauth_token_file(file)?)
         } else {
             None
         };
@@ -1214,7 +1260,7 @@ fn prepare_local_worktree_sync(cfg: &SandboxConfig, spec: &SandboxSpec) -> Resul
         bail!("VpnGitlab credential scope requested for non-VPN repository host");
     }
 
-    create_dir_mode(&cfg.state_root, 0o750)?;
+    create_dir_mode(&cfg.state_root, 0o700)?;
     create_dir_mode(&cfg.state_root.join("mirrors"), 0o750)?;
     create_dir_mode(&cfg.state_root.join("worktrees"), 0o750)?;
     create_dir_mode(&cfg.state_root.join("secrets"), 0o700)?;
@@ -2823,6 +2869,9 @@ async fn handle_runner_connection(
 #[derive(Debug, Default)]
 pub struct FakeSandboxState {
     pub prepared: Vec<SandboxHandle>,
+    pub prepared_specs: Vec<SandboxSpec>,
+    pub acp_specs: Vec<SandboxSpec>,
+    pub pty_specs: Vec<SandboxSpec>,
     pub spawn_plans: Vec<SandboxSpawnPlan>,
     pub torn_down: Vec<String>,
     pub cgroup_queries: Vec<String>,
@@ -2917,14 +2966,15 @@ impl SandboxBackend for FakeSandboxBackend {
                 create_dir_mode(&secret_dir, 0o700)?;
             }
             let handle = SandboxHandle {
-                sandbox_id: spec.sandbox_id,
-                session_id: spec.session_id,
+                sandbox_id: spec.sandbox_id.clone(),
+                session_id: spec.session_id.clone(),
                 worktree_path: worktree,
                 secret_dir,
                 credential_scope: spec.credential_scope,
             };
             if let Ok(mut st) = state.lock() {
                 st.prepared.push(handle.clone());
+                st.prepared_specs.push(spec);
             }
             Ok(handle)
         })
@@ -2936,6 +2986,7 @@ impl SandboxBackend for FakeSandboxBackend {
         handle: &'a SandboxHandle,
     ) -> BoxFuture<'a, Result<SandboxSpawnPlan>> {
         let state = Arc::clone(&self.state);
+        let spec_clone = spec.clone();
         let validated = build_acp_spawn_plan(&self.config, &self.coding_config, spec, handle);
         let override_cmd = self.acp_command.clone();
         Box::pin(async move {
@@ -2948,6 +2999,7 @@ impl SandboxBackend for FakeSandboxBackend {
                 plan.args = args.to_vec();
             }
             if let Ok(mut st) = state.lock() {
+                st.acp_specs.push(spec_clone);
                 st.spawn_plans.push(plan.clone());
             }
             Ok(plan)
@@ -2961,8 +3013,16 @@ impl SandboxBackend for FakeSandboxBackend {
         cols: u16,
         rows: u16,
     ) -> BoxFuture<'a, Result<PtySession>> {
+        let state = Arc::clone(&self.state);
+        let spec_clone = spec.clone();
         let res = self.spawn_test_pty(&spec.session_id, cols, rows);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let session = res?;
+            if let Ok(mut st) = state.lock() {
+                st.pty_specs.push(spec_clone);
+            }
+            Ok(session)
+        })
     }
 
     fn teardown<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, Result<()>> {
@@ -3843,6 +3903,317 @@ done
         assert!(!worktree.exists());
         assert!(!secret_dir.exists());
 
+        let _ = sd_tx.send(true);
+        server_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_oauth_token_file_validation_and_state_root_0700() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-sb-tok-mode-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid token trims trailing \r\n without touching body.
+        let tok_file = dir.join("claude-oauth.token");
+        std::fs::write(&tok_file, "sk-ant-oat01-valid-secret\r\n").unwrap();
+        assert_eq!(
+            read_claude_oauth_token_file(&tok_file).unwrap(),
+            "sk-ant-oat01-valid-secret"
+        );
+
+        // 2. Symlink to valid token file is refused without leaking secret contents.
+        let sym_file = dir.join("claude-oauth.symlink");
+        symlink(&tok_file, &sym_file).unwrap();
+        let sym_err = read_claude_oauth_token_file(&sym_file).unwrap_err();
+        let sym_msg = format!("{sym_err:#}");
+        assert!(sym_msg.contains("symlink"), "{sym_msg}");
+        assert!(!sym_msg.contains("sk-ant-oat01-valid-secret"), "{sym_msg}");
+
+        // 3. Directory (non-regular file) is refused.
+        let sub_dir = dir.join("token-dir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        assert!(read_claude_oauth_token_file(&sub_dir).is_err());
+
+        // 4. Empty / whitespace-only / control-character values are rejected without leaking secret.
+        let bad_file = dir.join("bad.token");
+        for bad in [
+            "",
+            "\r\n",
+            "   \n",
+            "sk-ant-secret-part1\npart2\n",
+            "sk-ant-secret\0null",
+            "sk-ant-secret\ttab",
+        ] {
+            std::fs::write(&bad_file, bad).unwrap();
+            let err = read_claude_oauth_token_file(&bad_file).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("sk-ant-secret"),
+                "error leaked token bytes: {msg}"
+            );
+        }
+
+        // 5. Hard 8192-byte size bound: 8192 passes, 8193 fails.
+        let exact_max = "a".repeat(MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES);
+        std::fs::write(&bad_file, &exact_max).unwrap();
+        assert_eq!(read_claude_oauth_token_file(&bad_file).unwrap(), exact_max);
+
+        let over_max = "b".repeat(MAX_CLAUDE_OAUTH_TOKEN_FILE_BYTES + 1);
+        std::fs::write(&bad_file, &over_max).unwrap();
+        let over_err = read_claude_oauth_token_file(&bad_file).unwrap_err();
+        assert!(
+            format!("{over_err:#}").contains("exceeds maximum size"),
+            "{over_err:#}"
+        );
+
+        // 6. `prepare_local_worktree_sync` enforces mode 0700 on `state_root` (SEC-7).
+        let seed_src = dir.join("seed-src");
+        std::fs::create_dir_all(&seed_src).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&seed_src)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(seed_src.join("README.md"), "mode check\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "README.md"])
+                .current_dir(&seed_src)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&seed_src)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let cfg = sample_cfg(&dir);
+        let spec = sample_spec(
+            CodingCli::Claude,
+            "https://github.com/example/mode-check.git",
+            CredentialScope::None,
+        );
+        let repo_hash = hex::encode(Sha256::digest(spec.repo_url.as_bytes()));
+        let mirror_path = cfg
+            .state_root
+            .join("mirrors")
+            .join(format!("{}.git", &repo_hash[..24]));
+        std::fs::create_dir_all(cfg.state_root.join("mirrors")).unwrap();
+        // Deliberately pre-widen state_root to 0755 to prove prepare_local_worktree_sync tightens it to 0700.
+        std::fs::set_permissions(&cfg.state_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["clone", "--mirror"])
+                .arg(&seed_src)
+                .arg(&mirror_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(&mirror_path)
+                .args(["remote", "set-url", "origin"])
+                .arg(&seed_src)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let _handle = prepare_local_worktree_sync(&cfg, &spec).unwrap();
+        let state_root_mode = std::fs::metadata(&cfg.state_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            state_root_mode, 0o700,
+            "state_root must be 0700 (SEC-7), got {:o}",
+            state_root_mode
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runner_socket_delivers_ephemeral_claude_token_without_reading_host_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-sb-tok-runner-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_root = dir.join("sandboxes");
+        let sock = dir.join("run/runner.sock");
+        let worktree = state_root.join("worktrees/sb-tok-1");
+        let worktree_home = state_root.join("worktrees/sb-tok-1.home");
+        let secret_dir = state_root.join("secrets/sb-tok-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&worktree_home).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let mock_bwrap = dir.join("mock-bwrap.sh");
+        std::fs::write(
+            &mock_bwrap,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  arg=\"$1\"; shift\n  if [ \"$arg\" = \"--\" ]; then break; fi\ndone\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secret_token = "sk-ant-ephemeral-runner-sock-secret";
+        let mock_acp = dir.join("mock-acp-token-check.sh");
+        std::fs::write(
+            &mock_acp,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  rest="${{line#*\"id\":}}"
+  id="${{rest%%[!0-9]*}}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"22222222-3333-4444-5555-666666666666"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      if [ "$CLAUDE_CODE_OAUTH_TOKEN" = "{secret_token}" ]; then
+        msg="CLAUDE_TOKEN_VERIFIED"
+      else
+        msg="CLAUDE_TOKEN_MISSING"
+      fi
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"22222222-3333-4444-5555-666666666666","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s"}}}}}}}}\n' "$msg"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Runner's own config points to a non-existent/inaccessible host file, proving
+        // the runner uses `spec.claude_oauth_token` delivered over runner.sock instead.
+        let mut runner_cfg = sample_cfg(&dir);
+        runner_cfg.state_root = state_root.clone();
+        runner_cfg.runner_socket = sock.clone();
+        runner_cfg.bwrap_bin = mock_bwrap.to_string_lossy().into_owned();
+        runner_cfg.claude_oauth_token_file = Some(dir.join("inaccessible-daemon-secret"));
+        let coding_cfg = CodingConfig {
+            claude_acp_bin: mock_acp.to_string_lossy().into_owned(),
+            claude_permission_mode: String::new(),
+            ..CodingConfig::default()
+        };
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_runner(
+            sock.clone(),
+            runner_cfg.clone(),
+            coding_cfg.clone(),
+            sd_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !sock.exists() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let backend = RunnerSocketSandboxBackend::new(runner_cfg, coding_cfg.clone());
+        let spec = SandboxSpec {
+            sandbox_id: "sb-tok-1".to_string(),
+            session_id: "sess-tok-1".to_string(),
+            cli: CodingCli::Claude,
+            repo_url: "https://github.com/example/demo.git".to_string(),
+            branch: Some("main".to_string()),
+            credential_scope: CredentialScope::None,
+            project_slug: Some("demo".to_string()),
+            model: None,
+            caller_token: "hc_ct_runner_tok_secret".to_string(),
+            claude_oauth_token: Some(secret_token.to_string()),
+            resume_conv_id: None,
+        };
+        // Custom Debug on SandboxSpec & RunnerRequest must redact the token (SEC-10).
+        assert!(!format!("{spec:?}").contains(secret_token));
+        let req_dbg = format!(
+            "{:?}",
+            RunnerRequest::PrepareWorktree { spec: spec.clone() }
+        );
+        assert!(!req_dbg.contains(secret_token));
+
+        let handle = SandboxHandle {
+            sandbox_id: "sb-tok-1".to_string(),
+            session_id: "sess-tok-1".to_string(),
+            worktree_path: worktree.clone(),
+            secret_dir: secret_dir.clone(),
+            credential_scope: CredentialScope::None,
+        };
+        let transport = backend.open_acp(&spec, &handle).await.unwrap();
+        let (stdin, stdout, cancel) = match transport {
+            SandboxAcpTransport::RunnerStreams {
+                stdin,
+                stdout,
+                cancel,
+            } => (stdin, stdout, cancel),
+            SandboxAcpTransport::LocalPlan(_) => {
+                panic!("RunnerSocketSandboxBackend must return RunnerStreams")
+            }
+        };
+
+        let spawn_cfg = crate::coding::driver::DriverSpawnConfig {
+            session_id: spec.session_id.clone(),
+            cwd: worktree,
+            model: None,
+            resume_conv_id: None,
+            coding_config: coding_cfg,
+            deny_policy: crate::policy::Policy::new(&[]),
+        };
+        let mut driver = crate::coding::driver::CodingDriver::spawn_from_streams(
+            CodingCli::Claude,
+            stdin,
+            stdout,
+            cancel,
+            spawn_cfg,
+        )
+        .await
+        .unwrap();
+        let turn = driver
+            .send_turn("verify claude token", None, None)
+            .await
+            .unwrap();
+        assert!(
+            turn.final_text.contains("CLAUDE_TOKEN_VERIFIED"),
+            "{turn:?}"
+        );
+
+        driver.close().await;
+        backend.teardown("sb-tok-1").await.unwrap();
         let _ = sd_tx.send(true);
         server_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

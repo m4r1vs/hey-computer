@@ -23,12 +23,14 @@ struct PresenceCmdOutput {
     idle_secs: u64,
     #[serde(default)]
     active_window_hint: Option<String>,
+    #[serde(default)]
+    pub location_tag: Option<String>,
 }
 
 /// Collect current host presence using `cfg.presence_cmd` when configured,
 /// falling back cleanly to safe defaults on missing/failing commands.
 pub async fn collect_presence(cfg: &NodeConfig, client_cfg: &ClientConfig) -> NodePresence {
-    let location_tag = sanitize_single_line(
+    let static_location_tag = sanitize_single_line(
         &cfg.effective_location_tag(client_cfg),
         MAX_LOCATION_TAG_CHARS,
     );
@@ -40,16 +42,24 @@ pub async fn collect_presence(cfg: &NodeConfig, client_cfg: &ClientConfig) -> No
         collect_platform_presence().await
     };
 
-    let (locked, idle_secs, active_window_hint) = match parsed {
-        Some(out) => (
-            out.locked,
-            out.idle_secs,
-            out.active_window_hint
+    let (locked, idle_secs, active_window_hint, location_tag) = match parsed {
+        Some(out) => {
+            let dynamic_location = out
+                .location_tag
                 .as_deref()
-                .map(|s| sanitize_single_line(s, MAX_WINDOW_HINT_CHARS))
-                .filter(|s| !s.is_empty()),
-        ),
-        None => (false, 0, None),
+                .map(|s| sanitize_single_line(s, MAX_LOCATION_TAG_CHARS))
+                .filter(|s| !s.is_empty());
+            (
+                out.locked,
+                out.idle_secs,
+                out.active_window_hint
+                    .as_deref()
+                    .map(|s| sanitize_single_line(s, MAX_WINDOW_HINT_CHARS))
+                    .filter(|s| !s.is_empty()),
+                dynamic_location.unwrap_or(static_location_tag),
+            )
+        }
+        None => (false, 0, None, static_location_tag),
     };
 
     NodePresence {
@@ -254,6 +264,7 @@ JSON.stringify({ locked: locked, active_window_hint: appName });
         locked,
         idle_secs,
         active_window_hint,
+        location_tag: None,
     })
 }
 
@@ -264,7 +275,9 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
         .trim()
         .chars()
         .take(max_chars)
-        .collect()
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -303,6 +316,63 @@ mod tests {
         assert_eq!(fallback.idle_secs, 0);
         assert_eq!(fallback.location_tag, "office");
         assert!(!fallback.capabilities.exec);
+    }
+
+    #[tokio::test]
+    async fn dynamic_location_tag_overrides_static_and_omitted_falls_back() {
+        let client = ClientConfig {
+            location: "client-default".to_string(),
+            ..ClientConfig::default()
+        };
+
+        // Dynamic trimmed/sanitized location_tag overrides static cfg.location_tag.
+        let mut cfg = NodeConfig {
+            location_tag: "static-office".to_string(),
+            presence_cmd: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                r#"printf '{"locked":false,"idle_secs":7,"location_tag":"  travel\\nzone  "}'"#
+                    .to_string(),
+            ],
+            ..NodeConfig::default()
+        };
+        let dynamic = collect_presence(&cfg, &client).await;
+        assert_eq!(dynamic.location_tag, "travelzone");
+        assert_eq!(dynamic.idle_secs, 7);
+
+        // Overlong dynamic location_tag is bounded to MAX_LOCATION_TAG_CHARS.
+        let long_tag = "x".repeat(MAX_LOCATION_TAG_CHARS + 32);
+        cfg.presence_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(r#"printf '{{"locked":false,"idle_secs":0,"location_tag":"{long_tag}"}}'"#),
+        ];
+        let bounded = collect_presence(&cfg, &client).await;
+        assert_eq!(bounded.location_tag.chars().count(), MAX_LOCATION_TAG_CHARS);
+
+        // Empty / whitespace-only dynamic location_tag falls back cleanly to static.
+        cfg.presence_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"printf '{"locked":false,"idle_secs":3,"location_tag":"   \\n\\t  "}'"#.to_string(),
+        ];
+        let blank_fallback = collect_presence(&cfg, &client).await;
+        assert_eq!(blank_fallback.location_tag, "static-office");
+
+        // Omitted location_tag falls back cleanly to static effective_location_tag.
+        cfg.presence_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"printf '{"locked":true,"idle_secs":12}'"#.to_string(),
+        ];
+        let omitted_fallback = collect_presence(&cfg, &client).await;
+        assert!(omitted_fallback.locked);
+        assert_eq!(omitted_fallback.location_tag, "static-office");
+
+        // When node.location_tag is empty too, falls back to client.location.
+        cfg.location_tag.clear();
+        let client_fallback = collect_presence(&cfg, &client).await;
+        assert_eq!(client_fallback.location_tag, "client-default");
     }
 
     #[test]

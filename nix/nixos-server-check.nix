@@ -279,10 +279,14 @@
     && bridgeSvc.serviceConfig.RuntimeDirectory == "hey-computer"
     && bridgeSvc.serviceConfig.RuntimeDirectoryPreserve == "yes"
     && lib.elem "/var/lib/hey-computer/state" bridgeSvc.serviceConfig.InaccessiblePaths
+    && !(lib.elem "/var/lib/hey-computer/state/pki" bridgeSvc.serviceConfig.InaccessiblePaths)
     && lib.elem "/var/lib/hey-computer-pki" customPki.systemd.services.hey-computer-messenger-bridge.serviceConfig.InaccessiblePaths
+    && full.environment.etc."hey-computer/bridge.toml".enable == true
+    && full.environment.etc."hey-computer/bridge.toml".source == bridgeConfigFile
+    && full.environment.etc."hey-computer/bridge.toml".mode == "0444"
     && lib.hasInfix "--socket /run/hey-computer/bridge.sock daemon" bridgeSvc.serviceConfig.ExecStart
   )
-  "hey-computer-messenger-bridge.service must preserve runtimeDir, isolate stateDir/pkiDir via InaccessiblePaths, and use configured socket";
+  "hey-computer-messenger-bridge.service must preserve runtimeDir, install /etc/hey-computer/bridge.toml (0444), isolate stateDir/pkiDir via InaccessiblePaths, and use configured socket";
   # Obsidian sync hardening & dedicated stateDir isolation
   assert lib.assertMsg (
     obsidianSvc.serviceConfig.User
@@ -292,6 +296,7 @@
     && obsidianSvc.environment.XDG_DATA_HOME == "/var/lib/hey-computer/obsidian/data"
     && obsidianSvc.serviceConfig.ReadWritePaths == ["/var/lib/hey-computer/vault" "/var/lib/hey-computer/obsidian"]
     && lib.elem "/var/lib/hey-computer/state" obsidianSvc.serviceConfig.InaccessiblePaths
+    && !(lib.elem "/var/lib/hey-computer/state/pki" obsidianSvc.serviceConfig.InaccessiblePaths)
     && lib.elem "/var/lib/hey-computer-pki" customPki.systemd.services.hey-computer-obsidian-sync.serviceConfig.InaccessiblePaths
     && lib.hasInfix "ob sync --continuous" obsidianSvc.serviceConfig.ExecStart
   )
@@ -310,9 +315,10 @@
     && lib.elem "/var/lib/hey-computer/state" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "/var/lib/hey-computer/state/pki" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "-/run/agenix" sandboxSvc.serviceConfig.InaccessiblePaths
+    && lib.elem "-/run/agenix.d" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "-/run/secrets" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "/var/lib/hey-computer/bridge" sandboxSvc.serviceConfig.InaccessiblePaths
-    && lib.elem "/var/lib/hey-computer/vault" sandboxSvc.serviceConfig.InaccessiblePaths
+    && lib.elem "-/var/lib/hey-computer/vault" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "/var/lib/hey-computer/obsidian" sandboxSvc.serviceConfig.InaccessiblePaths
     && lib.elem "/var/lib/hey-computer-pki" customPki.systemd.services.hc-sandbox-runner.serviceConfig.InaccessiblePaths
     && sandboxSlice.sliceConfig.MemoryHigh == "3G"
