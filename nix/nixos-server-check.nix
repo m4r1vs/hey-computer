@@ -296,10 +296,12 @@
     && lib.elem "-/run/user/1000" mainSvc.serviceConfig.ReadWritePaths
     && !(lib.hasInfix "%U" full.systemd.units."hey-computer.service".text)
     && mainSvc.onFailure == ["alert-unit-failed@%n.service"]
+    && mainSvc.environment.HEY_COMPUTER_BRIDGE_SOCKET == "/run/hey-computer/bridge.sock"
+    && mainSvc.environment.HEY_COMPUTER_BRIDGE_CONFIG == "/etc/hey-computer/bridge.toml"
     && lib.elem "hey-computer-init-pki.service" mainSvc.after
     && lib.elem "hey-computer-keyring.service" mainSvc.after
   )
-  "hey-computer.service with pinned uid=1000 must enforce hardening, RuntimeDirectoryPreserve, /run/user/1000, zero %U, dependencies, and onFailureUnits";
+  "hey-computer.service with pinned uid=1000 must enforce hardening, RuntimeDirectoryPreserve, /run/user/1000, bridge env vars, zero %U, dependencies, and onFailureUnits";
   # Unpinned UID fallback: resolves UID via ExecStart wrapper and uses -/run/user without %U
   assert lib.assertMsg (
     !(unpinnedKeyringSvc.serviceConfig ? Environment)

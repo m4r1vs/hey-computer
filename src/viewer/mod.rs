@@ -482,13 +482,34 @@ fn resolve_startup_with_transport(
         }
     }
 
-    let (initial_thread, mut latest_turn_id) = loader::resolve_initial_thread_with_transport(
+    let (mut initial_thread, mut latest_turn_id) = loader::resolve_initial_thread_with_transport(
         local_db_dir,
         effective_transport,
         effective_turn_id,
         effective_file.as_deref(),
         cli.drop_cap,
     )?;
+
+    // When `--resume` points at a stale turn ID (e.g. from a pre-cutover local DB
+    // or a pruned turn) and nothing matched, fall back to the most recent thread
+    // instead of opening an empty window.
+    if let Some(ref saved) = saved_resume
+        && saved.view_mode == "thread"
+        && saved.turn_id.is_some()
+        && latest_turn_id.is_none()
+        && initial_thread.turns.is_empty()
+    {
+        let (fallback_thread, fallback_latest) = loader::resolve_initial_thread_with_transport(
+            local_db_dir,
+            effective_transport,
+            None,
+            None,
+            cli.drop_cap,
+        )?;
+        initial_thread = fallback_thread;
+        latest_turn_id = fallback_latest;
+        initial_scroll_y = 0.0;
+    }
 
     // Only apply saved scroll offset when the resumed thread actually matched.
     if let Some(ref saved) = saved_resume
@@ -7942,6 +7963,25 @@ mod tests {
         assert_eq!(resumed.initial_view, "thread");
         assert_eq!(resumed.latest_turn_id, Some(10));
         assert_eq!(resumed.initial_scroll_y, 433.0);
+
+        // 2b. Stale `--resume` turn ID falls back to the latest thread (#20) at scroll 0.
+        save_viewer_resume_state(
+            Some(&dir),
+            &ViewerResumeState {
+                view_mode: "thread".to_string(),
+                turn_id: Some(999_999),
+                file: None,
+                schedule_target: None,
+                project_slug: None,
+                scroll_y: 420.0,
+            },
+        )
+        .expect("save stale resume state");
+        let resumed_stale = resolve_startup(&cli_resume, &cfg, Some(&dir), None)
+            .expect("resolve stale --resume fallback");
+        assert_eq!(resumed_stale.initial_view, "thread");
+        assert_eq!(resumed_stale.latest_turn_id, Some(20));
+        assert_eq!(resumed_stale.initial_scroll_y, 0.0);
 
         // 3. Explicit `--turn-id` overrides `--resume` and starts at scroll 0.
         let cli_explicit =

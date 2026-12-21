@@ -57,6 +57,39 @@ the debug profile), `clippy`, `fmt` and, on Linux, `dashboard` (`npm run check`,
 (`nix/nixos-server-check.nix`). Flakes only see git-tracked files: `git add` new files (at least
 `git add -N`) before building.
 
+## Deployment (`NixConfig` & GCP `brainix`)
+
+This repo is consumed as a flake input (`github:m4r1vs/hey-computer`) by `~/NixConfig`
+(`github:m4r1vs/NixConfig`, `main`):
+
+- **Central server (`brainix`)**: `x86_64-linux` GCP VM (`e2-standard-2`, **2 vCPU**, 8 GiB RAM,
+  `europe-west1-b`, GCP project `nixner`), configured in `~/NixConfig/hosts/brainix/{default,hey-computer}.nix`
+  via `inputs.hey-computer.nixosModules.server` (`packages.x86_64-linux.{server,messenger-bridge}`).
+  Reached over IAP-only SSH (`ssh brainix`, which requires `gcloud` from `nix develop ~/NixConfig`).
+  OS updates are activated by `comin` polling `NixConfig` `main` (with `nix.settings.max-jobs = 1`).
+- **Workstations (Host Nodes)**: `worknix` (NixOS Linux, `mode = "node"`), `desknix`/`nixpad`
+  (NixOS Linux), and `nixbook` (`aarch64-darwin`, `mode = "node"`, native macOS viewer), wired in
+  `~/NixConfig/home-manager/modules/hey-computer.nix` via `inputs.hey-computer.homeManagerModules.default`.
+
+**Never rely on `brainix` compiling `hey-computer` on-VM** — it only has 2 vCPUs, so Rust builds
+there take forever. Always build the `brainix` system closure locally on an `x86_64-linux`
+workstation and push it to `brainix` **before** pushing `NixConfig` `main` (so `comin` finds
+every store path already in `/nix/store` and switches in seconds with zero compilation):
+
+```sh
+# 1. After passing `nix flake check`, committing, and pushing `hey-computer`:
+cd ~/NixConfig
+nix flake update hey-computer
+# 2. Build brainix locally:
+nix build .#nixosConfigurations.brainix.config.system.build.toplevel --out-link /tmp/brainix-toplevel
+# 3. Copy the closure to brainix over IAP SSH BEFORE pushing NixConfig main:
+nix develop -c nix copy --no-check-sigs --to ssh-ng://brainix /tmp/brainix-toplevel
+rm -f /tmp/brainix-toplevel
+# 4. Commit and push NixConfig main, then optionally trigger immediate activation:
+git add flake.lock && git commit -m "flake(hey-computer): bump ..." && git push origin main
+nix develop -c ssh brainix 'sudo comin fetch && comin status'
+```
+
 ## Architecture
 
 One Cargo package (no workspace), four binaries: `hey-computer` (`daemon`, `node`, `ask`,

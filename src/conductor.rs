@@ -9118,6 +9118,14 @@ impl Conductor {
             )],
             remove: acp::API_KEY_ENV.to_vec(),
         };
+        if self.config.messenger.enabled
+            && let Some(socket) = crate::messenger::resolve_bridge_socket(&self.config)
+        {
+            env.set.push((
+                "HEY_COMPUTER_BRIDGE_SOCKET",
+                socket.to_string_lossy().into_owned(),
+            ));
+        }
         if self.credential == Credential::ApiKey {
             // SEC-8: strip desktop/headless D-Bus & Secret Service variables and
             // isolate XDG_RUNTIME_DIR so automated `agy acp` cannot reach the
@@ -14553,11 +14561,40 @@ done
         assert_eq!(rt_meta.permissions().mode() & 0o777, 0o700);
 
         // Human (OAuth) conductor must preserve D-Bus/keyring access and XDG_RUNTIME_DIR.
-        let (oauth_cond, _tx2) = make_test_conductor(cfg);
+        let (oauth_cond, _tx2) = make_test_conductor(cfg.clone());
         let oauth_env = oauth_cond.agent_env().expect("oauth agent_env");
         assert!(!oauth_env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"));
         assert!(!oauth_env.remove.contains(&"GNOME_KEYRING_CONTROL"));
         assert!(!oauth_env.set.iter().any(|(k, _)| *k == "XDG_RUNTIME_DIR"));
+
+        // When `[messenger].enabled = true`, both OAuth and isolated ApiKey agents
+        // receive `HEY_COMPUTER_BRIDGE_SOCKET` so `hey-computer-bridge` CLI calls
+        // reach the configured socket even when `XDG_RUNTIME_DIR` is overridden.
+        let mut bridge_cfg = cfg;
+        bridge_cfg.messenger.enabled = true;
+        bridge_cfg.messenger.socket = PathBuf::from("/run/hey-computer/bridge.sock");
+        let (mut bridge_api, _tx3) = make_test_conductor(bridge_cfg.clone());
+        bridge_api.credential = Credential::ApiKey;
+        bridge_api.state_dir = Some(dir.clone());
+        let bridge_api_env = bridge_api.agent_env().expect("bridge api_key agent_env");
+        assert_eq!(
+            bridge_api_env
+                .set
+                .iter()
+                .find(|(k, _)| *k == "HEY_COMPUTER_BRIDGE_SOCKET")
+                .map(|(_, v)| v.as_str()),
+            Some("/run/hey-computer/bridge.sock")
+        );
+        let (bridge_oauth, _tx4) = make_test_conductor(bridge_cfg);
+        let bridge_oauth_env = bridge_oauth.agent_env().expect("bridge oauth agent_env");
+        assert_eq!(
+            bridge_oauth_env
+                .set
+                .iter()
+                .find(|(k, _)| *k == "HEY_COMPUTER_BRIDGE_SOCKET")
+                .map(|(_, v)| v.as_str()),
+            Some("/run/hey-computer/bridge.sock")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

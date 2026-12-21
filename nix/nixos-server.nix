@@ -1018,6 +1018,10 @@ in {
             HEY_COMPUTER_SOCKET = "${cfg.runtimeDir}/hey-computer.sock";
             HEY_COMPUTER_STATE_DIR = cfg.stateDir;
           }
+          // lib.optionalAttrs cfg.messengerBridge.enable {
+            HEY_COMPUTER_BRIDGE_SOCKET = cfg.messengerBridge.socketPath;
+            HEY_COMPUTER_BRIDGE_CONFIG = "/etc/hey-computer/bridge.toml";
+          }
           // cfg.extraServiceEnv;
         serviceConfig =
           {

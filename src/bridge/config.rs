@@ -223,8 +223,12 @@ impl BridgeConfig {
     }
 }
 
-/// Default config path: `$XDG_CONFIG_HOME/hey-computer/bridge.toml`.
+/// Default config path: `$HEY_COMPUTER_BRIDGE_CONFIG`, then
+/// `$XDG_CONFIG_HOME/hey-computer/bridge.toml`.
 pub fn default_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HEY_COMPUTER_BRIDGE_CONFIG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -599,6 +603,26 @@ mod tests {
 
         let disabled = BridgeConfig::parse_toml("[signal]\ndesktop_dir = \"\"\n").unwrap();
         assert_eq!(disabled.resolved_signal_desktop_dir(), None);
+
+        // `HEY_COMPUTER_BRIDGE_CONFIG` overrides the default config path.
+        let prev = std::env::var_os("HEY_COMPUTER_BRIDGE_CONFIG");
+        // SAFETY: isolated to this single-key test and restored immediately.
+        unsafe {
+            std::env::set_var(
+                "HEY_COMPUTER_BRIDGE_CONFIG",
+                "/etc/hey-computer/bridge.toml",
+            )
+        };
+        assert_eq!(
+            default_config_path(),
+            PathBuf::from("/etc/hey-computer/bridge.toml")
+        );
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("HEY_COMPUTER_BRIDGE_CONFIG", v),
+                None => std::env::remove_var("HEY_COMPUTER_BRIDGE_CONFIG"),
+            }
+        }
     }
 
     #[test]

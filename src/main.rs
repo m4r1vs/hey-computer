@@ -2094,6 +2094,20 @@ fn build_foreground_viewer_command(
         })
         .flatten()
     {
+        // Strip a leading `systemd-run --user --scope ... --` wrapper in foreground
+        // exec mode: callers such as Rofi scripts already wrap `hey-computer view`
+        // in `systemd-run --user --scope`, and exec'ing a nested `systemd-run` under
+        // the same PID collides with its own transient scope unit and exits 1.
+        // Detached launches (`--detach` / daemon presentation) still use the full
+        // `present.viewer` command via `present::open_viewer_detached`.
+        let wraps_with_systemd_run = hc_idx > 0
+            && Path::new(&present_viewer[0])
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "systemd-run");
+        if wraps_with_systemd_run {
+            return (OsString::from(&present_viewer[hc_idx]), viewer_args);
+        }
         let program = OsString::from(&present_viewer[0]);
         let mut args: Vec<OsString> = present_viewer[1..=hc_idx]
             .iter()
@@ -7247,12 +7261,16 @@ mod tests {
             ]
         );
 
-        // Configured `present.viewer` pointing to `hey-computer-viewer` (wrapped or direct)
-        // takes precedence and forwards `build_viewer_args`.
+        // Configured `present.viewer` wrapped in `systemd-run --user --scope` strips
+        // the transient-scope wrapper in foreground mode (avoids same-PID scope unit
+        // collision when callers already use `systemd-run --user --scope`) and invokes
+        // the configured `hey-computer-viewer` binary directly.
         let configured = vec![
-            "systemd-run".to_string(),
+            "/nix/store/xyz-systemd/bin/systemd-run".to_string(),
             "--user".to_string(),
             "--scope".to_string(),
+            "--quiet".to_string(),
+            "--collect".to_string(),
             "--".to_string(),
             "/opt/bin/hey-computer-viewer".to_string(),
             "--turn-id".to_string(),
@@ -7260,13 +7278,29 @@ mod tests {
             "{file}".to_string(),
         ];
         let (prog2, args2) = build_foreground_viewer_command(&configured, fallback_bin, &opts);
-        assert_eq!(prog2, OsString::from("systemd-run"));
+        assert_eq!(prog2, OsString::from("/opt/bin/hey-computer-viewer"));
         assert_eq!(
             args2,
             vec![
-                OsString::from("--user"),
-                OsString::from("--scope"),
-                OsString::from("--"),
+                OsString::from("--turn-id"),
+                OsString::from("15"),
+                OsString::from("--focus-composer"),
+            ]
+        );
+
+        // Non-`systemd-run` wrapper pointing to `hey-computer-viewer` stays intact.
+        let wrapped = vec![
+            "/usr/bin/env".to_string(),
+            "FOO=1".to_string(),
+            "/opt/bin/hey-computer-viewer".to_string(),
+            "{file}".to_string(),
+        ];
+        let (prog_wrap, args_wrap) = build_foreground_viewer_command(&wrapped, fallback_bin, &opts);
+        assert_eq!(prog_wrap, OsString::from("/usr/bin/env"));
+        assert_eq!(
+            args_wrap,
+            vec![
+                OsString::from("FOO=1"),
                 OsString::from("/opt/bin/hey-computer-viewer"),
                 OsString::from("--turn-id"),
                 OsString::from("15"),
