@@ -1846,6 +1846,21 @@ pub enum WsClientFrame {
     },
 }
 
+/// Lightweight live invalidation event pushed to authenticated dashboard
+/// WebSocket clients (`/api/v1/ws`) when backend state changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardEvent {
+    ThreadsChanged,
+    HealthChanged,
+    DevicesChanged,
+    DraftsChanged,
+    AuditAppended,
+    CodingChanged,
+    SchedulesChanged,
+    MemoryChanged,
+}
+
 /// Server-to-client multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -1879,6 +1894,9 @@ pub enum WsServerFrame {
     },
     PushEvent {
         event: Box<PushEvent>,
+    },
+    DashboardEvent {
+        event: DashboardEvent,
     },
 }
 

@@ -1,12 +1,17 @@
 //! Centralized HTTPS/WSS server mode: Private CA, mandatory mTLS API,
 //! CSR enrollment, and Passkey-gated dashboard listeners.
 
+pub mod assets;
 pub mod auth;
 pub mod ca;
 pub mod caller_auth;
+pub mod health;
 pub mod http;
 pub mod nodes;
+pub mod oauth;
+pub mod pairing;
 pub mod pty_ws;
+pub mod push;
 pub mod routing;
 pub mod ws;
 
@@ -38,6 +43,9 @@ pub struct ServerHandles {
     pub ca: Arc<PrivateCa>,
     nodes: Arc<nodes::NodeRegistry>,
     caller_tokens: Arc<caller_auth::CallerTokenRegistry>,
+    oauth: Arc<oauth::PendingOAuthStore>,
+    pairing: Arc<pairing::PairingManager>,
+    dashboard_events_tx: tokio::sync::broadcast::Sender<crate::protocol::DashboardEvent>,
 }
 
 impl std::fmt::Debug for ServerHandles {
@@ -60,6 +68,26 @@ impl ServerHandles {
     /// Access the live server-side [`caller_auth::CallerTokenRegistry`].
     pub fn caller_tokens(&self) -> Arc<caller_auth::CallerTokenRegistry> {
         Arc::clone(&self.caller_tokens)
+    }
+
+    /// Access the pending OAuth state store for deterministic expiration tests.
+    #[doc(hidden)]
+    pub fn oauth_store(&self) -> Arc<oauth::PendingOAuthStore> {
+        Arc::clone(&self.oauth)
+    }
+
+    /// Access the pairing manager for deterministic timeout tests.
+    #[doc(hidden)]
+    pub fn pairing_manager(&self) -> Arc<pairing::PairingManager> {
+        Arc::clone(&self.pairing)
+    }
+
+    /// Access the live dashboard invalidation broadcast sender for integration tests.
+    #[doc(hidden)]
+    pub fn dashboard_events_tx(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::protocol::DashboardEvent> {
+        self.dashboard_events_tx.clone()
     }
 }
 
@@ -161,6 +189,9 @@ pub(crate) async fn spawn(
             ca,
             nodes: Arc::clone(&svc.nodes),
             caller_tokens: Arc::clone(&svc.caller_tokens),
+            oauth: Arc::clone(&svc.oauth),
+            pairing: Arc::clone(&svc.pairing),
+            dashboard_events_tx: svc.dashboard_events_tx.clone(),
         },
         supervisor,
     ))

@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::present::{Presentation, Presenter, Urgency};
 use crate::protocol::{NodePresentation, NodePresentationKind, NodeUrgency, PushEvent};
 use crate::server::nodes::NodeRegistry;
+use crate::server::push::{OfflinePushSink, PushPayload};
 use crate::store;
 
 /// Maximum buffered offline push notifications before dropping the oldest.
@@ -102,6 +103,7 @@ pub struct MultiHostPresenter {
     offline_queue: Mutex<VecDeque<QueuedPush>>,
     origins: Mutex<OriginMap>,
     fast_return_secs_override: Option<f64>,
+    push_sink: Option<Arc<dyn OfflinePushSink>>,
 }
 
 impl MultiHostPresenter {
@@ -112,7 +114,15 @@ impl MultiHostPresenter {
             offline_queue: Mutex::new(VecDeque::new()),
             origins: Mutex::new(OriginMap::default()),
             fast_return_secs_override: None,
+            push_sink: None,
         }
+    }
+
+    /// Attach an optional [`OfflinePushSink`] triggered best-effort whenever an
+    /// event is queued for offline delivery.
+    pub fn with_push_sink(mut self, sink: Arc<dyn OfflinePushSink>) -> Self {
+        self.push_sink = Some(sink);
+        self
     }
 
     /// Override the fast-return threshold used to classify `ThreadComplete`
@@ -167,6 +177,33 @@ impl MultiHostPresenter {
     ) {
         let event_id = Uuid::new_v4().to_string();
         let kind = item.kind;
+        let push_payload = self.push_sink.as_ref().map(|_| {
+            let kind_str = match kind {
+                NodePresentationKind::Notification => "notification",
+                NodePresentationKind::Question => "question",
+                NodePresentationKind::Completion => "completion",
+                NodePresentationKind::Draft => "draft",
+            };
+            let url = match (kind, conversation_id) {
+                (NodePresentationKind::Draft, _) => "/#/drafts".to_string(),
+                (_, Some(cid)) => format!("/#/threads/{cid}"),
+                _ => "/#/".to_string(),
+            };
+            let tag = match conversation_id {
+                Some(cid) => format!("hc-{kind_str}-{cid}"),
+                None => format!("hc-{kind_str}"),
+            };
+            PushPayload::clamped(
+                event_id.clone(),
+                kind_str,
+                item.title.clone(),
+                item.body.clone(),
+                conversation_id.map(|c| c.to_string()),
+                turn_id.map(|t| t as i64),
+                url,
+                tag,
+            )
+        });
         let queued = QueuedPush {
             event_id: event_id.clone(),
             conversation_id,
@@ -196,6 +233,15 @@ impl MultiHostPresenter {
             dropped_oldest = dropped,
             "queued notification for offline delivery (no eligible desktop node)"
         );
+        if let (Some(sink), Some(payload)) = (self.push_sink.clone(), push_payload)
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                if let Err(e) = sink.send_push(&payload).await {
+                    tracing::debug!("offline web push delivery failed: {e:#}");
+                }
+            });
+        }
     }
 
     fn push_to_device(

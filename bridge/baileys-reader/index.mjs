@@ -101,6 +101,7 @@ const { default: qrcode } = await import("qrcode-terminal");
 function parseArgs(argv) {
   let sessionDir = "";
   let pairOnly = false;
+  let jsonQr = false;
   let fullHistory = true;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -111,11 +112,13 @@ function parseArgs(argv) {
       sessionDir = arg.slice("--session=".length);
     } else if (arg === "--pair-only") {
       pairOnly = true;
+    } else if (arg === "--json-qr") {
+      jsonQr = true;
     } else if (arg === "--no-full-history") {
       fullHistory = false;
     } else if (arg === "--help" || arg === "-h") {
       rawStderrWrite(
-        "Usage: hey-computer-baileys-reader --session <dir> [--pair-only] [--no-full-history]\n",
+        "Usage: hey-computer-baileys-reader --session <dir> [--pair-only [--json-qr]] [--no-full-history]\n",
       );
       process.exit(0);
     } else {
@@ -127,10 +130,14 @@ function parseArgs(argv) {
     rawStderrWrite("Missing required --session <dir>\n");
     process.exit(2);
   }
-  return { sessionDir, pairOnly, fullHistory };
+  if (jsonQr && !pairOnly) {
+    rawStderrWrite("--json-qr requires --pair-only\n");
+    process.exit(2);
+  }
+  return { sessionDir, pairOnly, jsonQr, fullHistory };
 }
 
-const { sessionDir, pairOnly, fullHistory } = parseArgs(process.argv.slice(2));
+const { sessionDir, pairOnly, jsonQr, fullHistory } = parseArgs(process.argv.slice(2));
 
 // Enforce private file permissions for all created session artifacts.
 if (typeof process.umask === "function") {
@@ -966,12 +973,16 @@ async function startSocket() {
 
     if (qr) {
       if (pairOnly) {
-        rawStderrWrite(
-          "\nScan this QR code in WhatsApp (Settings -> Linked Devices -> Link a Device):\n\n",
-        );
-        qrcode.generate(qr, { small: true }, (rendered) => {
-          rawStderrWrite(`${rendered}\n`);
-        });
+        if (jsonQr) {
+          emit({ type: "qr", qr });
+        } else {
+          rawStderrWrite(
+            "\nScan this QR code in WhatsApp (Settings -> Linked Devices -> Link a Device):\n\n",
+          );
+          qrcode.generate(qr, { small: true }, (rendered) => {
+            rawStderrWrite(`${rendered}\n`);
+          });
+        }
       } else {
         emit({
           type: "auth_required",

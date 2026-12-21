@@ -55,9 +55,54 @@
             ./src
             ./skills
             ./assets
+            ./dashboard/dist
           ]
           ++ pkgs.lib.optional withTests ./tests
         );
+      };
+
+    dashboardSrc = pkgs:
+      pkgs.lib.fileset.toSource {
+        root = ./dashboard;
+        fileset = pkgs.lib.fileset.unions [
+          ./dashboard/package.json
+          ./dashboard/package-lock.json
+          ./dashboard/tsconfig.json
+          ./dashboard/vite.config.ts
+          ./dashboard/svelte.config.js
+          ./dashboard/index.html
+          ./dashboard/public
+          ./dashboard/src
+        ];
+      };
+
+    mkDashboard = pkgs:
+      pkgs.buildNpmPackage {
+        pname = "hey-computer-dashboard";
+        version = "0.1.0";
+        src = dashboardSrc pkgs;
+        nodejs = pkgs.nodejs_22;
+        npmDepsHash = "sha256-VOVhdg56oKh5e78xruxY7oyoU8Z4ORZS05dT9W8FTic=";
+
+        buildPhase = ''
+          runHook preBuild
+          export HOME="$TMPDIR"
+          npm run build
+          runHook postBuild
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          cp -r build $out
+          runHook postInstall
+        '';
+
+        meta = with pkgs.lib; {
+          description = "Embedded Passkey-gated Svelte 5 web dashboard PWA for hey-computer";
+          homepage = "https://github.com/m4r1vs/hey-computer";
+          license = licenses.mit;
+          platforms = platforms.linux;
+        };
       };
 
     mkPackage = pkgs:
@@ -81,6 +126,12 @@
         # Tests run in `checks.build` (debug profile) so system rebuilds stay
         # fast and never fail on test-harness timing.
         doCheck = false;
+
+        preBuild = ''
+          rm -rf dashboard/dist
+          cp -r ${mkDashboard pkgs} dashboard/dist
+          chmod -R u+w dashboard/dist
+        '';
 
         nativeBuildInputs = [
           pkgs.makeWrapper
@@ -217,6 +268,7 @@
       pkgs = pkgsFor system;
     in {
       default = mkPackage pkgs;
+      dashboard = mkDashboard pkgs;
       messenger-bridge = mkBridgePackage pkgs;
       tts = mkTtsPackage pkgs;
     });
@@ -226,6 +278,25 @@
     checks = forAllSystems (system: let
       pkgs = pkgsFor system;
     in {
+      # Verifies the Svelte 5 / TypeScript / Vite dashboard PWA completely
+      # offline inside the Nix sandbox.
+      dashboard = (mkDashboard pkgs).overrideAttrs (_old: {
+        pname = "hey-computer-dashboard-check";
+        buildPhase = ''
+          runHook preBuild
+          export HOME="$TMPDIR"
+          npm run check
+          npm test
+          npm run build
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          touch $out
+          runHook postInstall
+        '';
+      });
+
       # Runs unit and integration tests (the mock agent included) in debug mode
       # so check binaries don't pay release optimization costs; the release
       # package itself is exercised by `checks.module`.
@@ -247,6 +318,7 @@
         outputs = ["out"];
         nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
         buildPhase = ''
+          runHook preBuild
           cargo clippy --all-targets --all-features -- -D warnings
         '';
         doCheck = false;
@@ -293,6 +365,7 @@
             rust-analyzer
             alejandra
             jq
+            nodejs_22
             socat
             sqlcipher
           ]

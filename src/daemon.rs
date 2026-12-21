@@ -25,8 +25,8 @@ use crate::notify_filter::{
 };
 use crate::present::{self, Desktop, Presentation, Presenter};
 use crate::protocol::{
-    self, Actor, DraftAction, FailReason, InputSource, MAX_PROMPT_TEXT_BYTES, MAX_REQUEST_LINE,
-    NotifyReleaseAction, Reply, Request,
+    self, Actor, DashboardEvent, DraftAction, FailReason, InputSource, MAX_PROMPT_TEXT_BYTES,
+    MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request,
 };
 use crate::scheduler::{self, SchedulerHandle};
 use crate::store::{self, CheckpointClaim, DraftStatus, NewDraftCheckpoint, Store};
@@ -100,6 +100,13 @@ pub(crate) struct DaemonServices {
     pub(crate) caller_tokens: Arc<crate::server::caller_auth::CallerTokenRegistry>,
     pub pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
     pub(crate) revoked_device_tx: tokio::sync::broadcast::Sender<String>,
+    pub(crate) revoked_web_session_tx: tokio::sync::broadcast::Sender<String>,
+    pub(crate) dashboard_events_tx: tokio::sync::broadcast::Sender<DashboardEvent>,
+    pub(crate) push_sink: Option<Arc<dyn crate::server::push::OfflinePushSink>>,
+    pub(crate) vapid_keys: Option<Arc<crate::server::push::VapidKeys>>,
+    pub(crate) health_cache: Arc<crate::server::health::HealthCache>,
+    pub(crate) pairing: Arc<crate::server::pairing::PairingManager>,
+    pub(crate) oauth: Arc<crate::server::oauth::PendingOAuthStore>,
     pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
 }
 
@@ -121,13 +128,15 @@ impl DaemonServices {
 }
 
 /// Trust level established for an incoming RPC request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum CallerTrust {
     LocalUnix,
     MtlsDevice(crate::server::auth::AuthenticatedDevice),
     WebSession {
         #[allow(dead_code)]
         credential_id: String,
+        /// SHA-256 session hash (NEVER logged).
+        session_hash: String,
         step_up_active: bool,
     },
     SandboxCaller {
@@ -135,6 +144,34 @@ pub(crate) enum CallerTrust {
         sandbox_id: String,
         project_slug: Option<String>,
     },
+}
+
+impl std::fmt::Debug for CallerTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalUnix => f.write_str("CallerTrust::LocalUnix"),
+            Self::MtlsDevice(dev) => f.debug_tuple("CallerTrust::MtlsDevice").field(dev).finish(),
+            Self::WebSession {
+                credential_id,
+                step_up_active,
+                ..
+            } => f
+                .debug_struct("CallerTrust::WebSession")
+                .field("credential_id", credential_id)
+                .field("step_up_active", step_up_active)
+                .finish_non_exhaustive(),
+            Self::SandboxCaller {
+                session_id,
+                sandbox_id,
+                project_slug,
+            } => f
+                .debug_struct("CallerTrust::SandboxCaller")
+                .field("session_id", session_id)
+                .field("sandbox_id", sandbox_id)
+                .field("project_slug", project_slug)
+                .finish(),
+        }
+    }
 }
 
 impl CallerTrust {
@@ -318,14 +355,48 @@ pub async fn serve_with_full_deps_ready_and_backends(
     tracing::info!("listening on {}", socket.display());
 
     let config = Arc::new(config);
+    let (dashboard_events_tx, _) = tokio::sync::broadcast::channel::<DashboardEvent>(128);
+    store.set_dashboard_events(dashboard_events_tx.clone());
+    let (vapid_keys, push_sink): (
+        Option<Arc<crate::server::push::VapidKeys>>,
+        Option<Arc<dyn crate::server::push::OfflinePushSink>>,
+    ) = if config.server.web_push.enabled {
+        let vapid_dir = config.server.web_push.effective_vapid_dir(&paths.state_dir);
+        let keys = match crate::server::push::VapidKeys::load_or_init(&vapid_dir) {
+            Ok(k) => Arc::new(k),
+            Err(e) => {
+                store.shutdown().await;
+                let _ = std::fs::remove_file(socket);
+                return Err(e.context("initializing VAPID keys for server.web_push"));
+            }
+        };
+        let sink = match crate::server::push::WebPushSink::new(
+            paths.state_dir.clone(),
+            store.clone(),
+            Arc::clone(&keys),
+            config.server.web_push.subject.clone(),
+        ) {
+            Ok(s) => Arc::new(s) as Arc<dyn crate::server::push::OfflinePushSink>,
+            Err(e) => {
+                store.shutdown().await;
+                let _ = std::fs::remove_file(socket);
+                return Err(e.context("initializing WebPushSink"));
+            }
+        };
+        (Some(keys), Some(sink))
+    } else {
+        (None, None)
+    };
     let nodes = Arc::new(crate::server::nodes::NodeRegistry::new(
         store.clone(),
         crate::policy::Policy::new(&config.permissions.deny),
     ));
-    let presenter: Arc<dyn Presenter> = Arc::new(crate::server::routing::MultiHostPresenter::new(
-        Arc::clone(&presenter),
-        Arc::clone(&nodes),
-    ));
+    let mut multi_presenter =
+        crate::server::routing::MultiHostPresenter::new(Arc::clone(&presenter), Arc::clone(&nodes));
+    if let Some(ref sink) = push_sink {
+        multi_presenter = multi_presenter.with_push_sink(Arc::clone(sink));
+    }
+    let presenter: Arc<dyn Presenter> = Arc::new(multi_presenter);
     let (handle, mut conductor) = conductor::spawn_with_full_deps(
         Arc::clone(&config),
         Arc::clone(&presenter),
@@ -394,6 +465,8 @@ pub async fn serve_with_full_deps_ready_and_backends(
             Some(Arc::clone(&coding) as Arc<dyn crate::server::pty_ws::PtyAttachBackend>)
         });
     let (revoked_device_tx, _) = tokio::sync::broadcast::channel(64);
+    let (revoked_web_session_tx, _) = tokio::sync::broadcast::channel(64);
+    let pairing = Arc::new(crate::server::pairing::PairingManager::new());
     let services = DaemonServices {
         config: Arc::clone(&config),
         state_dir: paths.state_dir.clone(),
@@ -408,6 +481,13 @@ pub async fn serve_with_full_deps_ready_and_backends(
         caller_tokens,
         pty_backend: effective_pty_backend,
         revoked_device_tx,
+        revoked_web_session_tx,
+        dashboard_events_tx,
+        push_sink,
+        vapid_keys,
+        health_cache: Arc::new(crate::server::health::HealthCache::new()),
+        pairing: Arc::clone(&pairing),
+        oauth: Arc::new(crate::server::oauth::PendingOAuthStore::new()),
         ca: Arc::new(tokio::sync::OnceCell::new()),
     };
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -492,6 +572,7 @@ pub async fn serve_with_full_deps_ready_and_backends(
     if let Err(e) = std::fs::remove_file(socket) {
         tracing::warn!("cannot remove {}: {e}", socket.display());
     }
+    pairing.cancel_all().await;
     coding.shutdown_all().await;
     messenger_handle.shutdown();
     let _ = messenger_task.await;
@@ -833,6 +914,9 @@ async fn dispatch_request_inner(
         }
         Request::ScheduleReload => {
             scheduler.reload();
+            let _ = svc
+                .dashboard_events_tx
+                .send(DashboardEvent::SchedulesChanged);
             send_reply(
                 &reply_tx,
                 Reply::Ok {
@@ -842,11 +926,17 @@ async fn dispatch_request_inner(
             .await
         }
         Request::ScheduleRun { target } => match scheduler.run_now(target).await {
-            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
+            Ok(message) => {
+                let _ = svc
+                    .dashboard_events_tx
+                    .send(DashboardEvent::SchedulesChanged);
+                send_reply(&reply_tx, Reply::Ok { message }).await
+            }
             Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::MemoryReload => {
             handle.reload_memory().await;
+            let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
             send_reply(
                 &reply_tx,
                 Reply::Ok {
@@ -2126,6 +2216,36 @@ async fn dispatch_request_inner(
             max_runs,
             expires_at,
         } => {
+            if matches!(
+                trust,
+                CallerTrust::WebSession {
+                    step_up_active: false,
+                    ..
+                }
+            ) {
+                let _ = svc
+                    .store
+                    .append_audit_event(store::NewAuditEvent {
+                        created_at: store::unix_timestamp_ms(),
+                        actor: trust.actor_label().to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "schedule_add_denied".to_string(),
+                        summary: "schedule_add denied without fresh passkey step-up".to_string(),
+                        outcome: store::AuditOutcome::Denied,
+                        meta: serde_json::json!({ "reason": "step_up_required" }),
+                    })
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message:
+                            "creating a schedule requires fresh passkey step-up authentication"
+                                .to_string(),
+                    },
+                )
+                .await;
+            }
             let sd = svc.state_dir.clone();
             let deny = svc.config.permissions.deny.clone();
             let max_jobs = svc.config.scheduler.max_jobs;
@@ -2158,6 +2278,9 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(schedule)) => {
                     svc.scheduler.reload();
+                    let _ = svc
+                        .dashboard_events_tx
+                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Schedule { schedule }
                 }
                 Ok(Err(e)) => Reply::Error {
@@ -2187,6 +2310,9 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(schedule)) => {
                     svc.scheduler.reload();
+                    let _ = svc
+                        .dashboard_events_tx
+                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Schedule { schedule }
                 }
                 Ok(Err(e)) => Reply::Error {
@@ -2205,6 +2331,9 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(Some(removed))) => {
                     svc.scheduler.reload();
+                    let _ = svc
+                        .dashboard_events_tx
+                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Ok {
                         message: format!("removed schedule `{}`", removed.name),
                     }
@@ -2281,6 +2410,7 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(outcome)) => {
                     svc.handle.reload_memory().await;
+                    let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
                     Reply::MemoryWritten {
                         bytes_written: outcome.target_content.len(),
                         total_chars: outcome.combined_used_chars,
@@ -2306,6 +2436,7 @@ async fn dispatch_request_inner(
                 Ok(Ok(outcome)) => {
                     if outcome.changed {
                         svc.handle.reload_memory().await;
+                        let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
                     }
                     Reply::MemoryWritten {
                         bytes_written: outcome.target_content.len(),
@@ -2377,11 +2508,14 @@ async fn dispatch_request_inner(
             })
             .await
             {
-                Ok(Ok(outcome)) => Reply::MemoryWritten {
-                    bytes_written: outcome.target_content.len(),
-                    total_chars: outcome.combined_used_chars,
-                    max_chars: outcome.max_chars,
-                },
+                Ok(Ok(outcome)) => {
+                    let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
+                    Reply::MemoryWritten {
+                        bytes_written: outcome.target_content.len(),
+                        total_chars: outcome.combined_used_chars,
+                        max_chars: outcome.max_chars,
+                    }
+                }
                 Ok(Err(e)) => Reply::Error {
                     message: format!("{e:#}"),
                 },

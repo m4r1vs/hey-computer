@@ -270,6 +270,103 @@ impl ClientConfig {
     }
 }
 
+/// Per-provider OAuth2 configuration (`[server.oauth.<provider>]`).
+///
+/// Inline client secrets or token strings are intentionally omitted and rejected
+/// by `deny_unknown_fields`; only absolute filesystem paths (`client_secret_file`,
+/// `token_file`) are accepted.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuthProviderConfig {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    pub authorize_url: String,
+    pub token_url: String,
+}
+
+/// Server-side integration probes, pairing binaries, and dashboard override (`[server.integrations]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerIntegrationsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_oauth_token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_dbus_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agy_login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_socket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obsidian_status_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obsidian_vault_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_gitlab_health_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_gitlab_login_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tablet_pairing_status_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tablet_pairing_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whatsapp_session_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_config_dir: Option<PathBuf>,
+    pub signal_device_name: String,
+    pub baileys_reader_bin: String,
+    pub signal_cli_bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard_dir: Option<PathBuf>,
+}
+
+impl Default for ServerIntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            claude_oauth_token_file: None,
+            agy_dbus_addr: None,
+            agy_login_cmd: Vec::new(),
+            bridge_socket: None,
+            obsidian_status_cmd: Vec::new(),
+            obsidian_vault_dir: None,
+            vpn_gitlab_health_url: None,
+            vpn_gitlab_login_url: None,
+            tablet_pairing_status_cmd: Vec::new(),
+            tablet_pairing_cmd: Vec::new(),
+            whatsapp_session_dir: None,
+            signal_config_dir: None,
+            signal_device_name: "hey-computer".to_string(),
+            baileys_reader_bin: "hey-computer-baileys-reader".to_string(),
+            signal_cli_bin: "signal-cli".to_string(),
+            dashboard_dir: None,
+        }
+    }
+}
+
+/// Pure-Rust VAPID Web Push configuration (`[server.web_push]`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebPushConfig {
+    pub enabled: bool,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vapid_dir: Option<PathBuf>,
+}
+
+impl WebPushConfig {
+    /// Resolve the effective VAPID key directory (`<state_dir>/vapid` when unset).
+    pub fn effective_vapid_dir(&self, state_dir: &Path) -> PathBuf {
+        match &self.vapid_dir {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.clone(),
+            _ => state_dir.join("vapid"),
+        }
+    }
+}
+
 /// Configuration for the centralized HTTPS/WSS server mode (`[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -314,6 +411,15 @@ pub struct ServerConfig {
     pub cookie_secure: bool,
     /// Per-IP rate limit (requests per minute) on enrollment and auth endpoints.
     pub auth_rate_limit_per_min: u32,
+    /// Per-provider OAuth2 configurations for the dashboard integration hub.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oauth: BTreeMap<String, OAuthProviderConfig>,
+    /// Server-side integration probes, pairing helpers, and dashboard asset dir.
+    #[serde(default)]
+    pub integrations: ServerIntegrationsConfig,
+    /// VAPID Web Push delivery settings.
+    #[serde(default)]
+    pub web_push: WebPushConfig,
 }
 
 impl Default for ServerConfig {
@@ -337,7 +443,42 @@ impl Default for ServerConfig {
             step_up_ttl_secs: 300,
             cookie_secure: true,
             auth_rate_limit_per_min: 20,
+            oauth: BTreeMap::new(),
+            integrations: ServerIntegrationsConfig::default(),
+            web_push: WebPushConfig::default(),
         }
+    }
+}
+
+fn validate_https_or_loopback_url(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("{field} must be a non-empty URL without control characters");
+    }
+    let parsed = url::Url::parse(trimmed).with_context(|| format!("invalid {field} URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{field} must not embed credentials in URL");
+    }
+    match parsed.scheme() {
+        "https" => {
+            if parsed.host().is_none() {
+                bail!("{field} must include a host");
+            }
+            Ok(())
+        }
+        "http" => {
+            let is_loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+                Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+                None => false,
+            };
+            if !is_loopback {
+                bail!("{field} must use https (http only allowed for loopback)");
+            }
+            Ok(())
+        }
+        other => bail!("{field} must use https (http only allowed for loopback), got `{other}`"),
     }
 }
 
@@ -353,6 +494,165 @@ impl ServerConfig {
 
     /// Fail-closed validation for `[server]`.
     pub fn validate(&self) -> Result<()> {
+        // Validate OAuth, integrations, and web_push whenever configured so
+        // misconfigured URLs, relative secret paths, or invalid VAPID subjects
+        // fail closed immediately.
+        for (provider, cfg) in &self.oauth {
+            if !matches!(
+                provider.as_str(),
+                "google_workspace" | "google-workspace" | "linear" | "spotify"
+            ) {
+                bail!(
+                    "server.oauth.{provider} is not a supported provider (expected google_workspace, linear, or spotify)"
+                );
+            }
+            if cfg.client_id.trim().is_empty() || cfg.client_id.chars().any(char::is_control) {
+                bail!("server.oauth.{provider}.client_id must be a non-empty string");
+            }
+            match &cfg.client_secret_file {
+                Some(path) => validate_absolute_clean_path(
+                    &format!("server.oauth.{provider}.client_secret_file"),
+                    path,
+                )?,
+                None => bail!(
+                    "server.oauth.{provider}.client_secret_file must be set to an absolute path"
+                ),
+            }
+            match &cfg.token_file {
+                Some(path) => validate_absolute_clean_path(
+                    &format!("server.oauth.{provider}.token_file"),
+                    path,
+                )?,
+                None => bail!("server.oauth.{provider}.token_file must be set to an absolute path"),
+            }
+            validate_https_or_loopback_url(
+                &format!("server.oauth.{provider}.authorize_url"),
+                &cfg.authorize_url,
+            )?;
+            validate_https_or_loopback_url(
+                &format!("server.oauth.{provider}.token_url"),
+                &cfg.token_url,
+            )?;
+            for scope in &cfg.scopes {
+                if scope.trim().is_empty() || scope.chars().any(char::is_control) {
+                    bail!("server.oauth.{provider}.scopes contains an invalid scope entry");
+                }
+            }
+        }
+
+        for (key, maybe_path) in [
+            (
+                "server.integrations.claude_oauth_token_file",
+                &self.integrations.claude_oauth_token_file,
+            ),
+            (
+                "server.integrations.bridge_socket",
+                &self.integrations.bridge_socket,
+            ),
+            (
+                "server.integrations.obsidian_vault_dir",
+                &self.integrations.obsidian_vault_dir,
+            ),
+            (
+                "server.integrations.whatsapp_session_dir",
+                &self.integrations.whatsapp_session_dir,
+            ),
+            (
+                "server.integrations.signal_config_dir",
+                &self.integrations.signal_config_dir,
+            ),
+            (
+                "server.integrations.dashboard_dir",
+                &self.integrations.dashboard_dir,
+            ),
+            ("server.web_push.vapid_dir", &self.web_push.vapid_dir),
+        ] {
+            if let Some(path) = maybe_path {
+                validate_absolute_clean_path(key, path)?;
+            }
+        }
+        if let Some(ref url) = self.integrations.vpn_gitlab_health_url
+            && !url.trim().is_empty()
+        {
+            validate_https_or_loopback_url("server.integrations.vpn_gitlab_health_url", url)?;
+        }
+        if let Some(ref url) = self.integrations.vpn_gitlab_login_url
+            && !url.trim().is_empty()
+        {
+            validate_https_or_loopback_url("server.integrations.vpn_gitlab_login_url", url)?;
+        }
+        if let Some(ref addr) = self.integrations.agy_dbus_addr
+            && addr.chars().any(char::is_control)
+        {
+            bail!("server.integrations.agy_dbus_addr must not contain control characters");
+        }
+        for (key, val) in [
+            (
+                "server.integrations.signal_device_name",
+                &self.integrations.signal_device_name,
+            ),
+            (
+                "server.integrations.baileys_reader_bin",
+                &self.integrations.baileys_reader_bin,
+            ),
+            (
+                "server.integrations.signal_cli_bin",
+                &self.integrations.signal_cli_bin,
+            ),
+        ] {
+            if val.trim().is_empty() || val.chars().any(char::is_control) {
+                bail!("{key} must be a non-empty string without control characters");
+            }
+        }
+        for (key, cmd) in [
+            (
+                "server.integrations.agy_login_cmd",
+                &self.integrations.agy_login_cmd,
+            ),
+            (
+                "server.integrations.obsidian_status_cmd",
+                &self.integrations.obsidian_status_cmd,
+            ),
+            (
+                "server.integrations.tablet_pairing_status_cmd",
+                &self.integrations.tablet_pairing_status_cmd,
+            ),
+            (
+                "server.integrations.tablet_pairing_cmd",
+                &self.integrations.tablet_pairing_cmd,
+            ),
+        ] {
+            if let Some(first) = cmd.first()
+                && first.trim().is_empty()
+            {
+                bail!("{key} executable must not be empty");
+            }
+            if cmd.iter().any(|arg| arg.chars().any(char::is_control)) {
+                bail!("{key} must not contain control characters");
+            }
+        }
+
+        if self.web_push.enabled {
+            let subj = self.web_push.subject.trim();
+            if subj.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                bail!("server.web_push.subject must not contain whitespace or control characters");
+            }
+            let valid_subject = if let Some(rest) = subj.strip_prefix("mailto:") {
+                !rest.is_empty() && rest.contains('@')
+            } else if subj.starts_with("https://") {
+                url::Url::parse(subj)
+                    .ok()
+                    .is_some_and(|u| u.scheme() == "https" && u.host().is_some())
+            } else {
+                false
+            };
+            if !valid_subject {
+                bail!(
+                    "server.web_push.subject must start with `mailto:` or `https://` when web_push.enabled = true"
+                );
+            }
+        }
+
         if !self.enabled {
             return Ok(());
         }
@@ -398,18 +698,7 @@ impl ServerConfig {
             if self.rp_id.trim().is_empty() {
                 bail!("server.rp_id must be set when server.dashboard_listen is enabled");
             }
-            let origin = url::Url::parse(self.rp_origin.trim()).with_context(|| {
-                format!("invalid server.rp_origin URL `{}`", self.rp_origin.trim())
-            })?;
-            match origin.scheme() {
-                "https" => {}
-                "http" if matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "::1")) => {}
-                other => {
-                    bail!(
-                        "server.rp_origin must use https (http only allowed for localhost), got `{other}`"
-                    );
-                }
-            }
+            validate_https_or_loopback_url("server.rp_origin", self.rp_origin.trim())?;
         }
         if !(1..=365).contains(&self.cert_validity_days) {
             bail!(
@@ -3621,5 +3910,95 @@ mod tests {
         let mut bad = parsed.coding.sandbox.clone();
         bad.ro_binds.push(PathBuf::from("/var/lib/hey-computer"));
         assert!(bad.validate(daemon_dir).is_err());
+    }
+
+    #[test]
+    fn server_m5a_oauth_integrations_and_web_push_validation_fail_closed() {
+        // Valid M5a server config parses and validates.
+        let valid: Config = toml::from_str(
+            r#"
+            [server]
+            enabled = true
+            dashboard_listen = "127.0.0.1:8444"
+            rp_id = "hc.example.com"
+            rp_origin = "https://hc.example.com"
+
+            [server.oauth.linear]
+            client_id = "linear-client-123"
+            client_secret_file = "/run/secrets/linear-secret"
+            token_file = "/var/lib/hey-computer/tokens/linear.json"
+            scopes = ["read", "write"]
+            authorize_url = "https://linear.app/oauth/authorize"
+            token_url = "https://api.linear.app/oauth/token"
+
+            [server.integrations]
+            claude_oauth_token_file = "/run/secrets/claude-oauth"
+            vpn_gitlab_health_url = "https://git.example.com/-/health"
+            vpn_gitlab_login_url = "https://sso.example.com/login"
+            obsidian_vault_dir = "/var/lib/hey-computer/vault"
+            dashboard_dir = "/var/lib/hey-computer/dashboard"
+
+            [server.web_push]
+            enabled = true
+            subject = "mailto:ops@example.com"
+            vapid_dir = "/var/lib/hey-computer/vapid"
+            "#,
+        )
+        .unwrap();
+        valid.validate().unwrap();
+
+        // Inline client_secret is rejected by deny_unknown_fields.
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+                [server.oauth.linear]
+                client_id = "abc"
+                client_secret = "inline-secret-nope"
+                "#,
+            )
+            .is_err()
+        );
+
+        // Non-https non-loopback OAuth URL rejected.
+        let mut bad = valid.clone();
+        bad.server.oauth.get_mut("linear").unwrap().token_url =
+            "http://evil.example.com/token".to_string();
+        assert!(bad.validate().is_err());
+
+        // Loopback http://[::1] allowed for local mock tests.
+        let mut loopback_v6 = valid.clone();
+        loopback_v6
+            .server
+            .oauth
+            .get_mut("linear")
+            .unwrap()
+            .token_url = "http://[::1]:8080/token".to_string();
+        loopback_v6.validate().unwrap();
+
+        // Relative secret/token path rejected.
+        let mut bad_rel = valid.clone();
+        bad_rel
+            .server
+            .oauth
+            .get_mut("linear")
+            .unwrap()
+            .client_secret_file = Some(PathBuf::from("relative/secret"));
+        assert!(bad_rel.validate().is_err());
+
+        // Traversal path rejected.
+        let mut bad_trav = valid.clone();
+        bad_trav.server.integrations.claude_oauth_token_file =
+            Some(PathBuf::from("/run/secrets/../etc/shadow"));
+        assert!(bad_trav.validate().is_err());
+
+        // Invalid vpn_gitlab_health_url scheme rejected.
+        let mut bad_vpn = valid.clone();
+        bad_vpn.server.integrations.vpn_gitlab_health_url = Some("file:///etc/passwd".to_string());
+        assert!(bad_vpn.validate().is_err());
+
+        // Invalid web_push subject rejected when enabled.
+        let mut bad_push = valid.clone();
+        bad_push.server.web_push.subject = "http://not-https.example.com".to_string();
+        assert!(bad_push.validate().is_err());
     }
 }

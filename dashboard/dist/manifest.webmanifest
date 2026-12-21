@@ -1,0 +1,9 @@
+{
+  "name": "Hey Computer",
+  "short_name": "Hey Computer",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#100f0f",
+  "theme_color": "#100f0f",
+  "icons": []
+}

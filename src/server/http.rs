@@ -1,14 +1,17 @@
 //! Axum HTTP/WSS routers for the mandatory-mTLS API listener and the
 //! Passkey-gated dashboard listener.
 
-use std::net::SocketAddr;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Request as HttpRequest, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -18,16 +21,19 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
+use crate::bridge::protocol::Platform;
 use crate::daemon::{self, CallerTrust, DaemonServices};
 use crate::protocol::{MAX_REQUEST_LINE, Reply, Request};
 use crate::server::auth::{
     self, AuthenticatedDevice, PeerClientCertDer, PendingChallenge, RateLimiter, WebAuthnState,
 };
 use crate::server::ca::PrivateCa;
-use crate::server::{pty_ws, ws};
+use crate::server::oauth::{FinishOAuthRequest, OAuthCallbackQuery, OAuthProvider};
+use crate::server::push::PushPayload;
+use crate::server::{assets, oauth, pairing, pty_ws, push, ws};
 use crate::store::{
     self, AuditOutcome, DeviceRole, NewAuditEvent, NewDevice, NewEnrollmentToken,
-    WebAuthnCredentialRecord, WebSessionRecord,
+    WebAuthnCredentialRecord, WebPushSubscription, WebSessionRecord,
 };
 
 /// Shared state mounted on the mTLS API router.
@@ -83,9 +89,101 @@ pub fn dashboard_router(state: DashboardState) -> Router {
         )
         .route("/api/v1/devices/{id}/revoke", post(dashboard_revoke_device))
         .route("/api/v1/audit", get(dashboard_audit))
+        .route(
+            "/api/v1/integrations/health",
+            get(dashboard_integrations_health),
+        )
+        .route(
+            "/api/v1/integrations/agy/login/start",
+            post(dashboard_agy_login_start),
+        )
+        .route(
+            "/api/v1/integrations/agy/login/finish",
+            post(dashboard_agy_login_finish),
+        )
+        .route(
+            "/api/v1/integrations/agy/login/cancel",
+            post(dashboard_agy_login_cancel),
+        )
+        .route(
+            "/api/v1/integrations/claude/token",
+            post(dashboard_claude_token),
+        )
+        .route(
+            "/api/v1/integrations/{platform}/pair/start",
+            post(dashboard_pair_start),
+        )
+        .route(
+            "/api/v1/integrations/{platform}/pair/stream",
+            get(dashboard_pair_stream),
+        )
+        .route(
+            "/api/v1/integrations/{platform}/pair/cancel",
+            post(dashboard_pair_cancel),
+        )
+        .route(
+            "/api/v1/integrations/tablet/pair-code",
+            post(dashboard_tablet_pair_code),
+        )
+        .route(
+            "/api/v1/oauth/{provider}/start",
+            post(dashboard_oauth_start),
+        )
+        .route(
+            "/api/v1/oauth/{provider}/callback",
+            get(dashboard_oauth_callback),
+        )
+        .route(
+            "/api/v1/oauth/{provider}/finish",
+            post(dashboard_oauth_finish),
+        )
+        .route("/api/v1/push/vapid-key", get(dashboard_push_vapid_key))
+        .route(
+            "/api/v1/push/subscribe",
+            post(dashboard_push_subscribe).delete(dashboard_push_unsubscribe),
+        )
+        .route("/api/v1/push/test", post(dashboard_push_test))
+        .fallback(assets::serve_dashboard_asset)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_LINE))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// Resolve the client IP used by [`RateLimiter`].
+///
+/// Honors proxy forwarding headers ONLY when `trust_proxy` is enabled AND the
+/// direct TCP peer `connect_ip` is loopback:
+/// 1. If any `X-Forwarded-For` header is present, inspects the LAST header
+///    value and extracts strictly its rightmost comma-separated token as an
+///    `IpAddr` (never walking left past loopback or malformed entries).
+/// 2. Only when no `X-Forwarded-For` header is present, accepts `X-Real-IP`
+///    strictly if there is a single unambiguous valid `IpAddr` value.
+///
+/// Otherwise falls back to `connect_ip`.
+pub fn client_rate_limit_ip(connect_ip: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr {
+    if !trust_proxy || !connect_ip.is_loopback() {
+        return connect_ip;
+    }
+    let mut xff_iter = headers.get_all("x-forwarded-for").iter();
+    if let Some(first_xff) = xff_iter.next() {
+        let last_xff = xff_iter.next_back().unwrap_or(first_xff);
+        if let Ok(raw) = last_xff.to_str()
+            && let Some(rightmost) = raw.rsplit(',').next()
+            && let Ok(ip) = rightmost.trim().parse::<IpAddr>()
+        {
+            return ip;
+        }
+        return connect_ip;
+    }
+    let mut real_ip_iter = headers.get_all("x-real-ip").iter();
+    if let Some(first) = real_ip_iter.next()
+        && real_ip_iter.next().is_none()
+        && let Ok(raw) = first.to_str()
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    connect_ip
 }
 
 async fn security_headers(req: HttpRequest<Body>, next: Next) -> Response {
@@ -97,7 +195,9 @@ async fn security_headers(req: HttpRequest<Body>, next: Next) -> Response {
     );
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -290,6 +390,7 @@ async fn api_coding_pty(
                 svc,
                 "mtls",
                 Some(device_id),
+                None,
                 cols,
                 rows,
             )
@@ -417,9 +518,15 @@ struct EnrollRequest {
 async fn dashboard_enroll(
     State(state): State<DashboardState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<EnrollRequest>,
 ) -> Response {
-    if !state.rate_limiter.check_and_record(addr.ip()) {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
     let raw_token = body.token.trim();
@@ -570,6 +677,8 @@ struct AuthStatusResponse {
     authenticated: bool,
     step_up_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_until_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     csrf_token: Option<String>,
     rp_id: String,
 }
@@ -585,20 +694,22 @@ async fn auth_status(State(state): State<DashboardState>, headers: HeaderMap) ->
     .unwrap_or(false);
 
     let now_ms = store::unix_timestamp_ms();
-    let (authenticated, step_up_active, csrf_token) = match auth::authenticate_web_session(
-        &state.svc.state_dir,
-        &headers,
-        state.svc.config.server.cookie_secure,
-    )
-    .await
-    {
-        Some((raw, sess)) => (
-            true,
-            sess.step_up_until > now_ms,
-            Some(auth::csrf_token_for_session(&raw)),
-        ),
-        None => (false, false, None),
-    };
+    let (authenticated, step_up_active, step_up_until_ms, csrf_token) =
+        match auth::authenticate_web_session(
+            &state.svc.state_dir,
+            &headers,
+            state.svc.config.server.cookie_secure,
+        )
+        .await
+        {
+            Some((raw, sess)) => (
+                true,
+                sess.step_up_until > now_ms,
+                Some(sess.step_up_until),
+                Some(auth::csrf_token_for_session(&raw)),
+            ),
+            None => (false, false, None, None),
+        };
 
     (
         StatusCode::OK,
@@ -606,6 +717,7 @@ async fn auth_status(State(state): State<DashboardState>, headers: HeaderMap) ->
             passkey_registered,
             authenticated,
             step_up_active,
+            step_up_until_ms,
             csrf_token,
             rp_id: state.webauthn.rp_id.clone(),
         }),
@@ -628,7 +740,12 @@ async fn auth_register_start(
     headers: HeaderMap,
     Json(body): Json<RegisterStartRequest>,
 ) -> Response {
-    if !state.rate_limiter.check_and_record(addr.ip()) {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
 
@@ -747,7 +864,12 @@ async fn auth_register_finish(
     headers: HeaderMap,
     Json(body): Json<RegisterFinishRequest>,
 ) -> Response {
-    if !state.rate_limiter.check_and_record(addr.ip()) {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
     let Some(PendingChallenge::Register {
@@ -868,8 +990,14 @@ async fn auth_register_finish(
 async fn auth_login_start(
     State(state): State<DashboardState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !state.rate_limiter.check_and_record(addr.ip()) {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
     let sd = state.svc.state_dir.clone();
@@ -918,9 +1046,15 @@ struct AuthFinishRequest {
 async fn auth_login_finish(
     State(state): State<DashboardState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<AuthFinishRequest>,
 ) -> Response {
-    if !state.rate_limiter.check_and_record(addr.ip()) {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
     }
     let Some(PendingChallenge::Login {
@@ -1009,7 +1143,19 @@ async fn auth_login_finish(
     resp
 }
 
-async fn auth_step_up_start(State(state): State<DashboardState>, headers: HeaderMap) -> Response {
+async fn auth_step_up_start(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
     let (raw_sess, sess) = match require_web_session(&state, &headers).await {
         Ok(pair) => pair,
         Err(r) => return r,
@@ -1056,9 +1202,18 @@ async fn auth_step_up_start(State(state): State<DashboardState>, headers: Header
 
 async fn auth_step_up_finish(
     State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<AuthFinishRequest>,
 ) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
     let (raw_sess, sess) = match require_web_session(&state, &headers).await {
         Ok(pair) => pair,
         Err(r) => return r,
@@ -1171,8 +1326,9 @@ async fn auth_logout(State(state): State<DashboardState>, headers: HeaderMap) ->
     let _ = state
         .svc
         .store
-        .revoke_web_session(sess.session_hash, store::unix_timestamp_ms())
+        .revoke_web_session(sess.session_hash.clone(), store::unix_timestamp_ms())
         .await;
+    let _ = state.svc.revoked_web_session_tx.send(sess.session_hash);
     let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
     auth::insert_set_cookie(
         resp.headers_mut(),
@@ -1204,6 +1360,7 @@ async fn dashboard_rpc(
     };
     let trust = CallerTrust::WebSession {
         credential_id: sess.credential_id,
+        session_hash: sess.session_hash,
         step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
     };
     run_single_rpc(&state.svc, request, trust).await
@@ -1232,6 +1389,7 @@ async fn dashboard_rpc_ndjson(
     };
     let trust = CallerTrust::WebSession {
         credential_id: sess.credential_id,
+        session_hash: sess.session_hash,
         step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
     };
     run_ndjson_rpc(state.svc, request, trust)
@@ -1251,6 +1409,7 @@ async fn dashboard_ws(
     }
     let trust = CallerTrust::WebSession {
         credential_id: sess.credential_id,
+        session_hash: sess.session_hash,
         step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
     };
     let svc = state.svc.clone();
@@ -1321,6 +1480,7 @@ async fn dashboard_coding_pty(
     };
     let backend_c = Arc::clone(backend);
     let svc = state.svc.clone();
+    let session_hash = sess.session_hash;
     ws_upgrade
         .max_message_size(pty_ws::MAX_PTY_FRAME_BYTES * 2)
         .on_upgrade(move |socket| {
@@ -1332,6 +1492,7 @@ async fn dashboard_coding_pty(
                 svc,
                 "webauthn",
                 None,
+                Some(session_hash),
                 cols,
                 rows,
             )
@@ -1521,5 +1682,692 @@ async fn dashboard_audit(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to list audit log",
         ),
+    }
+}
+
+async fn dashboard_integrations_health(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_web_session(&state, &headers).await {
+        return r;
+    }
+    let integrations = state.svc.health_cache.get_or_probe(&state.svc).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "integrations": integrations })),
+    )
+        .into_response()
+}
+
+async fn dashboard_agy_login_start(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    match state.svc.pairing.start_agy_login(&state.svc).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgyLoginFinishRequest {
+    code: String,
+}
+
+async fn dashboard_agy_login_finish(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let body = match serde_json::from_slice::<AgyLoginFinishRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request JSON: {e}"),
+            );
+        }
+    };
+    match state
+        .svc
+        .pairing
+        .submit_agy_code(&state.svc, body.code)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_agy_login_cancel(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let cancelled = state.svc.pairing.cancel_agy_login().await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "cancelled": cancelled })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeTokenRequest {
+    token: String,
+}
+
+async fn dashboard_claude_token(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let body = match serde_json::from_slice::<ClaudeTokenRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request JSON: {e}"),
+            );
+        }
+    };
+    match pairing::save_claude_token(&state.svc, body.token).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_pair_start(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(platform): Path<String>,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let Some(plat) = Platform::parse(&platform) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported pairing platform (expected `whatsapp` or `signal`)",
+        );
+    };
+    match state
+        .svc
+        .pairing
+        .start_platform_pair(&state.svc, plat)
+        .await
+    {
+        Ok(job_id) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "platform": plat.as_str(),
+                "job_id": job_id,
+            })),
+        )
+            .into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_pair_stream(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(platform): Path<String>,
+) -> Response {
+    let (_, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let Some(plat) = Platform::parse(&platform) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported pairing platform (expected `whatsapp` or `signal`)",
+        );
+    };
+    let Some((snapshot, rx)) = state.svc.pairing.subscribe_pair_stream(plat) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("no active {plat} pairing session"),
+        );
+    };
+
+    let event_stream = stream::unfold(
+        (snapshot, Some(rx)),
+        |(mut pending_snap, mut maybe_rx)| async move {
+            if let Some(ev) = pending_snap.take() {
+                let terminal = ev.is_terminal();
+                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                let sse = SseEvent::default().event(ev.event_name()).data(data);
+                let next_rx = if terminal { None } else { maybe_rx };
+                return Some((Ok::<_, Infallible>(sse), (None, next_rx)));
+            }
+            let mut rx = maybe_rx.take()?;
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let terminal = ev.is_terminal();
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        let sse = SseEvent::default().event(ev.event_name()).data(data);
+                        let next_rx = if terminal { None } else { Some(rx) };
+                        return Some((Ok::<_, Infallible>(sse), (None, next_rx)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Sse::new(event_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+async fn dashboard_pair_cancel(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(platform): Path<String>,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let Some(plat) = Platform::parse(&platform) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported pairing platform (expected `whatsapp` or `signal`)",
+        );
+    };
+    let cancelled = state.svc.pairing.cancel_pair(plat).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "platform": plat.as_str(),
+            "cancelled": cancelled,
+        })),
+    )
+        .into_response()
+}
+
+async fn dashboard_tablet_pair_code(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    match pairing::generate_tablet_pair_code(&state.svc).await {
+        Ok(code) => (StatusCode::OK, Json(serde_json::json!({ "code": code }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_oauth_start(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let Some(prov) = OAuthProvider::parse(&provider) else {
+        return json_error(StatusCode::NOT_FOUND, "unknown OAuth provider");
+    };
+    match oauth::start_oauth(
+        &state.svc,
+        &state.webauthn.rp_origin,
+        prov,
+        &sess.session_hash,
+    ) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_oauth_callback(
+    Path(provider): Path<String>,
+    Query(query): Query<OAuthCallbackQuery>,
+) -> Response {
+    let Some(prov) = OAuthProvider::parse(&provider) else {
+        return json_error(StatusCode::NOT_FOUND, "unknown OAuth provider");
+    };
+    oauth::render_callback_interstitial(prov, query)
+}
+
+async fn dashboard_oauth_finish(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    let Some(prov) = OAuthProvider::parse(&provider) else {
+        return json_error(StatusCode::NOT_FOUND, "unknown OAuth provider");
+    };
+    let body = match serde_json::from_slice::<FinishOAuthRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request JSON: {e}"),
+            );
+        }
+    };
+    match oauth::finish_oauth(&state.svc, prov, &sess.session_hash, body).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_push_vapid_key(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_web_session(&state, &headers).await {
+        return r;
+    }
+    match &state.svc.vapid_keys {
+        Some(keys) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "enabled": true,
+                "public_key": keys.public_key_b64url(),
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "enabled": false,
+                "public_key": serde_json::Value::Null,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushSubscribeKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushSubscribeRequest {
+    endpoint: String,
+    #[serde(default)]
+    keys: Option<PushSubscribeKeys>,
+    #[serde(default)]
+    p256dh: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    label: String,
+}
+
+async fn dashboard_push_subscribe(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let (raw_sess, _) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if !state.svc.config.server.web_push.enabled {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Web Push is not enabled on this server",
+        );
+    }
+    let body = match serde_json::from_slice::<PushSubscribeRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request JSON: {e}"),
+            );
+        }
+    };
+    let (p256dh, auth_secret) = match (body.keys, body.p256dh, body.auth) {
+        (Some(k), _, _) => (k.p256dh, k.auth),
+        (None, Some(p), Some(a)) => (p, a),
+        _ => {
+            return json_error(StatusCode::BAD_REQUEST, "p256dh and auth keys are required");
+        }
+    };
+    let parsed_endpoint = match push::validate_push_endpoint(&body.endpoint, false) {
+        Ok(u) => u,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    if let Err(e) = push::validate_push_endpoint_dns(&parsed_endpoint).await {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    if let Err(e) = push::validate_subscription_keys(&p256dh, &auth_secret) {
+        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    }
+    let label: String = body
+        .label
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let now_ms = store::unix_timestamp_ms();
+    if let Err(e) = state
+        .svc
+        .store
+        .upsert_web_push_subscription(WebPushSubscription {
+            endpoint: body.endpoint.trim().to_string(),
+            p256dh: p256dh.trim().to_string(),
+            auth: auth_secret.trim().to_string(),
+            label: label.clone(),
+            created_at: now_ms,
+            last_success_at: None,
+            failure_count: 0,
+        })
+        .await
+    {
+        let msg = format!("{e:#}");
+        if msg.contains(store::WEB_PUSH_LIMIT_ERR) {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, msg);
+        }
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist push subscription: {msg}"),
+        );
+    }
+    let _ = state
+        .svc
+        .store
+        .append_audit_event(NewAuditEvent {
+            created_at: now_ms,
+            actor: "webauthn".to_string(),
+            device_id: None,
+            turn_id: None,
+            event_type: "web_push_subscribe".to_string(),
+            summary: "registered web push subscription".to_string(),
+            outcome: AuditOutcome::Ok,
+            meta: serde_json::json!({ "label": label }),
+        })
+        .await;
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PushUnsubscribeRequest {
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+async fn dashboard_push_unsubscribe(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(query): Query<PushUnsubscribeRequest>,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let (raw_sess, _) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    let body_endpoint = if raw_body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<PushUnsubscribeRequest>(&raw_body) {
+            Ok(b) => b.endpoint,
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request JSON: {e}"),
+                );
+            }
+        }
+    };
+    let Some(endpoint) = body_endpoint
+        .or(query.endpoint)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "endpoint is required");
+    };
+    match state.svc.store.delete_web_push_subscription(endpoint).await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "deleted": deleted })),
+        )
+            .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to delete push subscription: {e:#}"),
+        ),
+    }
+}
+
+async fn dashboard_push_test(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, _) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    let Some(sink) = state.svc.push_sink.as_ref() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Web Push is not enabled on this server",
+        );
+    };
+    let payload = PushPayload::clamped(
+        Uuid::new_v4().to_string(),
+        "test",
+        "Hey Computer",
+        "Push notifications are active.",
+        None,
+        None,
+        "/#/connections",
+        "hc-test",
+    );
+    match sink.send_push(&payload).await {
+        Ok(delivered) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "delivered": delivered })),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("push test failed: {e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_rate_limit_ip_respects_loopback_and_trust_proxy() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "203.0.113.5".parse().unwrap();
+        let real_client: IpAddr = "198.51.100.42".parse().unwrap();
+        let proxy_xff_client: IpAddr = "198.51.100.99".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.42"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, 198.51.100.99"),
+        );
+
+        // Untrusted proxy ignores forwarded headers even on loopback.
+        assert_eq!(client_rate_limit_ip(loopback, &headers, false), loopback);
+        // Non-loopback peer ignores spoofed headers even when trust_proxy = true.
+        assert_eq!(client_rate_limit_ip(remote, &headers, true), remote);
+        // Loopback + trust_proxy prefers rightmost X-Forwarded-For over spoofed X-Real-IP.
+        assert_eq!(
+            client_rate_limit_ip(loopback, &headers, true),
+            proxy_xff_client
+        );
+
+        // Multiple X-Forwarded-For headers: MUST inspect ONLY the LAST header's rightmost token.
+        let mut multi_xff = HeaderMap::new();
+        multi_xff.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.10, 192.0.2.11"),
+        );
+        multi_xff.append("x-forwarded-for", HeaderValue::from_static("203.0.113.77"));
+        assert_eq!(
+            client_rate_limit_ip(loopback, &multi_xff, true),
+            "203.0.113.77".parse::<IpAddr>().unwrap()
+        );
+
+        // Trailing loopback in X-Forwarded-For MUST NOT walk left to spoofed client IP.
+        let mut trailing_loopback = HeaderMap::new();
+        trailing_loopback.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.99, 127.0.0.1"),
+        );
+        assert_eq!(
+            client_rate_limit_ip(loopback, &trailing_loopback, true),
+            loopback
+        );
+
+        // Trailing garbage or empty token in X-Forwarded-For falls back to connect_ip
+        // (never walks left, never falls back to X-Real-IP).
+        let mut trailing_garbage = HeaderMap::new();
+        trailing_garbage.insert("x-real-ip", HeaderValue::from_static("198.51.100.42"));
+        trailing_garbage.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.1, not-an-ip"),
+        );
+        assert_eq!(
+            client_rate_limit_ip(loopback, &trailing_garbage, true),
+            loopback
+        );
+        trailing_garbage.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1, "));
+        assert_eq!(
+            client_rate_limit_ip(loopback, &trailing_garbage, true),
+            loopback
+        );
+
+        // Single loopback XFF entry is respected.
+        let mut ipv6_xff = HeaderMap::new();
+        ipv6_xff.insert("x-forwarded-for", HeaderValue::from_static("::1"));
+        assert_eq!(
+            client_rate_limit_ip(loopback, &ipv6_xff, true),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+
+        // Without X-Forwarded-For, a single unambiguous X-Real-IP is honored.
+        let mut only_real = HeaderMap::new();
+        only_real.insert("x-real-ip", HeaderValue::from_static("198.51.100.42"));
+        assert_eq!(
+            client_rate_limit_ip(loopback, &only_real, true),
+            real_client
+        );
+
+        // Duplicate X-Real-IP headers are ambiguous -> fall back to connect_ip.
+        only_real.append("x-real-ip", HeaderValue::from_static("203.0.113.8"));
+        assert_eq!(client_rate_limit_ip(loopback, &only_real, true), loopback);
     }
 }
