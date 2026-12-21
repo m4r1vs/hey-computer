@@ -31,6 +31,7 @@
     supportedSystems = [
       "x86_64-linux"
       "aarch64-linux"
+      "aarch64-darwin"
     ];
     forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
     pkgsFor = system: import nixpkgs {inherit system;};
@@ -38,8 +39,8 @@
     # Tools the daemon itself shells out to. The agent's own PATH (agy and
     # whatever it should be able to run) is the service's business.
     runtimeTools = pkgs:
-      with pkgs; [
-        libnotify # notify-send, the default notifier
+      pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+        pkgs.libnotify # notify-send, the default notifier
       ];
 
     # Only what the build reads, so editing docs or Nix files does not rebuild
@@ -105,75 +106,99 @@
         };
       };
 
-    mkPackage = pkgs:
-      pkgs.rustPlatform.buildRustPackage {
-        pname = "hey-computer";
-        version = "0.1.0";
-        src = srcFor pkgs false;
-        outputs = ["out" "bridge"];
+    mkPackage = pkgs: let
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
+    in
+      pkgs.rustPlatform.buildRustPackage (
+        {
+          pname = "hey-computer";
+          version = "0.1.0";
+          src = srcFor pkgs false;
+          outputs =
+            if isLinux
+            then ["out" "bridge"]
+            else ["out"];
 
-        cargoLock.lockFile = ./Cargo.lock;
-        cargoBuildFlags = [
-          "--bin"
-          "hey-computer"
-          "--bin"
-          "hey-computer-viewer"
-          "--bin"
-          "hey-computer-bridge"
-          "--bin"
-          "hc-sandbox-runner"
-        ];
-        # Tests run in `checks.build` (debug profile) so system rebuilds stay
-        # fast and never fail on test-harness timing.
-        doCheck = false;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags =
+            if isLinux
+            then [
+              "--bin"
+              "hey-computer"
+              "--bin"
+              "hey-computer-viewer"
+              "--bin"
+              "hey-computer-bridge"
+              "--bin"
+              "hc-sandbox-runner"
+            ]
+            else [
+              "--no-default-features"
+              "--bin"
+              "hey-computer"
+            ];
+          # Tests run in `checks.build` (debug profile) so system rebuilds stay
+          # fast and never fail on test-harness timing.
+          doCheck = false;
 
-        preBuild = ''
-          rm -rf dashboard/dist
-          cp -r ${mkDashboard pkgs} dashboard/dist
-          chmod -R u+w dashboard/dist
-        '';
+          nativeBuildInputs =
+            [
+              pkgs.makeWrapper
+              pkgs.pkg-config
+            ]
+            ++ pkgs.lib.optional isLinux pkgs.wrapGAppsHook4;
+          buildInputs =
+            [pkgs.sqlite]
+            ++ pkgs.lib.optionals isLinux [
+              pkgs.glib-networking
+              pkgs.gtk4
+              pkgs.webkitgtk_6_0
+            ];
 
-        nativeBuildInputs = [
-          pkgs.makeWrapper
-          pkgs.pkg-config
-          pkgs.wrapGAppsHook4
-        ];
-        buildInputs = [
-          pkgs.glib-networking
-          pkgs.gtk4
-          pkgs.sqlite
-          pkgs.webkitgtk_6_0
-        ];
+          postInstall =
+            if isLinux
+            then ''
+              mkdir -p $bridge/bin
+              mv $out/bin/hey-computer-bridge $bridge/bin/hey-computer-bridge
+              mkdir -p $out/share/hey-computer
+              cp -r skills $out/share/hey-computer/skills
+              cp -r assets $out/share/hey-computer/assets
+            ''
+            else ''
+              mkdir -p $out/share/hey-computer
+              cp -r skills $out/share/hey-computer/skills
+              cp -r assets $out/share/hey-computer/assets
+            '';
 
-        # Wrap `hey-computer-viewer` with GApps/WebKitGTK environment variables
-        # while keeping `hey-computer` (the daemon & CLI) free of GUI wrapper
-        # variables that would otherwise leak into `agy acp`.
-        dontWrapGApps = true;
+          meta = with pkgs.lib; {
+            description = "A voice assistant daemon that keeps one ACP agent warm and answers one-shot requests";
+            homepage = "https://github.com/m4r1vs/hey-computer";
+            license = licenses.mit;
+            platforms = platforms.linux ++ platforms.darwin;
+            mainProgram = "hey-computer";
+          };
+        }
+        // pkgs.lib.optionalAttrs isLinux {
+          preBuild = ''
+            rm -rf dashboard/dist
+            cp -r ${mkDashboard pkgs} dashboard/dist
+            chmod -R u+w dashboard/dist
+          '';
 
-        postInstall = ''
-          mkdir -p $bridge/bin
-          mv $out/bin/hey-computer-bridge $bridge/bin/hey-computer-bridge
-          mkdir -p $out/share/hey-computer
-          cp -r skills $out/share/hey-computer/skills
-          cp -r assets $out/share/hey-computer/assets
-        '';
+          # Wrap `hey-computer-viewer` with GApps/WebKitGTK environment variables
+          # while keeping `hey-computer` (the daemon & CLI) free of GUI wrapper
+          # variables that would otherwise leak into `agy acp`.
+          dontWrapGApps = true;
 
-        postFixup = ''
-          wrapProgram $out/bin/hey-computer \
-            --prefix PATH : "${pkgs.lib.makeBinPath (runtimeTools pkgs)}"
-          wrapProgram $out/bin/hey-computer-viewer \
-            "''${gappsWrapperArgs[@]}" \
-            --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"
-        '';
-
-        meta = with pkgs.lib; {
-          description = "A voice assistant daemon that keeps one ACP agent warm and answers one-shot requests";
-          homepage = "https://github.com/m4r1vs/hey-computer";
-          license = licenses.mit;
-          platforms = platforms.linux;
-          mainProgram = "hey-computer";
-        };
-      };
+          postFixup = ''
+            wrapProgram $out/bin/hey-computer \
+              --prefix PATH : "${pkgs.lib.makeBinPath (runtimeTools pkgs)}"
+            wrapProgram $out/bin/hey-computer-viewer \
+              "''${gappsWrapperArgs[@]}" \
+              --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"
+          '';
+        }
+      );
 
     mkBaileysReader = pkgs:
       pkgs.buildNpmPackage {
@@ -257,105 +282,140 @@
       inherit self;
       obsidianSkills = obsidian-skills;
     };
-  in {
-    overlays.default = final: _prev: {
-      hey-computer = mkPackage final;
-      hey-computer-messenger-bridge = mkBridgePackage final;
-      hey-computer-tts = mkTtsPackage final;
+
+    nixosServerModule = import ./nix/nixos-server.nix {
+      inherit self obsidian-skills;
     };
+  in {
+    overlays.default = final: _prev:
+      {
+        hey-computer = mkPackage final;
+      }
+      // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
+        hey-computer-messenger-bridge = mkBridgePackage final;
+        hey-computer-tts = mkTtsPackage final;
+      };
 
     packages = forAllSystems (system: let
       pkgs = pkgsFor system;
-    in {
-      default = mkPackage pkgs;
-      dashboard = mkDashboard pkgs;
-      messenger-bridge = mkBridgePackage pkgs;
-      tts = mkTtsPackage pkgs;
-    });
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
+    in
+      {
+        default = mkPackage pkgs;
+      }
+      // pkgs.lib.optionalAttrs isLinux {
+        dashboard = mkDashboard pkgs;
+        messenger-bridge = mkBridgePackage pkgs;
+        tts = mkTtsPackage pkgs;
+      });
 
     homeManagerModules.default = homeManagerModule;
+    nixosModules = {
+      server = nixosServerModule;
+      default = self.nixosModules.server;
+    };
 
     checks = forAllSystems (system: let
       pkgs = pkgsFor system;
-    in {
-      # Verifies the Svelte 5 / TypeScript / Vite dashboard PWA completely
-      # offline inside the Nix sandbox.
-      dashboard = (mkDashboard pkgs).overrideAttrs (_old: {
-        pname = "hey-computer-dashboard-check";
-        buildPhase = ''
-          runHook preBuild
-          export HOME="$TMPDIR"
-          npm run check
-          npm test
-          npm run build
-          runHook postBuild
-        '';
-        installPhase = ''
-          runHook preInstall
-          touch $out
-          runHook postInstall
-        '';
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
+    in
+      {
+        # Runs unit and integration tests (the mock agent included) in debug mode
+        # so check binaries don't pay release optimization costs; the release
+        # package itself is exercised by `checks.module`.
+        build = (mkPackage pkgs).overrideAttrs (old:
+          {
+            pname = "${old.pname}-tests";
+            src = srcFor pkgs true;
+            outputs = ["out"];
+            cargoBuildType = "debug";
+            cargoCheckType = "debug";
+            doCheck = true;
+            nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
+            installPhase = "touch $out";
+            dontFixup = true;
+          }
+          // pkgs.lib.optionalAttrs (!isLinux) {
+            cargoCheckFlags = ["--no-default-features" "--lib" "--bin" "hey-computer"];
+          });
+
+        clippy = (mkPackage pkgs).overrideAttrs (old: {
+          pname = "${old.pname}-clippy";
+          src = srcFor pkgs true;
+          outputs = ["out"];
+          nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
+          buildPhase =
+            if isLinux
+            then ''
+              runHook preBuild
+              cargo clippy --all-targets --all-features -- -D warnings
+            ''
+            else ''
+              runHook preBuild
+              cargo clippy --no-default-features --lib --bin hey-computer -- -D warnings
+            '';
+          doCheck = false;
+          installPhase = "touch $out";
+          dontFixup = true;
+        });
+
+        fmt =
+          pkgs.runCommand "hey-computer-fmt" {
+            nativeBuildInputs = [pkgs.rustfmt pkgs.alejandra];
+          } ''
+            find ${./src} ${./tests} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
+            alejandra --check --quiet ${./flake.nix} ${./nix}
+            touch $out
+          '';
+      }
+      // pkgs.lib.optionalAttrs isLinux {
+        # Verifies the Svelte 5 / TypeScript / Vite dashboard PWA completely
+        # offline inside the Nix sandbox.
+        dashboard = (mkDashboard pkgs).overrideAttrs (_old: {
+          pname = "hey-computer-dashboard-check";
+          buildPhase = ''
+            runHook preBuild
+            export HOME="$TMPDIR"
+            npm run check
+            npm test
+            npm run build
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            touch $out
+            runHook postInstall
+          '';
+        });
+
+        # The Home Manager module in minimal Linux (daemon + node) and Darwin (node) configurations.
+        module = import ./nix/module-check.nix {
+          inherit pkgs nixpkgs home-manager;
+          module = homeManagerModule;
+        };
+
+        # The NixOS centralized server module with all sub-features enabled.
+        nixos-server-module = import ./nix/nixos-server-check.nix {
+          inherit pkgs nixpkgs;
+          module = nixosServerModule;
+        };
       });
-
-      # Runs unit and integration tests (the mock agent included) in debug mode
-      # so check binaries don't pay release optimization costs; the release
-      # package itself is exercised by `checks.module`.
-      build = (mkPackage pkgs).overrideAttrs (old: {
-        pname = "${old.pname}-tests";
-        src = srcFor pkgs true;
-        outputs = ["out"];
-        cargoBuildType = "debug";
-        cargoCheckType = "debug";
-        doCheck = true;
-        nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
-        installPhase = "touch $out";
-        dontFixup = true;
-      });
-
-      clippy = (mkPackage pkgs).overrideAttrs (old: {
-        pname = "${old.pname}-clippy";
-        src = srcFor pkgs true;
-        outputs = ["out"];
-        nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
-        buildPhase = ''
-          runHook preBuild
-          cargo clippy --all-targets --all-features -- -D warnings
-        '';
-        doCheck = false;
-        installPhase = "touch $out";
-        dontFixup = true;
-      });
-
-      fmt =
-        pkgs.runCommand "hey-computer-fmt" {
-          nativeBuildInputs = [pkgs.rustfmt pkgs.alejandra];
-        } ''
-          find ${./src} ${./tests} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
-          alejandra --check --quiet ${./flake.nix} ${./nix}
-          touch $out
-        '';
-
-      # The module in a minimal Home Manager configuration: an option typo
-      # fails here, and the generated configuration and service are checked.
-      module = import ./nix/module-check.nix {
-        inherit pkgs home-manager;
-        module = homeManagerModule;
-      };
-    });
 
     formatter = forAllSystems (system: (pkgsFor system).alejandra);
 
     devShells = forAllSystems (system: let
       pkgs = pkgsFor system;
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
     in {
       default = pkgs.mkShell {
         nativeBuildInputs = [pkgs.pkg-config];
-        buildInputs = [
-          pkgs.glib-networking
-          pkgs.gtk4
-          pkgs.sqlite
-          pkgs.webkitgtk_6_0
-        ];
+        buildInputs =
+          [pkgs.sqlite]
+          ++ pkgs.lib.optionals isLinux [
+            pkgs.glib-networking
+            pkgs.gtk4
+            pkgs.webkitgtk_6_0
+          ];
         packages = with pkgs;
           [
             cargo
@@ -376,7 +436,7 @@
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
 
-        shellHook = ''
+        shellHook = pkgs.lib.optionalString isLinux ''
           export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
         '';
       };

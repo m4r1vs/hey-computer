@@ -11,7 +11,7 @@ export type WsConnectionState = 'disconnected' | 'connecting' | 'connected';
 export interface WebSocketLike {
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
-  onclose: ((ev: unknown) => void) | null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   send(data: string): void;
@@ -53,14 +53,22 @@ export class DashboardWsClient {
   private readonly pending = new Map<string, PendingStream>();
   private readonly eventListeners = new Set<(event: DashboardEvent) => void>();
   private readonly stateListeners = new Set<(state: WsConnectionState) => void>();
+  private readonly unauthorizedListeners = new Set<() => void>();
   private readonly urlProvider: () => string;
   private readonly factory: WebSocketFactory;
 
-  constructor(options?: { urlProvider?: () => string; factory?: WebSocketFactory }) {
+  constructor(options?: {
+    urlProvider?: () => string;
+    factory?: WebSocketFactory;
+    onUnauthorized?: () => void;
+  }) {
     this.urlProvider = options?.urlProvider ?? (() => buildWsUrl('/api/v1/ws'));
     this.factory =
       options?.factory ??
       ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
+    if (options?.onUnauthorized) {
+      this.unauthorizedListeners.add(options.onUnauthorized);
+    }
   }
 
   getState(): WsConnectionState {
@@ -79,6 +87,13 @@ export class DashboardWsClient {
     this.eventListeners.add(listener);
     return () => {
       this.eventListeners.delete(listener);
+    };
+  }
+
+  onUnauthorized(listener: () => void): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => {
+      this.unauthorizedListeners.delete(listener);
     };
   }
 
@@ -228,12 +243,20 @@ export class DashboardWsClient {
       // Close handler manages reconnect cleanly.
     };
 
-    sock.onclose = () => {
+    sock.onclose = (ev) => {
       if (this.ws !== sock) return;
       this.ws = null;
       this.clearPingTimer();
       this.failAllPending('WebSocket connection closed');
       this.setState('disconnected');
+      if (ev && ev.code === 4401) {
+        this.shouldConnect = false;
+        this.clearReconnectTimer();
+        for (const listener of this.unauthorizedListeners) {
+          listener();
+        }
+        return;
+      }
       if (this.shouldConnect) {
         this.scheduleReconnect();
       }

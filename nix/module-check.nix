@@ -3,10 +3,12 @@
 # and service are run through the program itself.
 {
   pkgs,
+  nixpkgs,
   home-manager,
   module,
 }: let
   inherit (pkgs) lib;
+  pkgsDarwin = import nixpkgs {system = "aarch64-darwin";};
 
   # Stand-ins for the unfree agent, Obsidian, openhue, piper, bridge, and google-workspace packages.
   stubAgent = pkgs.writeShellScriptBin "agy" ''echo "agy stub: $*"'';
@@ -429,10 +431,100 @@
     };
   };
 
+  linuxNode = evaluate {
+    mode = "node";
+    desktopContext.enable = true;
+    speak = {
+      enable = true;
+      supertonic = {
+        package = stubTts;
+        modelDir = "/var/lib/supertonic-3";
+        ffmpegPackage = stubFfmpeg;
+      };
+    };
+    client = {
+      apiUrl = "https://api.hc.example.com";
+      dashboardUrl = "https://hc.example.com";
+      certDir = "/home/alice/.local/state/hey-computer/client-pki";
+      preferLocalSocket = true;
+      hostName = "workstation-a";
+      location = "home";
+    };
+    node = {
+      heartbeatSecs = 15;
+      certRenewBeforeDays = 14;
+      allowExec = true;
+      execTimeoutSecs = 60;
+      execMaxOutputBytes = 262144;
+      locationTag = "desk";
+      presenceCmd = ["/bin/true"];
+      capabilities = {
+        gatherContext = true;
+        present = true;
+        dismiss = true;
+        clipboardCopy = true;
+        openUrl = true;
+        openViewer = true;
+        exec = true;
+        coding = true;
+      };
+    };
+  };
+
+  nodeWithBridge = evaluate {
+    mode = "node";
+    messengerBridge = {
+      enable = true;
+      package = stubBridge;
+    };
+  };
+
+  darwinNode =
+    (home-manager.lib.homeManagerConfiguration {
+      pkgs = pkgsDarwin;
+      modules = [
+        module
+        {
+          home = {
+            username = "alice";
+            homeDirectory = "/Users/alice";
+            stateVersion = "25.11";
+          };
+          programs.hey-computer = {
+            enable = true;
+            mode = "node";
+            agent.package = null;
+            client = {
+              apiUrl = "https://api.hc.example.com";
+              dashboardUrl = "https://hc.example.com";
+              hostName = "workstation-mac";
+              location = "mobile";
+            };
+            node = {
+              allowExec = true;
+              capabilities = {
+                gatherContext = true;
+                present = true;
+                clipboardCopy = true;
+                openUrl = true;
+                openViewer = true;
+                exec = true;
+                coding = true;
+              };
+            };
+          };
+        }
+      ];
+    }).config;
+
+  failedAssertionsOf = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
+
   settingsOf = config: config.programs.hey-computer.settings;
   service = full.systemd.user.services.hey-computer.Service;
   unboundedService = withoutServiceLimits.systemd.user.services.hey-computer.Service;
   bridgeService = full.systemd.user.services.hey-computer-messenger-bridge.Service;
+  linuxNodeService = linuxNode.systemd.user.services.hey-computer-node.Service;
+  darwinAgent = darwinNode.launchd.agents.hey-computer-node;
 
   evaluated = assert lib.assertMsg service.NoNewPrivileges "the service must set NoNewPrivileges";
   assert lib.assertMsg (
@@ -754,7 +846,57 @@
   assert lib.assertMsg (lib.elem "TMUX_TMPDIR=/var/tmp" withLiteralTmuxTmpDir.systemd.user.services.hey-computer.Service.Environment)
   "literal home.sessionVariables.TMUX_TMPDIR is propagated unchanged";
   assert lib.assertMsg (!(lib.any (lib.hasPrefix "TMUX_TMPDIR=") withNullTmuxTmpDirOverride.systemd.user.services.hey-computer.Service.Environment))
-  "tmux.tmpDir = null explicitly omits TMUX_TMPDIR"; true;
+  "tmux.tmpDir = null explicitly omits TMUX_TMPDIR";
+  # Linux mode = "node" assertions
+  assert lib.assertMsg (failedAssertionsOf linuxNode == [])
+  "Linux mode = node must pass all assertions";
+  assert lib.assertMsg (
+    linuxNodeService.NoNewPrivileges
+    && lib.hasInfix " node" (lib.concatStringsSep " " (lib.toList linuxNodeService.ExecStart))
+    && !(linuxNode.systemd.user.services ? hey-computer)
+    && !(linuxNode.systemd.user.services ? hey-computer-messenger-bridge)
+    && (linuxNode.systemd.user.services ? hey-computer-tts)
+    && (settingsOf linuxNode).client.api_url == "https://api.hc.example.com"
+    && (settingsOf linuxNode).client.dashboard_url == "https://hc.example.com"
+    && (settingsOf linuxNode).client.host_name == "workstation-a"
+    && (settingsOf linuxNode).node.enabled == true
+    && (settingsOf linuxNode).node.allow_exec == true
+    && (settingsOf linuxNode).node.capabilities.coding == true
+  )
+  "Linux mode = node must emit hey-computer-node.service (NoNewPrivileges), omit daemon/bridge services, keep TTS, and lower [client]/[node]";
+  assert lib.assertMsg (!(builtins.tryEval nodeWithBridge.programs.hey-computer.settings).success)
+  "mode = node with messengerBridge.enable = true must fail SEC-9 / AC-5 assertion";
+  # Darwin mode = "node" launchd assertions
+  assert lib.assertMsg (failedAssertionsOf darwinNode == [])
+  "Darwin mode = node must pass all assertions";
+  assert lib.assertMsg (
+    darwinAgent.enable
+    == true
+    && darwinAgent.config.Label == "org.nix-community.home.hey-computer-node"
+    && darwinAgent.config.RunAtLoad == true
+    && darwinAgent.config.KeepAlive.SuccessfulExit == false
+    && darwinAgent.config.KeepAlive.NetworkState == true
+    && darwinAgent.config.ThrottleInterval == 5
+    && darwinAgent.config.ProcessType == "Interactive"
+    && darwinAgent.config.EnvironmentVariables.LANG == "en_US.UTF-8"
+    && darwinAgent.config.EnvironmentVariables.RUST_LOG == "hey_computer=info"
+    && darwinAgent.config.EnvironmentVariables.XDG_CONFIG_HOME == "/Users/alice/.config"
+    && darwinAgent.config.EnvironmentVariables.XDG_STATE_HOME == "/Users/alice/.local/state"
+    && darwinAgent.config.StandardOutPath == "/Users/alice/Library/Logs/hey-computer-node.out.log"
+    && darwinAgent.config.StandardErrorPath == "/Users/alice/Library/Logs/hey-computer-node.err.log"
+    && lib.last darwinAgent.config.ProgramArguments == "node"
+    && !(darwinNode.systemd.user.services ? hey-computer)
+    && !(darwinNode.systemd.user.services ? hey-computer-node)
+    && (settingsOf darwinNode).present.clipboard == ["/usr/bin/pbcopy"]
+    && (settingsOf darwinNode).present.notifier == []
+    && (settingsOf darwinNode).agent.wait_for_keyring == false
+    && (settingsOf darwinNode).node.enabled == true
+  )
+  "Darwin mode = node must configure launchd.agents.hey-computer-node and macOS defaults cleanly"; true;
+
+  linuxNodeConfig = linuxNode.xdg.configFile."hey-computer/config.toml".source;
+  linuxNodeUnit = linuxNode.xdg.configFile."systemd/user/hey-computer-node.service".source;
+  darwinNodeToml = (pkgs.formats.toml {}).generate "hey-computer-darwin-node.toml" (settingsOf darwinNode);
 
   configFile = full.xdg.configFile."hey-computer/config.toml".source;
   threadsConfig = withThreads.xdg.configFile."hey-computer/config.toml".source;
@@ -885,5 +1027,12 @@ in
       PATH=$browser_path
       command -v pdftotext > /dev/null || { echo "pdftotext is not on the browser agent's PATH" >&2; exit 1; }
       test -f "${package}/share/hey-computer/skills/browser/SKILL.md" || { echo "missing bundled browser skill" >&2; exit 1; }
+
+      # Host Node (Linux + Darwin TOML) configs and Linux systemd unit.
+      $hc --config ${linuxNodeConfig} debug config > /dev/null
+      $hc --config ${darwinNodeToml} debug config > /dev/null
+      grep -qx 'NoNewPrivileges=true' ${linuxNodeUnit}
+      grep -q -- '--config .* node$' ${linuxNodeUnit}
+      grep -q 'desktop-context' ${linuxNodeUnit}
       touch $out
     ''

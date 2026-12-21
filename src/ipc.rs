@@ -94,8 +94,13 @@ impl Client {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 ) =>
             {
+                #[cfg(target_os = "macos")]
+                let hint =
+                    "launchctl kickstart -k gui/$(id -u)/org.nix-community.home.hey-computer-node";
+                #[cfg(not(target_os = "macos"))]
+                let hint = "systemctl --user start hey-computer";
                 return Err(NotRunning(format!(
-                    "the hey-computer daemon is not running (nothing listens on {}); start it with `systemctl --user start hey-computer`",
+                    "the hey-computer daemon is not running (nothing listens on {}); start it with `{hint}`",
                     path.display()
                 ))
                 .into());

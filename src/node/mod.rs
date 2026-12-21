@@ -103,13 +103,8 @@ pub async fn run(config: Config, explicit_socket: Option<&Path>) -> Result<()> {
     } else {
         ipc::socket_path(None)?
     };
-    serve_node(
-        config,
-        Some(socket),
-        Arc::new(SystemNodePlatform),
-        termination(),
-    )
-    .await
+    let platform = Arc::new(SystemNodePlatform::from_config(&config));
+    serve_node(config, Some(socket), platform, termination()).await
 }
 
 /// Serve the Host Node daemon with an injectable platform and shutdown signal.
@@ -600,8 +595,11 @@ async fn run_ws_session(
                             }
                             WsServerFrame::PushEvent { event } => {
                                 let platform_c = Arc::clone(platform);
+                                let cfg_c = Arc::clone(config);
                                 tokio::spawn(async move {
-                                    platform_c.on_push_event(*event).await;
+                                    platform_c
+                                        .on_push_event(*event, &cfg_c.node.capabilities)
+                                        .await;
                                 });
                             }
                             WsServerFrame::Hello { .. }

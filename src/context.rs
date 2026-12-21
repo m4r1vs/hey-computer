@@ -1097,7 +1097,7 @@ pub async fn gather(config: &ContextConfig) -> Option<String> {
     }
     let time = if config.time { local_time_now() } else { None };
     let desktop = if config.desktop {
-        query_hyprland().await
+        query_desktop().await
     } else {
         None
     };
@@ -1110,12 +1110,12 @@ pub async fn gather(config: &ContextConfig) -> Option<String> {
     format_block(time.as_deref(), desktop.as_ref(), browser.as_ref())
 }
 
-/// Gather only the ambient browser context (using the focused Hyprland PID when
+/// Gather only the ambient browser context (using the focused window PID when
 /// available so the private-window guard is exercised), formatting only
 /// `active_browser_url`, `active_browser_title`, and (when unfocused)
 /// `browser_focused: false`.
 pub async fn gather_browser_only() -> Option<String> {
-    let focused_pid = query_hyprland().await.and_then(|d| d.pid);
+    let focused_pid = query_desktop().await.and_then(|d| d.pid);
     let browser = browser::query_active_tab(focused_pid).await?;
     format_block(None, None, Some(&browser))
 }
@@ -1516,6 +1516,77 @@ pub(crate) fn detect_tmux_tmpdir() -> Option<PathBuf> {
     detect_tmux_tmpdir_with(&TmuxEnv::from_process())
 }
 
+async fn query_desktop() -> Option<DesktopState> {
+    #[cfg(target_os = "macos")]
+    {
+        query_macos_desktop().await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        query_hyprland().await
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn query_macos_desktop() -> Option<DesktopState> {
+    match tokio::time::timeout(DESKTOP_TIMEOUT, query_macos_desktop_inner()).await {
+        Ok(state) => state,
+        Err(_) => {
+            tracing::debug!("macOS desktop context query timed out after {DESKTOP_TIMEOUT:?}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn query_macos_desktop_inner() -> Option<DesktopState> {
+    // 1. Prefer `yabai -m query --windows --window` when yabai is running.
+    let mut state = match run_program("yabai", &["-m", "query", "--windows", "--window"]).await {
+        RunResult::Ok(bytes) => parse_yabai_active_window(&bytes),
+        RunResult::NotFound | RunResult::Failed => None,
+    }
+    .unwrap_or_default();
+
+    // 2. Fall back to JXA `NSWorkspace.sharedWorkspace.frontmostApplication`.
+    if state.is_empty() {
+        const JXA_FRONTMOST: &str = r#"
+ObjC.import('AppKit');
+var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+if (app && !app.isNil()) {
+  JSON.stringify({
+    app: ObjC.unwrap(app.localizedName) || null,
+    bundle_id: ObjC.unwrap(app.bundleIdentifier) || null,
+    pid: Number(app.processIdentifier) || null
+  });
+} else {
+  "{}";
+}
+"#;
+        if let RunResult::Ok(bytes) = run_program(
+            "/usr/bin/osascript",
+            &["-l", "JavaScript", "-e", JXA_FRONTMOST],
+        )
+        .await
+            && let Some(frontmost) = parse_macos_frontmost_app(&bytes)
+        {
+            state = frontmost;
+        }
+    }
+
+    // 3. Collect running tmux context when available.
+    let tmux_env = TmuxEnv::from_process();
+    let (matched_tmux, _) = query_tmux("tmux", None, &tmux_env).await;
+    if let Some(tmux_state) = matched_tmux {
+        if tmux_state.focused {
+            state.cwd = tmux_state.pane_path.clone();
+        }
+        state.tmux = Some(tmux_state);
+    }
+
+    (!state.is_empty()).then_some(state)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 async fn query_hyprland() -> Option<DesktopState> {
     let tmux_env = TmuxEnv::from_process();
     query_desktop_with_env(
@@ -2204,6 +2275,67 @@ fn pick_instance(raw: &[u8], wayland_display: Option<&str>) -> Option<String> {
         return None;
     }
     Some(sig.to_string())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_yabai_active_window(raw: &[u8]) -> Option<DesktopState> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let obj = value.as_object()?;
+    let non_empty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let class = non_empty("app");
+    let title = non_empty("title");
+    let workspace = obj
+        .get("space")
+        .and_then(Value::as_i64)
+        .map(|s| s.to_string());
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let state = DesktopState {
+        workspace,
+        class,
+        title,
+        pid,
+        cwd: None,
+        tmux: None,
+    };
+    (!state.is_empty()).then_some(state)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_frontmost_app(raw: &[u8]) -> Option<DesktopState> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let obj = value.as_object()?;
+    let non_empty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let class = non_empty("app").or_else(|| non_empty("bundle_id"));
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let state = DesktopState {
+        workspace: None,
+        class,
+        title: None,
+        pid,
+        cwd: None,
+        tmux: None,
+    };
+    (!state.is_empty()).then_some(state)
 }
 
 fn parse_active_window(raw: &[u8]) -> Option<DesktopState> {
@@ -3639,5 +3771,25 @@ fi
         );
         assert!(bounded.ends_with("\n</connected_hosts>"));
         assert!(bounded.contains("more online"));
+    }
+
+    #[test]
+    fn parses_macos_yabai_and_frontmost_desktop_context() {
+        let yabai = r#"{"id":101,"pid":4242,"app":"Ghostty","title":"worktree — nvim","space":3}"#
+            .as_bytes();
+        let state = parse_yabai_active_window(yabai).expect("yabai window");
+        assert_eq!(state.class.as_deref(), Some("Ghostty"));
+        assert_eq!(state.title.as_deref(), Some("worktree — nvim"));
+        assert_eq!(state.workspace.as_deref(), Some("3"));
+        assert_eq!(state.pid, Some(4242));
+
+        let frontmost = br#"{"app":"Safari","bundle_id":"com.apple.Safari","pid":811}"#;
+        let fallback = parse_macos_frontmost_app(frontmost).expect("frontmost app");
+        assert_eq!(fallback.class.as_deref(), Some("Safari"));
+        assert_eq!(fallback.title, None);
+        assert_eq!(fallback.pid, Some(811));
+
+        assert_eq!(parse_yabai_active_window(b"{}"), None);
+        assert_eq!(parse_macos_frontmost_app(b"{}"), None);
     }
 }

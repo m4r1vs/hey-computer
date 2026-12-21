@@ -4,6 +4,7 @@
 //! is, so a typo cannot silently leave a setting at its default.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1917,6 +1918,11 @@ impl Default for Permissions {
 
 impl Default for Present {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let (notifier, clipboard) = (Vec::new(), vec!["pbcopy".to_string()]);
+        #[cfg(not(target_os = "macos"))]
+        let (notifier, clipboard) = (vec!["notify-send".to_string()], vec!["wl-copy".to_string()]);
+
         Self {
             notifications: true,
             transient: true,
@@ -1924,17 +1930,73 @@ impl Default for Present {
             allow_silent_completion: true,
             max_chars: 230,
             max_lines: 4,
-            notifier: vec!["notify-send".to_string()],
+            notifier,
             viewer: Vec::new(),
             reply_command: Vec::new(),
             remarkable_command: Vec::new(),
             remarkable_dir: default_remarkable_dir(),
-            clipboard: vec!["wl-copy".to_string()],
+            clipboard,
             keep_answers: 20,
             speak: Speak::default(),
             tool_icons: ToolIcons::default(),
         }
     }
+}
+
+/// Resolve an XDG-first config path (`$XDG_CONFIG_HOME/hey-computer/<leaf>`),
+/// preferring `~/.config/hey-computer/<leaf>` on macOS and falling back to
+/// `dirs::config_dir()` only if `~/.config/...` does not exist and the
+/// platform config dir already has one.
+fn resolve_config_path_with(
+    leaf: &str,
+    xdg_config_home: Option<&OsStr>,
+    home_dir: Option<&Path>,
+    dirs_config_dir: Option<&Path>,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_config_home.filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("hey-computer").join(leaf));
+    }
+    if is_macos {
+        let xdg_fallback = home_dir.map(|h| h.join(".config").join("hey-computer").join(leaf));
+        if let Some(ref p) = xdg_fallback
+            && p.exists()
+        {
+            return Some(p.clone());
+        }
+        if let Some(alt) = dirs_config_dir.map(|d| d.join("hey-computer").join(leaf))
+            && alt.exists()
+        {
+            return Some(alt);
+        }
+        return xdg_fallback.or_else(|| dirs_config_dir.map(|d| d.join("hey-computer").join(leaf)));
+    }
+    dirs_config_dir.map(|d| d.join("hey-computer").join(leaf))
+}
+
+fn resolve_state_dir_with(
+    configured: &Path,
+    env_state_dir: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+    dirs_state_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if !configured.as_os_str().is_empty() {
+        return Ok(configured.to_path_buf());
+    }
+    if let Some(dir) = env_state_dir.filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = xdg_state_home.filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("hey-computer"));
+    }
+    if let Some(dir) = dirs_state_dir {
+        return Ok(dir.join("hey-computer"));
+    }
+    if let Some(home) = home_dir {
+        return Ok(home.join(".local").join("state").join("hey-computer"));
+    }
+    bail!("no state directory: set state_dir, HEY_COMPUTER_STATE_DIR, XDG_STATE_HOME, or HOME")
 }
 
 /// The longest duration any setting may have: a year.
@@ -1948,9 +2010,19 @@ pub fn secs(value: f64) -> Option<Duration> {
 }
 
 impl Config {
-    /// `~/.config/hey-computer/config.toml`.
+    /// `$XDG_CONFIG_HOME/hey-computer/config.toml` (or `~/.config/hey-computer/config.toml`
+    /// on macOS before falling back to `dirs::config_dir()`).
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("hey-computer").join("config.toml"))
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let home = dirs::home_dir();
+        let platform_cfg = dirs::config_dir();
+        resolve_config_path_with(
+            "config.toml",
+            xdg.as_deref(),
+            home.as_deref(),
+            platform_cfg.as_deref(),
+            cfg!(target_os = "macos"),
+        )
     }
 
     /// Load from `path`, or from the default location when `path` is `None`.
@@ -2550,17 +2622,20 @@ impl Config {
             .or_else(|| self.profiles.contains_key("fast").then_some("fast"))
     }
 
-    /// `state_dir`, or `$HEY_COMPUTER_STATE_DIR`, or `$XDG_STATE_HOME/hey-computer`.
+    /// `state_dir`, or `$HEY_COMPUTER_STATE_DIR`, or `$XDG_STATE_HOME/hey-computer`,
+    /// or `dirs::state_dir()/hey-computer`, or `~/.local/state/hey-computer`.
     pub fn state_dir(&self) -> Result<PathBuf> {
-        if !self.state_dir.as_os_str().is_empty() {
-            return Ok(self.state_dir.clone());
-        }
-        if let Some(dir) = std::env::var_os("HEY_COMPUTER_STATE_DIR").filter(|d| !d.is_empty()) {
-            return Ok(PathBuf::from(dir));
-        }
-        dirs::state_dir()
-            .map(|d| d.join("hey-computer"))
-            .context("no state directory: set state_dir, HEY_COMPUTER_STATE_DIR or XDG_STATE_HOME")
+        let env_state = std::env::var_os("HEY_COMPUTER_STATE_DIR");
+        let xdg_state = std::env::var_os("XDG_STATE_HOME");
+        let platform_state = dirs::state_dir();
+        let home = dirs::home_dir();
+        resolve_state_dir_with(
+            &self.state_dir,
+            env_state.as_deref(),
+            xdg_state.as_deref(),
+            platform_state.as_deref(),
+            home.as_deref(),
+        )
     }
 
     /// Where automated work runs.
@@ -2754,7 +2829,16 @@ impl Config {
             // `<state_dir>/user-skills` rather than touching `~/.config`.
             return Some(self.state_dir.join("user-skills"));
         }
-        dirs::config_dir().map(|d| d.join("hey-computer").join("skills"))
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let home = dirs::home_dir();
+        let platform_cfg = dirs::config_dir();
+        resolve_config_path_with(
+            "skills",
+            xdg.as_deref(),
+            home.as_deref(),
+            platform_cfg.as_deref(),
+            cfg!(target_os = "macos"),
+        )
     }
 }
 
@@ -4000,5 +4084,91 @@ mod tests {
         let mut bad_push = valid.clone();
         bad_push.server.web_push.subject = "http://not-https.example.com".to_string();
         assert!(bad_push.validate().is_err());
+    }
+
+    #[test]
+    fn xdg_first_config_and_macos_state_dir_fallbacks() {
+        let base =
+            std::env::temp_dir().join(format!("hc-config-darwin-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let app_support = base.join("Library/Application Support");
+        let xdg = base.join("custom-xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&app_support).unwrap();
+
+        // 1. XDG_CONFIG_HOME always wins on both Linux and macOS.
+        assert_eq!(
+            resolve_config_path_with(
+                "config.toml",
+                Some(xdg.as_os_str()),
+                Some(&home),
+                Some(&app_support),
+                true,
+            ),
+            Some(xdg.join("hey-computer/config.toml"))
+        );
+
+        // 2. macOS prefers ~/.config/hey-computer/config.toml when neither exists.
+        assert_eq!(
+            resolve_config_path_with("config.toml", None, Some(&home), Some(&app_support), true),
+            Some(home.join(".config/hey-computer/config.toml"))
+        );
+
+        // 3. macOS falls back to Application Support if ~/.config lacks one and Application Support has one.
+        let app_cfg = app_support.join("hey-computer/config.toml");
+        std::fs::create_dir_all(app_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&app_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with("config.toml", None, Some(&home), Some(&app_support), true),
+            Some(app_cfg.clone())
+        );
+
+        // 4. Once ~/.config/hey-computer/config.toml exists, macOS prefers it over Application Support.
+        let xdg_cfg = home.join(".config/hey-computer/config.toml");
+        std::fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_cfg, "").unwrap();
+        assert_eq!(
+            resolve_config_path_with("config.toml", None, Some(&home), Some(&app_support), true),
+            Some(xdg_cfg)
+        );
+
+        // 5. Same XDG-first resolution applies to user_skills_dir ("skills").
+        assert_eq!(
+            resolve_config_path_with(
+                "skills",
+                Some(xdg.as_os_str()),
+                Some(&home),
+                Some(&app_support),
+                true
+            ),
+            Some(xdg.join("hey-computer/skills"))
+        );
+        assert_eq!(
+            resolve_config_path_with("skills", None, Some(&home), Some(&app_support), true),
+            Some(home.join(".config/hey-computer/skills"))
+        );
+
+        // 6. state_dir resolution: configured > HEY_COMPUTER_STATE_DIR > XDG_STATE_HOME > dirs::state_dir() > ~/.local/state/hey-computer.
+        let xdg_state = base.join("xdg-state");
+        assert_eq!(
+            resolve_state_dir_with(
+                Path::new(""),
+                None,
+                Some(xdg_state.as_os_str()),
+                None,
+                Some(&home),
+            )
+            .unwrap(),
+            xdg_state.join("hey-computer")
+        );
+        // Critical macOS fix: dirs::state_dir() returns None on Darwin; falls back to ~/.local/state/hey-computer.
+        assert_eq!(
+            resolve_state_dir_with(Path::new(""), None, None, None, Some(&home)).unwrap(),
+            home.join(".local/state/hey-computer")
+        );
+        assert!(resolve_state_dir_with(Path::new(""), None, None, None, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

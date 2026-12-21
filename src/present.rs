@@ -4959,7 +4959,7 @@ fn strip_list_marker(line: &str) -> Option<&str> {
 
 /// Latch DE vs EN language across the first ~160 chars of cleaned prose so a
 /// single loanword heading does not mis-select the voice for the whole document.
-fn detect_document_lang(sentences: &[String]) -> &'static str {
+pub(crate) fn detect_document_lang(sentences: &[String]) -> &'static str {
     let mut sample = String::new();
     for s in sentences {
         if !sample.is_empty() {
@@ -5724,7 +5724,7 @@ async fn handle_speech_cmd(
     }
 }
 
-fn select_tts_command<'a>(speak: &'a SpeakConfig, lang: &str) -> &'a [String] {
+pub(crate) fn select_tts_command<'a>(speak: &'a SpeakConfig, lang: &str) -> &'a [String] {
     match lang {
         "de" if !speak.command_de.is_empty() => &speak.command_de,
         "en" if !speak.command_en.is_empty() => &speak.command_en,

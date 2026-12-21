@@ -468,7 +468,7 @@
     cleanupQrResources();
     if (agyActive) {
       agyActive = false;
-      void cancelAgyLogin().catch(() => {});
+      void cancelAgyLogin({ allowStepUpRetry: false }).catch(() => {});
     }
     if (qrModalPlatform && (qrStatus === 'starting' || qrStatus === 'qr')) {
       const plat = qrModalPlatform;

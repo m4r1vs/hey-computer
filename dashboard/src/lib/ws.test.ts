@@ -6,7 +6,7 @@ class MockSocket implements WebSocketLike {
   readyState = 0;
   sent: WsClientFrame[] = [];
   onopen: ((ev: unknown) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
 
@@ -23,9 +23,9 @@ class MockSocket implements WebSocketLike {
     this.sent.push(JSON.parse(data) as WsClientFrame);
   }
 
-  close() {
+  close(code?: number, reason?: string) {
     this.readyState = 3;
-    this.onclose?.({});
+    this.onclose?.({ code, reason });
   }
 }
 
@@ -125,5 +125,45 @@ describe('ws.ts', () => {
     await expect(handle.done).rejects.toThrow('request rejected');
 
     client.disconnect();
+  });
+
+  it('halts auto-reconnect and fires onUnauthorized when closed with code 4401', () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: MockSocket[] = [];
+      const onUnauthorized = vi.fn();
+      const client = new DashboardWsClient({
+        urlProvider: () => 'wss://assistant.example.com/api/v1/ws',
+        factory: () => {
+          const s = new MockSocket();
+          sockets.push(s);
+          return s;
+        },
+        onUnauthorized,
+      });
+
+      const subUnauthorized = vi.fn();
+      const unsub = client.onUnauthorized(subUnauthorized);
+
+      client.connect();
+      expect(sockets).toHaveLength(1);
+      sockets[0].open();
+      expect(client.getState()).toBe('connected');
+
+      // Server kicks socket with 4401 on logout/expiry.
+      sockets[0].close(4401, 'session revoked');
+      expect(client.getState()).toBe('disconnected');
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+      expect(subUnauthorized).toHaveBeenCalledTimes(1);
+
+      // Advance well past max reconnect backoff; no second socket may open.
+      vi.advanceTimersByTime(60_000);
+      expect(sockets).toHaveLength(1);
+
+      unsub();
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -474,6 +474,13 @@ enum ServerCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Initialize the private CA if absent and optionally export the public CA
+    /// certificate PEM (`0644`, refusing symlinks; never exports `ca.key`).
+    InitPki {
+        /// Atomically export the public `ca.crt` PEM to this path.
+        #[arg(long, value_name = "PATH")]
+        export_ca: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -1437,7 +1444,15 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             | Command::Memory { .. }
             | Command::Projects { .. }
             | Command::Coding { .. }
-            | Command::Server { .. }
+            | Command::Server {
+                cmd:
+                    ServerCmd::EnrollToken { .. }
+                    | ServerCmd::BootstrapPasskey { .. }
+                    | ServerCmd::Devices { .. }
+                    | ServerCmd::Revoke { .. }
+                    | ServerCmd::Audit { .. }
+                    | ServerCmd::CaInfo { .. },
+            }
             | Command::Enroll { .. }
             | Command::RenewCert { .. }
             | Command::Browser { .. }
@@ -1675,6 +1690,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             ca_cert,
             json,
         } => renew_cert_cmd(&config, api_url, cert_dir, ca_cert, json).await,
+        Command::Server {
+            cmd: ServerCmd::InitPki { export_ca },
+        } => server_init_pki_cmd(&config, export_ca.as_deref()),
         Command::Server { cmd } => {
             let transport =
                 transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
@@ -5911,7 +5929,96 @@ async fn server_cmd(transport: &transport::Transport, cmd: ServerCmd) -> Result<
             }
             other => unexpected(other),
         },
+        ServerCmd::InitPki { .. } => unreachable!("handled before transport resolution"),
     }
+}
+
+fn export_public_ca_cert(ca_cert_pem: &str, dest: &Path) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if !ca_cert_pem.contains("-----BEGIN CERTIFICATE-----") || ca_cert_pem.contains("PRIVATE KEY") {
+        anyhow::bail!("refusing to export non-certificate PEM payload");
+    }
+    if dest.as_os_str().is_empty() {
+        anyhow::bail!("--export-ca path must not be empty");
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to export CA cert through symlink {}",
+                dest.display()
+            );
+        }
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "refusing to export CA cert over non-file {}",
+                dest.display()
+            );
+        }
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to export CA cert into symlink parent {}",
+                parent.display()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating export directory {}", parent.display()))?;
+    }
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ca.crt");
+    let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)
+            .with_context(|| format!("creating temp CA export {}", tmp.display()))?;
+        f.write_all(ca_cert_pem.as_bytes())
+            .with_context(|| format!("writing temp CA export {}", tmp.display()))?;
+        f.sync_all()
+            .with_context(|| format!("syncing temp CA export {}", tmp.display()))?;
+        // Override restrictive service UMask (e.g. 0077) so Nginx can read the
+        // exported public CA cert without accessing private `ca.key`.
+        f.set_permissions(Permissions::from_mode(0o644))
+            .with_context(|| format!("setting 0644 permissions on {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("atomically replacing {}", dest.display()));
+    }
+    Ok(())
+}
+
+fn server_init_pki_cmd(config: &Config, export_ca: Option<&Path>) -> Result<ExitCode> {
+    let state_dir = config.state_dir()?;
+    let pki_dir = config.server.effective_pki_dir(&state_dir);
+    let ca = hey_computer::server::ca::PrivateCa::load_or_init(&pki_dir)
+        .with_context(|| format!("initializing private CA in {}", pki_dir.display()))?;
+    if let Some(dest) = export_ca {
+        export_public_ca_cert(ca.ca_cert_pem(), dest)?;
+    }
+    println!("CA Fingerprint: {}", ca.ca_fingerprint());
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -6656,6 +6763,14 @@ mod tests {
             vec!["hey-computer", "server", "revoke", "dev-123"],
             vec!["hey-computer", "server", "audit", "--limit", "25"],
             vec!["hey-computer", "server", "ca-info", "--json"],
+            vec!["hey-computer", "server", "init-pki"],
+            vec![
+                "hey-computer",
+                "server",
+                "init-pki",
+                "--export-ca",
+                "/var/lib/hey-computer-ca/ca.crt",
+            ],
             vec![
                 "hey-computer",
                 "enroll",
@@ -6672,5 +6787,58 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
+    }
+
+    #[test]
+    fn server_init_pki_exports_public_cert_only_and_refuses_symlinks() {
+        let base = std::env::temp_dir().join(format!("hc-init-pki-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let cfg = Config {
+            state_dir: base.join("state"),
+            ..Config::default()
+        };
+        let export_path = base.join("public-ca/ca.crt");
+
+        // First run creates CA and exports 0644 public cert.
+        let code = server_init_pki_cmd(&cfg, Some(&export_path)).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let exported = std::fs::read_to_string(&export_path).unwrap();
+        assert!(exported.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(
+            !exported.contains("PRIVATE KEY"),
+            "exported CA file must NEVER contain private key material"
+        );
+        let export_mode = std::fs::symlink_metadata(&export_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(export_mode, 0o644);
+
+        let key_path = cfg.state_dir.join("pki/ca.key");
+        let key_mode = std::fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+
+        // Second run is idempotent and preserves the exact same CA cert.
+        let code2 = server_init_pki_cmd(&cfg, Some(&export_path)).unwrap();
+        assert_eq!(code2, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read_to_string(&export_path).unwrap(), exported);
+
+        // Symlink target is refused without modifying the target file.
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep-me").unwrap();
+        let link = base.join("ca-link.crt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(server_init_pki_cmd(&cfg, Some(&link)).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

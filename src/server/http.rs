@@ -167,8 +167,8 @@ pub fn client_rate_limit_ip(connect_ip: IpAddr, headers: &HeaderMap, trust_proxy
     let mut xff_iter = headers.get_all("x-forwarded-for").iter();
     if let Some(first_xff) = xff_iter.next() {
         let last_xff = xff_iter.next_back().unwrap_or(first_xff);
-        if let Ok(raw) = last_xff.to_str()
-            && let Some(rightmost) = raw.rsplit(',').next()
+        if let Some(rightmost_bytes) = last_xff.as_bytes().rsplit(|&b| b == b',').next()
+            && let Ok(rightmost) = std::str::from_utf8(rightmost_bytes)
             && let Ok(ip) = rightmost.trim().parse::<IpAddr>()
         {
             return ip;
@@ -2128,8 +2128,20 @@ async fn dashboard_push_subscribe(
         Ok(u) => u,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    if let Err(e) = push::validate_push_endpoint_dns(&parsed_endpoint).await {
-        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        push::validate_push_endpoint_dns(&parsed_endpoint),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Err(_) => {
+            return json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "push endpoint DNS lookup timed out",
+            );
+        }
     }
     if let Err(e) = push::validate_subscription_keys(&p256dh, &auth_secret) {
         return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
@@ -2369,5 +2381,29 @@ mod tests {
         // Duplicate X-Real-IP headers are ambiguous -> fall back to connect_ip.
         only_real.append("x-real-ip", HeaderValue::from_static("203.0.113.8"));
         assert_eq!(client_rate_limit_ip(loopback, &only_real, true), loopback);
+
+        // Attacker-supplied invalid UTF-8 prefix bytes in X-Forwarded-For must
+        // NOT poison rightmost IP extraction (splitting happens on raw bytes).
+        let mut non_utf8_prefix = HeaderMap::new();
+        non_utf8_prefix.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 198.51.100.42").unwrap(),
+        );
+        assert_eq!(
+            client_rate_limit_ip(loopback, &non_utf8_prefix, true),
+            real_client
+        );
+
+        // Invalid UTF-8 in the rightmost slice itself must fall back to connect_ip
+        // (never walking left to an earlier IP).
+        let mut non_utf8_rightmost = HeaderMap::new();
+        non_utf8_rightmost.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"198.51.100.42, \xff").unwrap(),
+        );
+        assert_eq!(
+            client_rate_limit_ip(loopback, &non_utf8_rightmost, true),
+            loopback
+        );
     }
 }

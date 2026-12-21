@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -949,9 +949,144 @@ struct Shared {
     /// `self.threads` for synchronous `SEC-4` host RPC authorization.
     human_host_auth: Vec<ActiveTurnAuth>,
     automated_host_auth: Vec<ActiveTurnAuth>,
+    /// Total running and `waiting_coding` threads (including hidden) per
+    /// conductor for active-work lockfile maintenance.
+    human_running_all: usize,
+    automated_running_all: usize,
+    human_waiting_coding: usize,
+    automated_waiting_coding: usize,
+    /// Optional active-work lockfile (`<runtime_dir>/active-work.lock` or
+    /// `<socket_parent>/active-work.lock`) holding the daemon PID while work is active.
+    active_work_lock: Option<PathBuf>,
+    active_work_lock_held: bool,
+}
+
+static ACTIVE_WORK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn ensure_private_subdir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if !meta.file_type().is_dir() {
+            anyhow::bail!("refusing non-directory at {}", dir.display());
+        }
+    } else {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
+    Ok(())
+}
+
+/// Create and enforce `0700` permissions on `<state_dir>/automated/runtime` so
+/// automated `agy acp` processes have an isolated `XDG_RUNTIME_DIR` (`SEC-8`).
+fn ensure_automated_runtime_dir(state_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(state_dir)
+        .with_context(|| format!("creating state_dir {}", state_dir.display()))?;
+    let auto_dir = state_dir.join("automated");
+    ensure_private_subdir(&auto_dir)?;
+    let runtime_dir = auto_dir.join("runtime");
+    ensure_private_subdir(&runtime_dir)?;
+    Ok(runtime_dir)
+}
+
+fn write_active_work_lock(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write active-work lockfile through a symlink",
+        ));
+    }
+    let pid = std::process::id();
+    let seq = ACTIVE_WORK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("active-work.lock");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let content = format!("{pid}\n");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn remove_active_work_lock(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 impl Shared {
+    fn has_active_work(&self) -> bool {
+        !self.human_active_threads.is_empty()
+            || !self.automated_active_threads.is_empty()
+            || self.human_running_all > 0
+            || self.automated_running_all > 0
+            || self.human_waiting_coding > 0
+            || self.automated_waiting_coding > 0
+            || self.human_queued_threads > 0
+            || self.automated_queued_threads > 0
+            || self.unaccepted_human_asks > 0
+            || self.unaccepted_automated_asks > 0
+            || !self.restricted_tasks.is_empty()
+            || self.restricted_queued > 0
+            || !self.caller_tasks.is_empty()
+            || self.caller_queued > 0
+    }
+
+    fn sync_active_work_lock(&mut self) {
+        let Some(path) = self.active_work_lock.as_deref() else {
+            return;
+        };
+        if self.has_active_work() {
+            if !self.active_work_lock_held || !path.exists() {
+                match write_active_work_lock(path) {
+                    Ok(()) => self.active_work_lock_held = true,
+                    Err(e) => tracing::warn!(
+                        path = %path.display(),
+                        "failed to write active-work lockfile: {e}"
+                    ),
+                }
+            }
+        } else if self.active_work_lock_held {
+            remove_active_work_lock(path);
+            self.active_work_lock_held = false;
+        }
+    }
+
+    fn clear_active_work_lock(&mut self) {
+        if let Some(path) = self.active_work_lock.as_deref() {
+            remove_active_work_lock(path);
+        }
+        self.active_work_lock_held = false;
+    }
+
     fn record_turn_meta(&mut self, id: u64, meta: TurnMeta) {
         if self.turn_meta.insert(id, meta).is_none() {
             self.turn_meta_order.push_back(id);
@@ -1630,6 +1765,7 @@ impl Handle {
                 if let Some(sid) = &orchestrated_session_id {
                     shared.caller_orchestrated_sessions.insert(id, sid.clone());
                 }
+                shared.sync_active_work_lock();
                 (id, cid)
             } else if effective_restricted {
                 if shared.restricted_queued >= self.config.notifications.max_queued {
@@ -1643,6 +1779,7 @@ impl Handle {
                 let cid = reply_to_root_conv_id.unwrap_or(id);
                 shared.restricted_tasks.insert(id, Arc::clone(&token));
                 shared.restricted_queued += 1;
+                shared.sync_active_work_lock();
                 (id, cid)
             } else {
                 let is_api_auto = actor == Actor::Automated
@@ -1675,6 +1812,7 @@ impl Handle {
                 } else {
                     shared.unaccepted_human_asks += 1;
                 }
+                shared.sync_active_work_lock();
                 (id, cid)
             }
         };
@@ -1904,6 +2042,7 @@ impl Handle {
                             shared.unaccepted_human_asks.saturating_sub(1);
                     }
                 }
+                shared.sync_active_work_lock();
             }
             if let Some(store) = &self.store {
                 store.finish_failed(
@@ -2356,9 +2495,23 @@ impl Handle {
         self.presenter.speak_status()
     }
 
+    /// Configure or override the optional active-work lockfile path.
+    pub fn set_active_work_lock(&self, path: Option<PathBuf>) {
+        if let Ok(mut shared) = self.shared.lock() {
+            if shared.active_work_lock != path {
+                shared.clear_active_work_lock();
+                shared.active_work_lock = path;
+            }
+            shared.sync_active_work_lock();
+        }
+    }
+
     /// Stop the conductor and the agent; waits for neither.
     pub fn shutdown(&self) {
         self.stop.cancel(FailReason::AgentDown);
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.clear_active_work_lock();
+        }
         self.broadcast(|| Message::Shutdown);
     }
 }
@@ -2451,6 +2604,23 @@ pub fn spawn_with_full_deps(
     };
     presenter.set_speak_enabled(initial_speak);
 
+    let active_work_lock = socket
+        .as_deref()
+        .and_then(|s| s.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join("active-work.lock"))
+        .or_else(|| {
+            config
+                .server
+                .enabled
+                .then(|| {
+                    crate::ipc::runtime_dir()
+                        .ok()
+                        .map(|d| d.join("active-work.lock"))
+                })
+                .flatten()
+        });
+
     let shared = Arc::new(Mutex::new(Shared {
         next_id: initial_last_id,
         turn_meta: HashMap::new(),
@@ -2478,6 +2648,12 @@ pub fn spawn_with_full_deps(
         node_registry: None,
         human_host_auth: Vec::new(),
         automated_host_auth: Vec::new(),
+        human_running_all: 0,
+        automated_running_all: 0,
+        human_waiting_coding: 0,
+        automated_waiting_coding: 0,
+        active_work_lock,
+        active_work_lock_held: false,
     }));
     let stop = Arc::new(CancelToken::default());
     let route = config.automation_route();
@@ -3550,6 +3726,9 @@ impl Conductor {
         }
         self.publish_thread_state();
         self.stop_agent().await;
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.clear_active_work_lock();
+        }
     }
 
     fn resolve_active_conversation_id(&self) -> Result<u64> {
@@ -6120,6 +6299,7 @@ impl Conductor {
                 shared.needs_attention.remove(&ask.conversation_id);
             }
             shared.handled += 1;
+            shared.sync_active_work_lock();
         }
         let coding_to_cascade = if matches!(
             &outcome,
@@ -6615,6 +6795,17 @@ impl Conductor {
             .sum();
         let queued = self.thread_queue.len() + inbox_followups;
 
+        let running_all = self
+            .threads
+            .values()
+            .filter(|t| t.running.is_some())
+            .count();
+        let waiting_coding_all = self
+            .threads
+            .values()
+            .filter(|t| t.waiting_coding.is_some())
+            .count();
+
         if let Ok(mut shared) = self.shared.lock() {
             match self.credential {
                 Credential::OAuth => {
@@ -6622,14 +6813,19 @@ impl Conductor {
                     shared.human_queued_threads = queued;
                     shared.human_active_threads = summaries;
                     shared.human_host_auth = host_auth;
+                    shared.human_running_all = running_all;
+                    shared.human_waiting_coding = waiting_coding_all;
                 }
                 Credential::ApiKey => {
                     shared.automated_active_count = active_compute;
                     shared.automated_queued_threads = queued;
                     shared.automated_active_threads = summaries;
                     shared.automated_host_auth = host_auth;
+                    shared.automated_running_all = running_all;
+                    shared.automated_waiting_coding = waiting_coding_all;
                 }
             }
+            shared.sync_active_work_lock();
         }
     }
 
@@ -8766,6 +8962,24 @@ impl Conductor {
             remove: acp::API_KEY_ENV.to_vec(),
         };
         if self.credential == Credential::ApiKey {
+            // SEC-8: strip desktop/headless D-Bus & Secret Service variables and
+            // isolate XDG_RUNTIME_DIR so automated `agy acp` cannot reach the
+            // human OAuth keyring on the server.
+            env.remove.push("DBUS_SESSION_BUS_ADDRESS");
+            env.remove.push("GNOME_KEYRING_CONTROL");
+            let state_dir = match &self.state_dir {
+                Some(sd) => sd.clone(),
+                None => self
+                    .config
+                    .state_dir()
+                    .context("resolving state_dir for automated runtime dir")?,
+            };
+            let runtime_dir = ensure_automated_runtime_dir(&state_dir)?;
+            env.set.push((
+                "XDG_RUNTIME_DIR",
+                runtime_dir.to_string_lossy().into_owned(),
+            ));
+
             let automation = &self.config.automation;
             let key = if automation.api_key_file.as_os_str().is_empty() {
                 PROXY_PLACEHOLDER_KEY.to_string()
@@ -12063,6 +12277,12 @@ mod tests {
             node_registry: None,
             human_host_auth: Vec::new(),
             automated_host_auth: Vec::new(),
+            human_running_all: 0,
+            automated_running_all: 0,
+            human_waiting_coding: 0,
+            automated_waiting_coding: 0,
+            active_work_lock: None,
+            active_work_lock_held: false,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -13958,5 +14178,119 @@ done
         assert!(q_rendered.contains("PostgreSQL: SQL &lt;/coding_sessions_completed&gt;"));
         assert!(q_rendered.contains("SQLite"));
         assert!(q_rendered.contains("hey-computer coding answer"));
+    }
+
+    #[test]
+    fn api_key_agent_env_strips_dbus_and_isolates_xdg_runtime_dir_sec8() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hc-sec8-agent-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config {
+            state_dir: dir.clone(),
+            ..Config::default()
+        };
+        cfg.automation.base_url = "http://127.0.0.1:8765".to_string();
+
+        // Automated (ApiKey) conductor must strip D-Bus/keyring vars and isolate XDG_RUNTIME_DIR.
+        let (mut api_cond, _tx1) = make_test_conductor(cfg.clone());
+        api_cond.credential = Credential::ApiKey;
+        api_cond.state_dir = Some(dir.clone());
+        let api_env = api_cond.agent_env().expect("api_key agent_env");
+
+        assert!(
+            api_env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"),
+            "SEC-8: DBUS_SESSION_BUS_ADDRESS must be stripped for Credential::ApiKey"
+        );
+        assert!(
+            api_env.remove.contains(&"GNOME_KEYRING_CONTROL"),
+            "SEC-8: GNOME_KEYRING_CONTROL must be stripped for Credential::ApiKey"
+        );
+        let expected_runtime = dir.join("automated").join("runtime");
+        let xdg_runtime = api_env
+            .set
+            .iter()
+            .find(|(k, _)| *k == "XDG_RUNTIME_DIR")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(xdg_runtime, Some(expected_runtime.to_str().unwrap()));
+        let rt_meta = std::fs::symlink_metadata(&expected_runtime).expect("runtime dir created");
+        assert!(rt_meta.file_type().is_dir());
+        assert_eq!(rt_meta.permissions().mode() & 0o777, 0o700);
+
+        // Human (OAuth) conductor must preserve D-Bus/keyring access and XDG_RUNTIME_DIR.
+        let (oauth_cond, _tx2) = make_test_conductor(cfg);
+        let oauth_env = oauth_cond.agent_env().expect("oauth agent_env");
+        assert!(!oauth_env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!oauth_env.remove.contains(&"GNOME_KEYRING_CONTROL"));
+        assert!(!oauth_env.set.iter().any(|(k, _)| *k == "XDG_RUNTIME_DIR"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_work_lockfile_tracks_active_queued_waiting_coding_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("hc-active-work-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("active-work.lock");
+        let (cond, _tx) = make_test_conductor(Config::default());
+        {
+            let mut shared = cond.shared.lock().unwrap();
+            shared.active_work_lock = Some(lock_path.clone());
+            shared.sync_active_work_lock();
+        }
+        assert!(!lock_path.exists(), "lock must not exist when idle");
+
+        // Queued thread creates lockfile with current PID.
+        {
+            let mut shared = cond.shared.lock().unwrap();
+            shared.human_queued_threads = 1;
+            shared.sync_active_work_lock();
+        }
+        assert!(lock_path.exists(), "lock must exist while queued > 0");
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+
+        // Transitioning to waiting_coding keeps lockfile present.
+        {
+            let mut shared = cond.shared.lock().unwrap();
+            shared.human_queued_threads = 0;
+            shared.human_waiting_coding = 1;
+            shared.sync_active_work_lock();
+        }
+        assert!(lock_path.exists(), "lock must remain during waiting_coding");
+
+        // Returning to 0 removes the lockfile cleanly.
+        {
+            let mut shared = cond.shared.lock().unwrap();
+            shared.human_waiting_coding = 0;
+            shared.sync_active_work_lock();
+        }
+        assert!(!lock_path.exists(), "lock must be removed when idle again");
+
+        // Clean shutdown clears lockfile even if counts were still > 0.
+        {
+            let mut shared = cond.shared.lock().unwrap();
+            shared.automated_running_all = 1;
+            shared.sync_active_work_lock();
+            assert!(lock_path.exists());
+            shared.clear_active_work_lock();
+        }
+        assert!(
+            !lock_path.exists(),
+            "lock must be removed on clean shutdown"
+        );
+
+        // Symlink refusal check.
+        let target = dir.join("outside.txt");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert!(write_active_work_lock(&lock_path).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1131,7 +1131,7 @@ mod tests {
     #[tokio::test]
     async fn node_coding_pool_enforces_sec4_on_all_mutating_rpcs() {
         let pool = make_pool();
-        let platform = SystemNodePlatform;
+        let platform = SystemNodePlatform::default();
         let bad_auths = [
             NodeExecAuth {
                 turn_id: 10,

@@ -1,7 +1,9 @@
 //! Host-node capability trait, system implementation, URL validation, and
 //! metadata-only local audit logging.
 
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -12,11 +14,15 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::coding::{CodingCli, DiscoveredCodingSession, TakeoverWindowTarget, discovery, jump};
-use crate::config::{ClientConfig, CodingConfig, Config, Context as ContextConfig, NodeConfig};
+use crate::config::{
+    ClientConfig, CodingConfig, Config, Context as ContextConfig, NodeCapabilitiesConfig,
+    NodeConfig, Speak as SpeakConfig,
+};
 use crate::context;
 use crate::node::coding::{NodeCodingPool, discover_node_sessions_blocking};
 use crate::node::{exec, presence};
 use crate::policy::Policy;
+use crate::present;
 use crate::protocol::{
     NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation, NodeRpc, NodeRpcResult, PushEvent,
 };
@@ -25,6 +31,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_URL_BYTES: usize = 4096;
 const PLATFORM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Validate that a URL passed to `NodeRpc::OpenUrl` uses strictly `http://` or
 /// `https://`, contains no control characters, and includes a host.
@@ -91,6 +98,19 @@ pub trait NodePlatform: Send + Sync {
         focus_composer: bool,
     ) -> BoxFuture<'a, Result<(), String>>;
 
+    /// Typed RPC wrapper around [`Self::open_viewer`] allowing platforms to
+    /// distinguish [`NodeErrorCode::UnsupportedCapability`] from runtime failures.
+    fn open_viewer_rpc<'a>(
+        &'a self,
+        turn_id: Option<u64>,
+        markdown: String,
+        focus_composer: bool,
+    ) -> BoxFuture<'a, NodeRpcResult> {
+        Box::pin(
+            async move { ok_or_failed(self.open_viewer(turn_id, markdown, focus_composer).await) },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec<'a>(
         &'a self,
@@ -116,10 +136,18 @@ pub trait NodePlatform: Send + Sync {
         })
     }
 
-    fn on_push_event<'a>(&'a self, event: PushEvent) -> BoxFuture<'a, ()> {
+    fn on_push_event<'a>(
+        &'a self,
+        event: PushEvent,
+        caps: &'a NodeCapabilitiesConfig,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             match event {
-                PushEvent::Present { item, .. } => {
+                PushEvent::Present { mut item, .. } => {
+                    if !caps.present {
+                        return;
+                    }
+                    item.speak &= caps.tts;
                     let _ = self.present(item).await;
                 }
                 PushEvent::Dismiss {
@@ -127,6 +155,9 @@ pub trait NodePlatform: Send + Sync {
                     turn_id,
                     reason,
                 } => {
+                    if !caps.dismiss {
+                        return;
+                    }
                     let _ = self
                         .dismiss_notification(conversation_id, turn_id, reason)
                         .await;
@@ -242,10 +273,11 @@ pub async fn dispatch_node_rpc_with_coding(
                 .await;
             NodeRpcResult::Context { ambient_context }
         }
-        NodeRpc::Present { item } => {
+        NodeRpc::Present { mut item } => {
             if !caps.present {
                 return unsupported("present");
             }
+            item.speak &= caps.tts;
             let kind = item.kind;
             let speak = item.speak;
             let res = platform.present(item).await;
@@ -342,7 +374,7 @@ pub async fn dispatch_node_rpc_with_coding(
             }
             let bytes = markdown.len();
             let res = platform
-                .open_viewer(turn_id, markdown, focus_composer)
+                .open_viewer_rpc(turn_id, markdown, focus_composer)
                 .await;
             tracing::info!(
                 target: "hey_computer::audit",
@@ -351,10 +383,10 @@ pub async fn dispatch_node_rpc_with_coding(
                 turn_id = ?turn_id,
                 bytes = bytes,
                 focus_composer = focus_composer,
-                outcome = if res.is_ok() { "ok" } else { "error" },
+                outcome = if matches!(res, NodeRpcResult::Ok) { "ok" } else { "error" },
                 "node open_viewer audit"
             );
-            ok_or_failed(res)
+            res
         }
         NodeRpc::Exec {
             command,
@@ -542,8 +574,435 @@ fn ok_or_failed(res: Result<(), String>) -> NodeRpcResult {
     }
 }
 
+/// Build `/usr/bin/osascript` argv for a macOS notification passing `title`
+/// and `body` strictly via AppleScript `on run argv` arguments (zero
+/// AppleScript string interpolation).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_macos_osascript_notification_args(title: &str, body: &str) -> Vec<String> {
+    let clean_title: String = title.chars().filter(|&c| c != '\0').collect();
+    let clean_body: String = body.chars().filter(|&c| c != '\0').collect();
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        clean_title,
+        clean_body,
+    ]
+}
+
+/// Build the validated dashboard thread URL used by macOS `open_viewer`.
+/// Returns `UnsupportedCapability` whenever `turn_id` is absent or
+/// `dashboard_url` is unset / not a valid `http(s)` URL.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_macos_viewer_url(
+    dashboard_url: Option<&str>,
+    turn_id: Option<u64>,
+) -> Result<Url, (NodeErrorCode, String)> {
+    let Some(id) = turn_id else {
+        return Err((
+            NodeErrorCode::UnsupportedCapability,
+            "macOS viewer requires a turn_id to open in the web dashboard".to_string(),
+        ));
+    };
+    let Some(base) = dashboard_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            NodeErrorCode::UnsupportedCapability,
+            "macOS viewer requires [client].dashboard_url to be configured".to_string(),
+        ));
+    };
+    validate_open_url(base).map_err(|msg| {
+        (
+            NodeErrorCode::UnsupportedCapability,
+            format!("invalid client.dashboard_url for viewer: {msg}"),
+        )
+    })?;
+    let target = format!("{}/#/threads/{id}", base.trim_end_matches('/'));
+    validate_open_url(&target).map_err(|msg| {
+        (
+            NodeErrorCode::UnsupportedCapability,
+            format!("invalid viewer target URL: {msg}"),
+        )
+    })
+}
+
+/// Sanitize `body` using `present`'s speech pipeline and pipe it to the
+/// configured TTS command (`argv`, `{lang}` replaced without shell
+/// interpolation) with a bounded wall-clock timeout.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) async fn run_speak_command(
+    argv: &[String],
+    body: &str,
+    pronunciations: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let sentences = present::prepare_document_for_speech(body);
+    if sentences.is_empty() {
+        return Ok(());
+    }
+    let lang = present::detect_document_lang(&sentences);
+    let Some((raw_prog, raw_args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let program = raw_prog.replace("{lang}", lang);
+    if program.trim().is_empty() {
+        return Ok(());
+    }
+    let args: Vec<String> = raw_args.iter().map(|a| a.replace("{lang}", lang)).collect();
+
+    let mut spoken_lines = Vec::with_capacity(sentences.len());
+    for sentence in &sentences {
+        let normalized = present::normalize_for_speech(sentence, lang, pronunciations);
+        let trimmed = normalized.trim();
+        if !trimmed.is_empty() {
+            spoken_lines.push(trimmed.to_string());
+        }
+    }
+    if spoken_lines.is_empty() {
+        return Ok(());
+    }
+    let mut payload = spoken_lines.join("\n");
+    payload.push('\n');
+
+    let mut child = Command::new(&program)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("speak command `{program}` failed to spawn: {e}"))?;
+
+    let mut stdin = child.stdin.take();
+    let timed = tokio::time::timeout(timeout, async {
+        if let Some(mut pipe) = stdin.take() {
+            pipe.write_all(payload.as_bytes())
+                .await
+                .map_err(|e| format!("writing to speak command stdin failed: {e}"))?;
+            let _ = pipe.shutdown().await;
+        }
+        child
+            .wait()
+            .await
+            .map_err(|e| format!("speak command wait failed: {e}"))
+    })
+    .await;
+
+    let status = match timed {
+        Ok(res) => res?,
+        Err(_) => {
+            drop(stdin);
+            if let Some(pid) = child.id()
+                && let Ok(pgid) = i32::try_from(pid)
+                && pgid > 1
+                && pgid != unsafe { libc::getpgrp() }
+            {
+                // SAFETY: `process_group(0)` placed the child into its own
+                // process group equal to its PID; `child` is still unreaped,
+                // `pgid > 1`, and `pgid != getpgrp()`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.wait().await;
+            return Err(format!(
+                "speak command timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("speak command exited with {status}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+const MAX_VIEWER_TEMP_FILES: usize = 32;
+
+/// Atomically write `markdown` to a private (`0600`), symlink-safe file
+/// (`viewer-<ts>-<rand>.md`) inside `dir` for `hey-computer-viewer [FILE]`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn write_viewer_markdown_file(dir: &Path, markdown: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir_meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat viewer runtime dir {}: {e}", dir.display()))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "viewer runtime dir {} is not a directory",
+            dir.display()
+        ));
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+
+    for _ in 0..32 {
+        let nonce: u64 = rand::random();
+        let tmp_path = dir.join(format!(".viewer-{ts}-{nonce:016x}.tmp"));
+        let final_path = dir.join(format!("viewer-{ts}-{nonce:016x}.md"));
+
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "creating temporary viewer file {}: {e}",
+                    tmp_path.display()
+                ));
+            }
+        };
+
+        if let Err(e) = file
+            .write_all(markdown.as_bytes())
+            .and_then(|_| file.flush())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "writing temporary viewer file {}: {e}",
+                tmp_path.display()
+            ));
+        }
+        drop(file);
+
+        match std::fs::hard_link(&tmp_path, &final_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                prune_viewer_markdown_files(dir, &final_path, MAX_VIEWER_TEMP_FILES);
+                return Ok(final_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                continue;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("linking viewer file {}: {e}", final_path.display()));
+            }
+        }
+    }
+
+    Err("failed to allocate unique viewer markdown file".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prune_viewer_markdown_files(dir: &Path, keep_path: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p != keep_path
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("viewer-") && n.ends_with(".md"))
+        })
+        .collect();
+    let keep_others = max_files.saturating_sub(1);
+    if files.len() <= keep_others {
+        return;
+    }
+    files.sort();
+    let remove_count = files.len() - keep_others;
+    for old in &files[..remove_count] {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn spawn_linux_viewer(
+    viewer_bin: &Path,
+    turn_id: Option<u64>,
+    markdown: &str,
+    focus_composer: bool,
+    runtime_dir_override: Option<&Path>,
+    systemd_run: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let mut viewer_args: Vec<String> = Vec::new();
+    if let Some(id) = turn_id {
+        viewer_args.push("--turn-id".to_string());
+        viewer_args.push(id.to_string());
+    }
+    if focus_composer {
+        viewer_args.push("--focus-composer".to_string());
+    }
+
+    let written_file = if turn_id.is_none() && !markdown.is_empty() {
+        let rt_dir = match runtime_dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => crate::ipc::runtime_dir()
+                .map_err(|e| format!("resolving runtime dir for viewer: {e:#}"))?,
+        };
+        let md_file = write_viewer_markdown_file(&rt_dir, markdown)?;
+        viewer_args.push(md_file.to_string_lossy().into_owned());
+        Some(md_file)
+    } else {
+        None
+    };
+
+    let mut child = if let Some(sd_run) = systemd_run {
+        let mut cmd = Command::new(sd_run);
+        cmd.args(["--user", "--scope", "--quiet", "--collect", "--"])
+            .arg(viewer_bin)
+            .args(&viewer_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(
+                    "systemd-run scope wrap failed ({e}); falling back to direct viewer spawn"
+                );
+                Command::new(viewer_bin)
+                    .args(&viewer_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .map_err(|e2| format!("hey-computer-viewer failed to spawn: {e2}"))?
+            }
+        }
+    } else {
+        Command::new(viewer_bin)
+            .args(&viewer_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("hey-computer-viewer failed to spawn: {e}"))?
+    };
+
+    // Reap detached viewer child cleanly without blocking the RPC response.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+
+    Ok(written_file)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_systemd_run() -> Option<PathBuf> {
+    let has_user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| Path::new(&dir).join("bus").exists());
+    if !has_user_bus {
+        return None;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("systemd-run");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for fixed in [
+        "/run/current-system/sw/bin/systemd-run",
+        "/usr/bin/systemd-run",
+    ] {
+        let p = Path::new(fixed);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Default workstation platform implementation using standard desktop tools.
-pub struct SystemNodePlatform;
+#[derive(Debug, Clone)]
+pub struct SystemNodePlatform {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    speak_cmd: Vec<String>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    speak_config: Option<SpeakConfig>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    dashboard_url: Option<String>,
+    allow_present: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    allow_tts: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    tts_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for SystemNodePlatform {
+    fn default() -> Self {
+        Self::new(Vec::new(), None)
+    }
+}
+
+impl SystemNodePlatform {
+    /// Create a system node platform with optional TTS command vector and
+    /// remote dashboard base URL (for macOS viewer deep-links).
+    pub fn new(speak_cmd: Vec<String>, dashboard_url: Option<String>) -> Self {
+        let dashboard_url = dashboard_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        Self {
+            speak_cmd,
+            speak_config: None,
+            dashboard_url,
+            allow_present: true,
+            allow_tts: true,
+            tts_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Create a system node platform from full [`Config`], preserving EN/DE
+    /// TTS command selection, pronunciations from `[present.speak]`, and
+    /// `node.capabilities.{present,tts}` defense-in-depth guards.
+    pub fn from_config(config: &Config) -> Self {
+        let speak_cmd = if !config.present.speak.command.is_empty() {
+            config.present.speak.command.clone()
+        } else if !config.present.speak.command_en.is_empty() {
+            config.present.speak.command_en.clone()
+        } else {
+            config.present.speak.command_de.clone()
+        };
+        let dashboard_url = (!config.client.dashboard_url.trim().is_empty())
+            .then(|| config.client.dashboard_url.trim().to_string());
+        let mut plat = Self::new(speak_cmd, dashboard_url);
+        plat.speak_config = Some(config.present.speak.clone());
+        plat.allow_present = config.node.capabilities.present;
+        plat.allow_tts = config.node.capabilities.tts;
+        plat
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn resolve_speak_argv_for_body(&self, body: &str) -> (Vec<String>, BTreeMap<String, String>) {
+        if let Some(ref sc) = self.speak_config {
+            let sentences = present::prepare_document_for_speech(body);
+            let lang = present::detect_document_lang(&sentences);
+            let selected = present::select_tts_command(sc, lang);
+            if !selected.is_empty() {
+                return (selected.to_vec(), sc.pronunciations.clone());
+            }
+            return (self.speak_cmd.clone(), sc.pronunciations.clone());
+        }
+        (self.speak_cmd.clone(), BTreeMap::new())
+    }
+}
 
 impl NodePlatform for SystemNodePlatform {
     fn collect_presence<'a>(
@@ -567,33 +1026,92 @@ impl NodePlatform for SystemNodePlatform {
     }
 
     fn present<'a>(&'a self, item: NodePresentation) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let urgency = match item.urgency {
-                crate::protocol::NodeUrgency::Low => "low",
-                crate::protocol::NodeUrgency::Normal => "normal",
-            };
-            let mut child = Command::new("notify-send")
-                .arg("-u")
-                .arg(urgency)
-                .arg("--")
-                .arg(&item.title)
-                .arg(&item.body)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
-            let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
-                .await
-                .map_err(|_| "notify-send timed out after 5s".to_string())?
-                .map_err(|e| format!("notify-send failed: {e}"))?;
-            if status.success() {
-                Ok(())
+        if !self.allow_present {
+            return Box::pin(async {
+                Err("capability `present` is disabled on this host node".to_string())
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Box::pin(async move {
+                let args = build_macos_osascript_notification_args(&item.title, &item.body);
+                let mut child = Command::new("/usr/bin/osascript")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("osascript failed to spawn: {e}"))?;
+                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
+                    .await
+                    .map_err(|_| "osascript timed out after 5s".to_string())?
+                    .map_err(|e| format!("osascript failed: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("osascript exited with {status}"))
+                }
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let speak_task = if item.speak && self.allow_tts {
+                let (argv, pronunciations) = self.resolve_speak_argv_for_body(&item.body);
+                if !argv.is_empty() {
+                    Some((argv, pronunciations, item.body.clone()))
+                } else {
+                    None
+                }
             } else {
-                Err(format!("notify-send exited with {status}"))
-            }
-        })
+                None
+            };
+            let tts_lock = Arc::clone(&self.tts_lock);
+            Box::pin(async move {
+                let urgency = match item.urgency {
+                    crate::protocol::NodeUrgency::Low => "low",
+                    crate::protocol::NodeUrgency::Normal => "normal",
+                };
+                let escaped_body = present::escape_markup(&item.body);
+                let mut child = Command::new("notify-send")
+                    .arg("-u")
+                    .arg(urgency)
+                    .arg("--")
+                    .arg(&item.title)
+                    .arg(&escaped_body)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
+                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
+                    .await
+                    .map_err(|_| "notify-send timed out after 5s".to_string())?
+                    .map_err(|e| format!("notify-send failed: {e}"))?;
+                if !status.success() {
+                    return Err(format!("notify-send exited with {status}"));
+                }
+                if let Some((argv, pronunciations, spoken_body)) = speak_task {
+                    tokio::spawn(async move {
+                        let _guard = tts_lock.lock().await;
+                        if let Err(e) = run_speak_command(
+                            &argv,
+                            &spoken_body,
+                            &pronunciations,
+                            SPEAK_CMD_TIMEOUT,
+                        )
+                        .await
+                        {
+                            tracing::debug!("host node async TTS failed: {e}");
+                        }
+                    });
+                }
+                Ok(())
+            })
+        }
     }
 
     fn dismiss_notification<'a>(
@@ -606,48 +1124,111 @@ impl NodePlatform for SystemNodePlatform {
     }
 
     fn clipboard_copy<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let mut child = Command::new("wl-copy")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("wl-copy failed to spawn: {e}"))?;
-            let run = async {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(text.as_bytes())
+        #[cfg(target_os = "macos")]
+        {
+            Box::pin(async move {
+                let mut child = Command::new("/usr/bin/pbcopy")
+                    .env("LANG", "en_US.UTF-8")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("pbcopy failed to spawn: {e}"))?;
+                let run = async {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin
+                            .write_all(text.as_bytes())
+                            .await
+                            .map_err(|e| format!("writing to pbcopy failed: {e}"))?;
+                    }
+                    child
+                        .wait()
                         .await
-                        .map_err(|e| format!("writing to wl-copy failed: {e}"))?;
-                }
-                child
-                    .wait()
+                        .map_err(|e| format!("pbcopy wait failed: {e}"))
+                };
+                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, run)
                     .await
-                    .map_err(|e| format!("wl-copy wait failed: {e}"))
-            };
-            let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, run)
-                .await
-                .map_err(|_| "wl-copy timed out after 5s".to_string())??;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("wl-copy exited with {status}"))
-            }
-        })
+                    .map_err(|_| "pbcopy timed out after 5s".to_string())??;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("pbcopy exited with {status}"))
+                }
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::pin(async move {
+                let mut child = Command::new("wl-copy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("wl-copy failed to spawn: {e}"))?;
+                let run = async {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin
+                            .write_all(text.as_bytes())
+                            .await
+                            .map_err(|e| format!("writing to wl-copy failed: {e}"))?;
+                    }
+                    child
+                        .wait()
+                        .await
+                        .map_err(|e| format!("wl-copy wait failed: {e}"))
+                };
+                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, run)
+                    .await
+                    .map_err(|_| "wl-copy timed out after 5s".to_string())??;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("wl-copy exited with {status}"))
+                }
+            })
+        }
     }
 
     fn open_url<'a>(&'a self, url: Url) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            Command::new("xdg-open")
-                .arg(url.as_str())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("xdg-open failed to spawn: {e}"))?;
-            Ok(())
-        })
+        #[cfg(target_os = "macos")]
+        {
+            Box::pin(async move {
+                let mut child = Command::new("/usr/bin/open")
+                    .arg(url.as_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("open failed to spawn: {e}"))?;
+                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
+                    .await
+                    .map_err(|_| "open timed out after 5s".to_string())?
+                    .map_err(|e| format!("open failed: {e}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("open exited with {status}"))
+                }
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::pin(async move {
+                Command::new("xdg-open")
+                    .arg(url.as_str())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("xdg-open failed to spawn: {e}"))?;
+                Ok(())
+            })
+        }
     }
 
     fn open_viewer<'a>(
@@ -656,30 +1237,65 @@ impl NodePlatform for SystemNodePlatform {
         markdown: String,
         focus_composer: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let viewer_bin = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|dir| dir.join("hey-computer-viewer")))
-                .filter(|p| p.exists())
-                .unwrap_or_else(|| std::path::PathBuf::from("hey-computer-viewer"));
-            let mut cmd = Command::new(viewer_bin);
-            if let Some(id) = turn_id {
-                cmd.arg("--turn-id").arg(id.to_string());
-            }
-            if focus_composer {
-                cmd.arg("--focus-composer");
-            }
-            let mut child = cmd
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("hey-computer-viewer failed to spawn: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(markdown.as_bytes()).await;
-            }
-            Ok(())
-        })
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (markdown, focus_composer);
+            let dashboard_url = self.dashboard_url.clone();
+            Box::pin(async move {
+                let url = build_macos_viewer_url(dashboard_url.as_deref(), turn_id)
+                    .map_err(|(_, msg)| msg)?;
+                self.open_url(url).await
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::pin(async move {
+                let viewer_bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|dir| dir.join("hey-computer-viewer")))
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| PathBuf::from("hey-computer-viewer"));
+                let sd_run = find_systemd_run();
+                spawn_linux_viewer(
+                    &viewer_bin,
+                    turn_id,
+                    &markdown,
+                    focus_composer,
+                    None,
+                    sd_run.as_deref(),
+                )
+                .await
+                .map(|_| ())
+            })
+        }
+    }
+
+    fn open_viewer_rpc<'a>(
+        &'a self,
+        turn_id: Option<u64>,
+        markdown: String,
+        focus_composer: bool,
+    ) -> BoxFuture<'a, NodeRpcResult> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (markdown, focus_composer);
+            let dashboard_url = self.dashboard_url.clone();
+            Box::pin(async move {
+                let url = match build_macos_viewer_url(dashboard_url.as_deref(), turn_id) {
+                    Ok(u) => u,
+                    Err((code, message)) => return NodeRpcResult::Error { code, message },
+                };
+                ok_or_failed(self.open_url(url).await)
+            })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            Box::pin(async move {
+                ok_or_failed(self.open_viewer(turn_id, markdown, focus_composer).await)
+            })
+        }
     }
 }
 
@@ -707,5 +1323,416 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn macos_osascript_notification_passes_strings_via_argv_without_interpolation() {
+        let evil_title = "Alert\" & (do shell script \"id\") & \"";
+        let evil_body = "Line1\0Line2 \"quoted\" \\backslash\\";
+        let args = build_macos_osascript_notification_args(evil_title, evil_body);
+        assert_eq!(
+            &args[..7],
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+            ]
+        );
+        assert_eq!(args[7], evil_title);
+        assert_eq!(args[8], "Line1Line2 \"quoted\" \\backslash\\");
+    }
+
+    #[test]
+    fn macos_viewer_url_builds_thread_link_or_returns_unsupported() {
+        let ok = build_macos_viewer_url(Some("https://hc.example.com/"), Some(42)).unwrap();
+        assert_eq!(ok.as_str(), "https://hc.example.com/#/threads/42");
+
+        let ok_loopback = build_macos_viewer_url(Some("http://127.0.0.1:8444"), Some(7)).unwrap();
+        assert_eq!(ok_loopback.as_str(), "http://127.0.0.1:8444/#/threads/7");
+
+        // Missing turn_id -> UnsupportedCapability
+        let err_no_id = build_macos_viewer_url(Some("https://hc.example.com"), None).unwrap_err();
+        assert_eq!(err_no_id.0, NodeErrorCode::UnsupportedCapability);
+
+        // Missing dashboard_url -> UnsupportedCapability
+        let err_no_url = build_macos_viewer_url(None, Some(42)).unwrap_err();
+        assert_eq!(err_no_url.0, NodeErrorCode::UnsupportedCapability);
+
+        // Disallowed scheme -> UnsupportedCapability
+        let err_scheme = build_macos_viewer_url(Some("javascript:alert(1)"), Some(42)).unwrap_err();
+        assert_eq!(err_scheme.0, NodeErrorCode::UnsupportedCapability);
+    }
+
+    #[tokio::test]
+    async fn run_speak_command_pipes_sanitized_text_and_substitutes_lang() {
+        let dir = std::env::temp_dir().join(format!("hc-node-speak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("spoken.txt");
+        let lang_file = dir.join("lang.txt");
+
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf '%s' \"$1\" > \"{}\"; cat > \"{}\"",
+                lang_file.display(),
+                out_file.display()
+            ),
+            "speak-test".to_string(),
+            "{lang}".to_string(),
+        ];
+        let mut pron = BTreeMap::new();
+        pron.insert("NixOS".to_string(), "Nicks Oh Ess".to_string());
+        run_speak_command(
+            &argv,
+            "Hello **NixOS** `world` — check [docs](https://example.com).",
+            &pron,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&lang_file).unwrap(), "en");
+        let spoken = std::fs::read_to_string(&out_file).unwrap();
+        assert!(spoken.contains("Nicks Oh Ess"), "got: {spoken:?}");
+        assert!(!spoken.contains("**"), "markdown markers must be stripped");
+        assert!(!spoken.contains("https://"), "raw URL must not be spoken");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_speak_command_timeout_kills_process_group_grandchild() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-node-speak-timeout-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "cat > /dev/null; sleep 30 & echo $! > \"{}\"; wait",
+                pid_file.display()
+            ),
+        ];
+        let err = run_speak_command(
+            &argv,
+            "Testing speak timeout process group kill.",
+            &BTreeMap::new(),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert!(grandchild_pid > 1);
+
+        let mut dead = false;
+        for _ in 0..50 {
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !dead {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            dead,
+            "speak grandchild pid {grandchild_pid} survived process-group timeout kill"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingPlatform {
+        presented: std::sync::Mutex<Vec<NodePresentation>>,
+    }
+
+    impl NodePlatform for RecordingPlatform {
+        fn collect_presence<'a>(
+            &'a self,
+            _cfg: &'a NodeConfig,
+            _client_cfg: &'a ClientConfig,
+        ) -> BoxFuture<'a, NodePresence> {
+            Box::pin(async { NodePresence::default() })
+        }
+
+        fn gather_context<'a>(
+            &'a self,
+            _include_browser: bool,
+            _cfg: &'a ContextConfig,
+        ) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn present<'a>(&'a self, item: NodePresentation) -> BoxFuture<'a, Result<(), String>> {
+            self.presented.lock().unwrap().push(item);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dismiss_notification<'a>(
+            &'a self,
+            _conversation_id: u64,
+            _turn_id: Option<u64>,
+            _reason: String,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn clipboard_copy<'a>(&'a self, _text: String) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open_url<'a>(&'a self, _url: Url) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open_viewer<'a>(
+            &'a self,
+            _turn_id: Option<u64>,
+            _markdown: String,
+            _focus_composer: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn sample_spoken_item() -> NodePresentation {
+        NodePresentation {
+            title: "Done".to_string(),
+            body: "All checks passed & ready <ok>.".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(1),
+            turn_id: Some(2),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn capabilities_enforce_tts_and_present_on_both_rpc_and_push_paths() {
+        let policy = Policy::new(&[]);
+
+        // 1. tts = false suppresses item.speak on NodeRpc::Present AND PushEvent::Present.
+        let mut cfg_no_tts = Config::default();
+        cfg_no_tts.node.capabilities.present = true;
+        cfg_no_tts.node.capabilities.tts = false;
+
+        let rec = RecordingPlatform::default();
+        let rpc_res = dispatch_node_rpc(
+            &rec,
+            NodeRpc::Present {
+                item: sample_spoken_item(),
+            },
+            &cfg_no_tts,
+            &policy,
+            "dev-1",
+        )
+        .await;
+        assert!(matches!(rpc_res, NodeRpcResult::Ok));
+
+        rec.on_push_event(
+            PushEvent::Present {
+                event_id: "ev-no-tts".to_string(),
+                conversation_id: Some(1),
+                turn_id: Some(2),
+                item: sample_spoken_item(),
+            },
+            &cfg_no_tts.node.capabilities,
+        )
+        .await;
+
+        let seen = rec.presented.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            !seen[0].speak,
+            "tts = false must mask speak on NodeRpc::Present"
+        );
+        assert!(
+            !seen[1].speak,
+            "tts = false must mask speak on PushEvent::Present"
+        );
+
+        // 2. present = false suppresses PushEvent::Present and rejects NodeRpc::Present.
+        let mut cfg_no_present = Config::default();
+        cfg_no_present.node.capabilities.present = false;
+        cfg_no_present.node.capabilities.tts = true;
+
+        let rec2 = RecordingPlatform::default();
+        let rpc_denied = dispatch_node_rpc(
+            &rec2,
+            NodeRpc::Present {
+                item: sample_spoken_item(),
+            },
+            &cfg_no_present,
+            &policy,
+            "dev-1",
+        )
+        .await;
+        assert!(matches!(
+            rpc_denied,
+            NodeRpcResult::Error {
+                code: NodeErrorCode::UnsupportedCapability,
+                ..
+            }
+        ));
+
+        rec2.on_push_event(
+            PushEvent::Present {
+                event_id: "ev-no-present".to_string(),
+                conversation_id: Some(1),
+                turn_id: Some(2),
+                item: sample_spoken_item(),
+            },
+            &cfg_no_present.node.capabilities,
+        )
+        .await;
+        assert!(
+            rec2.presented.lock().unwrap().is_empty(),
+            "present = false must suppress PushEvent::Present"
+        );
+
+        // 3. Defense-in-depth inside SystemNodePlatform::present().
+        let sys_no_present = SystemNodePlatform::from_config(&cfg_no_present);
+        let err = sys_no_present
+            .present(sample_spoken_item())
+            .await
+            .unwrap_err();
+        assert!(err.contains("disabled"), "got: {err}");
+
+        let sys_no_tts = SystemNodePlatform::from_config(&cfg_no_tts);
+        assert!(sys_no_tts.allow_present);
+        assert!(!sys_no_tts.allow_tts);
+
+        // 4. tts = true preserves item.speak on both paths.
+        let cfg_all = Config::default();
+        let rec3 = RecordingPlatform::default();
+        assert!(matches!(
+            dispatch_node_rpc(
+                &rec3,
+                NodeRpc::Present {
+                    item: sample_spoken_item(),
+                },
+                &cfg_all,
+                &policy,
+                "dev-1",
+            )
+            .await,
+            NodeRpcResult::Ok
+        ));
+        rec3.on_push_event(
+            PushEvent::Present {
+                event_id: "ev-all".to_string(),
+                conversation_id: Some(1),
+                turn_id: Some(2),
+                item: sample_spoken_item(),
+            },
+            &cfg_all.node.capabilities,
+        )
+        .await;
+        let seen3 = rec3.presented.lock().unwrap().clone();
+        assert_eq!(seen3.len(), 2);
+        assert!(seen3[0].speak);
+        assert!(seen3[1].speak);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn linux_open_viewer_handles_large_markdown_without_pipe_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-node-viewer-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let rt_dir = dir.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let args_log = dir.join("viewer-args.txt");
+        let mock_viewer = dir.join("mock-viewer");
+        // Deliberately NEVER reads stdin — would deadlock if stdin were piped > 64 KiB.
+        std::fs::write(
+            &mock_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // > 128 KiB payload (well above Linux 64 KiB pipe buffer).
+        let big_markdown = "# Large Report\n\n".to_string() + &"0123456789abcdef\n".repeat(12_000);
+        assert!(big_markdown.len() > 128 * 1024);
+
+        let written = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_linux_viewer(&mock_viewer, None, &big_markdown, true, Some(&rt_dir), None),
+        )
+        .await
+        .expect("open_viewer must not deadlock on > 128 KiB markdown")
+        .expect("spawn_linux_viewer should succeed")
+        .expect("turn_id=None with non-empty markdown must write a markdown file");
+
+        assert_eq!(written.parent(), Some(rt_dir.as_path()));
+        let meta = std::fs::symlink_metadata(&written).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), big_markdown);
+
+        // Wait briefly for mock viewer to flush its argv log.
+        let mut recorded = String::new();
+        for _ in 0..50 {
+            if let Ok(s) = std::fs::read_to_string(&args_log)
+                && !s.is_empty()
+            {
+                recorded = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["--focus-composer", written.to_str().unwrap()]);
+
+        // With turn_id present, no temp markdown file is created.
+        let no_file = spawn_linux_viewer(
+            &mock_viewer,
+            Some(99),
+            &big_markdown,
+            false,
+            Some(&rt_dir),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(no_file.is_none());
+
+        // Symlinked runtime directory is rejected cleanly.
+        let link_dir = dir.join("symlink-rt");
+        std::os::unix::fs::symlink(&rt_dir, &link_dir).unwrap();
+        assert!(write_viewer_markdown_file(&link_dir, "hello").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,7 +37,7 @@ pub async fn collect_presence(cfg: &NodeConfig, client_cfg: &ClientConfig) -> No
     let parsed = if !cfg.presence_cmd.is_empty() {
         run_presence_cmd(&cfg.presence_cmd).await
     } else {
-        None
+        collect_platform_presence().await
     };
 
     let (locked, idle_secs, active_window_hint) = match parsed {
@@ -104,6 +104,159 @@ async fn run_presence_cmd(argv: &[String]) -> Option<PresenceCmdOutput> {
     }
 }
 
+/// Parse `HIDIdleTime` (nanoseconds) from `ioreg -c IOHIDSystem -d 4` output
+/// and convert it to whole idle seconds.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_ioreg_hid_idle_secs(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let Some(pos) = line.find("HIDIdleTime") else {
+            continue;
+        };
+        let rest = &line[pos + "HIDIdleTime".len()..];
+        let Some((_, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let token = rhs.trim().trim_end_matches([',', ';']).trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(ns) = token.parse::<u128>() {
+            return u64::try_from(ns / 1_000_000_000).ok();
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Default, Deserialize)]
+struct MacosSessionProbe {
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    active_window_hint: Option<String>,
+}
+
+/// Parse JSON output `{locked, active_window_hint}` from the macOS JXA session
+/// probe (`CGSessionCopyCurrentDictionary` + `NSWorkspace`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_session_json(raw: &[u8]) -> Option<(bool, Option<String>)> {
+    let parsed: MacosSessionProbe = serde_json::from_slice(raw).ok()?;
+    let hint = parsed
+        .active_window_hint
+        .as_deref()
+        .map(|s| sanitize_single_line(s, MAX_WINDOW_HINT_CHARS))
+        .filter(|s| !s.is_empty());
+    Some((parsed.locked, hint))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn collect_platform_presence() -> Option<PresenceCmdOutput> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+async fn collect_platform_presence() -> Option<PresenceCmdOutput> {
+    collect_macos_presence().await
+}
+
+#[cfg(target_os = "macos")]
+async fn run_bounded_stdout(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut limited = (&mut stdout).take((PRESENCE_MAX_OUTPUT_BYTES + 1) as u64);
+        limited.read_to_end(&mut buf).await.ok()?;
+        let status = child.wait().await.ok()?;
+        if !status.success() || buf.len() > PRESENCE_MAX_OUTPUT_BYTES {
+            return None;
+        }
+        Some(buf)
+    };
+    match tokio::time::timeout(PRESENCE_CMD_TIMEOUT, read_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn collect_macos_presence() -> Option<PresenceCmdOutput> {
+    // 1. HID idle time via ioreg (nanoseconds -> seconds).
+    let idle_secs = run_bounded_stdout("/usr/sbin/ioreg", &["-c", "IOHIDSystem", "-d", "4"])
+        .await
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| parse_ioreg_hid_idle_secs(&s))
+        .unwrap_or(0);
+
+    // 2. Lock state + frontmost app via JXA (`CGSessionCopyCurrentDictionary` + `NSWorkspace`).
+    const JXA_SCRIPT: &str = r#"
+ObjC.import('Quartz');
+ObjC.import('AppKit');
+var locked = false;
+try {
+  var dict = ObjC.deepUnwrap($.CGSessionCopyCurrentDictionary());
+  if (dict && dict.CGSSessionScreenIsLocked) {
+    locked = Boolean(dict.CGSSessionScreenIsLocked);
+  }
+} catch (e) {}
+var appName = null;
+try {
+  var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (app && !app.isNil()) {
+    var name = ObjC.unwrap(app.localizedName);
+    if (name) appName = String(name);
+  }
+} catch (e) {}
+JSON.stringify({ locked: locked, active_window_hint: appName });
+"#;
+
+    let (locked, mut active_window_hint) = run_bounded_stdout(
+        "/usr/bin/osascript",
+        &["-l", "JavaScript", "-e", JXA_SCRIPT],
+    )
+    .await
+    .and_then(|bytes| parse_macos_session_json(&bytes))
+    .unwrap_or((false, None));
+
+    // 3. Optional yabai enrichment for richer active window title when installed.
+    if let Some(yabai_bytes) =
+        run_bounded_stdout("yabai", &["-m", "query", "--windows", "--window"]).await
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&yabai_bytes)
+    {
+        let app = val.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let title = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let combined = match (app.is_empty(), title.is_empty()) {
+            (false, false) => Some(format!("{app}: {title}")),
+            (false, true) => Some(app.to_string()),
+            (true, false) => Some(title.to_string()),
+            (true, true) => None,
+        };
+        if let Some(hint) = combined {
+            active_window_hint = Some(hint);
+        }
+    }
+
+    Some(PresenceCmdOutput {
+        locked,
+        idle_secs,
+        active_window_hint,
+    })
+}
+
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     raw.chars()
         .filter(|c| !c.is_control())
@@ -150,5 +303,46 @@ mod tests {
         assert_eq!(fallback.idle_secs, 0);
         assert_eq!(fallback.location_tag, "office");
         assert!(!fallback.capabilities.exec);
+    }
+
+    #[test]
+    fn parses_ioreg_hid_idle_time_nanoseconds_to_seconds() {
+        let sample = r#"
++-o IOHIDSystem  <class IOHIDSystem, id 0x100000382, registered, matched, active, busy 0 (0 ms), retain 15>
+    {
+      "HIDIdleTime" = 42987654321
+      "HIDParameters" = {"HIDIdleTime"=1234567890}
+    }
+"#;
+        assert_eq!(parse_ioreg_hid_idle_secs(sample), Some(42));
+        assert_eq!(parse_ioreg_hid_idle_secs(r#"  "HIDIdleTime" = 0"#), Some(0));
+        assert_eq!(
+            parse_ioreg_hid_idle_secs(r#"  "HIDIdleTime" = 999999999"#),
+            Some(0)
+        );
+        assert_eq!(
+            parse_ioreg_hid_idle_secs(r#"  "HIDIdleTime" = 3600000000000,"#),
+            Some(3600)
+        );
+        assert_eq!(
+            parse_ioreg_hid_idle_secs(r#"  HIDIdleTime = 7500000000"#),
+            Some(7)
+        );
+        assert_eq!(parse_ioreg_hid_idle_secs("no idle key here"), None);
+        assert_eq!(parse_ioreg_hid_idle_secs(r#""HIDIdleTime" = -100"#), None);
+        assert_eq!(parse_ioreg_hid_idle_secs(r#""HIDIdleTime" = "abc""#), None);
+    }
+
+    #[test]
+    fn parses_macos_jxa_session_json() {
+        assert_eq!(
+            parse_macos_session_json(br#"{"locked":true,"active_window_hint":"Ghostty\nmain"}"#),
+            Some((true, Some("Ghosttymain".to_string())))
+        );
+        assert_eq!(
+            parse_macos_session_json(br#"{"locked":false,"active_window_hint":null}"#),
+            Some((false, None))
+        );
+        assert_eq!(parse_macos_session_json(b"not-json"), None);
     }
 }

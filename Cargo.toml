@@ -14,6 +14,7 @@ path = "src/main.rs"
 [[bin]]
 name = "hey-computer-viewer"
 path = "src/bin/hey-computer-viewer.rs"
+required-features = ["viewer"]
 
 [[bin]]
 name = "hey-computer-bridge"
@@ -23,6 +24,10 @@ path = "src/bin/hey-computer-bridge.rs"
 name = "hc-sandbox-runner"
 path = "src/bin/hc-sandbox-runner.rs"
 
+[features]
+default = ["viewer"]
+viewer = ["dep:gtk4", "dep:webkit6"]
+
 [dependencies]
 aes-gcm = "0.11"
 anyhow = "1.0.104"
@@ -31,7 +36,7 @@ base64 = "0.22"
 clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"
 futures-util = "0.3"
-gtk4 = { version = "0.11", features = ["v4_10"] }
+gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
 hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
@@ -68,7 +73,7 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-fan
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = "0.6"
-webkit6 = "0.6"
+webkit6 = { version = "0.6", optional = true }
 webpki-roots = "1"
 x509-parser = { version = "0.17", features = ["verify"] }
 

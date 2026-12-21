@@ -16,6 +16,7 @@
   cfg = config.programs.hey-computer;
   tomlFormat = pkgs.formats.toml {};
   system = pkgs.stdenv.hostPlatform.system;
+  inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
 
   /*
   The upstream obsidian-cli skill runs `obsidian …`. On NixOS `obsidian` is
@@ -34,7 +35,7 @@
 
   skillDirs =
     lib.optionals cfg.skills.enable (
-      ["${cfg.package}/share/hey-computer/skills/hyprland-desktop"]
+      lib.optionals isLinux ["${cfg.package}/share/hey-computer/skills/hyprland-desktop"]
       ++ lib.optionals cfg.recall.enable ["${cfg.package}/share/hey-computer/skills/recall"]
       ++ lib.optionals cfg.tmux.enable ["${cfg.package}/share/hey-computer/skills/tmux"]
       ++ lib.optionals cfg.schedule.enable ["${cfg.package}/share/hey-computer/skills/schedule"]
@@ -42,11 +43,11 @@
       ++ lib.optionals cfg.defuddle.enable ["${cfg.package}/share/hey-computer/skills/defuddle"]
       ++ lib.optionals cfg.ytDlp.enable ["${cfg.package}/share/hey-computer/skills/yt-dlp"]
       ++ lib.optionals cfg.gh.enable ["${cfg.package}/share/hey-computer/skills/gh"]
-      ++ lib.optionals cfg.desktopContext.enable ["${cfg.package}/share/hey-computer/skills/desktop-context"]
+      ++ lib.optionals (isLinux && cfg.desktopContext.enable) ["${cfg.package}/share/hey-computer/skills/desktop-context"]
       ++ lib.optionals cfg.browser.enable ["${cfg.package}/share/hey-computer/skills/browser"]
       ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs
       ++ lib.optionals cfg.openhue.enable ["${cfg.package}/share/hey-computer/skills/openhue"]
-      ++ lib.optionals cfg.messengerBridge.enable ["${cfg.package}/share/hey-computer/skills/messenger"]
+      ++ lib.optionals (isLinux && cfg.messengerBridge.enable) ["${cfg.package}/share/hey-computer/skills/messenger"]
       ++ lib.optionals (cfg.projects.enable != false) ["${cfg.package}/share/hey-computer/skills/projects"]
       ++ lib.optionals cfg.coding.enable ["${cfg.package}/share/hey-computer/skills/coding"]
     )
@@ -363,25 +364,28 @@
     '';
   };
 
-  # What every agent can expect: a shell, the usual text tools, and what the
-  # bundled skill names (jq, notify-send, playerctl, wpctl).
-  basics = with pkgs; [
-    bashInteractive
-    coreutils
-    findutils
-    diffutils
-    gnugrep
-    gnused
-    gawk
-    procps
-    curl
-    jq
-    ripgrep
-    libnotify
-    playerctl
-    wireplumber
-    xdg-utils
-  ];
+  # What every agent/node can expect: a shell, the usual text tools, and on
+  # Linux what the bundled desktop skill names (notify-send, playerctl, wpctl).
+  basics = with pkgs;
+    [
+      bashInteractive
+      coreutils
+      findutils
+      diffutils
+      gnugrep
+      gnused
+      gawk
+      procps
+      curl
+      jq
+      ripgrep
+    ]
+    ++ lib.optionals isLinux [
+      libnotify
+      playerctl
+      wireplumber
+      xdg-utils
+    ];
 
   agentPath = lib.concatStringsSep ":" (
     lib.unique (
@@ -395,9 +399,9 @@
               ++ lib.optional cfg.defuddle.enable cfg.defuddle.package
               ++ lib.optional cfg.ytDlp.enable cfg.ytDlp.package
               ++ lib.optional cfg.gh.enable cfg.gh.package
-              ++ lib.optional cfg.desktopContext.enable desktopContextPkg
+              ++ lib.optional (isLinux && cfg.desktopContext.enable) desktopContextPkg
               ++ lib.optional cfg.browser.enable pkgs.poppler-utils
-              ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
+              ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
               ++ lib.optional (cfg.agent.package != null) cfg.agent.package
               ++ [cfg.package]
               ++ cfg.extraPackages
@@ -452,7 +456,7 @@
   KillMode a restart of the daemon would close it. systemd-run --scope puts
   the viewer into a scope unit of its own.
   */
-  viewerLauncher = [
+  viewerLauncher = lib.optionals isLinux [
     "${pkgs.systemd}/bin/systemd-run"
     "--user"
     "--scope"
@@ -516,7 +520,8 @@
     else "";
 
   useSupertonicSpeak =
-    cfg.speak.enable
+    isLinux
+    && cfg.speak.enable
     && cfg.speak.engine == "supertonic"
     && cfg.speak.command == []
     && cfg.speak.commandEn == []
@@ -643,7 +648,7 @@
     if cfg.speak.commandEn != []
     then cfg.speak.commandEn
     else
-      lib.optionals (cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceEn != null) [
+      lib.optionals (isLinux && cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceEn != null) [
         "${mkPiperScript "en" effectiveVoiceEn cfg.speak.sampleRateEn}"
       ];
 
@@ -651,7 +656,7 @@
     if cfg.speak.commandDe != []
     then cfg.speak.commandDe
     else
-      lib.optionals (cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceDe != null) [
+      lib.optionals (isLinux && cfg.speak.engine == "piper" && cfg.speak.package != null && effectiveVoiceDe != null) [
         "${mkPiperScript "de" effectiveVoiceDe cfg.speak.sampleRateDe}"
       ];
 
@@ -1093,9 +1098,210 @@
     || cfg.coding.claudeBgWaitCeilingMs != null
     || cfg.coding.direnv != null
     || cfg.coding.agyModel != null;
+
+  clientConfigured =
+    cfg.client.apiUrl
+    != null
+    || cfg.client.dashboardUrl != null
+    || cfg.client.certDir != null
+    || cfg.client.serverCaCert != null
+    || cfg.client.preferLocalSocket != null
+    || cfg.client.hostName != null
+    || cfg.client.location != null;
+
+  nodeCapsConfigured =
+    cfg.node.capabilities.gatherContext
+    != null
+    || cfg.node.capabilities.present != null
+    || cfg.node.capabilities.dismiss != null
+    || cfg.node.capabilities.clipboardCopy != null
+    || cfg.node.capabilities.openUrl != null
+    || cfg.node.capabilities.openViewer != null
+    || cfg.node.capabilities.exec != null
+    || cfg.node.capabilities.tts != null
+    || cfg.node.capabilities.coding != null;
+
+  nodeConfigured =
+    cfg.mode
+    == "node"
+    || cfg.node.socket != null
+    || cfg.node.heartbeatSecs != null
+    || cfg.node.certRenewBeforeDays != null
+    || cfg.node.allowExec != null
+    || cfg.node.execTimeoutSecs != null
+    || cfg.node.execMaxOutputBytes != null
+    || cfg.node.locationTag != null
+    || cfg.node.presenceCmd != []
+    || nodeCapsConfigured;
 in {
   options.programs.hey-computer = {
     enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
+
+    mode = mkOption {
+      type = types.enum ["daemon" "node"];
+      default = "daemon";
+      description = ''
+        Service runtime mode: `"daemon"` runs the full local assistant daemon
+        (default, backward-compatible); `"node"` runs the thin cross-platform
+        workstation Host Node (`hey-computer node`) connecting outbound via
+        mandatory-mTLS WSS to a centralized server (`systemd` on Linux,
+        `launchd` on macOS).
+      '';
+    };
+
+    client = {
+      apiUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://api.hc.example.com";
+        description = "Base URL of the mandatory-mTLS API surface (`client.api_url`).";
+      };
+
+      dashboardUrl = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://hc.example.com";
+        description = "Base URL of the Passkey-gated web dashboard (`client.dashboard_url`).";
+      };
+
+      certDir = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Directory holding client mTLS credentials (`client.cert_dir`; empty defaults to `<state_dir>/client-pki`).";
+      };
+
+      serverCaCert = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional custom server CA certificate PEM path (`client.server_ca_cert`).";
+      };
+
+      preferLocalSocket = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Prefer the local compatibility Unix socket before dialing `api_url` (`client.prefer_local_socket`).";
+      };
+
+      hostName = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "workstation-a";
+        description = "Friendly host name stamped onto remote `OriginContext` (`client.host_name`).";
+      };
+
+      location = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "home";
+        description = "Static location tag stamped onto remote `OriginContext` (`client.location`).";
+      };
+    };
+
+    node = {
+      socket = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Local compatibility Unix socket path (`node.socket`; empty defaults to `$XDG_RUNTIME_DIR/hey-computer.sock`).";
+      };
+
+      heartbeatSecs = mkOption {
+        type = types.nullOr (types.ints.between 5 300);
+        default = null;
+        description = "Interval in seconds between presence heartbeats (`node.heartbeat_secs`, 5..=300).";
+      };
+
+      certRenewBeforeDays = mkOption {
+        type = types.nullOr (types.ints.between 1 60);
+        default = null;
+        description = "Renew the client mTLS certificate when fewer than this many days remain (`node.cert_renew_before_days`, 1..=60).";
+      };
+
+      allowExec = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Permit `Human`-lane non-root `NodeRpc::Exec` requests on this host node (`node.allow_exec`).";
+      };
+
+      execTimeoutSecs = mkOption {
+        type = types.nullOr (types.ints.between 1 600);
+        default = null;
+        description = "Default timeout in seconds for `NodeRpc::Exec` (`node.exec_timeout_secs`, 1..=600).";
+      };
+
+      execMaxOutputBytes = mkOption {
+        type = types.nullOr (types.ints.between 4096 4194304);
+        default = null;
+        description = "Maximum captured bytes per stdout/stderr stream (`node.exec_max_output_bytes`).";
+      };
+
+      locationTag = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Static location tag overriding `client.location` (`node.location_tag`).";
+      };
+
+      presenceCmd = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = "Optional command vector emitting `{locked, idle_secs, active_window_hint}` JSON (`node.presence_cmd`).";
+      };
+
+      capabilities = {
+        gatherContext = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `gather_context` capability (`node.capabilities.gather_context`).";
+        };
+
+        present = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `present` capability (`node.capabilities.present`).";
+        };
+
+        dismiss = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `dismiss` capability (`node.capabilities.dismiss`).";
+        };
+
+        clipboardCopy = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `clipboard_copy` capability (`node.capabilities.clipboard_copy`).";
+        };
+
+        openUrl = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `open_url` capability (`node.capabilities.open_url`).";
+        };
+
+        openViewer = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `open_viewer` capability (`node.capabilities.open_viewer`).";
+        };
+
+        exec = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `exec` capability (`node.capabilities.exec`).";
+        };
+
+        tts = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `tts` capability (`node.capabilities.tts`).";
+        };
+
+        coding = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `coding` capability (`node.capabilities.coding`).";
+        };
+      };
+    };
 
     package = mkOption {
       type = types.package;
@@ -1155,7 +1361,8 @@ in {
 
       waitForKeyring = mkOption {
         type = types.bool;
-        default = true;
+        default = isLinux;
+        defaultText = literalExpression "pkgs.stdenv.hostPlatform.isLinux";
         description = ''
           Wait for the Freedesktop Secret Service (`org.freedesktop.secrets`
           default collection) to unlock before warm-starting the ACP agent
@@ -1177,15 +1384,32 @@ in {
 
     systemPath = mkOption {
       type = types.listOf types.str;
-      default = [
-        "${config.home.profileDirectory}/bin"
-        "/etc/profiles/per-user/${config.home.username}/bin"
-        "/run/current-system/sw/bin"
-        "/run/wrappers/bin"
-        "/usr/local/bin"
-        "/usr/bin"
-        "/bin"
-      ];
+      default =
+        if isDarwin
+        then [
+          "${config.home.profileDirectory}/bin"
+          "/etc/profiles/per-user/${config.home.username}/bin"
+          "/run/current-system/sw/bin"
+          "/opt/homebrew/bin"
+          "/usr/local/bin"
+          "/usr/bin"
+          "/bin"
+          "/usr/sbin"
+          "/sbin"
+        ]
+        else [
+          "${config.home.profileDirectory}/bin"
+          "/etc/profiles/per-user/${config.home.username}/bin"
+          "/run/current-system/sw/bin"
+          "/run/wrappers/bin"
+          "/usr/local/bin"
+          "/usr/bin"
+          "/bin"
+        ];
+      defaultText = literalExpression ''
+        Linux: ["''${config.home.profileDirectory}/bin" "/etc/profiles/per-user/''${config.home.username}/bin" "/run/current-system/sw/bin" "/run/wrappers/bin" "/usr/local/bin" "/usr/bin" "/bin"];
+        Darwin: adds "/opt/homebrew/bin", "/usr/sbin", "/sbin" and omits "/run/wrappers/bin".
+      '';
       description = ''
         Directories searched after the packages, so both the daemon (for
         `context.desktop`) and the agent find the user's own programs (on
@@ -1336,7 +1560,8 @@ in {
     defuddle = {
       enable = mkOption {
         type = types.bool;
-        default = true;
+        default = cfg.mode == "daemon";
+        defaultText = literalExpression ''config.programs.hey-computer.mode == "daemon"'';
         description = ''
           Put `defuddle` on the agent's PATH for clean web-page Markdown
           extraction and link the bundled `defuddle` skill when
@@ -1644,7 +1869,8 @@ in {
     skills = {
       enable = mkOption {
         type = types.bool;
-        default = true;
+        default = cfg.mode == "daemon";
+        defaultText = literalExpression ''config.programs.hey-computer.mode == "daemon"'';
         description = ''
           Give the agent the bundled `hyprland-desktop` skill, the bundled
           `recall` skill when {option}`recall.enable` is set, the bundled
@@ -1690,18 +1916,19 @@ in {
         type = types.listOf types.str;
         default =
           if cfg.viewer.package == null
-          then [
-            (lib.getExe' cfg.package "hey-computer-viewer")
-            "--turn-id"
-            "{id}"
-            "{file}"
-          ]
+          then
+            lib.optionals isLinux [
+              (lib.getExe' cfg.package "hey-computer-viewer")
+              "--turn-id"
+              "{id}"
+              "{file}"
+            ]
           else [
             (lib.getExe cfg.viewer.package)
             "{file}"
           ];
         defaultText = literalExpression ''
-          ["''${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]
+          Linux: ["''${cfg.package}/bin/hey-computer-viewer" "--turn-id" "{id}" "{file}"]; Darwin: []
         '';
         description = ''
           Opens a long or rich answer: program and arguments (`{file}` is the
@@ -1786,8 +2013,11 @@ in {
       supertonic = {
         package = mkOption {
           type = types.nullOr types.package;
-          default = self.packages.${system}.tts;
-          defaultText = literalExpression "inputs.hey-computer.packages.\${system}.tts";
+          default =
+            if isLinux
+            then (self.packages.${system}.tts or null)
+            else null;
+          defaultText = literalExpression "if pkgs.stdenv.hostPlatform.isLinux then inputs.hey-computer.packages.\${system}.tts else null";
           description = "Package providing `hey-computer-tts` (warm idle-reaping `sherpa-onnx` Supertonic 3 server/client).";
         };
 
@@ -1864,8 +2094,11 @@ in {
 
       package = mkOption {
         type = types.nullOr types.package;
-        default = pkgs.piper-tts;
-        defaultText = literalExpression "pkgs.piper-tts";
+        default =
+          if isLinux
+          then (pkgs.piper-tts or null)
+          else null;
+        defaultText = literalExpression "if pkgs.stdenv.hostPlatform.isLinux then pkgs.piper-tts else null";
         description = "TTS engine package (`piper`) used when `voiceEn`, `voiceDe`, or `defaultVoices` is active.";
       };
 
@@ -2084,9 +2317,12 @@ in {
       enable = mkEnableOption "strictly read-only WhatsApp & Signal messenger bridge (`hey-computer-messenger-bridge`)";
 
       package = mkOption {
-        type = types.package;
-        default = self.packages.${system}.messenger-bridge;
-        defaultText = literalExpression "hey-computer.packages.\${system}.messenger-bridge";
+        type = types.nullOr types.package;
+        default =
+          if isLinux
+          then (self.packages.${system}.messenger-bridge or null)
+          else null;
+        defaultText = literalExpression "if pkgs.stdenv.hostPlatform.isLinux then hey-computer.packages.\${system}.messenger-bridge else null";
         description = "The `hey-computer-messenger-bridge` package wrapping `baileys-reader` and `signal-cli`.";
       };
 
@@ -2374,12 +2610,24 @@ in {
         assertion = !cfg.googleWorkspace.enable || cfg.googleWorkspace.package != null;
         message = "programs.hey-computer.googleWorkspace.enable requires programs.hey-computer.googleWorkspace.package to be non-null (provide google-workspace-mcp via an overlay or set googleWorkspace.package).";
       }
+      {
+        assertion = cfg.mode != "node" || !cfg.messengerBridge.enable;
+        message = "programs.hey-computer.messengerBridge cannot be enabled in Host Node mode (SEC-9 / AC-5).";
+      }
+      {
+        assertion = !cfg.messengerBridge.enable || (isLinux && cfg.messengerBridge.package != null);
+        message = "programs.hey-computer.messengerBridge is only supported on Linux with a non-null package.";
+      }
+      {
+        assertion = !cfg.desktopContext.enable || isLinux;
+        message = "programs.hey-computer.desktopContext is only supported on Linux (Wayland/Hyprland).";
+      }
     ];
 
     home.packages =
       [cfg.package]
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
-      ++ lib.optional cfg.messengerBridge.enable cfg.messengerBridge.package
+      ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
       ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth
       ++ lib.optional useSupertonicSpeak supertonicSpeakBin;
 
@@ -2427,7 +2675,12 @@ in {
         remarkable_command = mkIf (cfg.present.remarkableCommand != []) (mkDefault cfg.present.remarkableCommand);
         remarkable_dir = mkDefault cfg.present.remarkableDir;
         viewer = mkIf (cfg.viewer.command != []) (mkDefault (viewerLauncher ++ cfg.viewer.command));
-        clipboard = mkDefault [(lib.getExe' pkgs.wl-clipboard "wl-copy")];
+        clipboard = mkDefault (
+          if isDarwin
+          then ["/usr/bin/pbcopy"]
+          else [(lib.getExe' pkgs.wl-clipboard "wl-copy")]
+        );
+        notifier = mkIf isDarwin (mkDefault []);
         tool_icons = mkIf (cfg.toolIcons.enable || cfg.toolIcons.kinds != {} || cfg.toolIcons.commands != {}) {
           enabled = mkDefault cfg.toolIcons.enable;
           max_icons = mkDefault cfg.toolIcons.maxIcons;
@@ -2513,14 +2766,45 @@ in {
         direnv = mkIf (cfg.coding.direnv != null) (mkDefault cfg.coding.direnv);
         agy_model = mkIf (cfg.coding.agyModel != null) (mkDefault cfg.coding.agyModel);
       };
+      client = mkIf clientConfigured {
+        api_url = mkIf (cfg.client.apiUrl != null) (mkDefault cfg.client.apiUrl);
+        dashboard_url = mkIf (cfg.client.dashboardUrl != null) (mkDefault cfg.client.dashboardUrl);
+        cert_dir = mkIf (cfg.client.certDir != null) (mkDefault cfg.client.certDir);
+        server_ca_cert = mkIf (cfg.client.serverCaCert != null) (mkDefault cfg.client.serverCaCert);
+        prefer_local_socket = mkIf (cfg.client.preferLocalSocket != null) (mkDefault cfg.client.preferLocalSocket);
+        host_name = mkIf (cfg.client.hostName != null) (mkDefault cfg.client.hostName);
+        location = mkIf (cfg.client.location != null) (mkDefault cfg.client.location);
+      };
+      node = mkIf nodeConfigured {
+        enabled = mkIf (cfg.mode == "node") (mkDefault true);
+        socket = mkIf (cfg.node.socket != null) (mkDefault cfg.node.socket);
+        heartbeat_secs = mkIf (cfg.node.heartbeatSecs != null) (mkDefault cfg.node.heartbeatSecs);
+        cert_renew_before_days = mkIf (cfg.node.certRenewBeforeDays != null) (mkDefault cfg.node.certRenewBeforeDays);
+        allow_exec = mkIf (cfg.node.allowExec != null) (mkDefault cfg.node.allowExec);
+        exec_timeout_secs = mkIf (cfg.node.execTimeoutSecs != null) (mkDefault cfg.node.execTimeoutSecs);
+        exec_max_output_bytes = mkIf (cfg.node.execMaxOutputBytes != null) (mkDefault cfg.node.execMaxOutputBytes);
+        location_tag = mkIf (cfg.node.locationTag != null) (mkDefault cfg.node.locationTag);
+        presence_cmd = mkIf (cfg.node.presenceCmd != []) (mkDefault cfg.node.presenceCmd);
+        capabilities = mkIf nodeCapsConfigured {
+          gather_context = mkIf (cfg.node.capabilities.gatherContext != null) (mkDefault cfg.node.capabilities.gatherContext);
+          present = mkIf (cfg.node.capabilities.present != null) (mkDefault cfg.node.capabilities.present);
+          dismiss = mkIf (cfg.node.capabilities.dismiss != null) (mkDefault cfg.node.capabilities.dismiss);
+          clipboard_copy = mkIf (cfg.node.capabilities.clipboardCopy != null) (mkDefault cfg.node.capabilities.clipboardCopy);
+          open_url = mkIf (cfg.node.capabilities.openUrl != null) (mkDefault cfg.node.capabilities.openUrl);
+          open_viewer = mkIf (cfg.node.capabilities.openViewer != null) (mkDefault cfg.node.capabilities.openViewer);
+          exec = mkIf (cfg.node.capabilities.exec != null) (mkDefault cfg.node.capabilities.exec);
+          tts = mkIf (cfg.node.capabilities.tts != null) (mkDefault cfg.node.capabilities.tts);
+          coding = mkIf (cfg.node.capabilities.coding != null) (mkDefault cfg.node.capabilities.coding);
+        };
+      };
     };
 
     xdg.configFile."hey-computer/config.toml".source = configFile;
-    xdg.configFile."hey-computer/bridge.toml" = mkIf cfg.messengerBridge.enable {
+    xdg.configFile."hey-computer/bridge.toml" = mkIf (isLinux && cfg.mode == "daemon" && cfg.messengerBridge.enable) {
       source = bridgeConfigFile;
     };
 
-    home.activation.heyComputerMessengerBridgeStateDir = mkIf cfg.messengerBridge.enable (
+    home.activation.heyComputerMessengerBridgeStateDir = mkIf (isLinux && cfg.mode == "daemon" && cfg.messengerBridge.enable) (
       lib.hm.dag.entryAfter ["writeBoundary"] ''
         run install -d -m 700 ${lib.escapeShellArg cfg.messengerBridge.stateDir}
       ''
@@ -2532,7 +2816,7 @@ in {
       ''
     );
 
-    systemd.user.services.hey-computer = mkIf cfg.service.enable {
+    systemd.user.services.hey-computer = mkIf (isLinux && cfg.mode == "daemon" && cfg.service.enable) {
       Unit = {
         Description = "hey-computer voice assistant";
         After = ["graphical-session.target"];
@@ -2579,7 +2863,45 @@ in {
       Install.WantedBy = ["graphical-session.target"];
     };
 
-    systemd.user.services.hey-computer-tts = mkIf (useSupertonicSpeak && cfg.speak.supertonic.service.enable) {
+    systemd.user.services.hey-computer-node = mkIf (isLinux && cfg.mode == "node" && cfg.service.enable) {
+      Unit = {
+        Description = "hey-computer workstation host node";
+        After = ["graphical-session.target" "network-online.target"];
+        PartOf = ["graphical-session.target"];
+        X-Restart-Triggers = ["${configFile}"];
+      };
+      Service =
+        {
+          ExecStart = "${lib.getExe cfg.package} --config ${configFile} node";
+          Restart = "on-failure";
+          RestartSec = 2;
+          NoNewPrivileges = true;
+          Environment =
+            ["PATH=${agentPath}"]
+            ++ lib.optional (cfg.tmux.enable && cfg.tmux.tmpDir != null) "TMUX_TMPDIR=${cfg.tmux.tmpDir}"
+            ++ lib.optionals cfg.service.imageMagickLimits.enable [
+              "MAGICK_MEMORY_LIMIT=${cfg.service.imageMagickLimits.memory}"
+              "MAGICK_MAP_LIMIT=${cfg.service.imageMagickLimits.map}"
+              "MAGICK_DISK_LIMIT=${cfg.service.imageMagickLimits.disk}"
+              "MAGICK_THREAD_LIMIT=${toString cfg.service.imageMagickLimits.threads}"
+            ];
+        }
+        // lib.optionalAttrs (cfg.service.memoryHigh != null) {
+          MemoryHigh = cfg.service.memoryHigh;
+        }
+        // lib.optionalAttrs (cfg.service.memoryMax != null) {
+          MemoryMax = cfg.service.memoryMax;
+        }
+        // lib.optionalAttrs (cfg.service.memorySwapMax != null) {
+          MemorySwapMax = cfg.service.memorySwapMax;
+        }
+        // lib.optionalAttrs (cfg.service.oomPolicy != null) {
+          OOMPolicy = cfg.service.oomPolicy;
+        };
+      Install.WantedBy = ["graphical-session.target"];
+    };
+
+    systemd.user.services.hey-computer-tts = mkIf (isLinux && useSupertonicSpeak && cfg.speak.supertonic.service.enable) {
       Unit = {
         Description = "hey-computer warm idle-reaping Supertonic 3 TTS server";
         After = ["graphical-session.target"];
@@ -2615,7 +2937,7 @@ in {
       Install.WantedBy = ["graphical-session.target"];
     };
 
-    systemd.user.services.hey-computer-messenger-bridge = mkIf (cfg.messengerBridge.enable && cfg.messengerBridge.service.enable) {
+    systemd.user.services.hey-computer-messenger-bridge = mkIf (isLinux && cfg.mode == "daemon" && cfg.messengerBridge.enable && cfg.messengerBridge.service.enable) {
       Unit = {
         Description = "hey-computer strictly read-only messenger bridge (WhatsApp & Signal)";
         After = ["graphical-session.target" "network-online.target"];
@@ -2637,6 +2959,35 @@ in {
         );
       };
       Install.WantedBy = ["graphical-session.target"];
+    };
+
+    launchd.agents.hey-computer-node = mkIf (isDarwin && cfg.mode == "node" && cfg.service.enable) {
+      enable = true;
+      config = {
+        Label = "org.nix-community.home.hey-computer-node";
+        ProgramArguments = [
+          (lib.getExe cfg.package)
+          "--config"
+          "${configFile}"
+          "node"
+        ];
+        RunAtLoad = true;
+        KeepAlive = {
+          SuccessfulExit = false;
+          NetworkState = true;
+        };
+        ThrottleInterval = 5;
+        ProcessType = "Interactive";
+        EnvironmentVariables = {
+          PATH = agentPath;
+          LANG = "en_US.UTF-8";
+          XDG_CONFIG_HOME = config.xdg.configHome;
+          XDG_STATE_HOME = config.xdg.stateHome;
+          RUST_LOG = "hey_computer=info";
+        };
+        StandardOutPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-node.out.log";
+        StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/hey-computer-node.err.log";
+      };
     };
   };
 }

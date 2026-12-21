@@ -452,10 +452,12 @@ export function finishAgyLogin(code: string): Promise<{ ok: boolean }> {
   });
 }
 
-export function cancelAgyLogin(): Promise<{ ok: boolean; cancelled: boolean }> {
+export function cancelAgyLogin(
+  opts: { allowStepUpRetry?: boolean } = {}
+): Promise<{ ok: boolean; cancelled: boolean }> {
   return apiFetch<{ ok: boolean; cancelled: boolean }>('/api/v1/integrations/agy/login/cancel', {
     method: 'POST',
-    allowStepUpRetry: false,
+    allowStepUpRetry: opts.allowStepUpRetry ?? false,
   });
 }
 

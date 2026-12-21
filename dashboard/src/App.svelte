@@ -69,6 +69,21 @@
   let pushToast = $state<string | null>(null);
 
   let unsubWsState: (() => void) | null = null;
+  let unsubWsUnauthorized: (() => void) | null = null;
+
+  function clearAuthState() {
+    dashboardWs.disconnect();
+    scheduleStepUpExpiry(null);
+    if (authStatus) {
+      authStatus = {
+        ...authStatus,
+        authenticated: false,
+        step_up_active: false,
+        step_up_until_ms: undefined,
+        csrf_token: undefined,
+      };
+    }
+  }
 
   function scheduleStepUpExpiry(untilMs: number | null) {
     if (stepUpExpiryTimer !== null) {
@@ -212,23 +227,12 @@
     setStepUpUntilListener((untilMs) => {
       scheduleStepUpExpiry(untilMs);
     });
-    setUnauthenticatedHandler(() => {
-      dashboardWs.disconnect();
-      scheduleStepUpExpiry(null);
-      if (authStatus) {
-        authStatus = {
-          ...authStatus,
-          authenticated: false,
-          step_up_active: false,
-          step_up_until_ms: undefined,
-          csrf_token: undefined,
-        };
-      }
-    });
+    setUnauthenticatedHandler(clearAuthState);
 
     unsubWsState = dashboardWs.onStateChange((state) => {
       wsState = state;
     });
+    unsubWsUnauthorized = dashboardWs.onUnauthorized(clearAuthState);
 
     void registerServiceWorker();
     void refreshAuthStatus();
@@ -245,6 +249,7 @@
     setStepUpUntilListener(null);
     setUnauthenticatedHandler(null);
     unsubWsState?.();
+    unsubWsUnauthorized?.();
     dashboardWs.disconnect();
   });
 </script>
