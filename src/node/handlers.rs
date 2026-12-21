@@ -38,6 +38,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_URL_BYTES: usize = 4096;
 const PLATFORM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const COMPLETION_TITLE_TARGET_CHARS: usize = 120;
+const COMPLETION_TITLE_WIGGLE_CHARS: usize = 40;
+const COMPLETION_TITLE_MIN_OMITTED_WORDS: usize = 5;
+const COMPLETION_CLICK_TO_OPEN_BODY: &str = "Click to open";
 #[cfg(not(target_os = "macos"))]
 const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(target_os = "macos"))]
@@ -586,16 +590,200 @@ fn ok_or_failed(res: Result<(), String>) -> NodeRpcResult {
     }
 }
 
-/// Build `/usr/bin/osascript` argv for a macOS notification passing `title`
-/// and `body` strictly via AppleScript `on run argv` arguments (zero
-/// AppleScript string interpolation). When `title` is empty/whitespace, omits
-/// `with title ...` so the notification renders titleless.
+fn strip_atx_heading(line: &str) -> &str {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return line;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return line;
+    }
+    let after = &trimmed[hashes..];
+    if after.is_empty() {
+        return "";
+    }
+    if !after.starts_with([' ', '\t']) {
+        return line;
+    }
+    let inner = after.trim();
+    let without_trailing_hashes = inner.trim_end_matches('#');
+    if without_trailing_hashes.is_empty() {
+        ""
+    } else if without_trailing_hashes.len() < inner.len()
+        && without_trailing_hashes.ends_with([' ', '\t'])
+    {
+        without_trailing_hashes.trim_end()
+    } else {
+        inner
+    }
+}
+
+fn parse_fence_delimiter(line: &str) -> Option<(u8, usize, bool)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let first = match trimmed.as_bytes().first() {
+        Some(&b'`') => b'`',
+        Some(&b'~') => b'~',
+        _ => return None,
+    };
+    let run = trimmed.bytes().take_while(|&b| b == first).count();
+    if run < 3 {
+        return None;
+    }
+    let rest = &trimmed[run..];
+    // CommonMark §4.5: backtick code fences cannot contain backticks in the info string.
+    if first == b'`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, run, rest.trim().is_empty()))
+}
+
+fn normalize_completion_text(raw_text: &str) -> String {
+    let mut flattened = String::with_capacity(raw_text.len());
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    for raw_line in raw_text.lines() {
+        if let Some((marker, run, empty_info)) = parse_fence_delimiter(raw_line) {
+            match open_fence {
+                Some((open_marker, open_run)) => {
+                    if marker == open_marker && run >= open_run && empty_info {
+                        open_fence = None;
+                        continue;
+                    }
+                }
+                None => {
+                    open_fence = Some((marker, run));
+                    continue;
+                }
+            }
+        }
+        let cleaned = if open_fence.is_some() {
+            raw_line
+        } else {
+            strip_atx_heading(raw_line)
+        };
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        if !flattened.is_empty() {
+            flattened.push(' ');
+        }
+        for ch in cleaned.chars() {
+            if !ch.is_control() || ch.is_whitespace() {
+                flattened.push(ch);
+            }
+        }
+    }
+
+    present::strip_speech_markdown(&flattened)
+}
+
+/// Format an untitled answer completion for desktop notifications:
+///
+/// - Normalizes inline Markdown clutter (bold, italic, backticks, headings,
+///   links) and collapses runs of whitespace/newlines into single spaces.
+/// - Returns `(full_text, None)` (title-only, no body) when the normalized text
+///   fits within `COMPLETION_TITLE_TARGET_CHARS + COMPLETION_TITLE_WIGGLE_CHARS`
+///   or when cutting on a word boundary at `COMPLETION_TITLE_TARGET_CHARS` would
+///   omit fewer than `COMPLETION_TITLE_MIN_OMITTED_WORDS` words or at most
+///   `COMPLETION_TITLE_WIGGLE_CHARS` characters.
+/// - Otherwise trims trailing `,`, `;`, `:`, `.` from the prefix, appends
+///   `"..."`, and returns `(summary, Some("Click to open".to_string()))`.
+pub(crate) fn format_completion_notification(raw_text: &str) -> (String, Option<String>) {
+    let normalized = normalize_completion_text(raw_text);
+    let total_chars = normalized.chars().count();
+    if total_chars <= COMPLETION_TITLE_TARGET_CHARS + COMPLETION_TITLE_WIGGLE_CHARS {
+        return (normalized, None);
+    }
+
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let mut prefix = String::new();
+    let mut prefix_chars = 0usize;
+    let mut included_words = 0usize;
+
+    for word in &words {
+        let word_chars = word.chars().count();
+        let sep_chars = usize::from(included_words > 0);
+        if prefix_chars + sep_chars + word_chars <= COMPLETION_TITLE_TARGET_CHARS {
+            if included_words > 0 {
+                prefix.push(' ');
+            }
+            prefix.push_str(word);
+            prefix_chars += sep_chars + word_chars;
+            included_words += 1;
+        } else {
+            break;
+        }
+    }
+
+    if included_words == 0 {
+        let first_word = words.first().copied().unwrap_or("");
+        prefix = first_word
+            .chars()
+            .take(COMPLETION_TITLE_TARGET_CHARS.saturating_sub(3))
+            .collect();
+        let omitted_chars = total_chars.saturating_sub(prefix.chars().count());
+        if omitted_chars <= COMPLETION_TITLE_WIGGLE_CHARS {
+            return (normalized, None);
+        }
+    } else {
+        let omitted_words = words.len().saturating_sub(included_words);
+        let omitted_chars = total_chars.saturating_sub(prefix_chars).saturating_sub(1);
+        if omitted_words < COMPLETION_TITLE_MIN_OMITTED_WORDS
+            || omitted_chars <= COMPLETION_TITLE_WIGGLE_CHARS
+        {
+            return (normalized, None);
+        }
+    }
+
+    let trimmed_prefix =
+        prefix.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '.') || c.is_whitespace());
+    (
+        format!("{trimmed_prefix}..."),
+        Some(COMPLETION_CLICK_TO_OPEN_BODY.to_string()),
+    )
+}
+
+fn resolve_notification_content(item: &NodePresentation) -> (String, Option<String>) {
+    if item.kind == crate::protocol::NodePresentationKind::Completion
+        && item.title.trim().is_empty()
+    {
+        return format_completion_notification(&item.body);
+    }
+    let summary = if item.title.trim().is_empty() {
+        String::new()
+    } else {
+        item.title.clone()
+    };
+    let body = (!item.body.trim().is_empty()).then(|| item.body.clone());
+    (summary, body)
+}
+
+/// Build `/usr/bin/osascript` argv for a macOS notification passing `summary`
+/// and optional `body` strictly via AppleScript `on run argv` arguments (zero
+/// AppleScript string interpolation).
+///
+/// - When `body` is `Some(body)` and `summary` is non-empty:
+///   `display notification (item 2 of argv) with title (item 1 of argv)` with `[summary, body]`.
+/// - When `body` is `Some(body)` and `summary` is empty/whitespace:
+///   `display notification (item 1 of argv)` with `[body]`.
+/// - When `body` is `None`:
+///   `display notification (item 1 of argv)` with `[summary]` (macOS Notification
+///   Center requires a message string).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn build_macos_osascript_notification_args(title: &str, body: &str) -> Vec<String> {
-    let clean_title: String = title.chars().filter(|&c| c != '\0').collect();
-    let clean_body: String = body.chars().filter(|&c| c != '\0').collect();
-    if clean_title.trim().is_empty() {
-        vec![
+pub(crate) fn build_macos_osascript_notification_args(
+    summary: &str,
+    body: Option<&str>,
+) -> Vec<String> {
+    let clean_summary: String = summary.chars().filter(|&c| c != '\0').collect();
+    let clean_body: Option<String> = body.map(|b| b.chars().filter(|&c| c != '\0').collect());
+    match clean_body {
+        Some(b) if clean_summary.trim().is_empty() => vec![
             "-e".to_string(),
             "on run argv".to_string(),
             "-e".to_string(),
@@ -603,10 +791,9 @@ pub(crate) fn build_macos_osascript_notification_args(title: &str, body: &str) -
             "-e".to_string(),
             "end run".to_string(),
             "--".to_string(),
-            clean_body,
-        ]
-    } else {
-        vec![
+            b,
+        ],
+        Some(b) => vec![
             "-e".to_string(),
             "on run argv".to_string(),
             "-e".to_string(),
@@ -614,9 +801,19 @@ pub(crate) fn build_macos_osascript_notification_args(title: &str, body: &str) -
             "-e".to_string(),
             "end run".to_string(),
             "--".to_string(),
-            clean_title,
-            clean_body,
-        ]
+            clean_summary,
+            b,
+        ],
+        None => vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            "display notification (item 1 of argv)".to_string(),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            clean_summary,
+        ],
     }
 }
 
@@ -1184,12 +1381,7 @@ pub(crate) fn build_linux_notify_args(
         crate::protocol::NodeUrgency::Low => "--urgency=low",
         crate::protocol::NodeUrgency::Normal => "--urgency=normal",
     };
-    let summary = if item.title.trim().is_empty() {
-        String::new()
-    } else {
-        item.title.clone()
-    };
-    let escaped_body = present::escape_markup(&item.body);
+    let (summary, body_opt) = resolve_notification_content(item);
 
     let mut args = vec![
         "--app-name=Hey Computer".to_string(),
@@ -1205,7 +1397,9 @@ pub(crate) fn build_linux_notify_args(
     }
     args.push("--".to_string());
     args.push(summary);
-    args.push(escaped_body);
+    if let Some(body) = body_opt {
+        args.push(present::escape_markup(&body));
+    }
     args
 }
 
@@ -1373,7 +1567,8 @@ impl NodePlatform for SystemNodePlatform {
         #[cfg(target_os = "macos")]
         {
             Box::pin(async move {
-                let args = build_macos_osascript_notification_args(&item.title, &item.body);
+                let (summary, body_opt) = resolve_notification_content(&item);
+                let args = build_macos_osascript_notification_args(&summary, body_opt.as_deref());
                 let mut child = Command::new("/usr/bin/osascript")
                     .args(&args)
                     .stdin(Stdio::null())
@@ -1878,7 +2073,7 @@ mod tests {
     fn macos_osascript_notification_passes_strings_via_argv_without_interpolation() {
         let evil_title = "Alert\" & (do shell script \"id\") & \"";
         let evil_body = "Line1\0Line2 \"quoted\" \\backslash\\";
-        let args = build_macos_osascript_notification_args(evil_title, evil_body);
+        let args = build_macos_osascript_notification_args(evil_title, Some(evil_body));
         assert_eq!(
             &args[..7],
             &[
@@ -1894,9 +2089,9 @@ mod tests {
         assert_eq!(args[7], evil_title);
         assert_eq!(args[8], "Line1Line2 \"quoted\" \\backslash\\");
 
-        // Empty or whitespace-only title omits `with title` and passes 1 argv item.
+        // Empty or whitespace-only title with body omits `with title` and passes 1 argv item.
         for empty_title in ["", "   \t "] {
-            let titleless = build_macos_osascript_notification_args(empty_title, evil_body);
+            let titleless = build_macos_osascript_notification_args(empty_title, Some(evil_body));
             assert_eq!(
                 titleless,
                 vec![
@@ -1911,6 +2106,148 @@ mod tests {
                 ]
             );
         }
+
+        // Title-only completion (`body = None`) passes `[summary]` via 1 argv item.
+        let short_only =
+            build_macos_osascript_notification_args("Paused Spotify on workstation.", None);
+        assert_eq!(
+            short_only,
+            vec![
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                "Paused Spotify on workstation.",
+            ]
+        );
+
+        // Long completion (`body = Some("Click to open")`) passes `[summary, "Click to open"]`.
+        let long_summary = "Finished deploying all staged services across the cluster...";
+        let long_args =
+            build_macos_osascript_notification_args(long_summary, Some("Click to open"));
+        assert_eq!(
+            long_args,
+            vec![
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                long_summary,
+                "Click to open",
+            ]
+        );
+    }
+
+    #[test]
+    fn format_completion_notification_handles_short_wiggle_long_and_markdown() {
+        // 1. Short plain answer -> title-only, no body.
+        assert_eq!(
+            format_completion_notification("Paused Spotify on workstation."),
+            ("Paused Spotify on workstation.".to_string(), None)
+        );
+
+        // 2. Markdown clutter is flattened, raw `<` / `&` stay unescaped, `#42` & `# C#` preserved.
+        let md = "# Status Update ##\n\nAll **unit tests** & *checks* passed for `foo_bar` in #42 — see [docs](https://example.com/docs).\n```sh\necho <ok>\n```\n";
+        assert_eq!(
+            format_completion_notification(md),
+            (
+                "Status Update All unit tests & checks passed for foo_bar in #42 — see docs. echo <ok>"
+                    .to_string(),
+                None
+            )
+        );
+        assert_eq!(
+            format_completion_notification("# C#\nReady."),
+            ("C# Ready.".to_string(), None)
+        );
+
+        // 3. Wiggle room: 135-char and 150-char answers where cutting at 120 would chop 3-4 words
+        // stay intact as title-only (NOT cut off).
+        let borderline_135 = "Completed the background cache refresh across all primary storage nodes and verified checksum consistency for every active partition now.";
+        assert!((130..=145).contains(&borderline_135.chars().count()));
+        assert_eq!(
+            format_completion_notification(borderline_135),
+            (borderline_135.to_string(), None)
+        );
+
+        let borderline_150 = "Finished syncing the project repositories, rebuilt the local search index from scratch, and verified that all scheduled jobs remain healthy and ready.";
+        assert!((145..=160).contains(&borderline_150.chars().count()));
+        assert_eq!(
+            format_completion_notification(borderline_150),
+            (borderline_150.to_string(), None)
+        );
+
+        // 4. Wiggle room: > 160 chars total, but cutting at 120 omits fewer than 5 words (< MIN_OMITTED_WORDS).
+        let four_long_trailing_words = format!(
+            "{} configuration synchronization verification observability",
+            "word ".repeat(23).trim()
+        );
+        assert!(four_long_trailing_words.chars().count() > 160);
+        assert_eq!(
+            format_completion_notification(&four_long_trailing_words),
+            (four_long_trailing_words, None)
+        );
+
+        // 5. Wiggle room: 161 chars with exact 120-char prefix and 40-char remaining tail
+        // (`omitted_chars == 40 <= COMPLETION_TITLE_WIGGLE_CHARS`).
+        let exact_wiggle = format!(
+            "{} a1 b2 c3 d4 e5 f6 g7 h8 i9 j0 k1 l2 m345",
+            "a".repeat(120)
+        );
+        assert_eq!(exact_wiggle.chars().count(), 161);
+        assert_eq!(
+            format_completion_notification(&exact_wiggle),
+            (exact_wiggle, None)
+        );
+
+        // 6. Long answer (> 250 chars, 40+ words) with punctuation right at the cut boundary
+        // -> clean word-boundary prefix without trailing `....` or `,...`, plus `Click to open`.
+        let long_answer = "The overnight backup pipeline finished processing every database snapshot across the primary cluster, and every integrity check succeeded cleanly. \
+After verifying the manifest hashes against the archive store, the cleanup job pruned fourteen expired daily snapshots to reclaim forty gigabytes of disk space while preserving all weekly and monthly retention points for audit compliance.";
+        assert!(long_answer.chars().count() > 250);
+        assert!(long_answer.split_whitespace().count() >= 40);
+        let (summary, body) = format_completion_notification(long_answer);
+        assert_eq!(body.as_deref(), Some("Click to open"));
+        assert!(summary.ends_with("..."), "got summary: {summary:?}");
+        assert!(
+            !summary.ends_with("....")
+                && !summary.ends_with(",...")
+                && !summary.ends_with(";...")
+                && !summary.ends_with(":..."),
+            "trailing punctuation must be trimmed before ellipsis: {summary:?}"
+        );
+        let stem = summary.strip_suffix("...").unwrap();
+        assert!(stem.chars().count() <= COMPLETION_TITLE_TARGET_CHARS);
+        assert!(
+            long_answer.starts_with(stem),
+            "summary stem must be a clean prefix of normalized text: {stem:?}"
+        );
+
+        // Explicit punctuation trim check right at 120 chars.
+        let punct_at_cut = format!(
+            "{} trailing, {}",
+            "alpha ".repeat(18).trim(),
+            "more words follow here to push well past the wiggle room threshold easily today"
+        );
+        let (punct_summary, punct_body) = format_completion_notification(&punct_at_cut);
+        assert_eq!(punct_body.as_deref(), Some("Click to open"));
+        assert!(
+            punct_summary.ends_with("trailing..."),
+            "got {punct_summary:?}"
+        );
+
+        // 7. Single giant multi-byte UTF-8 first word (> 160 chars) truncates on char boundary.
+        let giant_utf8 = format!("{}…", "ä".repeat(175));
+        let (utf8_summary, utf8_body) = format_completion_notification(&giant_utf8);
+        assert_eq!(utf8_body.as_deref(), Some("Click to open"));
+        assert!(utf8_summary.ends_with("..."));
+        assert_eq!(utf8_summary.chars().count(), COMPLETION_TITLE_TARGET_CHARS);
     }
 
     #[test]
@@ -2305,7 +2642,7 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
-    async fn linux_present_empty_title_passes_empty_summary_and_click_opens_viewer() {
+    async fn linux_present_short_completion_passes_title_only_raw_summary_and_click_opens_viewer() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -2320,7 +2657,7 @@ mod tests {
         let mock_notify = dir.join("mock-notify-send");
         let mock_viewer = dir.join("mock-viewer");
 
-        // Record each argv entry as `ARG:<value>` so an empty `""` summary is unambiguous.
+        // Record each argv entry as `ARG:<value>` so positional arg count is unambiguous.
         // Emit notification ID `42` immediately, pause briefly, then emit click action `default`.
         std::fs::write(
             &mock_notify,
@@ -2371,6 +2708,7 @@ printf 'default\n'
 
         let recorded_notify = std::fs::read_to_string(&notify_args_log).unwrap();
         let argv_lines: Vec<&str> = recorded_notify.lines().collect();
+        // Short completion passes ONLY 1 positional arg after `--`, with raw unescaped summary.
         assert_eq!(
             argv_lines,
             vec![
@@ -2380,8 +2718,7 @@ printf 'default\n'
                 "ARG:--print-id",
                 "ARG:--action=default=Open",
                 "ARG:--",
-                "ARG:",
-                "ARG:Check &lt;b&gt; &amp; done",
+                "ARG:Check <b> & done",
             ]
         );
         assert!(
@@ -2404,6 +2741,223 @@ printf 'default\n'
         assert_eq!(viewer_lines, vec!["--turn-id", "77"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn linux_present_long_completion_clicks_to_open_and_speaks_full_unsummarized_body() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-node-notify-long-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let notify_args_log = dir.join("notify-args.txt");
+        let viewer_args_log = dir.join("viewer-args.txt");
+        let spoken_log = dir.join("spoken.txt");
+        let mock_notify = dir.join("mock-notify-send");
+        let mock_viewer = dir.join("mock-viewer");
+
+        std::fs::write(
+            &mock_notify,
+            format!(
+                r#"#!/bin/sh
+: > "{}"
+for a in "$@"; do
+    printf 'ARG:%s\n' "$a" >> "{}"
+done
+printf '88\n'
+sleep 0.15
+printf 'default\n'
+"#,
+                notify_args_log.display(),
+                notify_args_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_notify, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::write(
+            &mock_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                viewer_args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let speak_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("cat > \"{}\"", spoken_log.display()),
+        ];
+        let platform =
+            SystemNodePlatform::new(speak_cmd, None).with_test_bins(mock_notify, mock_viewer);
+
+        let full_body = "Finished auditing every workspace dependency and rebuilding the release artifacts across all target profiles. \
+All unit tests, integration tests, and static lint checks succeeded without regressions, and the final deployment manifest is ready for review. \
+Trailing verification sentinel phrase omega ninety nine confirmed.";
+        assert!(full_body.chars().count() > 250);
+        assert!(full_body.split_whitespace().count() >= 40);
+
+        let item = NodePresentation {
+            title: String::new(),
+            body: full_body.to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(12),
+            turn_id: Some(404),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: true,
+        };
+
+        platform.present(item).await.unwrap();
+
+        let recorded_notify = std::fs::read_to_string(&notify_args_log).unwrap();
+        let argv_lines: Vec<&str> = recorded_notify.lines().collect();
+        let (expected_summary, expected_body) = format_completion_notification(full_body);
+        assert_eq!(expected_body.as_deref(), Some("Click to open"));
+        assert_eq!(
+            argv_lines,
+            vec![
+                "ARG:--app-name=Hey Computer".to_string(),
+                "ARG:--urgency=normal".to_string(),
+                "ARG:--hint=boolean:x-hey-computer:true".to_string(),
+                "ARG:--print-id".to_string(),
+                "ARG:--action=default=Open".to_string(),
+                "ARG:--".to_string(),
+                format!("ARG:{expected_summary}"),
+                "ARG:Click to open".to_string(),
+            ]
+        );
+        assert!(!expected_summary.contains("omega ninety nine"));
+
+        // Clicking `default` still launches viewer with `--turn-id 404`.
+        let mut recorded_viewer = String::new();
+        for _ in 0..80 {
+            if let Ok(s) = std::fs::read_to_string(&viewer_args_log)
+                && !s.is_empty()
+            {
+                recorded_viewer = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            recorded_viewer.lines().collect::<Vec<_>>(),
+            vec!["--turn-id", "404"]
+        );
+
+        // Local TTS must still receive the FULL unsummarized `item.body`.
+        let mut recorded_spoken = String::new();
+        for _ in 0..80 {
+            if let Ok(s) = std::fs::read_to_string(&spoken_log)
+                && s.contains("omega ninety nine")
+            {
+                recorded_spoken = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            recorded_spoken.contains("Finished auditing every workspace dependency"),
+            "expected opening prose in TTS output, got: {recorded_spoken:?}"
+        );
+        assert!(
+            recorded_spoken
+                .contains("Trailing verification sentinel phrase omega ninety nine confirmed"),
+            "expected trailing unsummarized prose in TTS output, got: {recorded_spoken:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_notify_args_preserve_non_completion_and_explicit_titles() {
+        // Short completion -> 1 positional arg after `--`.
+        let short_completion = NodePresentation {
+            title: String::new(),
+            body: "Paused Spotify on workstation.".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(1),
+            turn_id: Some(2),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: false,
+        };
+        let short_args = build_linux_notify_args(&short_completion, None, true);
+        let dash = short_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&short_args[dash + 1..], &["Paused Spotify on workstation."]);
+
+        // Question keeps its explicit title and Pango-escaped body unchanged.
+        let question = NodePresentation {
+            title: "Question".to_string(),
+            body: "Deploy <staging> & notify?".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(3),
+            turn_id: Some(4),
+            kind: crate::protocol::NodePresentationKind::Question,
+            speak: false,
+        };
+        let q_args = build_linux_notify_args(&question, None, true);
+        let q_dash = q_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &q_args[q_dash + 1..],
+            &["Question", "Deploy &lt;staging&gt; &amp; notify?"]
+        );
+
+        // Explicit-title Notification keeps its title and Pango-escaped body unchanged.
+        let notif = NodePresentation {
+            title: "Build alert".to_string(),
+            body: "2 checks <failed> & need review".to_string(),
+            urgency: crate::protocol::NodeUrgency::Low,
+            conversation_id: Some(5),
+            turn_id: None,
+            kind: crate::protocol::NodePresentationKind::Notification,
+            speak: false,
+        };
+        let n_args = build_linux_notify_args(&notif, Some(19), false);
+        assert!(n_args.iter().any(|a| a == "--replace-id=19"));
+        assert!(!n_args.iter().any(|a| a.starts_with("--action=")));
+        let n_dash = n_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &n_args[n_dash + 1..],
+            &["Build alert", "2 checks &lt;failed&gt; &amp; need review"]
+        );
+
+        // Explicit-title Completion is NOT reformatted as titleless completion.
+        let titled_completion = NodePresentation {
+            title: "Daily Digest".to_string(),
+            body: "All tasks completed.".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(6),
+            turn_id: Some(7),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: false,
+        };
+        let tc_args = build_linux_notify_args(&titled_completion, None, true);
+        let tc_dash = tc_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &tc_args[tc_dash + 1..],
+            &["Daily Digest", "All tasks completed."]
+        );
+
+        // Non-completion notification with empty/whitespace body passes ONLY 1 positional arg.
+        let empty_body_notif = NodePresentation {
+            title: "Working…".to_string(),
+            body: "   ".to_string(),
+            urgency: crate::protocol::NodeUrgency::Low,
+            conversation_id: Some(8),
+            turn_id: None,
+            kind: crate::protocol::NodePresentationKind::Notification,
+            speak: false,
+        };
+        let eb_args = build_linux_notify_args(&empty_body_notif, None, false);
+        let eb_dash = eb_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&eb_args[eb_dash + 1..], &["Working…"]);
     }
 
     #[cfg(not(target_os = "macos"))]
