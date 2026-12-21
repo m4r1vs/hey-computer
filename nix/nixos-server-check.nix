@@ -98,10 +98,6 @@
       };
       settings = {
         automation.base_url = "http://127.0.0.1:8765";
-        server.web_push = {
-          enabled = true;
-          subject = "mailto:admin@example.com";
-        };
       };
     };
   };
@@ -412,18 +408,14 @@
     && !(lib.hasInfix "$proxy_add_x_forwarded_for" dashVhost.locations."/".extraConfig)
     && lib.hasInfix "limit_req zone=hc_auth burst=10 nodelay;" dashVhost.locations."/api/v1/auth/".extraConfig
     && lib.hasInfix "limit_req zone=hc_auth burst=10 nodelay;" dashVhost.locations."/api/v1/enroll".extraConfig
-    && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."= /api/v1/rpc".extraConfig
-    && lib.hasInfix "proxy_buffering off;" dashVhost.locations."= /api/v1/rpc/ndjson".extraConfig
-    && lib.hasInfix "proxy_cache off;" dashVhost.locations."= /api/v1/rpc/ndjson".extraConfig
-    && lib.hasInfix "proxy_http_version 1.1;" dashVhost.locations."= /api/v1/rpc/ndjson".extraConfig
-    && lib.hasInfix ''proxy_set_header Connection "";'' dashVhost.locations."= /api/v1/rpc/ndjson".extraConfig
-    && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."= /api/v1/rpc/ndjson".extraConfig
-    && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."= /api/v1/ws".extraConfig
-    && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."/api/v1/coding/".extraConfig
+    && !(dashVhost.locations ? "= /api/v1/rpc")
+    && !(dashVhost.locations ? "= /api/v1/rpc/ndjson")
+    && !(dashVhost.locations ? "= /api/v1/ws")
+    && !(dashVhost.locations ? "/api/v1/coding/")
     && lib.hasInfix "proxy_buffering off;" dashVhost.locations."~ ^/api/v1/integrations/(whatsapp|signal)/pair/stream$".extraConfig
     && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."~ ^/api/v1/integrations/(whatsapp|signal)/pair/stream$".extraConfig
   )
-  "hc.example.com Nginx vhost must enforce TLS 1.3, 25m body limit, X-Forwarded-For=$remote_addr, HSTS, auth rate-limiting, unbuffered NDJSON/SSE, and 3600s RPC/WS/PTY"; true;
+  "hc.example.com Nginx vhost must enforce TLS 1.3, 25m body limit, X-Forwarded-For=$remote_addr, HSTS, auth rate-limiting, and unbuffered pairing SSE, with no RPC/WS/PTY locations"; true;
 in
   assert evaluated;
     pkgs.runCommand "hey-computer-nixos-server-module-check" {} ''

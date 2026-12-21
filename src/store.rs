@@ -10,24 +10,24 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::attachments::AttachmentMeta;
 use crate::config::History as HistoryConfig;
-use crate::protocol::{DashboardEvent, FailReason, InputSource};
 pub use crate::protocol::{
     DraftAction, PendingQuestion, RecentThreadSummary, StatusNote, StatusNoteKind, WidgetSpec,
 };
+use crate::protocol::{FailReason, InputSource};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 12;
+pub const DB_SCHEMA_VERSION: i32 = 13;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -47,7 +47,7 @@ fn is_zero_u8(value: &u8) -> bool {
 }
 
 /// Execution lane recorded for each turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
     Thread,
@@ -84,7 +84,7 @@ impl fmt::Display for Lane {
 }
 
 /// Lifecycle state of a persisted turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
     Queued,
@@ -135,7 +135,9 @@ impl fmt::Display for TurnStatus {
 
 /// Origin recorded on each turn so `hey-computer distill` skips automated
 /// scheduled, pre-collector, and self-distillation runs.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOrigin {
     #[default]
@@ -188,7 +190,7 @@ impl TurnOrigin {
 }
 
 /// One persisted turn row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TurnRecord {
     pub id: u64,
     pub lane: Lane,
@@ -246,7 +248,7 @@ pub struct TurnRecord {
 }
 
 /// The most recent successful answer, returned by `load_last`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LastAnswer {
     #[serde(default = "default_last_answer_version")]
     pub version: u32,
@@ -480,20 +482,6 @@ enum StoreCmd {
         revoked_at: i64,
         reply: oneshot::Sender<Result<bool>>,
     },
-    UpsertWebPushSubscription {
-        sub: WebPushSubscription,
-        reply: oneshot::Sender<Result<()>>,
-    },
-    DeleteWebPushSubscription {
-        endpoint: String,
-        reply: oneshot::Sender<Result<bool>>,
-    },
-    RecordWebPushOutcome {
-        endpoint: String,
-        success: bool,
-        now_ms: i64,
-        reply: oneshot::Sender<Result<bool>>,
-    },
     Flush(oneshot::Sender<()>),
     Shutdown,
 }
@@ -507,16 +495,9 @@ enum StoreCmd {
 pub struct Store {
     tx: mpsc::UnboundedSender<StoreCmd>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    dashboard_events: Arc<OnceLock<broadcast::Sender<DashboardEvent>>>,
 }
 
 impl Store {
-    /// Attach a broadcast channel so committed mutations notify connected
-    /// dashboard WebSocket clients without polling.
-    pub fn set_dashboard_events(&self, tx: broadcast::Sender<DashboardEvent>) {
-        let _ = self.dashboard_events.set(tx);
-    }
-
     /// Open or create `<state_dir>/history.db`, apply schema migrations,
     /// recover interrupted turns, reconcile orphaned coding sessions, prune old
     /// history, and start the writer actor. Returns `(Store, initial_last_id)`.
@@ -548,17 +529,9 @@ impl Store {
         let (tx, mut rx) = mpsc::unbounded_channel::<StoreCmd>();
         let history = history.clone();
         let state_dir_owned = state_dir.to_path_buf();
-        let dashboard_events: Arc<OnceLock<broadcast::Sender<DashboardEvent>>> =
-            Arc::new(OnceLock::new());
-        let dashboard_events_actor = Arc::clone(&dashboard_events);
         let handle = std::thread::Builder::new()
             .name("hc-store".to_string())
             .spawn(move || {
-                let emit_dash = |ev: DashboardEvent| {
-                    if let Some(btx) = dashboard_events_actor.get() {
-                        let _ = btx.send(ev);
-                    }
-                };
                 let mut turns_since_prune: u64 = 0;
                 let maybe_prune = |conn: &Connection, count: &mut u64| {
                     *count += 1;
@@ -581,8 +554,6 @@ impl Store {
                         StoreCmd::CreateTurn(turn) => {
                             if let Err(e) = insert_turn(&conn, &turn) {
                                 tracing::warn!("cannot record turn {}: {e:#}", turn.id);
-                            } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                             }
                         }
                         StoreCmd::MarkRunning {
@@ -613,8 +584,6 @@ impl Store {
                                 ],
                             ) {
                                 tracing::warn!("cannot mark turn {id} running: {e}");
-                            } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                             }
                         }
                         StoreCmd::RehomeTurn {
@@ -664,8 +633,6 @@ impl Store {
                                 tracing::warn!(
                                     "cannot set pending question on turn {id}: {e}"
                                 );
-                            } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                             }
                         }
                         StoreCmd::ResolvePendingQuestion {
@@ -682,8 +649,6 @@ impl Store {
                                 tracing::warn!(
                                     "cannot resolve pending question on turn {id}: {e:#}"
                                 );
-                            } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                             }
                         }
                         StoreCmd::ClearPendingQuestion { id } => {
@@ -691,8 +656,6 @@ impl Store {
                                 tracing::warn!(
                                     "cannot clear pending question on turn {id}: {e:#}"
                                 );
-                            } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                             }
                         }
                         StoreCmd::FinishCompleted {
@@ -736,7 +699,6 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot finish turn {id}: {e}");
                             } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
@@ -756,7 +718,6 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot mark turn {id} suppressed: {e}");
                             } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
@@ -783,7 +744,6 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot mark turn {id} failed: {e}");
                             } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
@@ -810,15 +770,11 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot mark turn {id} cancelled: {e}");
                             } else {
-                                emit_dash(DashboardEvent::ThreadsChanged);
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
                         StoreCmd::CreateDraftCheckpoint { spec, reply } => {
                             let res = insert_draft_checkpoint(&conn, &spec);
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::DraftsChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::ClaimDraftCheckpoint {
@@ -833,9 +789,6 @@ impl Store {
                                 action,
                                 now_ms,
                             );
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::DraftsChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::DismissDraftsForChat {
@@ -850,9 +803,6 @@ impl Store {
                                 &chat_target,
                                 now_ms,
                             );
-                            if matches!(res, Ok(n) if n > 0) {
-                                emit_dash(DashboardEvent::DraftsChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::ListDraftCheckpoints {
@@ -876,37 +826,22 @@ impl Store {
                                 root_conv_id,
                                 project_slug.as_deref(),
                             );
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::ThreadsChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::UpsertCodingSession { record, reply } => {
                             let res = upsert_coding_session_conn(&conn, &record);
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::CodingChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::UpdateCodingSessionState { id, update, reply } => {
                             let res = update_coding_session_state_conn(&conn, &id, &update);
-                            if matches!(res, Ok(true)) {
-                                emit_dash(DashboardEvent::CodingChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::DeleteCodingSession { id, reply } => {
                             let res = delete_coding_session_conn(&conn, &id);
-                            if matches!(res, Ok(true)) {
-                                emit_dash(DashboardEvent::CodingChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::UpsertDevice { device, reply } => {
                             let res = upsert_device_conn(&conn, &device);
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::DevicesChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::UpdateDevicePresence {
@@ -925,9 +860,6 @@ impl Store {
                                 &location_tag,
                                 last_seen_at,
                             );
-                            if matches!(res, Ok(true)) {
-                                emit_dash(DashboardEvent::DevicesChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::RevokeDevice {
@@ -936,9 +868,6 @@ impl Store {
                             reply,
                         } => {
                             let res = revoke_device_conn(&conn, &id, revoked_at);
-                            if matches!(res, Ok(true)) {
-                                emit_dash(DashboardEvent::DevicesChanged);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::CreateEnrollmentToken { token, reply } => {
@@ -959,9 +888,6 @@ impl Store {
                         }
                         StoreCmd::AppendAuditEvent { event, reply } => {
                             let res = append_audit_event_conn(&conn, &event);
-                            if res.is_ok() {
-                                emit_dash(DashboardEvent::AuditAppended);
-                            }
                             let _ = reply.send(res);
                         }
                         StoreCmd::SaveWebAuthnCredential { cred, reply } => {
@@ -992,22 +918,6 @@ impl Store {
                                 revoked_at,
                             ));
                         }
-                        StoreCmd::UpsertWebPushSubscription { sub, reply } => {
-                            let _ = reply.send(upsert_web_push_subscription_conn(&conn, &sub));
-                        }
-                        StoreCmd::DeleteWebPushSubscription { endpoint, reply } => {
-                            let _ = reply.send(delete_web_push_subscription_conn(&conn, &endpoint));
-                        }
-                        StoreCmd::RecordWebPushOutcome {
-                            endpoint,
-                            success,
-                            now_ms,
-                            reply,
-                        } => {
-                            let _ = reply.send(record_web_push_outcome_conn(
-                                &conn, &endpoint, success, now_ms,
-                            ));
-                        }
                         StoreCmd::Flush(ack) => {
                             let _ = ack.send(());
                         }
@@ -1026,7 +936,6 @@ impl Store {
             Self {
                 tx,
                 thread: Arc::new(Mutex::new(Some(handle))),
-                dashboard_events,
             },
             initial_last_id,
         ))
@@ -1469,43 +1378,6 @@ impl Store {
             .send(StoreCmd::RevokeWebSession {
                 session_hash,
                 revoked_at,
-                reply,
-            })
-            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
-    }
-
-    pub async fn upsert_web_push_subscription(&self, sub: WebPushSubscription) -> Result<()> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::UpsertWebPushSubscription { sub, reply })
-            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
-    }
-
-    pub async fn delete_web_push_subscription(&self, endpoint: String) -> Result<bool> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::DeleteWebPushSubscription { endpoint, reply })
-            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
-    }
-
-    pub async fn record_web_push_outcome(
-        &self,
-        endpoint: String,
-        success: bool,
-        now_ms: i64,
-    ) -> Result<bool> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(StoreCmd::RecordWebPushOutcome {
-                endpoint,
-                success,
-                now_ms,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
@@ -2025,9 +1897,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(SCHEMA_V11)
             .context("creating centralized multi-host tables for schema v11")?;
     }
-    if version < 12 {
-        tx.execute_batch(SCHEMA_V12)
-            .context("creating web_push_subscriptions table for schema v12")?;
+    if version < 13 {
+        // Web Push was removed; drop the subscription table that schema v12 added.
+        tx.execute_batch("DROP TABLE IF EXISTS web_push_subscriptions;")
+            .context("dropping web_push_subscriptions table for schema v13")?;
     }
     tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     tx.commit()?;
@@ -2985,7 +2858,7 @@ pub fn local_today_ymd() -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallSort {
     Relevance,
@@ -3023,7 +2896,7 @@ impl Default for RecallOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RecallHit {
     pub id: u64,
     pub lane: Lane,
@@ -3819,7 +3692,7 @@ impl Default for HistoryFeedOptions {
 }
 
 /// Compact representation of an active or queued thread for Rofi / UI feeds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HistoryActiveThread {
     pub id: u64,
     pub conversation_id: u64,
@@ -3849,7 +3722,7 @@ pub struct HistoryActiveThread {
 }
 
 /// Compact single-line sanitized past conversation or turn entry for Rofi / UI feeds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HistoryItem {
     pub id: u64,
     pub conversation_id: u64,
@@ -4544,7 +4417,9 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
 }
 
 /// How scheduled job failures are delivered.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureDeliver {
     #[default]
@@ -4579,7 +4454,7 @@ impl fmt::Display for FailureDeliver {
 }
 
 /// One row from the `schedules` table (schema v3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScheduleRecord {
     pub id: u64,
     pub name: String,
@@ -5300,7 +5175,7 @@ pub fn record_schedule_skip(
 }
 
 /// Lifecycle state of a persisted stateless notification draft checkpoint (schema v5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftStatus {
     Pending,
@@ -5337,7 +5212,7 @@ impl fmt::Display for DraftStatus {
 }
 
 /// One row from the `draft_checkpoints` table (schema v5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DraftCheckpoint {
     pub id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5736,7 +5611,9 @@ pub fn rename_project_slug(state_dir: &Path, old_slug: &str, new_slug: &str) -> 
 }
 
 /// Single-writer ownership state for an orchestrated coding-CLI session (schema v6).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CodingSessionOwner {
     #[default]
@@ -5771,7 +5648,9 @@ impl fmt::Display for CodingSessionOwner {
 }
 
 /// Lifecycle state for an orchestrated coding-CLI session (schema v6).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CodingSessionStatus {
     #[default]
@@ -5825,7 +5704,7 @@ impl fmt::Display for CodingSessionStatus {
 }
 
 /// One selectable option in a pending coding-session question (`elicitation/create`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CodingQuestionOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5833,7 +5712,7 @@ pub struct CodingQuestionOption {
 }
 
 /// One structured question field extracted from an ACP `elicitation/create` form schema.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CodingQuestionItem {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5848,7 +5727,7 @@ pub struct CodingQuestionItem {
 }
 
 /// Active question awaiting user or orchestrator input on a `needs_attention` coding session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CodingPendingQuestion {
     pub message: String,
     #[serde(default)]
@@ -6404,7 +6283,7 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
 "#;
 
 /// Role assigned to an enrolled client or host node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceRole {
     HostNode,
@@ -6435,7 +6314,7 @@ impl DeviceRole {
 }
 
 /// Enrolled device or host node row from `devices` (schema v11).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeviceRecord {
     pub id: String,
     pub name: String,
@@ -6500,7 +6379,7 @@ pub struct NewEnrollmentToken {
 }
 
 /// Outcome recorded on an `audit_log` row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOutcome {
     Ok,
@@ -6528,7 +6407,7 @@ impl AuditOutcome {
 }
 
 /// Metadata-only security and execution audit entry from `audit_log`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AuditEvent {
     pub id: u64,
     pub created_at: i64,
@@ -6986,180 +6865,6 @@ fn revoke_web_session_conn(conn: &Connection, session_hash: &str, revoked_at: i6
         params![session_hash, revoked_at],
     )?;
     Ok(changed > 0)
-}
-
-/// Maximum number of Web Push subscriptions retained concurrently.
-pub const MAX_WEB_PUSH_SUBSCRIPTIONS: usize = 32;
-/// Consecutive delivery failures before a Web Push subscription is auto-pruned.
-pub const MAX_WEB_PUSH_FAILURES: i64 = 10;
-/// Error prefix returned when inserting a new subscription would exceed [`MAX_WEB_PUSH_SUBSCRIPTIONS`].
-pub const WEB_PUSH_LIMIT_ERR: &str = "web push subscription limit reached";
-
-const SCHEMA_V12: &str = r#"
-CREATE TABLE IF NOT EXISTS web_push_subscriptions (
-    endpoint TEXT PRIMARY KEY,
-    p256dh TEXT NOT NULL,
-    auth TEXT NOT NULL,
-    label TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL,
-    last_success_at INTEGER,
-    failure_count INTEGER NOT NULL DEFAULT 0
-) STRICT;
-"#;
-
-/// Persisted RFC 8291 / VAPID Web Push subscription (schema v12).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebPushSubscription {
-    pub endpoint: String,
-    pub p256dh: String,
-    pub auth: String,
-    #[serde(default)]
-    pub label: String,
-    pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_success_at: Option<i64>,
-    #[serde(default)]
-    pub failure_count: i64,
-}
-
-fn upsert_web_push_subscription_conn(conn: &Connection, sub: &WebPushSubscription) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    let exists: bool = tx
-        .query_row(
-            "SELECT 1 FROM web_push_subscriptions WHERE endpoint = ?1",
-            params![sub.endpoint],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if !exists {
-        let count: i64 =
-            tx.query_row("SELECT COUNT(*) FROM web_push_subscriptions", [], |row| {
-                row.get(0)
-            })?;
-        if count >= MAX_WEB_PUSH_SUBSCRIPTIONS as i64 {
-            bail!("{WEB_PUSH_LIMIT_ERR} (max {MAX_WEB_PUSH_SUBSCRIPTIONS})");
-        }
-    }
-    tx.execute(
-        "INSERT INTO web_push_subscriptions (
-            endpoint, p256dh, auth, label, created_at, last_success_at, failure_count
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(endpoint) DO UPDATE SET
-            p256dh = excluded.p256dh,
-            auth = excluded.auth,
-            label = excluded.label,
-            failure_count = 0",
-        params![
-            sub.endpoint,
-            sub.p256dh,
-            sub.auth,
-            sub.label,
-            sub.created_at,
-            sub.last_success_at,
-            sub.failure_count,
-        ],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn delete_web_push_subscription_conn(conn: &Connection, endpoint: &str) -> Result<bool> {
-    let changed = conn.execute(
-        "DELETE FROM web_push_subscriptions WHERE endpoint = ?1",
-        params![endpoint],
-    )?;
-    Ok(changed > 0)
-}
-
-fn record_web_push_outcome_conn(
-    conn: &Connection,
-    endpoint: &str,
-    success: bool,
-    now_ms: i64,
-) -> Result<bool> {
-    let changed = if success {
-        conn.execute(
-            "UPDATE web_push_subscriptions
-             SET last_success_at = ?2, failure_count = 0
-             WHERE endpoint = ?1",
-            params![endpoint, now_ms],
-        )?
-    } else {
-        let tx = conn.unchecked_transaction()?;
-        let updated = tx.execute(
-            "UPDATE web_push_subscriptions
-             SET failure_count = failure_count + 1
-             WHERE endpoint = ?1",
-            params![endpoint],
-        )?;
-        if updated > 0 {
-            let deleted = tx.execute(
-                "DELETE FROM web_push_subscriptions
-                 WHERE endpoint = ?1 AND failure_count >= ?2",
-                params![endpoint, MAX_WEB_PUSH_FAILURES],
-            )?;
-            if deleted > 0 {
-                tracing::info!("auto-pruned web push subscription after repeated failures");
-            }
-        }
-        tx.commit()?;
-        updated
-    };
-    Ok(changed > 0)
-}
-
-/// List all registered Web Push subscriptions ordered oldest-first.
-pub fn list_web_push_subscriptions(state_dir: &Path) -> Result<Vec<WebPushSubscription>> {
-    let Some(conn) = open_reader_connection(state_dir)? else {
-        return Ok(Vec::new());
-    };
-    let mut stmt = conn.prepare(
-        "SELECT endpoint, p256dh, auth, label, created_at, last_success_at, failure_count
-         FROM web_push_subscriptions ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(WebPushSubscription {
-            endpoint: row.get(0)?,
-            p256dh: row.get(1)?,
-            auth: row.get(2)?,
-            label: row.get(3)?,
-            created_at: row.get(4)?,
-            last_success_at: row.get(5)?,
-            failure_count: row.get(6)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// Direct synchronous helper to insert or update a Web Push subscription.
-pub fn upsert_web_push_subscription(state_dir: &Path, sub: &WebPushSubscription) -> Result<()> {
-    let mut conn = open_writer_connection(state_dir)?;
-    migrate(&mut conn)?;
-    upsert_web_push_subscription_conn(&conn, sub)
-}
-
-/// Direct synchronous helper to delete a Web Push subscription by endpoint.
-pub fn delete_web_push_subscription(state_dir: &Path, endpoint: &str) -> Result<bool> {
-    let mut conn = open_writer_connection(state_dir)?;
-    migrate(&mut conn)?;
-    delete_web_push_subscription_conn(&conn, endpoint)
-}
-
-/// Direct synchronous helper to record a delivery success or failure outcome.
-pub fn record_web_push_outcome(
-    state_dir: &Path,
-    endpoint: &str,
-    success: bool,
-    now_ms: i64,
-) -> Result<bool> {
-    let mut conn = open_writer_connection(state_dir)?;
-    migrate(&mut conn)?;
-    record_web_push_outcome_conn(&conn, endpoint, success, now_ms)
 }
 
 #[cfg(test)]
@@ -10446,210 +10151,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v11_to_v12_preserving_rows_and_manages_web_push_subscriptions() {
-        let dir = scratch("v11-to-v12");
-        let now = unix_timestamp_ms();
-        {
-            let mut conn = open_writer_connection(&dir).unwrap();
-            migrate(&mut conn).unwrap();
-            // Seed v11 rows, drop v12 table, and rewind user_version to 11.
-            conn.execute(
-                "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
-                 VALUES (77, 'thread', 'completed', 'fast', 77, ?1, 'v11 req', 'v11 ans')",
-                params![now],
+    async fn migrates_v11_and_v12_to_v13_preserving_rows_and_dropping_web_push_table() {
+        // The table schema v12 created for Web Push, rebuilt here because the
+        // current migration no longer creates it.
+        const LEGACY_WEB_PUSH_TABLE: &str = "CREATE TABLE web_push_subscriptions (
+            endpoint TEXT PRIMARY KEY,
+            p256dh TEXT NOT NULL,
+            auth TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            last_success_at INTEGER,
+            failure_count INTEGER NOT NULL DEFAULT 0
+        ) STRICT;";
+
+        fn has_web_push_table(conn: &Connection) -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'web_push_subscriptions'",
+                [],
+                |r| r.get::<_, i64>(0),
             )
-            .unwrap();
-            upsert_device_conn(
-                &conn,
-                &NewDevice {
-                    id: "dev-v11".to_string(),
-                    name: "workstation-v11".to_string(),
-                    role: DeviceRole::HostNode,
-                    platform: "linux".to_string(),
-                    cert_serial: Some("SER-V11".to_string()),
-                    cert_fingerprint: Some("FP-V11".to_string()),
-                    capabilities: vec!["present".to_string()],
-                    created_at: now,
-                },
-            )
-            .unwrap();
-            conn.execute_batch("DROP TABLE web_push_subscriptions;")
-                .unwrap();
-            conn.pragma_update(None, "user_version", 11).unwrap();
-        }
-
-        let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        assert_eq!(last_id, 77);
-        {
-            let conn = open_reader_connection(&dir).unwrap().unwrap();
-            let ver: i32 = conn
-                .query_row("PRAGMA user_version;", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(ver, 12);
-        }
-        assert_eq!(get_turn(&dir, 77).unwrap().unwrap().answer, "v11 ans");
-        assert_eq!(
-            get_device(&dir, "dev-v11").unwrap().unwrap().name,
-            "workstation-v11"
-        );
-
-        // CRUD via Store actor and direct query helpers.
-        store
-            .upsert_web_push_subscription(WebPushSubscription {
-                endpoint: "https://push.example.com/sub/1".to_string(),
-                p256dh: "p256dh-key-1".to_string(),
-                auth: "auth-secret-1".to_string(),
-                label: "Phone".to_string(),
-                created_at: now,
-                last_success_at: None,
-                failure_count: 0,
-            })
-            .await
-            .unwrap();
-        let subs = list_web_push_subscriptions(&dir).unwrap();
-        assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].label, "Phone");
-        assert_eq!(subs[0].failure_count, 0);
-
-        assert!(
-            store
-                .record_web_push_outcome(
-                    "https://push.example.com/sub/1".to_string(),
-                    false,
-                    now + 10
-                )
-                .await
-                .unwrap()
-        );
-        let subs = list_web_push_subscriptions(&dir).unwrap();
-        assert_eq!(subs[0].failure_count, 1);
-        assert_eq!(subs[0].last_success_at, None);
-
-        assert!(
-            store
-                .record_web_push_outcome(
-                    "https://push.example.com/sub/1".to_string(),
-                    true,
-                    now + 20
-                )
-                .await
-                .unwrap()
-        );
-        let subs = list_web_push_subscriptions(&dir).unwrap();
-        assert_eq!(subs[0].failure_count, 0);
-        assert_eq!(subs[0].last_success_at, Some(now + 20));
-
-        assert!(
-            store
-                .delete_web_push_subscription("https://push.example.com/sub/1".to_string())
-                .await
-                .unwrap()
-        );
-        assert!(list_web_push_subscriptions(&dir).unwrap().is_empty());
-
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn web_push_subscription_cap_and_failure_auto_prune() {
-        let dir = scratch("web-push-cap-prune");
-        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        let now = unix_timestamp_ms();
-
-        for i in 0..MAX_WEB_PUSH_SUBSCRIPTIONS {
-            store
-                .upsert_web_push_subscription(WebPushSubscription {
-                    endpoint: format!("https://203.0.113.10/sub/{i}"),
-                    p256dh: format!("p256dh-{i}"),
-                    auth: format!("auth-{i}"),
-                    label: format!("dev-{i}"),
-                    created_at: now + i as i64,
-                    last_success_at: None,
-                    failure_count: 0,
-                })
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            list_web_push_subscriptions(&dir).unwrap().len(),
-            MAX_WEB_PUSH_SUBSCRIPTIONS
-        );
-
-        // 33rd new endpoint is rejected atomically.
-        let err = store
-            .upsert_web_push_subscription(WebPushSubscription {
-                endpoint: "https://203.0.113.10/sub/overflow".to_string(),
-                p256dh: "p256dh-over".to_string(),
-                auth: "auth-over".to_string(),
-                label: "overflow".to_string(),
-                created_at: now + 999,
-                last_success_at: None,
-                failure_count: 0,
-            })
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains(WEB_PUSH_LIMIT_ERR));
-        assert_eq!(
-            list_web_push_subscriptions(&dir).unwrap().len(),
-            MAX_WEB_PUSH_SUBSCRIPTIONS
-        );
-
-        // Updating an existing endpoint at cap succeeds and resets failure_count.
-        store
-            .upsert_web_push_subscription(WebPushSubscription {
-                endpoint: "https://203.0.113.10/sub/0".to_string(),
-                p256dh: "p256dh-0-updated".to_string(),
-                auth: "auth-0-updated".to_string(),
-                label: "updated-0".to_string(),
-                created_at: now,
-                last_success_at: None,
-                failure_count: 0,
-            })
-            .await
-            .unwrap();
-        let first = list_web_push_subscriptions(&dir)
             .unwrap()
-            .into_iter()
-            .find(|s| s.endpoint == "https://203.0.113.10/sub/0")
-            .unwrap();
-        assert_eq!(first.label, "updated-0");
-
-        // 9 consecutive failures keep the subscription; the 10th auto-deletes it.
-        let failing_ep = "https://203.0.113.10/sub/1".to_string();
-        for step in 1..MAX_WEB_PUSH_FAILURES {
-            assert!(
-                store
-                    .record_web_push_outcome(failing_ep.clone(), false, now + step)
-                    .await
-                    .unwrap()
-            );
-            let sub = list_web_push_subscriptions(&dir)
-                .unwrap()
-                .into_iter()
-                .find(|s| s.endpoint == failing_ep)
-                .expect("subscription should still exist before reaching failure cap");
-            assert_eq!(sub.failure_count, step);
+                > 0
         }
-        assert!(
-            store
-                .record_web_push_outcome(failing_ep.clone(), false, now + MAX_WEB_PUSH_FAILURES)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !list_web_push_subscriptions(&dir)
-                .unwrap()
-                .iter()
-                .any(|s| s.endpoint == failing_ep),
-            "subscription must be auto-deleted once failure_count >= 10"
-        );
-        assert_eq!(
-            list_web_push_subscriptions(&dir).unwrap().len(),
-            MAX_WEB_PUSH_SUBSCRIPTIONS - 1
-        );
 
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        for from_version in [11, 12] {
+            let dir = scratch(&format!("v{from_version}-to-v13"));
+            let now = unix_timestamp_ms();
+            {
+                let mut conn = open_writer_connection(&dir).unwrap();
+                migrate(&mut conn).unwrap();
+                // Seed rows, then rewind to the legacy layout and user_version.
+                conn.execute(
+                    "INSERT INTO turns (id, lane, status, profile, conversation_id, created_at, request, answer)
+                     VALUES (77, 'thread', 'completed', 'fast', 77, ?1, 'legacy req', 'legacy ans')",
+                    params![now],
+                )
+                .unwrap();
+                upsert_device_conn(
+                    &conn,
+                    &NewDevice {
+                        id: "dev-legacy".to_string(),
+                        name: "workstation-legacy".to_string(),
+                        role: DeviceRole::HostNode,
+                        platform: "linux".to_string(),
+                        cert_serial: Some("SER-LEGACY".to_string()),
+                        cert_fingerprint: Some("FP-LEGACY".to_string()),
+                        capabilities: vec!["present".to_string()],
+                        created_at: now,
+                    },
+                )
+                .unwrap();
+                if from_version == 12 {
+                    conn.execute_batch(LEGACY_WEB_PUSH_TABLE).unwrap();
+                    conn.execute(
+                        "INSERT INTO web_push_subscriptions (endpoint, p256dh, auth, created_at)
+                         VALUES ('https://push.example.com/sub/1', 'key', 'secret', ?1)",
+                        params![now],
+                    )
+                    .unwrap();
+                    assert!(has_web_push_table(&conn));
+                }
+                conn.pragma_update(None, "user_version", from_version)
+                    .unwrap();
+            }
+
+            let (store, last_id) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+            assert_eq!(last_id, 77);
+            {
+                let conn = open_reader_connection(&dir).unwrap().unwrap();
+                let ver: i32 = conn
+                    .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(ver, 13);
+                assert!(
+                    !has_web_push_table(&conn),
+                    "web_push_subscriptions must not survive migration from v{from_version}"
+                );
+            }
+            assert_eq!(get_turn(&dir, 77).unwrap().unwrap().answer, "legacy ans");
+            assert_eq!(
+                get_device(&dir, "dev-legacy").unwrap().unwrap().name,
+                "workstation-legacy"
+            );
+
+            store.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

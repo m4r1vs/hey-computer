@@ -28,7 +28,7 @@ const MAX_HUB_READ_BYTES: usize = 256 * 1024;
 
 /// Strictly agent-facing configuration stored in `<state_dir>/projects/<slug>/agent.toml`
 /// (mode `0600`). Never duplicates Obsidian frontmatter fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AgentProjectConfig {
     pub schema_version: u32,
@@ -58,7 +58,7 @@ impl Default for AgentProjectConfig {
 }
 
 /// One Markdown sub-page inside a project's Obsidian `project_dir`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectSubpage {
     pub name: String,
     pub title: String,
@@ -70,7 +70,7 @@ pub struct ProjectSubpage {
 
 /// Complete view of a project combining vault metadata, private agent state,
 /// scoped memory snapshot, hub body, sub-pages, and reference docs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectDetail {
     pub summary: ProjectSummary,
     pub agent: AgentProjectConfig,

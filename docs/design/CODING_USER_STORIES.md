@@ -1,5 +1,7 @@
 # Projects & Coding-CLI Integration — User Stories
 
+> **Historical design notes.** This document was written before hey-computer was centralized into a server, host nodes and clients. It is kept for context and is not a description of the current system (for example, it refers to history schema v5/v6; the current schema is v13). For how things work now, see [README.md](../../README.md) and [docs/CENTRALIZED_ARCHITECTURE.md](../CENTRALIZED_ARCHITECTURE.md).
+
 > **Scope:** Wave 5, Track 3 of `TODO.md` — first-class **Projects** in `hey-computer` and bidirectional **Coding CLI** (`claude-code` and plain `agy`) integration.
 > **POV:** All scenarios are written from Marius's first-person point of view on his Hyprland / Rofi / Ghostty / `tmux` / Obsidian / Linear / GitLab / Slack setup.
 > **UI Naming:** User-facing launchers and labels use **"Ask Computer"** (`Ask Computer Projects`, `Ask Computer Coding History`).

@@ -8,7 +8,6 @@ import {
   getCsrfToken,
   getIntegrationsHealth,
   registerTabletDevice,
-  rpc,
   saveSpotifyCredentials,
   setCsrfToken,
   setStepUpActiveListener,
@@ -60,9 +59,9 @@ describe('api.ts', () => {
 
     await apiFetch('/api/v1/devices', { method: 'GET' });
     await apiFetch('/api/v1/devices/dev-1/revoke', { method: 'POST' });
-    await apiFetch('/api/v1/push/subscribe', {
+    await apiFetch('/api/v1/devices/dev-1', {
       method: 'DELETE',
-      body: JSON.stringify({ endpoint: 'https://push.example.com/1' }),
+      body: JSON.stringify({ reason: 'cleanup' }),
     });
 
     expect(seenHeaders).toEqual([
@@ -120,28 +119,6 @@ describe('api.ts', () => {
 
     expect(stepUp).toHaveBeenCalledTimes(1);
     expect(calls).toBe(2);
-  });
-
-  it('detects step-up error replies on /api/v1/rpc and retries once', async () => {
-    let calls = 0;
-    globalThis.fetch = vi.fn(async () => {
-      calls += 1;
-      if (calls === 1) {
-        return jsonResponse(200, {
-          type: 'error',
-          message: 'mutating coding RPC requires fresh passkey step-up authentication',
-        });
-      }
-      return jsonResponse(200, { type: 'ok', message: 'stopped' });
-    }) as typeof fetch;
-
-    const stepUp = vi.fn(async () => true);
-    setStepUpHandler(stepUp);
-
-    const reply = await rpc({ type: 'coding_stop', id: 'cs-1' });
-    expect(stepUp).toHaveBeenCalledTimes(1);
-    expect(calls).toBe(2);
-    expect(reply).toEqual({ type: 'ok', message: 'stopped' });
   });
 
   it('clears in-memory CSRF token and triggers unauthenticated handler on 401', async () => {

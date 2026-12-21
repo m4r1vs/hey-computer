@@ -1,7 +1,10 @@
-//! hey-computer: a voice assistant daemon that keeps one ACP agent warm.
+//! hey-computer: a voice assistant that keeps one ACP agent warm.
 //!
-//! One binary, two roles: `daemon` owns the agent and the socket, every other
-//! subcommand is a client that talks to it over the socket and exits.
+//! One binary, several roles: `daemon` owns the agent and the socket (and, with
+//! `[server].enabled`, serves the device API and the dashboard), `node` is the
+//! workstation host node that owns the local socket and proxies it to a server,
+//! and every other subcommand is a client that talks to the socket or the
+//! server's API and exits.
 
 use std::ffi::OsString;
 use std::fs::{OpenOptions, Permissions};
@@ -1219,6 +1222,8 @@ enum DebugCommand {
     },
     /// Show an answer the way the daemon would.
     Present { text: Vec<String> },
+    /// Print the OpenAPI 3.1 document of the device API (`docs/openapi.json`).
+    Openapi,
     /// Act as a scripted ACP agent, for tests.
     MockAgent {
         script: PathBuf,
@@ -1347,6 +1352,16 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         let identity =
             mock::Identity::detect(gemini_dir.as_deref(), cloud_code_endpoint.as_deref());
         mock::run(script, log.clone(), identity).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // Needs no config file, daemon or network; `print!` keeps stdout
+    // byte-identical to the committed file.
+    if let Command::Debug {
+        what: DebugCommand::Openapi,
+    } = &cli.command
+    {
+        let doc = hey_computer::server::openapi::openapi_document();
+        print!("{}", hey_computer::server::openapi::to_pretty_string(&doc));
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1797,7 +1812,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     debug::present(&config, text_or_stdin(text).await?).await?;
                     true
                 }
-                DebugCommand::MockAgent { .. } => unreachable!("handled above"),
+                DebugCommand::MockAgent { .. } | DebugCommand::Openapi => {
+                    unreachable!("handled above")
+                }
             };
             Ok(if ok {
                 ExitCode::SUCCESS
@@ -2055,60 +2072,6 @@ fn should_detach_viewer(detach: bool, foreground: bool) -> bool {
                 .is_some_and(|v| v == "1"))
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn build_macos_dashboard_view_url(
-    dashboard_url: &str,
-    opts: &ViewerLaunchArgs<'_>,
-) -> Result<url::Url> {
-    if let Some(file) = opts.file {
-        anyhow::bail!(
-            "cannot open local file {} in the web dashboard; install hey-computer-viewer or set [present].viewer",
-            file.display()
-        );
-    }
-    let base = dashboard_url.trim();
-    if base.is_empty() {
-        anyhow::bail!(
-            "no native viewer found (install hey-computer-viewer or set [present].viewer) and [client].dashboard_url is not configured"
-        );
-    }
-    node::handlers::validate_open_url(base)
-        .map_err(|msg| anyhow::anyhow!("invalid [client].dashboard_url: {msg}"))?;
-    let trimmed = base.trim_end_matches('/');
-    let route = if let Some(id) = opts.turn_id {
-        format!("/#/threads/{id}")
-    } else if opts.schedule.is_some() || opts.schedules {
-        "/#/schedules".to_string()
-    } else if opts.memory {
-        "/#/memory".to_string()
-    } else if let Some(slug) = opts.project {
-        projects::validate_slug(slug)?;
-        format!("/#/projects/{slug}")
-    } else {
-        "/#/threads".to_string()
-    };
-    let target = format!("{trimmed}{route}");
-    node::handlers::validate_open_url(&target)
-        .map_err(|msg| anyhow::anyhow!("invalid dashboard viewer URL: {msg}"))
-}
-
-#[cfg(target_os = "macos")]
-async fn open_macos_dashboard_url(url: &url::Url) -> Result<()> {
-    use std::process::Stdio;
-    let status = tokio::process::Command::new("/usr/bin/open")
-        .arg(url.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .with_context(|| format!("launching /usr/bin/open for {}", url.as_str()))?;
-    if !status.success() {
-        anyhow::bail!("/usr/bin/open exited with {status}");
-    }
-    Ok(())
-}
-
 fn build_foreground_viewer_command(
     present_viewer: &[String],
     resolved_bin: &Path,
@@ -2250,10 +2213,9 @@ async fn view_cmd(
         let native_viewer_available =
             !config.present.viewer.is_empty() || distill::find_viewer_binary().is_some();
         if !native_viewer_available {
-            let url = build_macos_dashboard_view_url(&config.client.dashboard_url, &launch_args)?;
-            open_macos_dashboard_url(&url).await?;
-            println!("opened {} in dashboard", url.as_str());
-            return Ok(ExitCode::SUCCESS);
+            anyhow::bail!(
+                "no native viewer found (install hey-computer-viewer or set [present].viewer)"
+            );
         }
     }
 
@@ -3382,18 +3344,6 @@ async fn tasks(
                 return Ok(ExitCode::FAILURE);
             }
             let viewer_cfg = present::viewer_config_with_fallback(&config.present, row.id);
-            #[cfg(target_os = "macos")]
-            if viewer_cfg.viewer.is_empty() {
-                let url = build_macos_dashboard_view_url(
-                    &config.client.dashboard_url,
-                    &ViewerLaunchArgs {
-                        turn_id: Some(row.id),
-                        ..ViewerLaunchArgs::default()
-                    },
-                )?;
-                open_macos_dashboard_url(&url).await?;
-                return Ok(ExitCode::SUCCESS);
-            }
             let answers = ipc::runtime_dir()?.join("hey-computer");
             present::open_answer(&viewer_cfg, &answers, row.id, &row.answer, &row.denied).await?;
             Ok(ExitCode::SUCCESS)
@@ -7274,98 +7224,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn macos_dashboard_view_url_maps_routes_and_rejects_local_files() {
-        let base = "https://hc.example.com/";
-
-        let thread_url = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                turn_id: Some(42),
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(thread_url.as_str(), "https://hc.example.com/#/threads/42");
-
-        let sched_url = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                schedule: Some("morning"),
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(sched_url.as_str(), "https://hc.example.com/#/schedules");
-
-        let scheds_url = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                schedules: true,
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(scheds_url.as_str(), "https://hc.example.com/#/schedules");
-
-        let mem_url = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                memory: true,
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(mem_url.as_str(), "https://hc.example.com/#/memory");
-
-        let proj_url = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                project: Some("demo-app"),
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            proj_url.as_str(),
-            "https://hc.example.com/#/projects/demo-app"
-        );
-
-        let default_url =
-            build_macos_dashboard_view_url(base, &ViewerLaunchArgs::default()).unwrap();
-        assert_eq!(default_url.as_str(), "https://hc.example.com/#/threads");
-
-        // Local file cannot be opened in web dashboard.
-        let file_err = build_macos_dashboard_view_url(
-            base,
-            &ViewerLaunchArgs {
-                file: Some(Path::new("/tmp/note.md")),
-                ..ViewerLaunchArgs::default()
-            },
-        )
-        .unwrap_err();
-        assert!(file_err.to_string().contains("local file"), "{file_err:#}");
-
-        // Invalid project slug is rejected.
-        assert!(
-            build_macos_dashboard_view_url(
-                base,
-                &ViewerLaunchArgs {
-                    project: Some("../escape"),
-                    ..ViewerLaunchArgs::default()
-                },
-            )
-            .is_err()
-        );
-
-        // Missing or disallowed dashboard URL is rejected.
-        assert!(build_macos_dashboard_view_url("", &ViewerLaunchArgs::default()).is_err());
-        assert!(
-            build_macos_dashboard_view_url("javascript:alert(1)", &ViewerLaunchArgs::default())
-                .is_err()
-        );
     }
 
     #[test]

@@ -25,8 +25,8 @@ use crate::notify_filter::{
 };
 use crate::present::{self, Desktop, Presentation, Presenter};
 use crate::protocol::{
-    self, Actor, DashboardEvent, DraftAction, FailReason, InputSource, MAX_PROMPT_TEXT_BYTES,
-    MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request,
+    self, Actor, DraftAction, FailReason, InputSource, MAX_PROMPT_TEXT_BYTES, MAX_REQUEST_LINE,
+    NotifyReleaseAction, Reply, Request,
 };
 use crate::scheduler::{self, SchedulerHandle};
 use crate::store::{self, CheckpointClaim, DraftStatus, NewDraftCheckpoint, Store};
@@ -100,10 +100,6 @@ pub(crate) struct DaemonServices {
     pub(crate) caller_tokens: Arc<crate::server::caller_auth::CallerTokenRegistry>,
     pub pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
     pub(crate) revoked_device_tx: tokio::sync::broadcast::Sender<String>,
-    pub(crate) revoked_web_session_tx: tokio::sync::broadcast::Sender<String>,
-    pub(crate) dashboard_events_tx: tokio::sync::broadcast::Sender<DashboardEvent>,
-    pub(crate) push_sink: Option<Arc<dyn crate::server::push::OfflinePushSink>>,
-    pub(crate) vapid_keys: Option<Arc<crate::server::push::VapidKeys>>,
     pub(crate) health_cache: Arc<crate::server::health::HealthCache>,
     pub(crate) pairing: Arc<crate::server::pairing::PairingManager>,
     pub(crate) oauth: Arc<crate::server::oauth::PendingOAuthStore>,
@@ -132,13 +128,6 @@ impl DaemonServices {
 pub(crate) enum CallerTrust {
     LocalUnix,
     MtlsDevice(crate::server::auth::AuthenticatedDevice),
-    WebSession {
-        #[allow(dead_code)]
-        credential_id: String,
-        /// SHA-256 session hash (NEVER logged).
-        session_hash: String,
-        step_up_active: bool,
-    },
     SandboxCaller {
         session_id: String,
         sandbox_id: String,
@@ -151,15 +140,6 @@ impl std::fmt::Debug for CallerTrust {
         match self {
             Self::LocalUnix => f.write_str("CallerTrust::LocalUnix"),
             Self::MtlsDevice(dev) => f.debug_tuple("CallerTrust::MtlsDevice").field(dev).finish(),
-            Self::WebSession {
-                credential_id,
-                step_up_active,
-                ..
-            } => f
-                .debug_struct("CallerTrust::WebSession")
-                .field("credential_id", credential_id)
-                .field("step_up_active", step_up_active)
-                .finish_non_exhaustive(),
             Self::SandboxCaller {
                 session_id,
                 sandbox_id,
@@ -178,7 +158,6 @@ impl CallerTrust {
     fn is_admin_authorized(&self) -> bool {
         match self {
             Self::LocalUnix => true,
-            Self::WebSession { step_up_active, .. } => *step_up_active,
             Self::MtlsDevice(_) | Self::SandboxCaller { .. } => false,
         }
     }
@@ -187,7 +166,6 @@ impl CallerTrust {
         match self {
             Self::LocalUnix => "local_unix",
             Self::MtlsDevice(_) => "mtls",
-            Self::WebSession { .. } => "webauthn",
             Self::SandboxCaller { .. } => "sandbox_caller",
         }
     }
@@ -355,47 +333,12 @@ pub async fn serve_with_full_deps_ready_and_backends(
     tracing::info!("listening on {}", socket.display());
 
     let config = Arc::new(config);
-    let (dashboard_events_tx, _) = tokio::sync::broadcast::channel::<DashboardEvent>(128);
-    store.set_dashboard_events(dashboard_events_tx.clone());
-    let (vapid_keys, push_sink): (
-        Option<Arc<crate::server::push::VapidKeys>>,
-        Option<Arc<dyn crate::server::push::OfflinePushSink>>,
-    ) = if config.server.web_push.enabled {
-        let vapid_dir = config.server.web_push.effective_vapid_dir(&paths.state_dir);
-        let keys = match crate::server::push::VapidKeys::load_or_init(&vapid_dir) {
-            Ok(k) => Arc::new(k),
-            Err(e) => {
-                store.shutdown().await;
-                let _ = std::fs::remove_file(socket);
-                return Err(e.context("initializing VAPID keys for server.web_push"));
-            }
-        };
-        let sink = match crate::server::push::WebPushSink::new(
-            paths.state_dir.clone(),
-            store.clone(),
-            Arc::clone(&keys),
-            config.server.web_push.subject.clone(),
-        ) {
-            Ok(s) => Arc::new(s) as Arc<dyn crate::server::push::OfflinePushSink>,
-            Err(e) => {
-                store.shutdown().await;
-                let _ = std::fs::remove_file(socket);
-                return Err(e.context("initializing WebPushSink"));
-            }
-        };
-        (Some(keys), Some(sink))
-    } else {
-        (None, None)
-    };
     let nodes = Arc::new(crate::server::nodes::NodeRegistry::new(
         store.clone(),
         crate::policy::Policy::new(&config.permissions.deny),
     ));
-    let mut multi_presenter =
+    let multi_presenter =
         crate::server::routing::MultiHostPresenter::new(Arc::clone(&presenter), Arc::clone(&nodes));
-    if let Some(ref sink) = push_sink {
-        multi_presenter = multi_presenter.with_push_sink(Arc::clone(sink));
-    }
     let presenter: Arc<dyn Presenter> = Arc::new(multi_presenter);
     let health_cache = Arc::new(crate::server::health::HealthCache::new());
     let (handle, mut conductor) = conductor::spawn_with_full_deps(
@@ -409,10 +352,8 @@ pub async fn serve_with_full_deps_ready_and_backends(
     );
     {
         let health_cache = Arc::clone(&health_cache);
-        let dashboard_events_tx = dashboard_events_tx.clone();
         handle.set_agent_state_callback(Arc::new(move |_| {
             health_cache.invalidate();
-            let _ = dashboard_events_tx.send(DashboardEvent::HealthChanged);
         }));
     }
     let (sched_handle, sched_task) = scheduler::spawn(
@@ -474,7 +415,6 @@ pub async fn serve_with_full_deps_ready_and_backends(
             Some(Arc::clone(&coding) as Arc<dyn crate::server::pty_ws::PtyAttachBackend>)
         });
     let (revoked_device_tx, _) = tokio::sync::broadcast::channel(64);
-    let (revoked_web_session_tx, _) = tokio::sync::broadcast::channel(64);
     let pairing = Arc::new(crate::server::pairing::PairingManager::new());
     let services = DaemonServices {
         config: Arc::clone(&config),
@@ -490,10 +430,6 @@ pub async fn serve_with_full_deps_ready_and_backends(
         caller_tokens,
         pty_backend: effective_pty_backend,
         revoked_device_tx,
-        revoked_web_session_tx,
-        dashboard_events_tx,
-        push_sink,
-        vapid_keys,
         health_cache,
         pairing: Arc::clone(&pairing),
         oauth: Arc::new(crate::server::oauth::PendingOAuthStore::new()),
@@ -923,9 +859,6 @@ async fn dispatch_request_inner(
         }
         Request::ScheduleReload => {
             scheduler.reload();
-            let _ = svc
-                .dashboard_events_tx
-                .send(DashboardEvent::SchedulesChanged);
             send_reply(
                 &reply_tx,
                 Reply::Ok {
@@ -935,17 +868,11 @@ async fn dispatch_request_inner(
             .await
         }
         Request::ScheduleRun { target } => match scheduler.run_now(target).await {
-            Ok(message) => {
-                let _ = svc
-                    .dashboard_events_tx
-                    .send(DashboardEvent::SchedulesChanged);
-                send_reply(&reply_tx, Reply::Ok { message }).await
-            }
+            Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
             Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
         Request::MemoryReload => {
             handle.reload_memory().await;
-            let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
             send_reply(
                 &reply_tx,
                 Reply::Ok {
@@ -1125,10 +1052,6 @@ async fn dispatch_request_inner(
                         }
                         Some(ctx)
                     }
-                    CallerTrust::WebSession { .. } => origin.map(|mut ctx| {
-                        ctx.device_id = None;
-                        ctx
-                    }),
                     CallerTrust::SandboxCaller { .. } => None,
                     CallerTrust::LocalUnix => origin,
                 },
@@ -1619,7 +1542,7 @@ async fn dispatch_request_inner(
 
             let origin_device_id = match &trust {
                 CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
-                CallerTrust::WebSession { .. } | CallerTrust::SandboxCaller { .. } => None,
+                CallerTrust::SandboxCaller { .. } => None,
                 CallerTrust::LocalUnix => effective_parent_turn_id.and_then(|tid| {
                     handle.turn_origin_device_id(tid).or_else(|| {
                         store::get_turn(&svc.state_dir, tid)
@@ -1635,7 +1558,6 @@ async fn dispatch_request_inner(
                 &trust,
                 effective_parent_turn_id,
                 from_agent_turn,
-                true,
                 CodingAuthScope::Start {
                     target: target.as_deref(),
                 },
@@ -1750,7 +1672,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -1788,7 +1709,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                true,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -1836,7 +1756,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                true,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -1921,7 +1840,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                true,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -1961,7 +1879,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                true,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -2001,7 +1918,6 @@ async fn dispatch_request_inner(
                 &trust,
                 None,
                 false,
-                true,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
@@ -2225,36 +2141,6 @@ async fn dispatch_request_inner(
             max_runs,
             expires_at,
         } => {
-            if matches!(
-                trust,
-                CallerTrust::WebSession {
-                    step_up_active: false,
-                    ..
-                }
-            ) {
-                let _ = svc
-                    .store
-                    .append_audit_event(store::NewAuditEvent {
-                        created_at: store::unix_timestamp_ms(),
-                        actor: trust.actor_label().to_string(),
-                        device_id: None,
-                        turn_id: None,
-                        event_type: "schedule_add_denied".to_string(),
-                        summary: "schedule_add denied without fresh passkey step-up".to_string(),
-                        outcome: store::AuditOutcome::Denied,
-                        meta: serde_json::json!({ "reason": "step_up_required" }),
-                    })
-                    .await;
-                return send_reply(
-                    &reply_tx,
-                    Reply::Error {
-                        message:
-                            "creating a schedule requires fresh passkey step-up authentication"
-                                .to_string(),
-                    },
-                )
-                .await;
-            }
             let sd = svc.state_dir.clone();
             let deny = svc.config.permissions.deny.clone();
             let max_jobs = svc.config.scheduler.max_jobs;
@@ -2287,9 +2173,6 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(schedule)) => {
                     svc.scheduler.reload();
-                    let _ = svc
-                        .dashboard_events_tx
-                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Schedule { schedule }
                 }
                 Ok(Err(e)) => Reply::Error {
@@ -2319,9 +2202,6 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(schedule)) => {
                     svc.scheduler.reload();
-                    let _ = svc
-                        .dashboard_events_tx
-                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Schedule { schedule }
                 }
                 Ok(Err(e)) => Reply::Error {
@@ -2340,9 +2220,6 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(Some(removed))) => {
                     svc.scheduler.reload();
-                    let _ = svc
-                        .dashboard_events_tx
-                        .send(DashboardEvent::SchedulesChanged);
                     Reply::Ok {
                         message: format!("removed schedule `{}`", removed.name),
                     }
@@ -2419,7 +2296,6 @@ async fn dispatch_request_inner(
             let reply = match result {
                 Ok(Ok(outcome)) => {
                     svc.handle.reload_memory().await;
-                    let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
                     Reply::MemoryWritten {
                         bytes_written: outcome.target_content.len(),
                         total_chars: outcome.combined_used_chars,
@@ -2445,7 +2321,6 @@ async fn dispatch_request_inner(
                 Ok(Ok(outcome)) => {
                     if outcome.changed {
                         svc.handle.reload_memory().await;
-                        let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
                     }
                     Reply::MemoryWritten {
                         bytes_written: outcome.target_content.len(),
@@ -2517,14 +2392,11 @@ async fn dispatch_request_inner(
             })
             .await
             {
-                Ok(Ok(outcome)) => {
-                    let _ = svc.dashboard_events_tx.send(DashboardEvent::MemoryChanged);
-                    Reply::MemoryWritten {
-                        bytes_written: outcome.target_content.len(),
-                        total_chars: outcome.combined_used_chars,
-                        max_chars: outcome.max_chars,
-                    }
-                }
+                Ok(Ok(outcome)) => Reply::MemoryWritten {
+                    bytes_written: outcome.target_content.len(),
+                    total_chars: outcome.combined_used_chars,
+                    max_chars: outcome.max_chars,
+                },
                 Ok(Err(e)) => Reply::Error {
                     message: format!("{e:#}"),
                 },
@@ -2570,7 +2442,9 @@ async fn dispatch_request_inner(
                 return send_reply(
                     &reply_tx,
                     Reply::Error {
-                        message: "device enrollment token creation requires local daemon or step-up passkey session".to_string(),
+                        message:
+                            "device enrollment token creation requires the server's local socket"
+                                .to_string(),
                     },
                 )
                 .await;
@@ -2662,9 +2536,7 @@ async fn dispatch_request_inner(
                 return send_reply(
                     &reply_tx,
                     Reply::Error {
-                        message:
-                            "device revocation requires local daemon or step-up passkey session"
-                                .to_string(),
+                        message: "device revocation requires the server's local socket".to_string(),
                     },
                 )
                 .await;
@@ -2723,7 +2595,8 @@ async fn dispatch_request_inner(
                 return send_reply(
                     &reply_tx,
                     Reply::Error {
-                        message: "passkey bootstrap creation requires local daemon or step-up passkey session".to_string(),
+                        message: "passkey bootstrap creation requires the server's local socket"
+                            .to_string(),
                     },
                 )
                 .await;
@@ -3337,7 +3210,6 @@ enum CodingAuthScope<'a> {
 /// Authoritatively determine server-side `NodeExecAuth` for a coding RPC (`SEC-4`),
 /// enforcing:
 /// - `SandboxCaller` is unconditionally denied.
-/// - `WebSession` requires fresh passkey step-up (`step_up_active == true`) on mutating RPCs.
 /// - `MtlsDevice` with `DeviceRole::HostNode` is scoped strictly to `sandbox` or its own
 ///   `local:<device_id>` (forbidding cross-node control).
 /// - `LocalUnix` authorizes ONLY from live running interactive human Thread turns in
@@ -3348,7 +3220,6 @@ fn authorize_coding_request(
     trust: &CallerTrust,
     explicit_turn_id: Option<u64>,
     from_agent_turn: bool,
-    mutating: bool,
     scope: CodingAuthScope<'_>,
 ) -> std::result::Result<protocol::NodeExecAuth, (&'static str, String)> {
     match trust {
@@ -3356,21 +3227,6 @@ fn authorize_coding_request(
             "sandbox_caller_denied",
             "sandbox caller token is not permitted to invoke coding RPCs (SEC-4)".to_string(),
         )),
-        CallerTrust::WebSession { step_up_active, .. } => {
-            if mutating && !*step_up_active {
-                return Err((
-                    "step_up_required",
-                    "mutating coding RPC requires fresh passkey step-up authentication".to_string(),
-                ));
-            }
-            if let Some(tid) = explicit_turn_id {
-                return svc
-                    .handle
-                    .authorize_coding_turn(Some(tid), false)
-                    .map_err(|msg| ("unauthorized_lane", msg));
-            }
-            Ok(protocol::NodeExecAuth::direct_human_coding())
-        }
         CallerTrust::MtlsDevice(dev) => {
             if dev.role == store::DeviceRole::HostNode {
                 match scope {

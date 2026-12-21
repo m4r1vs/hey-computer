@@ -457,26 +457,6 @@ impl Config {
     }
 }
 
-/// Pure-Rust VAPID Web Push configuration (`[server.web_push]`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WebPushConfig {
-    pub enabled: bool,
-    pub subject: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vapid_dir: Option<PathBuf>,
-}
-
-impl WebPushConfig {
-    /// Resolve the effective VAPID key directory (`<state_dir>/vapid` when unset).
-    pub fn effective_vapid_dir(&self, state_dir: &Path) -> PathBuf {
-        match &self.vapid_dir {
-            Some(dir) if !dir.as_os_str().is_empty() => dir.clone(),
-            _ => state_dir.join("vapid"),
-        }
-    }
-}
-
 /// Configuration for the centralized HTTPS/WSS server mode (`[server]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -527,9 +507,6 @@ pub struct ServerConfig {
     /// Server-side integration probes, pairing helpers, and dashboard asset dir.
     #[serde(default)]
     pub integrations: ServerIntegrationsConfig,
-    /// VAPID Web Push delivery settings.
-    #[serde(default)]
-    pub web_push: WebPushConfig,
 }
 
 impl Default for ServerConfig {
@@ -555,7 +532,6 @@ impl Default for ServerConfig {
             auth_rate_limit_per_min: 20,
             oauth: BTreeMap::new(),
             integrations: ServerIntegrationsConfig::default(),
-            web_push: WebPushConfig::default(),
         }
     }
 }
@@ -643,9 +619,8 @@ impl ServerConfig {
 
     /// Fail-closed validation for `[server]`.
     pub fn validate(&self) -> Result<()> {
-        // Validate OAuth, integrations, and web_push whenever configured so
-        // misconfigured URLs, relative secret paths, or invalid VAPID subjects
-        // fail closed immediately.
+        // Validate OAuth and integrations whenever configured so misconfigured
+        // URLs or relative secret paths fail closed immediately.
         for (provider, cfg) in &self.oauth {
             if !matches!(
                 provider.as_str(),
@@ -726,7 +701,6 @@ impl ServerConfig {
                 "server.integrations.dashboard_dir",
                 &self.integrations.dashboard_dir,
             ),
-            ("server.web_push.vapid_dir", &self.web_push.vapid_dir),
         ] {
             if let Some(path) = maybe_path {
                 validate_absolute_clean_path(key, path)?;
@@ -902,27 +876,6 @@ impl ServerConfig {
                         url,
                     )?;
                 }
-            }
-        }
-
-        if self.web_push.enabled {
-            let subj = self.web_push.subject.trim();
-            if subj.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                bail!("server.web_push.subject must not contain whitespace or control characters");
-            }
-            let valid_subject = if let Some(rest) = subj.strip_prefix("mailto:") {
-                !rest.is_empty() && rest.contains('@')
-            } else if subj.starts_with("https://") {
-                url::Url::parse(subj)
-                    .ok()
-                    .is_some_and(|u| u.scheme() == "https" && u.host().is_some())
-            } else {
-                false
-            };
-            if !valid_subject {
-                bail!(
-                    "server.web_push.subject must start with `mailto:` or `https://` when web_push.enabled = true"
-                );
             }
         }
 
@@ -4281,7 +4234,7 @@ mod tests {
     }
 
     #[test]
-    fn server_m5a_oauth_integrations_and_web_push_validation_fail_closed() {
+    fn server_m5a_oauth_and_integrations_validation_fail_closed() {
         // Valid M5a server config parses and validates.
         let valid: Config = toml::from_str(
             r#"
@@ -4306,11 +4259,6 @@ mod tests {
             vpn_gitlab_login_url = "https://sso.example.com/login"
             obsidian_vault_dir = "/var/lib/hey-computer/vault"
             dashboard_dir = "/var/lib/hey-computer/dashboard"
-
-            [server.web_push]
-            enabled = true
-            subject = "mailto:ops@example.com"
-            vapid_dir = "/var/lib/hey-computer/vapid"
             "#,
         )
         .unwrap();
@@ -4378,10 +4326,16 @@ mod tests {
         bad_vpn.server.integrations.vpn_gitlab_health_url = Some("file:///etc/passwd".to_string());
         assert!(bad_vpn.validate().is_err());
 
-        // Invalid web_push subject rejected when enabled.
-        let mut bad_push = valid.clone();
-        bad_push.server.web_push.subject = "http://not-https.example.com".to_string();
-        assert!(bad_push.validate().is_err());
+        // The removed Web Push section is rejected, not silently ignored.
+        assert!(
+            toml::from_str::<Config>(
+                r#"
+                [server.web_push]
+                enabled = true
+                "#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

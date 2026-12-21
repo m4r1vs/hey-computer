@@ -18,7 +18,9 @@ pub const MAX_FRONTMATTER_BYTES: usize = 8 * 1024;
 static PATCH_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Lifecycle status of an Obsidian project hub note.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectStatus {
     Planning,

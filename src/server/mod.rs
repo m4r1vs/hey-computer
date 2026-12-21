@@ -1,5 +1,26 @@
-//! Centralized HTTPS/WSS server mode: Private CA, mandatory mTLS API,
-//! CSR enrollment, and Passkey-gated dashboard listeners.
+//! Central server mode (`daemon` with `[server].enabled`): `spawn` starts the
+//! listeners next to the daemon's Unix socket; they share `DaemonServices`
+//! with it, and requests the API accepts go through the same
+//! `daemon::dispatch_request` as the socket's, as `CallerTrust::MtlsDevice`.
+//!
+//! - Device API (`server.api_listen`, `http::api_router`): mandatory mTLS with
+//!   client certificates from the private CA (`ca`), checked per handler by
+//!   `auth::authenticate_mtls_request`, either on the TLS session or, behind a
+//!   loopback reverse proxy, from its client-certificate headers. Serves
+//!   `/v1/rpc`, `/v1/rpc/ndjson`, the device WebSocket `/v1/ws` (`ws`, host
+//!   nodes in `nodes`), the sandbox terminal `/v1/coding/{id}/pty` (`pty_ws`),
+//!   `/v1/cert/renew` and `/v1/whoami`.
+//! - Dashboard (`server.dashboard_listen`, `http::dashboard_router`): passkey
+//!   (WebAuthn) login with a session cookie, Origin + CSRF checks and step-up
+//!   (`auth`), serving the embedded Svelte connections hub (`assets`), device
+//!   and audit endpoints, integration health (`health`), pairing and logins
+//!   (`pairing`), OAuth flows (`oauth`, outbound endpoints checked by `ssrf`),
+//!   and the token-gated `POST /api/v1/enroll`. It has no path to the agent.
+//! - Sandbox caller socket (`coding.sandbox.caller_socket`, `caller_auth`):
+//!   per-session bearer tokens for coding sandboxes calling back.
+//!
+//! `routing` decides which host node receives a presentation (unrelated to
+//! the crate's profile `routing`); `openapi` generates `docs/openapi.json`.
 
 pub mod assets;
 pub mod auth;
@@ -9,10 +30,11 @@ pub mod health;
 pub mod http;
 pub mod nodes;
 pub mod oauth;
+pub mod openapi;
 pub mod pairing;
 pub mod pty_ws;
-pub mod push;
 pub mod routing;
+pub mod ssrf;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -46,7 +68,6 @@ pub struct ServerHandles {
     oauth: Arc<oauth::PendingOAuthStore>,
     pairing: Arc<pairing::PairingManager>,
     health_cache: Arc<health::HealthCache>,
-    dashboard_events_tx: tokio::sync::broadcast::Sender<crate::protocol::DashboardEvent>,
 }
 
 impl std::fmt::Debug for ServerHandles {
@@ -87,14 +108,6 @@ impl ServerHandles {
     #[doc(hidden)]
     pub fn health_cache(&self) -> Arc<health::HealthCache> {
         Arc::clone(&self.health_cache)
-    }
-
-    /// Access the live dashboard invalidation broadcast sender for integration tests.
-    #[doc(hidden)]
-    pub fn dashboard_events_tx(
-        &self,
-    ) -> tokio::sync::broadcast::Sender<crate::protocol::DashboardEvent> {
-        self.dashboard_events_tx.clone()
     }
 }
 
@@ -199,7 +212,6 @@ pub(crate) async fn spawn(
             oauth: Arc::clone(&svc.oauth),
             pairing: Arc::clone(&svc.pairing),
             health_cache: Arc::clone(&svc.health_cache),
-            dashboard_events_tx: svc.dashboard_events_tx.clone(),
         },
         supervisor,
     ))

@@ -14704,14 +14704,13 @@ done
         );
 
         let transitions = Arc::new(Mutex::new(Vec::<AgentState>::new()));
-        let (health_tx, mut health_rx) =
-            tokio::sync::broadcast::channel::<crate::protocol::DashboardEvent>(16);
+        let (health_tx, mut health_rx) = tokio::sync::broadcast::channel::<()>(16);
         {
             let transitions = Arc::clone(&transitions);
             let health_tx = health_tx.clone();
             handle.set_agent_state_callback(Arc::new(move |state| {
                 transitions.lock().unwrap().push(state);
-                let _ = health_tx.send(crate::protocol::DashboardEvent::HealthChanged);
+                let _ = health_tx.send(());
             }));
         }
 
@@ -14732,14 +14731,8 @@ done
             *transitions.lock().unwrap(),
             vec![AgentState::Starting, AgentState::Ready]
         );
-        assert_eq!(
-            health_rx.try_recv().ok(),
-            Some(crate::protocol::DashboardEvent::HealthChanged)
-        );
-        assert_eq!(
-            health_rx.try_recv().ok(),
-            Some(crate::protocol::DashboardEvent::HealthChanged)
-        );
+        assert_eq!(health_rx.try_recv().ok(), Some(()));
+        assert_eq!(health_rx.try_recv().ok(), Some(()));
         assert!(health_rx.try_recv().is_err());
 
         // Calling warm_oauth_agent again when already Ready is a no-op with no
@@ -14758,10 +14751,7 @@ done
             *transitions.lock().unwrap(),
             vec![AgentState::Starting, AgentState::Ready, AgentState::Down]
         );
-        assert_eq!(
-            health_rx.try_recv().ok(),
-            Some(crate::protocol::DashboardEvent::HealthChanged)
-        );
+        assert_eq!(health_rx.try_recv().ok(), Some(()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

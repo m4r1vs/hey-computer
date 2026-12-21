@@ -360,7 +360,7 @@ pre code {
 }
 
 /* ==========================================================================
-   App Shell — Desktop Left Sidebar + Mobile PWA Chrome
+   App Shell — Desktop Left Sidebar + Mobile Chrome
    ========================================================================== */
 
 .shell {
@@ -484,19 +484,6 @@ pre code {
   gap: 0.45rem;
 }
 
-.sidebar-status-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  padding: 0.36rem 0.6rem;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-}
-
 .sidebar-action {
   width: 100%;
   display: flex;
@@ -564,10 +551,6 @@ pre code {
   max-width: 1240px;
   margin: 0 auto;
   padding: 1.65rem 2rem 2.75rem;
-}
-
-.main-content.is-wide {
-  max-width: 1380px;
 }
 
 .mobile-nav {
@@ -1209,10 +1192,6 @@ input[type='checkbox'] {
   animation: modalIn 170ms var(--ease);
 }
 
-.modal-wide {
-  max-width: 960px;
-}
-
 .modal-header {
   display: flex;
   align-items: center;
@@ -1302,31 +1281,6 @@ tbody tr:last-child td {
   border-bottom: none;
 }
 
-/* Progress meter */
-.meter-track {
-  width: 100%;
-  height: 9px;
-  border-radius: 999px;
-  background: var(--bg-input);
-  border: 1px solid var(--border);
-  overflow: hidden;
-}
-
-.meter-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-  transition: width 220ms var(--ease), background 180ms var(--ease);
-}
-
-.meter-fill.warn {
-  background: var(--warn);
-}
-
-.meter-fill.over {
-  background: var(--err);
-}
-
 /* Auth Gate Wrapper */
 .auth-wrap {
   min-height: 100dvh;
@@ -1349,7 +1303,7 @@ tbody tr:last-child td {
 }
 
 /* ==========================================================================
-   Responsive Mobile & Android Standalone PWA (<= 860px)
+   Responsive Mobile (<= 860px)
    ========================================================================== */
 
 @media (max-width: 860px) {
@@ -1396,8 +1350,7 @@ tbody tr:last-child td {
     flex-shrink: 0;
   }
 
-  .main-content,
-  .main-content.is-wide {
+  .main-content {
     padding: 1rem 0.9rem calc(var(--mobile-bar-height) + env(safe-area-inset-bottom, 0px) + 1.5rem);
   }
 
@@ -1417,7 +1370,7 @@ tbody tr:last-child td {
     bottom: 0;
     z-index: 40;
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(3, 1fr);
     min-height: var(--mobile-bar-height);
     padding: 0.35rem 0.4rem calc(0.35rem + env(safe-area-inset-bottom, 0px));
     background: var(--bar-glass);

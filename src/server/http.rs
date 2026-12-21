@@ -32,11 +32,10 @@ use crate::server::oauth::{
     FinishGoogleWorkspaceOAuthRequest, FinishOAuthRequest, OAuthCallbackQuery, OAuthProvider,
     StartGoogleWorkspaceOAuthRequest,
 };
-use crate::server::push::PushPayload;
-use crate::server::{assets, oauth, pairing, pty_ws, push, ws};
+use crate::server::{assets, oauth, pairing, pty_ws, ws};
 use crate::store::{
     self, AuditOutcome, DeviceRole, NewAuditEvent, NewDevice, NewEnrollmentToken,
-    WebAuthnCredentialRecord, WebPushSubscription, WebSessionRecord,
+    WebAuthnCredentialRecord, WebSessionRecord,
 };
 
 /// Shared state mounted on the mTLS API router.
@@ -81,10 +80,6 @@ pub fn dashboard_router(state: DashboardState) -> Router {
         .route("/api/v1/auth/step-up/start", post(auth_step_up_start))
         .route("/api/v1/auth/step-up/finish", post(auth_step_up_finish))
         .route("/api/v1/auth/logout", post(auth_logout))
-        .route("/api/v1/rpc", post(dashboard_rpc))
-        .route("/api/v1/rpc/ndjson", post(dashboard_rpc_ndjson))
-        .route("/api/v1/ws", get(dashboard_ws))
-        .route("/api/v1/coding/{id}/pty", get(dashboard_coding_pty))
         .route("/api/v1/devices", get(dashboard_devices))
         .route(
             "/api/v1/devices/enroll-token",
@@ -160,12 +155,6 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             "/api/v1/oauth/{provider}/finish",
             post(dashboard_oauth_finish),
         )
-        .route("/api/v1/push/vapid-key", get(dashboard_push_vapid_key))
-        .route(
-            "/api/v1/push/subscribe",
-            post(dashboard_push_subscribe).delete(dashboard_push_unsubscribe),
-        )
-        .route("/api/v1/push/test", post(dashboard_push_test))
         .fallback(assets::serve_dashboard_asset)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_LINE))
         .layer(middleware::from_fn(security_headers))
@@ -413,7 +402,6 @@ async fn api_coding_pty(
                 svc,
                 "mtls",
                 Some(device_id),
-                None,
                 cols,
                 rows,
             )
@@ -438,18 +426,27 @@ async fn api_whoami(
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// Body of `POST /v1/cert/renew`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct CertRenewRequest {
+pub(super) struct CertRenewRequest {
+    /// PEM PKCS#10 certificate signing request. The server checks its signature
+    /// and keeps only the public key; it sets subject, usage and validity itself.
     csr_pem: String,
 }
 
-#[derive(Debug, Serialize)]
-struct EnrollResponse {
+/// A signed client certificate, returned by enrollment and renewal.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub(super) struct EnrollResponse {
+    /// Server-assigned device id, also the certificate's common name.
     device_id: String,
+    /// PEM client certificate for the CSR's key.
     cert_pem: String,
+    /// PEM certificate of the server's private CA.
     ca_cert_pem: String,
+    /// Hex SHA-256 of the DER-encoded CA certificate.
     ca_fingerprint: String,
+    /// Expiry of `cert_pem`, Unix time in milliseconds.
     expires_at_ms: i64,
 }
 
@@ -529,11 +526,16 @@ async fn api_cert_renew(
         .into_response()
 }
 
-#[derive(Debug, Deserialize)]
+/// Body of `POST /api/v1/enroll`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct EnrollRequest {
+pub(super) struct EnrollRequest {
+    /// Single-use enrollment token.
     token: String,
+    /// PEM PKCS#10 certificate signing request. The server checks its signature
+    /// and keeps only the public key; it sets subject, usage and validity itself.
     csr_pem: String,
+    /// Free-form platform label (for example `android`), cut to 32 characters.
     #[serde(default)]
     platform: String,
 }
@@ -1349,177 +1351,14 @@ async fn auth_logout(State(state): State<DashboardState>, headers: HeaderMap) ->
     let _ = state
         .svc
         .store
-        .revoke_web_session(sess.session_hash.clone(), store::unix_timestamp_ms())
+        .revoke_web_session(sess.session_hash, store::unix_timestamp_ms())
         .await;
-    let _ = state.svc.revoked_web_session_tx.send(sess.session_hash);
     let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
     auth::insert_set_cookie(
         resp.headers_mut(),
         auth::build_clear_session_cookie(state.svc.config.server.cookie_secure),
     );
     resp
-}
-
-async fn dashboard_rpc(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
-        return r;
-    }
-    let request = match serde_json::from_slice::<Request>(&body) {
-        Ok(req) => req,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid request JSON: {e}"),
-            );
-        }
-    };
-    let trust = CallerTrust::WebSession {
-        credential_id: sess.credential_id,
-        session_hash: sess.session_hash,
-        step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
-    };
-    run_single_rpc(&state.svc, request, trust).await
-}
-
-async fn dashboard_rpc_ndjson(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
-        return r;
-    }
-    let request = match serde_json::from_slice::<Request>(&body) {
-        Ok(req) => req,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid request JSON: {e}"),
-            );
-        }
-    };
-    let trust = CallerTrust::WebSession {
-        credential_id: sess.credential_id,
-        session_hash: sess.session_hash,
-        step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
-    };
-    run_ndjson_rpc(state.svc, request, trust)
-}
-
-async fn dashboard_ws(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    ws_upgrade: WebSocketUpgrade,
-) -> Response {
-    let (_, sess) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if !auth::verify_origin_header(&headers, &state.webauthn.rp_origin) {
-        return json_error(StatusCode::FORBIDDEN, "invalid WebSocket origin");
-    }
-    let trust = CallerTrust::WebSession {
-        credential_id: sess.credential_id,
-        session_hash: sess.session_hash,
-        step_up_active: sess.step_up_until > store::unix_timestamp_ms(),
-    };
-    let svc = state.svc.clone();
-    ws_upgrade
-        .max_message_size(MAX_REQUEST_LINE)
-        .on_upgrade(move |socket| ws::handle_socket(socket, svc, trust))
-}
-
-async fn dashboard_coding_pty(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<PtyQuery>,
-    ws_upgrade: WebSocketUpgrade,
-) -> Response {
-    let (_, sess) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if !auth::verify_origin_header(&headers, &state.webauthn.rp_origin) {
-        let _ = state
-            .svc
-            .store
-            .append_audit_event(NewAuditEvent {
-                created_at: store::unix_timestamp_ms(),
-                actor: "webauthn".to_string(),
-                device_id: None,
-                turn_id: None,
-                event_type: "coding_pty_denied".to_string(),
-                summary: "dashboard PTY rejected due to invalid Origin".to_string(),
-                outcome: AuditOutcome::Denied,
-                meta: serde_json::json!({ "reason": "invalid_origin" }),
-            })
-            .await;
-        return json_error(StatusCode::FORBIDDEN, "invalid WebSocket origin");
-    }
-    if let Err(r) = require_step_up(&sess) {
-        let _ = state
-            .svc
-            .store
-            .append_audit_event(NewAuditEvent {
-                created_at: store::unix_timestamp_ms(),
-                actor: "webauthn".to_string(),
-                device_id: None,
-                turn_id: None,
-                event_type: "coding_pty_denied".to_string(),
-                summary: "dashboard PTY rejected without fresh passkey step-up".to_string(),
-                outcome: AuditOutcome::Denied,
-                meta: serde_json::json!({ "reason": "step_up_required" }),
-            })
-            .await;
-        return r;
-    }
-    if let Err(e) = crate::coding::validate_managed_session_id(&id) {
-        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    }
-    let Some(backend) = state.svc.pty_backend.as_ref() else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "coding PTY backend is not configured",
-        );
-    };
-    let (cols, rows) =
-        crate::coding::pty::clamp_pty_size(query.cols.unwrap_or(80), query.rows.unwrap_or(24));
-    let reservation = match backend.reserve_pty(&id).await {
-        Ok(res) => res,
-        Err(err) => return json_error(err.status_code(), err.message),
-    };
-    let backend_c = Arc::clone(backend);
-    let svc = state.svc.clone();
-    let session_hash = sess.session_hash;
-    ws_upgrade
-        .max_message_size(pty_ws::MAX_PTY_FRAME_BYTES * 2)
-        .on_upgrade(move |socket| {
-            pty_ws::handle_reserved_pty_socket(
-                socket,
-                backend_c,
-                reservation,
-                id,
-                svc,
-                "webauthn",
-                None,
-                Some(session_hash),
-                cols,
-                rows,
-            )
-        })
 }
 
 async fn dashboard_devices(State(state): State<DashboardState>, headers: HeaderMap) -> Response {
@@ -2337,257 +2176,6 @@ async fn dashboard_oauth_finish(
     match oauth::finish_oauth(&state.svc, prov, &sess.session_hash, body).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err((status, msg)) => json_error(status, msg),
-    }
-}
-
-async fn dashboard_push_vapid_key(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(r) = require_web_session(&state, &headers).await {
-        return r;
-    }
-    match &state.svc.vapid_keys {
-        Some(keys) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "enabled": true,
-                "public_key": keys.public_key_b64url(),
-            })),
-        )
-            .into_response(),
-        None => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "enabled": false,
-                "public_key": serde_json::Value::Null,
-            })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushSubscribeKeys {
-    p256dh: String,
-    auth: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushSubscribeRequest {
-    endpoint: String,
-    #[serde(default)]
-    keys: Option<PushSubscribeKeys>,
-    #[serde(default)]
-    p256dh: Option<String>,
-    #[serde(default)]
-    auth: Option<String>,
-    #[serde(default)]
-    label: String,
-}
-
-async fn dashboard_push_subscribe(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    raw_body: axum::body::Bytes,
-) -> Response {
-    let (raw_sess, _) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
-        return r;
-    }
-    if !state.svc.config.server.web_push.enabled {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Web Push is not enabled on this server",
-        );
-    }
-    let body = match serde_json::from_slice::<PushSubscribeRequest>(&raw_body) {
-        Ok(b) => b,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid request JSON: {e}"),
-            );
-        }
-    };
-    let (p256dh, auth_secret) = match (body.keys, body.p256dh, body.auth) {
-        (Some(k), _, _) => (k.p256dh, k.auth),
-        (None, Some(p), Some(a)) => (p, a),
-        _ => {
-            return json_error(StatusCode::BAD_REQUEST, "p256dh and auth keys are required");
-        }
-    };
-    let parsed_endpoint = match push::validate_push_endpoint(&body.endpoint, false) {
-        Ok(u) => u,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
-    };
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        push::validate_push_endpoint_dns(&parsed_endpoint),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => return json_error(StatusCode::BAD_REQUEST, format!("{e:#}")),
-        Err(_) => {
-            return json_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "push endpoint DNS lookup timed out",
-            );
-        }
-    }
-    if let Err(e) = push::validate_subscription_keys(&p256dh, &auth_secret) {
-        return json_error(StatusCode::BAD_REQUEST, format!("{e:#}"));
-    }
-    let label: String = body
-        .label
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
-    let now_ms = store::unix_timestamp_ms();
-    if let Err(e) = state
-        .svc
-        .store
-        .upsert_web_push_subscription(WebPushSubscription {
-            endpoint: body.endpoint.trim().to_string(),
-            p256dh: p256dh.trim().to_string(),
-            auth: auth_secret.trim().to_string(),
-            label: label.clone(),
-            created_at: now_ms,
-            last_success_at: None,
-            failure_count: 0,
-        })
-        .await
-    {
-        let msg = format!("{e:#}");
-        if msg.contains(store::WEB_PUSH_LIMIT_ERR) {
-            return json_error(StatusCode::TOO_MANY_REQUESTS, msg);
-        }
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to persist push subscription: {msg}"),
-        );
-    }
-    let _ = state
-        .svc
-        .store
-        .append_audit_event(NewAuditEvent {
-            created_at: now_ms,
-            actor: "webauthn".to_string(),
-            device_id: None,
-            turn_id: None,
-            event_type: "web_push_subscribe".to_string(),
-            summary: "registered web push subscription".to_string(),
-            outcome: AuditOutcome::Ok,
-            meta: serde_json::json!({ "label": label }),
-        })
-        .await;
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushUnsubscribeRequest {
-    #[serde(default)]
-    endpoint: Option<String>,
-}
-
-async fn dashboard_push_unsubscribe(
-    State(state): State<DashboardState>,
-    headers: HeaderMap,
-    Query(query): Query<PushUnsubscribeRequest>,
-    raw_body: axum::body::Bytes,
-) -> Response {
-    let (raw_sess, _) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
-        return r;
-    }
-    let body_endpoint = if raw_body.is_empty() {
-        None
-    } else {
-        match serde_json::from_slice::<PushUnsubscribeRequest>(&raw_body) {
-            Ok(b) => b.endpoint,
-            Err(e) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid request JSON: {e}"),
-                );
-            }
-        }
-    };
-    let Some(endpoint) = body_endpoint
-        .or(query.endpoint)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return json_error(StatusCode::BAD_REQUEST, "endpoint is required");
-    };
-    match state.svc.store.delete_web_push_subscription(endpoint).await {
-        Ok(deleted) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "deleted": deleted })),
-        )
-            .into_response(),
-        Err(e) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to delete push subscription: {e:#}"),
-        ),
-    }
-}
-
-async fn dashboard_push_test(
-    State(state): State<DashboardState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    let client_ip = client_rate_limit_ip(
-        addr.ip(),
-        &headers,
-        state.svc.config.server.trust_proxy_mtls_headers,
-    );
-    if !state.rate_limiter.check_and_record(client_ip) {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-    }
-    let (raw_sess, _) = match require_web_session(&state, &headers).await {
-        Ok(pair) => pair,
-        Err(r) => return r,
-    };
-    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
-        return r;
-    }
-    let Some(sink) = state.svc.push_sink.as_ref() else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Web Push is not enabled on this server",
-        );
-    };
-    let payload = PushPayload::clamped(
-        Uuid::new_v4().to_string(),
-        "test",
-        "Hey Computer",
-        "Push notifications are active.",
-        None,
-        None,
-        "/#/connections",
-        "hc-test",
-    );
-    match sink.send_push(&payload).await {
-        Ok(delivered) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "delivered": delivered })),
-        )
-            .into_response(),
-        Err(e) => json_error(StatusCode::BAD_GATEWAY, format!("push test failed: {e:#}")),
     }
 }
 

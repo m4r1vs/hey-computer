@@ -59,6 +59,8 @@
             ./dashboard/dist
           ]
           ++ pkgs.lib.optional withTests ./tests
+          # `server::openapi`'s drift test `include_str!`s it.
+          ++ pkgs.lib.optional withTests ./docs/openapi.json
         );
       };
 
@@ -83,7 +85,7 @@
         version = "0.1.0";
         src = dashboardSrc pkgs;
         nodejs = pkgs.nodejs_22;
-        npmDepsHash = "sha256-VOVhdg56oKh5e78xruxY7oyoU8Z4ORZS05dT9W8FTic=";
+        npmDepsHash = "sha256-vmqhBDgo5v64ghZWMI/phxp6TEKiN5mopDmPwoULYOs=";
 
         buildPhase = ''
           runHook preBuild
@@ -99,7 +101,7 @@
         '';
 
         meta = with pkgs.lib; {
-          description = "Embedded Passkey-gated Svelte 5 web dashboard PWA for hey-computer";
+          description = "Embedded Passkey-gated Svelte 5 web dashboard for hey-computer";
           homepage = "https://github.com/m4r1vs/hey-computer";
           license = licenses.mit;
           platforms = platforms.linux;
@@ -171,7 +173,7 @@
             '';
 
           meta = with pkgs.lib; {
-            description = "A voice assistant daemon that keeps one ACP agent warm and answers one-shot requests";
+            description = "A voice assistant that keeps one ACP agent warm, as a local daemon or a central mTLS server with host nodes";
             homepage = "https://github.com/m4r1vs/hey-computer";
             license = licenses.mit;
             platforms = platforms.linux ++ platforms.darwin;
@@ -513,7 +515,7 @@
           '';
       }
       // pkgs.lib.optionalAttrs isLinux {
-        # Verifies the Svelte 5 / TypeScript / Vite dashboard PWA completely
+        # Verifies the Svelte 5 / TypeScript / Vite dashboard completely
         # offline inside the Nix sandbox.
         dashboard = (mkDashboard pkgs).overrideAttrs (_old: {
           pname = "hey-computer-dashboard-check";

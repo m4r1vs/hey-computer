@@ -3,7 +3,7 @@ name = "hey-computer"
 version = "0.1.0"
 edition = "2024"
 default-run = "hey-computer"
-description = "A voice assistant daemon that keeps one ACP agent warm and answers one-shot requests"
+description = "A voice assistant that keeps one ACP agent warm, as a local daemon or a central mTLS server with host nodes"
 license = "MIT"
 repository = "https://github.com/m4r1vs/hey-computer"
 
@@ -29,7 +29,6 @@ default = ["viewer"]
 viewer = ["dep:gtk4", "dep:webkit6"]
 
 [dependencies]
-aes-gcm = "0.11"
 anyhow = "1.0.104"
 axum = { version = "0.8", features = ["ws", "json", "macros"] }
 base64 = "0.22"
@@ -38,14 +37,11 @@ dirs = "7.0.0"
 futures-util = "0.3"
 gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
 hex = "0.4"
-hkdf = "0.13"
-hmac = "0.13"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
 # kill(2) on the agent's process group, plus localtime_r(3)/tzset(3) for local time.
 libc = "0.2"
 mime_guess = "2"
-p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
 pulldown-cmark = "0.13"
 pulldown-latex = "0.8"
 rand = "0.8"
@@ -55,6 +51,8 @@ rusqlite = { version = "0.37", features = ["modern_sqlite"] }
 rust-embed = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+# JSON Schema for the device API wire types (`hey-computer debug openapi`).
+schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11"

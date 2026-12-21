@@ -1,8 +1,7 @@
 //! Offline end-to-end integration tests for Milestones M4a + M4b:
 //! - Scoped `Caller`-lane token registry & dedicated Unix socket (`sandbox.caller_socket`)
 //!   with fail-closed escalation blocking and metadata-only `audit_log` entries (`SEC-1`, `SEC-7`).
-//! - Dual-surface WSS PTY endpoints (`/v1/coding/{id}/pty` over mandatory mTLS and
-//!   `/api/v1/coding/{id}/pty` over Passkey + Origin + fresh step-up), live binary
+//! - WSS PTY endpoint (`/v1/coding/{id}/pty` over mandatory mTLS), live binary
 //!   stdin/stdout + JSON `resize`/`exit`, oversized-frame rejection, instant mTLS
 //!   revocation kill `4403`, and zero PTY bytes in `audit_log` or `tracing` logs (`SEC-2`, `SEC-10`).
 //! - `local:<host>` Host Node ACP orchestration, elicitation, `SEC-5` mandatory deny floor,
@@ -42,7 +41,6 @@ use hey_computer::protocol::{
     NodeRpcResult, OriginContext, Reply, Request, WsClientFrame, WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
-use hey_computer::server::auth::CSRF_HEADER;
 use hey_computer::server::ca::{generate_client_csr, generate_self_signed_server_cert};
 use hey_computer::server::caller_auth::{CALLER_TOKEN_PREFIX, CallerTokenGrant};
 use hey_computer::server::pty_ws::{MAX_PTY_FRAME_BYTES, PtyAttachBackend, WS_CLOSE_REVOKED};
@@ -62,9 +60,6 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
-use webauthn_authenticator_rs::WebauthnAuthenticator;
-use webauthn_authenticator_rs::softpasskey::SoftPasskey;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static LOG_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
@@ -312,16 +307,6 @@ fn build_tls_client_config(
         None => builder.with_no_client_auth(),
     };
     Arc::new(cfg)
-}
-
-fn extract_cookie_pair(resp: &reqwest::Response) -> String {
-    let raw = resp
-        .headers()
-        .get(reqwest::header::SET_COOKIE)
-        .expect("Set-Cookie header")
-        .to_str()
-        .unwrap();
-    raw.split(';').next().unwrap().to_string()
 }
 
 async fn read_ws_binary_until<S>(ws: &mut S, needle: &str, timeout: Duration) -> String
@@ -672,7 +657,7 @@ async fn sandbox_caller_token_cannot_escalate() {
 }
 
 #[tokio::test]
-async fn wss_pty_takeover_mtls_and_dashboard_step_up() {
+async fn wss_pty_takeover_mtls() {
     let log_buf = init_log_capture();
 
     // Real local interactive shell script driving echo, stty size check, and clean exit.
@@ -921,213 +906,11 @@ async fn wss_pty_takeover_mtls_and_dashboard_step_up() {
         "expected immediate 4403 close on device revocation"
     );
 
-    // -----------------------------------------------------------------------
-    // Part B: Dashboard `/api/v1/coding/{id}/pty` (`SEC-2` step-up gate)
-    // -----------------------------------------------------------------------
-
-    // 1. Unauthenticated request returns 401.
-    let unauth_dash_err = tokio_tungstenite::connect_async(format!(
-        "ws://127.0.0.1:{dash_port}/api/v1/coding/sess-pty-2/pty"
-    ))
-    .await
-    .unwrap_err();
-    match unauth_dash_err {
-        WsError::Http(resp) => assert_eq!(resp.status(), 401),
-        other => panic!("expected HTTP 401 for unauthenticated dashboard PTY, got {other:?}"),
-    }
-
-    // 2. Register and login with a real SoftPasskey.
-    let bootstrap_token = match ipc::request(
-        &h.socket,
-        &Request::PasskeyBootstrapCreate {
-            label: "Test Passkey".to_string(),
-            ttl_secs: Some(300),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        Reply::PasskeyBootstrap { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let reg_start: serde_json::Value = http_client
-        .post(format!("{dash_base}/api/v1/auth/register/start"))
-        .json(&serde_json::json!({
-            "bootstrap_token": bootstrap_token,
-            "label": "Test Passkey"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ccr: CreationChallengeResponse =
-        serde_json::from_value(reg_start["options"].clone()).unwrap();
-    let mut passkey = SoftPasskey::new(true);
-    let origin_url = Url::parse(rp_origin).unwrap();
-    let reg_cred = passkey.do_registration(origin_url.clone(), ccr).unwrap();
-    let reg_finish = http_client
-        .post(format!("{dash_base}/api/v1/auth/register/finish"))
-        .json(&serde_json::json!({
-            "challenge_id": reg_start["challenge_id"].as_str().unwrap(),
-            "credential": reg_cred
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reg_finish.status(), 200);
-
-    let login_start: serde_json::Value = http_client
-        .post(format!("{dash_base}/api/v1/auth/login/start"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let rcr: RequestChallengeResponse =
-        serde_json::from_value(login_start["options"].clone()).unwrap();
-    let assertion = passkey.do_authentication(origin_url.clone(), rcr).unwrap();
-    let login_finish = http_client
-        .post(format!("{dash_base}/api/v1/auth/login/finish"))
-        .json(&serde_json::json!({
-            "challenge_id": login_start["challenge_id"].as_str().unwrap(),
-            "credential": assertion
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login_finish.status(), 200);
-    let cookie_pair = extract_cookie_pair(&login_finish);
-    let login_body: serde_json::Value = login_finish.json().await.unwrap();
-    let csrf_token = login_body["csrf_token"].as_str().unwrap().to_string();
-
-    // 3. Bad Origin returns 403 before WS upgrade.
-    let mut bad_origin_req = format!("ws://127.0.0.1:{dash_port}/api/v1/coding/sess-pty-2/pty")
-        .into_client_request()
-        .unwrap();
-    bad_origin_req
-        .headers_mut()
-        .insert("Cookie", cookie_pair.parse().unwrap());
-    bad_origin_req
-        .headers_mut()
-        .insert("Origin", "http://evil.example".parse().unwrap());
-    match tokio_tungstenite::connect_async(bad_origin_req)
-        .await
-        .unwrap_err()
-    {
-        WsError::Http(resp) => assert_eq!(resp.status(), 403),
-        other => panic!("expected HTTP 403 for bad Origin, got {other:?}"),
-    }
-
-    // 4. Expire step_up_until -> returns 403 BEFORE WS upgrade (`SEC-2`).
-    {
-        let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
-        conn.execute("UPDATE web_sessions SET step_up_until = 1", [])
-            .unwrap();
-    }
-    let mut stale_stepup_req = format!("ws://127.0.0.1:{dash_port}/api/v1/coding/sess-pty-2/pty")
-        .into_client_request()
-        .unwrap();
-    stale_stepup_req
-        .headers_mut()
-        .insert("Cookie", cookie_pair.parse().unwrap());
-    stale_stepup_req
-        .headers_mut()
-        .insert("Origin", rp_origin.parse().unwrap());
-    match tokio_tungstenite::connect_async(stale_stepup_req)
-        .await
-        .unwrap_err()
-    {
-        WsError::Http(resp) => assert_eq!(resp.status(), 403),
-        other => panic!("expected HTTP 403 without fresh step-up, got {other:?}"),
-    }
-
-    // 5. Perform fresh SoftPasskey step-up ceremony, then connect -> 101 + live PTY echo!
-    let su_start: serde_json::Value = http_client
-        .post(format!("{dash_base}/api/v1/auth/step-up/start"))
-        .header(reqwest::header::COOKIE, &cookie_pair)
-        .header(reqwest::header::ORIGIN, rp_origin)
-        .header(CSRF_HEADER, &csrf_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let su_rcr: RequestChallengeResponse =
-        serde_json::from_value(su_start["options"].clone()).unwrap();
-    let su_assertion = passkey.do_authentication(origin_url, su_rcr).unwrap();
-    let su_finish = http_client
-        .post(format!("{dash_base}/api/v1/auth/step-up/finish"))
-        .header(reqwest::header::COOKIE, &cookie_pair)
-        .header(reqwest::header::ORIGIN, rp_origin)
-        .header(CSRF_HEADER, &csrf_token)
-        .json(&serde_json::json!({
-            "challenge_id": su_start["challenge_id"].as_str().unwrap(),
-            "credential": su_assertion
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(su_finish.status(), 200);
-
-    let mut good_dash_req = format!("ws://127.0.0.1:{dash_port}/api/v1/coding/sess-pty-2/pty")
-        .into_client_request()
-        .unwrap();
-    good_dash_req
-        .headers_mut()
-        .insert("Cookie", cookie_pair.parse().unwrap());
-    good_dash_req
-        .headers_mut()
-        .insert("Origin", rp_origin.parse().unwrap());
-    let (mut dash_ws, dash_resp) = tokio_tungstenite::connect_async(good_dash_req)
-        .await
-        .unwrap();
-    assert_eq!(dash_resp.status(), 101);
-
-    let dash_sentinel = "SENTINEL_DASH_PTY_SECRET_7781";
-    dash_ws
-        .send(WsMessage::Binary(
-            format!("{dash_sentinel}\n").into_bytes().into(),
-        ))
-        .await
-        .unwrap();
-    let dash_echo = read_ws_binary_until(
-        &mut dash_ws,
-        &format!("ECHO:{dash_sentinel}"),
-        Duration::from_secs(5),
-    )
-    .await;
-    assert!(dash_echo.contains(&format!("ECHO:{dash_sentinel}")));
-
-    dash_ws
-        .send(WsMessage::Binary(b"EXIT\n".to_vec().into()))
-        .await
-        .unwrap();
-    let mut saw_dash_exit = false;
-    for _ in 0..10 {
-        match tokio::time::timeout(Duration::from_secs(5), dash_ws.next()).await {
-            Ok(Some(Ok(WsMessage::Text(txt)))) => {
-                let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
-                if val["op"] == "exit" {
-                    assert_eq!(val["code"], 0);
-                    saw_dash_exit = true;
-                    break;
-                }
-            }
-            Ok(Some(Ok(WsMessage::Binary(_)))) => continue,
-            _ => break,
-        }
-    }
-    assert!(saw_dash_exit, "expected JSON exit frame on dashboard PTY");
-
     // Allow detach audit write to flush before inspecting SQLite.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // -----------------------------------------------------------------------
-    // Part C: `SEC-10` — metadata-only audit + zero PTY sentinel bytes anywhere
+    // Part B: `SEC-10` — metadata-only audit + zero PTY sentinel bytes anywhere
     // -----------------------------------------------------------------------
     let events = store::list_audit_events(&h.state_dir, 200).unwrap();
     assert!(
@@ -1141,14 +924,14 @@ async fn wss_pty_takeover_mtls_and_dashboard_step_up() {
     for ev in &events {
         let json_str = serde_json::to_string(ev).unwrap();
         assert!(
-            !json_str.contains(mtls_sentinel) && !json_str.contains(dash_sentinel),
+            !json_str.contains(mtls_sentinel),
             "SEC-10 violation: PTY sentinel leaked into audit_log: {json_str}"
         );
     }
 
     let captured_logs = String::from_utf8_lossy(&log_buf.lock().unwrap()).to_string();
     assert!(
-        !captured_logs.contains(mtls_sentinel) && !captured_logs.contains(dash_sentinel),
+        !captured_logs.contains(mtls_sentinel),
         "SEC-10 violation: PTY sentinel leaked into tracing logs!"
     );
 
@@ -4924,8 +4707,7 @@ async fn node_exec_rejects_direct_coding_sentinel_and_coding_output_enforces_sec
 }
 
 #[tokio::test]
-async fn host_node_cross_node_coding_scoping_and_web_session_step_up() {
-    let rp_origin = "https://localhost";
+async fn host_node_cross_node_coding_scoping() {
     let (h, api_url, dash_url, ca_cert) =
         setup_tls_server_with_backends(MOCK_ECHO_SCRIPT, None, None, |_, _| {}).await;
 
@@ -5103,210 +4885,14 @@ async fn host_node_cross_node_coding_scoping_and_web_session_step_up() {
         }
     }
 
-    // 4. WebSession step-up enforcement: register + login via SoftPasskey, expire step-up.
-    let ca_pem = std::fs::read(&ca_cert).unwrap();
-    let http_client = reqwest::Client::builder()
-        .add_root_certificate(reqwest::Certificate::from_pem(&ca_pem).unwrap())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let boot = match ipc::request(
-        &h.socket,
-        &Request::PasskeyBootstrapCreate {
-            label: "Coding StepUp Key".to_string(),
-            ttl_secs: Some(300),
-        },
-    )
-    .await
-    .unwrap()
-    {
-        Reply::PasskeyBootstrap { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let reg_start: serde_json::Value = http_client
-        .post(format!("{dash_url}/api/v1/auth/register/start"))
-        .json(&serde_json::json!({ "bootstrap_token": boot, "label": "Coding StepUp Key" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let ccr: CreationChallengeResponse =
-        serde_json::from_value(reg_start["options"].clone()).unwrap();
-    let mut passkey = SoftPasskey::new(true);
-    let origin_url = Url::parse(rp_origin).unwrap();
-    let reg_cred = passkey.do_registration(origin_url.clone(), ccr).unwrap();
-    assert_eq!(
-        http_client
-            .post(format!("{dash_url}/api/v1/auth/register/finish"))
-            .json(&serde_json::json!({
-                "challenge_id": reg_start["challenge_id"].as_str().unwrap(),
-                "credential": reg_cred
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-
-    let login_start: serde_json::Value = http_client
-        .post(format!("{dash_url}/api/v1/auth/login/start"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let rcr: RequestChallengeResponse =
-        serde_json::from_value(login_start["options"].clone()).unwrap();
-    let assertion = passkey.do_authentication(origin_url.clone(), rcr).unwrap();
-    let login_finish = http_client
-        .post(format!("{dash_url}/api/v1/auth/login/finish"))
-        .json(&serde_json::json!({
-            "challenge_id": login_start["challenge_id"].as_str().unwrap(),
-            "credential": assertion
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login_finish.status(), 200);
-    let cookie_pair = extract_cookie_pair(&login_finish);
-    let login_body: serde_json::Value = login_finish.json().await.unwrap();
-    let csrf_token = login_body["csrf_token"].as_str().unwrap().to_string();
-
-    // Expire step-up window in SQLite so `step_up_active == false`.
-    {
-        let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
-        conn.execute("UPDATE web_sessions SET step_up_until = 1", [])
-            .unwrap();
-    }
-
-    // Read-only `CodingOutput` and `CodingStatus` remain allowed without step-up.
-    let out_reply: Reply = http_client
-        .post(format!("{dash_url}/api/v1/rpc"))
-        .header(reqwest::header::COOKIE, &cookie_pair)
-        .header(reqwest::header::ORIGIN, rp_origin)
-        .header(CSRF_HEADER, &csrf_token)
-        .json(&Request::CodingOutput {
-            id: sid_b.clone(),
-            tail: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        matches!(out_reply, Reply::CodingOutput { .. }),
-        "read-only CodingOutput should succeed without step-up, got {out_reply:?}"
-    );
-
-    // Mutating coding RPCs MUST be rejected without fresh step-up!
-    for mut_req in [
-        Request::CodingStart {
-            cli: Some("claude".into()),
-            cwd: Some(repo_b.clone()),
-            prompt: "need step up".into(),
-            project_slug: None,
-            title: None,
-            model: None,
-            target: Some("local:node-b".into()),
-            repo: None,
-            parent_turn_id: None,
-            from_agent_turn: false,
-        },
-        Request::CodingSend {
-            id: sid_b.clone(),
-            prompt: "need step up".into(),
-        },
-        Request::CodingAnswer {
-            id: sid_b.clone(),
-            action: "accept".into(),
-            answers: None,
-            text: Some("yes".into()),
-        },
-        Request::CodingTakeover { id: sid_b.clone() },
-        Request::CodingHandback {
-            id: sid_b.clone(),
-            prompt: None,
-        },
-        Request::CodingStop { id: sid_b.clone() },
-    ] {
-        let reply: Reply = http_client
-            .post(format!("{dash_url}/api/v1/rpc"))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .header(reqwest::header::ORIGIN, rp_origin)
-            .header(CSRF_HEADER, &csrf_token)
-            .json(&mut_req)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        match reply {
-            Reply::Error { message } => assert!(
-                message.contains("step-up"),
-                "expected step-up denial for {}, got: {message}",
-                mut_req.kind_name()
-            ),
-            other => panic!(
-                "un-stepped-up WebSession must not invoke {}, got {other:?}",
-                mut_req.kind_name()
-            ),
-        }
-    }
-
-    // Perform fresh SoftPasskey step-up -> mutating `CodingStop` now SUCCEEDS!
-    let su_start: serde_json::Value = http_client
-        .post(format!("{dash_url}/api/v1/auth/step-up/start"))
-        .header(reqwest::header::COOKIE, &cookie_pair)
-        .header(reqwest::header::ORIGIN, rp_origin)
-        .header(CSRF_HEADER, &csrf_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let su_rcr: RequestChallengeResponse =
-        serde_json::from_value(su_start["options"].clone()).unwrap();
-    let su_assertion = passkey.do_authentication(origin_url, su_rcr).unwrap();
-    assert_eq!(
-        http_client
-            .post(format!("{dash_url}/api/v1/auth/step-up/finish"))
-            .header(reqwest::header::COOKIE, &cookie_pair)
-            .header(reqwest::header::ORIGIN, rp_origin)
-            .header(CSRF_HEADER, &csrf_token)
-            .json(&serde_json::json!({
-                "challenge_id": su_start["challenge_id"].as_str().unwrap(),
-                "credential": su_assertion
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-
-    let stop_ok: Reply = http_client
-        .post(format!("{dash_url}/api/v1/rpc"))
-        .header(reqwest::header::COOKIE, &cookie_pair)
-        .header(reqwest::header::ORIGIN, rp_origin)
-        .header(CSRF_HEADER, &csrf_token)
-        .json(&Request::CodingStop { id: sid_b.clone() })
-        .send()
-        .await
-        .unwrap()
-        .json()
+    // 4. The human CLI that started `sid_b` can still stop it over mTLS.
+    let stop_ok = client_cli
+        .request(&Request::CodingStop { id: sid_b.clone() })
         .await
         .unwrap();
     assert!(
         matches!(stop_ok, Reply::CodingResult { .. }),
-        "stepped-up WebSession should stop session, got {stop_ok:?}"
+        "human CLI should stop its own session on node-b, got {stop_ok:?}"
     );
 
     // Clean up sid_a via node-a itself.

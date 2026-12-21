@@ -1,25 +1,9 @@
-export type RouteKey =
-  | 'connections'
-  | 'threads'
-  | 'coding'
-  | 'memory'
-  | 'schedules'
-  | 'drafts'
-  | 'devices';
+export type RouteKey = 'connections' | 'devices';
 
-const VALID_ROUTES = new Set<RouteKey>([
-  'connections',
-  'threads',
-  'coding',
-  'memory',
-  'schedules',
-  'drafts',
-  'devices',
-]);
+const VALID_ROUTES = new Set<RouteKey>(['connections', 'devices']);
 
 export interface ParsedRoute {
   route: RouteKey;
-  threadId?: string;
   params: URLSearchParams;
 }
 
@@ -28,24 +12,9 @@ export function parseHashRoute(hash: string): ParsedRoute {
   const [rawPath, rawQuery = ''] = cleaned.split('?');
   const segments = (rawPath || '').split('/').filter(Boolean);
   const firstSegment = (segments[0] ?? '') as RouteKey;
-  const route: RouteKey = VALID_ROUTES.has(firstSegment) ? firstSegment : 'threads';
-  let threadId: string | undefined;
-  if (route === 'threads' && segments.length >= 2) {
-    try {
-      const decoded = decodeURIComponent(segments[1]).trim();
-      if (decoded) {
-        threadId = decoded;
-      }
-    } catch {
-      const raw = segments[1].trim();
-      if (raw) {
-        threadId = raw;
-      }
-    }
-  }
+  const route: RouteKey = VALID_ROUTES.has(firstSegment) ? firstSegment : 'connections';
   return {
     route,
-    ...(threadId ? { threadId } : {}),
     params: new URLSearchParams(rawQuery),
   };
 }
@@ -107,11 +76,6 @@ export function formatTimestamp(ms: number | undefined | null): string {
   } catch {
     return String(ms);
   }
-}
-
-export function truncateText(text: string, max = 140): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
 export function shortFingerprint(fp: string | undefined | null): string {

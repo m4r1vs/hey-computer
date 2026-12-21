@@ -1,580 +1,757 @@
-# Hey Computer Protocol & API Specification
+# hey-computer device API: prose companion
 
-Authoritative client and Host Node integration specification for the centralized `hey-computer` server (`WS_PROTOCOL_VERSION = 2`). Every route, header, JSON tag, field name, close code, and limit in this document reflects the live Rust implementation (`src/server/*`, `src/protocol.rs`, `src/node/*`, `src/transport.rs`, `src/store.rs`).
+This document explains how a client (a phone app, the CLI, a host node) talks to a
+hey-computer server: authentication, enrollment, transports, stream lifecycles, close
+codes, limits and the known gaps in the contract. The message shapes themselves are in
+[`openapi.json`](openapi.json); this file names the component schemas instead of
+repeating their fields.
 
-> **Public-repo placeholders:** Examples use `<api-domain>` (`https://api.hc.example.com`), `<dashboard-domain>` (`https://hc.example.com`), `workstation-a`, and `git.internal.example`.
+Examples use invented values and the placeholder hosts `api.hc.example.com` (device API
+listener) and `hc.example.com` (dashboard listener).
 
 ---
 
-## 1. Overview & Dual-Surface Trust Model (`A1-Direct`)
+## 1. Scope and how to read this document
 
-The server exposes two completely separate network surfaces plus an optional internal Unix socket for coding sandboxes, with zero shared authentication boundary between them:
+### 1.1 The two artifacts
 
-| Surface | Example Origin / Socket | Authentication | Intended Callers |
-| :--- | :--- | :--- | :--- |
-| **mTLS API** (`<api-domain>`) | `https://api.hc.example.com` | **Mandatory TLS 1.3 mTLS** against server Private ECDSA P-256 CA (`SEC-1`) | Host Nodes (`hey-computer node`), remote CLI, desktop viewers, future native macOS/Android clients |
-| **Dashboard & Enrollment** (`<dashboard-domain>`) | `https://hc.example.com` | **TLS 1.3** + WebAuthn/Passkeys + `__Host-hc_session` cookie + `Origin` + `X-HC-CSRF` + fresh step-up (`SEC-2`); single-use token on `/api/v1/enroll` | Web/Mobile PWA browsers, device enrollment bootstrap |
-| **Sandbox Caller Socket** | `/run/hey-computer/caller.sock` (mode `0660`, parent `0750`, symlinks rejected) | `Authorization: Bearer hc_ct_<32B-base64url>` (`SEC-7`) | Isolated server-side coding sandboxes (`POST /v1/caller/ask`, `POST /v1/caller/status`) |
-| **Local Compatibility Socket** | `$XDG_RUNTIME_DIR/hey-computer.sock` (mode `0600`) | Unix UID ownership (`0600`) | Local workstation CLI/viewer proxied through `hey-computer node` |
-
-### 1.1 TLS & Reverse-Proxy Termination Modes
-
-- **Direct `rustls` mode** (`api_tls_cert`/`api_tls_key` or `dashboard_tls_cert`/`dashboard_tls_key` configured):
-  - Enforces **TLS 1.3 only** (`rustls::version::TLS13`), ALPN `http/1.1`.
-  - `<api-domain>` attaches `WebPkiClientVerifier` rooted strictly at the server's internal CA (`ca.crt`) and passes the verified leaf DER via `PeerClientCertDer`.
-- **Loopback Nginx edge mode** (TLS cert/key omitted):
-  - `ServerConfig::validate()` refuses non-loopback binds (`127.0.0.1` / `::1` required) and requires `trust_proxy_mtls_headers = true` for `api_listen`.
-  - `<api-domain>` requires `X-SSL-Client-Verify: SUCCESS` and a percent-encoded PEM certificate in `X-SSL-Client-Cert`, which the server re-verifies cryptographically against the Private CA (`!is_ca`, validity window, ECDSA signature), matches `cert_serial` in SQLite `devices`, rejects revoked devices (`403`), and constant-time verifies `cert_fingerprint` (SHA-256 of leaf DER, `401` on mismatch).
-- **Rate-limit client IP extraction:** Proxy forwarding headers are honored **only** when `trust_proxy_mtls_headers = true` **and** the direct TCP peer is loopback. If `X-Forwarded-For` is present, strictly the **last** header's **rightmost** comma-separated valid `IpAddr` is used (never walking left); otherwise a single unambiguous `X-Real-IP` is used; otherwise the TCP peer IP is used.
-
-### 1.2 Dedicated Sandbox Caller Unix Socket (`caller.sock`)
-
-Enabled when `[coding.sandbox].enabled = true` (`[coding.sandbox].caller_socket`, default `/run/hey-computer/caller.sock`). Serves HTTP/1.1 over Unix domain socket with two routes:
-
-- `POST /v1/caller/ask` — Accepts `Request::Ask` (`stream: true` rejected with `400`). Server forces `wait = true`, `depth = 1`, `caller_cwd = "/workspace"`, `project = grant.project_slug`, `orchestrated_session_id = grant.session_id`, `origin = None`, and strips `profile`, `suppress_token`, `interrupt`, `thread_hop`, `distill`, `schedule_id`, `automated`. Rejects host-path attachments (`attachment.path` non-empty) and any `reply_to` turn ID not owned by `grant.session_id` with `403`. Runs strictly under `LanePolicy::sandbox_caller` (read-only, zero MCP, filesystem reads bounded to Obsidian vault + bound project paths).
-- `POST /v1/caller/status` — Accepts empty/`{}` body, `{"id": "<session_id>"}`, or `Request::CodingStatus`. Strictly limited to `grant.session_id` (`403` for any other session or request variant).
-
-Tokens (`hc_ct_<32B-base64url>`) are stored strictly as lowercase hex SHA-256 digests in `CallerTokenRegistry`, compared in constant time, never logged (`SEC-10`), and revoked immediately when the sandbox or coding session exits.
-
-### 1.3 Global Bounds, Limits & Security Headers
-
-| Constant / Limit | Value | Scope |
-| :--- | :--- | :--- |
-| `MAX_REQUEST_LINE` | `24 MiB` (`25,165,824 B`) | HTTP `DefaultBodyLimit`, multiplexed WS `max_message_size`, Unix NDJSON line limit |
-| `MAX_PROMPT_TEXT_BYTES` | `256 KiB` (`262,144 B`) | JSON-encoded byte length of `Request::Ask.text` |
-| `MAX_ATTACHMENTS` | `8` | Maximum attachments per `Request::Ask` |
-| `MAX_FILE_BYTES` | `512 KiB` (`524,288 B`) | Single UTF-8 text file attachment (NUL bytes rejected) |
-| `MAX_IMAGE_BYTES` | `10 MiB` (`10,485,760 B`) | Single raster image attachment (`PNG`, `JPEG`, `WebP`, `GIF` sniffed by magic bytes) |
-| `MAX_TOTAL_RAW_BYTES` | `16 MiB` (`16,777,216 B`) | Combined raw bytes across all attachments in one request |
-| `MAX_CONCURRENT_WS_REQUESTS` | `32` | Simultaneous in-flight `req_id` streams per WS connection (`req_id` `1..=128` bytes) |
-| `MAX_PTY_FRAME_BYTES` | `64 KiB` (`65,536 B`) | Max binary or text frame payload on `/coding/{id}/pty` (oversized -> error + close `1009`) |
-| `MAX_CODING_OUTPUT_BYTES` | `512 KiB` (`524,288 B`) | Truncation ceiling for coding output artifacts and Host Node output cache |
-| `auth_rate_limit_per_min` | Default `20` (`1..=1000`) | 60-second sliding per-IP window (`MAX_RATE_LIMIT_IPS = 4096`) on `/api/v1/enroll`, `/api/v1/auth/{register,login,step-up}/{start,finish}`, `/api/v1/push/test` |
-| `MAX_PENDING_CHALLENGES` | `256` (TTL `5 min`) | In-memory WebAuthn ceremony state |
-| `MAX_PENDING_OAUTH` | `32` (TTL `5 min`) | In-memory OAuth2 PKCE state |
-| `MAX_WEB_PUSH_SUBSCRIPTIONS` | `32` (`429` above cap) | Persisted push endpoints (`MAX_WEB_PUSH_FAILURES = 10` auto-prune) |
-| `MAX_OFFLINE_QUEUE_LEN` | `64` | Bounded FIFO offline notification queue (drops oldest on overflow) |
-
-**HTTP Security Headers** (applied to every API and dashboard response):
-
-- `X-Content-Type-Options: nosniff`
-- `X-Frame-Options: DENY`
-- `Referrer-Policy: no-referrer`
-- `Cache-Control: no-store` (except hashed dashboard `/assets/*` bundles: `public, max-age=31536000, immutable`; `index.html`, `sw.js`, `manifest.webmanifest`, and all API/OAuth routes remain `no-store`)
-- Caller Unix socket responses set `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
-
-**Content-Security-Policy (exact live directives):**
-
-- **Dashboard PWA static assets** (`assets.rs`, fallback handler for non-`/api/*` and non-`/v1/*` `GET`/`HEAD` paths; rejects path traversal `..`/`%2e`/`%2f`/`%5c`/`\`/NUL with `400`, serves `index.html` for extensionless SPA routes, and always returns `404` JSON for unknown `/api/*` or `/v1/*` paths):
-  ```text
-  default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://<rp-host>[:<port>]; font-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
-  ```
-  *(Adds `ws://<rp-host>[:<port>]` only when `rp_origin` uses `http://` for local loopback testing; falls back to `connect-src 'self'` if host validation fails.)*
-- **OAuth callback interstitial** (`oauth.rs`, fresh 16-byte CSPRNG base64url nonce per response):
-  ```text
-  default-src 'none'; script-src 'nonce-<nonce>'; style-src 'nonce-<nonce>'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'
-  ```
-
-### 1.4 Standard Error Envelope & Status / Close Codes
-
-All non-2xx HTTP JSON error responses share one envelope matching `Reply::Error`:
-
-```json
-{"type": "error", "message": "human-readable diagnostic (never contains secrets)"}
-```
-
-| HTTP Status | Meaning |
+| File | Content |
 | :--- | :--- |
-| `200 OK` | Request succeeded (RPC errors from daemon dispatch may still return `200` with `Reply::Error`, except `caller.sock` allowlist denials which map to `403`) |
-| `400 Bad Request` | Malformed JSON, unknown fields (`deny_unknown_fields`), streaming request sent to `/rpc`, invalid CSR/session ID/endpoint/state |
-| `401 Unauthorized` | Missing/invalid/unknown mTLS cert, missing/expired/revoked Passkey session cookie, invalid enrollment/caller token |
-| `403 Forbidden` | Revoked mTLS device, invalid `Origin` or `X-HC-CSRF`, missing/expired fresh step-up, cross-session challenge/OAuth mismatch, `caller.sock` allowlist denial |
-| `404 Not Found` | Unknown API path (never falls back to `index.html`), unknown device/provider/coding session/active pair job, no passkeys registered |
-| `405 Method Not Allowed` | Non-`GET`/`HEAD` request on static dashboard asset route |
-| `409 Conflict` | Active PTY single-writer lock held or session transitioning, concurrent `agy` login or QR pairing job already running |
-| `429 Too Many Requests` | Per-IP auth/enroll/push-test rate limit exceeded, or Web Push subscription cap (`32`) reached |
-| `502 Bad Gateway` | Upstream OAuth exchange, push delivery, `agy login`, or tablet pairing command failure |
-| `503 Service Unavailable` | Web Push disabled, PTY backend unconfigured, or pairing helper binary unavailable |
-| `504 Gateway Timeout` | `agy login`, tablet pairing command, or push endpoint DNS lookup timed out |
+| `docs/openapi.json` | OpenAPI 3.1.0 description of the device API: seven paths (`POST /v1/rpc`, `POST /v1/rpc/ndjson`, `GET /v1/ws`, `GET /v1/coding/{id}/pty`, `GET /v1/whoami`, `POST /v1/cert/renew`, and `POST /api/v1/enroll` on the dashboard listener) plus the component schemas generated from the Rust wire types. Generated; do not edit by hand. |
+| `docs/API_SPEC.md` | This file: the behaviour a schema cannot state. Written by hand. |
 
-| WebSocket Close Code | Meaning |
+Most functionality goes through one envelope: a `Request` object (discriminated by
+`type`) answered by one or more `Reply` objects (also discriminated by `type`). The two
+WebSocket protocols are described in the OpenAPI file through the vendor extension
+`x-websocket` (`clientFrame` / `serverFrame`) on their paths.
+
+### 1.2 Regenerating `openapi.json` and what guards it
+
+`src/server/openapi.rs` assembles the document: component schemas come from the wire
+types through `schemars`; paths, status codes and their descriptions are written by hand
+from the handlers. Regenerate with
+
+```sh
+cargo run --quiet -- debug openapi > docs/openapi.json
+```
+
+(`hey-computer debug openapi` prints the same document from an installed binary.)
+
+Tests in `src/server/openapi.rs` and `tests/server.rs` fail when:
+
+- the committed file differs from the generator output (`openapi_spec_is_current`), which
+  happens after any change to a wire type;
+- a `$ref` dangles, or a discriminator mapping does not match its `oneOf` members
+  (`document_structure_is_consistent`);
+- a serialized sample value has a property its variant schema does not declare
+  (`serialized_values_match_their_schemas`);
+- a documented path is no longer routed (`openapi_paths_are_routed`).
+
+They do not catch a route that is added to a router but not to `openapi.rs`, nor status
+codes or descriptions that no longer match a handler. This file is not checked by any
+test.
+
+### 1.3 Compatibility rules for clients
+
+- **Do not send fields the server does not know.** `Request` and the types inside it that
+  carry `additionalProperties: false` (for example `Attachment`, `OriginContext`) are
+  deserialized with `deny_unknown_fields`. An unknown field or an unknown `type` is a
+  parse error: `400` with a message starting `invalid request JSON:` on the HTTP routes,
+  and on `/v1/ws` an `error` frame **without** `req_id` (message starting
+  `invalid WebSocket frame:`), so the client cannot tell which request failed and no
+  `done` follows. A client built against a newer schema must therefore only send fields
+  the server it talks to knows.
+- **What the server guarantees about its output: nothing formal.** `Reply` and the
+  WebSocket frames have no catch-all variant, and there is no negotiated API version. The
+  only version on the wire is `protocol_version` in the WebSocket `hello` frame
+  (`WS_PROTOCOL_VERSION`, currently `2`); the HTTP routes carry none. `info.version` in
+  `openapi.json` is the server package version. A client that should survive a newer
+  server has to ignore unknown object properties and treat an unknown `Reply` type or
+  frame `op` as opaque instead of failing.
+- **Absent versus `null`.** Many optional fields are omitted when empty rather than sent
+  as `null`; the received schemas (below) say which.
+
+### 1.4 Schema conventions
+
+- **Sent and received forms.** Schemas are generated once for what a client sends and
+  once for what it receives, because fields with a default are optional when sent but
+  always present when received (or the reverse for fields skipped when empty). Where the
+  two forms differ, the received copy carries the suffix `Out` (for example
+  `DiscoveredCodingSessionOut`, `NodeCapabilitiesOut`).
+- **Tagged unions.** Every internally tagged enum is a `oneOf` of named
+  `<Enum><Variant>` components with a `discriminator` (`type` for `Request`/`Reply`,
+  `op` for frames, `kind` for node types): `RequestAsk`, `ReplyAnswer`,
+  `WsClientFrameRequest`, and so on.
+- **Integers.** Rust unsigned integers are published with OpenAPI's registered formats:
+  64-bit, 32-bit and pointer-sized ones as `int64`, 16- and 8-bit ones as `int32`, each
+  with `minimum: 0`; 16- and 8-bit ones also carry their `maximum` (65535, 255). Ids and
+  timestamps are therefore `int64`.
+
+---
+
+## 2. Listeners, authentication and device roles
+
+### 2.1 Two listeners
+
+| Listener | Config | What a device uses it for |
+| :--- | :--- | :--- |
+| Device API (`https://api.hc.example.com`) | `server.api_listen` | Everything after enrollment. A client certificate from the server's private CA is mandatory. |
+| Dashboard (`https://hc.example.com`) | `server.dashboard_listen` | Only `POST /api/v1/enroll`. All other dashboard routes serve the bundled web app (section 11). |
+
+Both listeners speak TLS 1.3 only, with ALPN `http/1.1`, when the server terminates TLS
+itself (`server.api_tls_cert`/`server.api_tls_key`, `server.dashboard_tls_cert`/
+`server.dashboard_tls_key`). Without a certificate and key a listener must bind a
+loopback address, and the device API listener also requires
+`server.trust_proxy_mtls_headers = true`: a reverse proxy on the same host terminates TLS,
+verifies the client certificate and forwards it in `X-SSL-Client-Verify: SUCCESS` plus the
+percent-encoded PEM certificate in `X-SSL-Client-Cert`.
+
+**Verifying the server.** The listener presents whatever certificate the operator
+configured (or the proxy's). Verify it as for any HTTPS server; the bundled CLI uses the
+public web PKI roots plus an optional extra PEM from `client.server_ca_cert`. The private
+CA returned at enrollment (`ca_cert_pem`, `ca_fingerprint`) signs **client**
+certificates; it is not the trust anchor for the listener's certificate.
+
+### 2.2 What is checked on every request
+
+With direct TLS, the handshake already rejects a missing certificate or one not signed by
+the private CA, so those cases never reach HTTP. Then, for every HTTP request and every
+WebSocket upgrade, in both modes:
+
+1. The certificate must parse, must not be a CA certificate, must be inside its validity
+   window, and its signature must verify against the private CA. Otherwise `401`.
+2. Its serial number must belong to an enrolled device. Otherwise `401`.
+3. That device must not be revoked. Otherwise `403`.
+4. The SHA-256 fingerprint of the certificate must equal the one stored for the device
+   (constant-time comparison). Otherwise `401`.
+
+All these failures answer `{"type":"error","message":"mTLS authentication failed"}`; a
+failed device lookup answers `500`. Behind the trusted proxy, missing or invalid proxy
+headers (no certificate) also get `401`. Rejected certificates are recorded in the audit
+log.
+
+A WebSocket is authenticated once, at the upgrade; afterwards only revocation closes it
+(section 3.4).
+
+### 2.3 Trust levels
+
+The server knows three kinds of caller (`CallerTrust` in `src/daemon.rs`):
+
+| Trust level | Who | Notes |
+| :--- | :--- | :--- |
+| `LocalUnix` | A process on the server host using the daemon's Unix socket (mode `0600`). | The only level allowed to create enrollment or passkey-bootstrap tokens, revoke devices, and use the `host_*` action requests. |
+| `MtlsDevice` | Every request on the device API listener, whatever the device role. | Subject to the refusals in section 6.1. |
+| `SandboxCaller` | A coding sandbox holding a per-session bearer token on the separate caller socket. | Limited to `ask` and `coding_status` for its own session. Not part of this API. |
+
+The dashboard listener maps to none of these: a browser session cannot send a `Request`.
+
+### 2.4 Device roles
+
+`DeviceRole` (in `DeviceRecord.role` and the `hello` frame) is fixed by the enrollment
+token and kept across renewals.
+
+| Role | Differences on the device API |
 | :--- | :--- |
-| `1000` | Normal shutdown, PTY process exited (`{"op":"exit","code":...}` sent first), or coding session stopped |
-| `1009` | Oversized PTY frame (`> 64 KiB`, preceded by `{"op":"error",...}`) |
-| `1011` | Post-upgrade PTY attach/spawn failure (preceded by `{"op":"error",...}`) |
-| `4401` | Dashboard WebAuthn session revoked (logout) or expired — applies to `/api/v1/ws` and `/api/v1/coding/{id}/pty` |
-| `4403` | mTLS device revoked — instant disconnect on `/v1/ws` and `/v1/coding/{id}/pty` (PTY child terminated immediately) |
+| `host_node` | Its `/v1/ws` connection registers it as a host node: it may send `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event`, and it receives `node_rpc_request` and `push_event` frames. Only one live socket per device: a newer connection replaces the older one, which is closed without a close code and whose pending node calls fail. Coding requests are narrower than for other roles: `coding_start` may only target `sandbox`, `auto`, `local` or `local:<this host>`, and `coding_output`, `coding_send`, `coding_answer`, `coding_takeover`, `coding_handback` and `coding_stop` are refused for a session that runs on another host. The enrollment token's `capabilities` list, if non-empty, caps the capabilities the node may advertise. |
+| `mobile`, `cli` | Identical on the device API. No node registration, any number of parallel `/v1/ws` connections, no node frames. Coding requests carry no target restriction. (The dashboard's integration-health view counts enrolled `mobile` devices; nothing else depends on the role.) |
+| `web` | Reserved for passkey bootstrap tokens. Such a token cannot enroll a device (section 3.2). |
+
+No `Request` type is allowed for one of `mobile`/`cli`/`host_node` and refused for
+another, apart from the coding target scope above.
 
 ---
 
-## 2. Enrollment, PKI & Certificate Rotation
+## 3. Enrollment, renewal and revocation
 
-### 2.1 Private CA & Device Types
+### 3.1 Obtaining an enrollment token
 
-The server initializes an internal ECDSA P-256 Root CA (`<state_dir>/pki`, dir `0700`, `ca.key` `0600`, `ca.crt` `0644`, `CN = "Hey Computer Internal CA"`, `BasicConstraints::Constrained(0)`, validity 3650 days).
+Only the operator can mint a token, in one of two ways:
 
-- **`DeviceRole`** (`snake_case`): `"host_node"` | `"mobile"` | `"cli"` | `"web"` (`web` is reserved for Passkey bootstrap tokens and cannot enroll mTLS devices).
-- **`DeviceRecord`** JSON schema (returned by `GET /v1/whoami`, `GET /api/v1/devices`, and `Reply::DeviceList`):
-  ```json
-  {
-    "id": "dev-0123456789abcdef0123456789abcdef",
-    "name": "workstation-a",
-    "role": "host_node",
-    "platform": "linux",
-    "cert_serial": "1a2b3c...",
-    "cert_fingerprint": "<64-char-sha256-hex>",
-    "capabilities": ["gather_context", "present", "dismiss", "exec", "coding"],
-    "online": true,
-    "locked": false,
-    "location_tag": "office",
-    "last_seen_at": 1700000000000,
-    "created_at": 1700000000000,
-    "revoked_at": null
-  }
-  ```
-  *(Empty `platform`, `capabilities`, `location_tag` and `null` optional fields are omitted on serialization.)*
+- on the server host, over the local socket:
+  `hey-computer server enroll-token --name <name> --role mobile` (roles `host-node`,
+  `mobile`, `cli`; `--ttl <secs>`, `--cap <capability>`, `--json`). With `--remote` the
+  request travels over mTLS and is refused (section 6.1);
+- in the dashboard, with a passkey session and a fresh step-up
+  (`POST /api/v1/devices/enroll-token`).
 
-### 2.2 Enrollment & Rotation Endpoints
+The device name must be 1 to 64 bytes after trimming. The lifetime defaults to
+`server.enrollment_ttl_secs` (600 s) and is clamped to 60..=3600 s. The token is shown
+once, together with `ca_fingerprint` (`ReplyEnrollToken`); the server stores only its
+SHA-256 hash.
 
-| Method & Path | Surface | Auth | Request JSON (`deny_unknown_fields`) | Response JSON (`200`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `POST /api/v1/enroll` | `<dashboard-domain>` | Rate-limited + single-use token | `{"token":"...","csr_pem":"...","platform":"linux"}` (`platform` optional, max 32 chars) | `{"device_id":"dev-...","cert_pem":"...","ca_cert_pem":"...","ca_fingerprint":"...","expires_at_ms":1700000000000}` |
-| `GET /v1/whoami` | `<api-domain>` | Mandatory mTLS | — | `DeviceRecord` |
-| `POST /v1/cert/renew` | `<api-domain>` | Mandatory mTLS | `{"csr_pem":"..."}` | `{"device_id":"dev-...","cert_pem":"...","ca_cert_pem":"...","ca_fingerprint":"...","expires_at_ms":1700000000000}` |
+### 3.2 Enrolling
 
-**CA Field-Overwrite Invariants (`PrivateCa::sign_client_csr`):**
-Clients generate an ECDSA P-256 keypair and CSR locally; the private key never leaves the device. The server verifies the CSR proof-of-possession signature, enforces `cert_validity_days` in `1..=365` (default `90`), and **forcibly overwrites** all security-sensitive X.509 attributes regardless of CSR content:
-- `CN = device_id`, `OU = role` (`host_node` / `mobile` / `cli`)
-- `subject_alt_names = []` (any CSR SANs stripped)
-- `BasicConstraints = NoCa` (`is_ca = false`)
-- `KeyUsage = [DigitalSignature]`, `ExtendedKeyUsage = [ClientAuth]`
-- Fresh 128-bit positive CSPRNG serial number; `not_before = now - 5m`, `not_after = now + cert_validity_days`
+1. **Generate a key pair and a CSR on the device.** The private key never leaves the
+   device. The server parses the PEM PKCS#10 CSR, verifies its signature (proof of
+   possession) and keeps only the public key. It overwrites everything else: subject
+   `CN=<device id>, OU=<role>`, no subject alternative names, not a CA, key usage
+   `digitalSignature`, extended key usage `clientAuth`, a random serial, validity from
+   five minutes ago to `server.cert_validity_days` (default 90, range 1..=365) from now.
+   What the CSR's subject says does not matter. The bundled clients generate ECDSA P-256
+   keys (`PKCS_ECDSA_P256_SHA256`); other key types are not exercised by the code base.
+2. **`POST https://hc.example.com/api/v1/enroll`** with `Content-Type: application/json`
+   and an `EnrollRequest` body. No client certificate is needed; the token is the
+   credential.
 
-**Atomic Single-Use Enrollment Claim:** Tokens are stored strictly as SHA-256 hashes in `enrollment_tokens` (TTL `60..=3600s`, default `600s`) and claimed via SQLite `BEGIN IMMEDIATE` (`used_at IS NULL AND expires_at > now_ms`). Tokens with `role = "web"` return `400`.
+   ```json
+   {"token": "<enrollment token>", "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\n…", "platform": "android"}
+   ```
 
-**Revocation Semantics:** Revoking a device (`POST /api/v1/devices/{id}/revoke` or `Request::DeviceRevoke`) sets `revoked_at` and `online = 0`, drops it from `NodeRegistry` (failing pending `NodeRpc` calls with `offline`), and broadcasts its `device_id` on `revoked_device_tx`. Active `/v1/ws` and `/v1/coding/{id}/pty` sockets close immediately with code **`4403`**; all subsequent HTTP/WS calls on `<api-domain>` return **`403 Forbidden`**.
+   `platform` is optional, trimmed and cut to 32 characters. The server then, in order:
+   applies the rate limit (section 8.3), rejects an empty token (`400`), **claims the
+   token** (single use, must be unexpired; otherwise `401`
+   `invalid or expired enrollment token`), rejects a `web` token (`400`), checks the CSR
+   (`400`, message starting `invalid CSR:`), and stores the new device.
 
-**Proactive Host Node Renewal:** `hey-computer node` checks `expires_at_ms - now_ms < cert_renew_before_days * 86_400_000` (default `14` days, range `1..=60`) before connecting and on each heartbeat. It generates a new ECDSA P-256 keypair + CSR, calls `POST /v1/cert/renew` over its active mTLS connection, atomically writes `client.key` (`0600`), `client.crt` (`0644`), `ca.crt` (`0644`), and `device.json` (`0600`) inside `<cert_dir>` (`0700`), rebuilds its `rustls` client, and cleanly reconnects `/v1/ws`. Retry cooldown is `5s`, escalating to `3600s` if the renewed cert fails to advance expiry or still falls within the renewal window.
+   **The token is consumed as soon as it is claimed**, so a request with a valid token
+   but a bad CSR, or with a `web` token, uses the token up; the operator has to mint a
+   new one.
+3. **Store the `EnrollResponse`:** the private key, `cert_pem` (the client certificate),
+   `device_id`, `expires_at_ms`, `ca_cert_pem` and `ca_fingerprint` (hex SHA-256 of the
+   DER CA certificate). `ca_fingerprint` is the same value the operator was shown when
+   minting the token and that `server_ca_info` returns; the server never asks a client to
+   present it, and the bundled clients store it without checking it. Each enrollment
+   creates a new device with a new id (`dev-<32 hex digits>`).
+4. **`GET https://api.hc.example.com/v1/whoami`** with the new certificate returns the
+   `DeviceRecord` and confirms that mTLS works.
 
----
+### 3.3 Renewing the certificate
 
-## 3. Passkey Auth, CSRF, Step-Up, Admin & Connections/OAuth Hub (`<dashboard-domain>`)
+`POST /v1/cert/renew` with a `CertRenewRequest` (`{"csr_pem": "…"}` for a **new** key),
+authenticated with the current certificate. The answer is an `EnrollResponse` for the
+same device id, role, name, platform and capabilities, with a fresh validity of
+`server.cert_validity_days`.
 
-### 3.1 Session Cookie, Origin & CSRF Rules
+- The server replaces the stored serial and fingerprint before it answers. The old
+  certificate stops authenticating at once: the next request made with it gets `401`.
+  WebSockets opened with the old certificate stay open (they were authenticated at the
+  upgrade); new connections must use the new certificate.
+- If the response is lost, the device holds no certificate the server accepts and has to
+  enroll again. Write the new key before sending the request and the new certificate as
+  soon as it arrives.
+- Renewal needs a certificate that is still valid: an expired one is rejected in the TLS
+  handshake or with `401`, and the device has to enroll again. The bundled host node
+  renews when fewer than `node.cert_renew_before_days` (default 14, range 1..=60) remain.
 
-- **Session Cookie:**
-  ```http
-  Set-Cookie: __Host-hc_session=<32B-base64url>; HttpOnly; SameSite=Strict; Path=/; Max-Age=<session_ttl_secs>; Secure
-  ```
-  - Default `session_ttl_secs = 86400` (range `300..=604800`). Only `sha256_hex(raw_token)` is stored in `web_sessions`.
-  - When `cookie_secure = false` (loopback dev only), the name becomes `hc_session` without `Secure`.
-  - Logout emits `Max-Age=0` with matching attributes.
-- **Origin Check:** Every state-changing HTTP request and WebSocket upgrade (`/api/v1/ws`, `/api/v1/coding/{id}/pty`) validates `Origin` (trailing `/` trimmed) in constant time against `server.rp_origin`.
-- **CSRF Header (`X-HC-CSRF`):**
-  ```text
-  X-HC-CSRF = lowercase_hex(SHA-256("hey-computer:csrf:v1:" || raw_session_token))
-  ```
-  Derived server-side, returned by `GET /api/v1/auth/status` and `POST /api/v1/auth/login/finish`, held strictly in client memory (never `localStorage`), and verified in constant time on all state-changing dashboard HTTP routes.
-- **Fresh Step-Up (`step_up_until > now_ms`):** Default `step_up_ttl_secs = 300` (range `60..=1800`). Granted at login and refreshed via `/api/v1/auth/step-up/{start,finish}`.
-- **Dynamic WS Session & Step-Up Re-Validation:** `/api/v1/ws` subscribes to `revoked_web_session_tx` *before* checking SQLite, arms an expiry timer, and closes immediately with **`4401`** upon logout or session expiry. On **every** incoming `WsClientFrame::Request`, the server re-reads `web_sessions` in SQLite so step-up grants and expirations take effect dynamically without reconnecting.
+### 3.4 Revocation
 
-### 3.2 Authentication Routes
+The operator revokes a device with `hey-computer server revoke`, the dashboard
+(`POST /api/v1/devices/{id}/revoke`) or a local `device_revoke` request. Revocation is
+immediate and final for that device id:
 
-| Method & Path | Gates | Request Body | Response (`200`) |
-| :--- | :--- | :--- | :--- |
-| `GET /api/v1/auth/status` | None | — | `{"passkey_registered":bool,"authenticated":bool,"step_up_active":bool,"step_up_until_ms"?:i64,"csrf_token"?:string,"rp_id":string}` |
-| `POST /api/v1/auth/register/start` | Rate-limit; either `bootstrap_token` (`role="web"`) **or** Session + Origin + CSRF + Step-Up | `{"bootstrap_token"?:string,"label"?:string}` | `{"challenge_id":string,"options":CreationChallengeResponse}` |
-| `POST /api/v1/auth/register/finish` | Rate-limit; if non-bootstrap: Session + Origin + CSRF + Step-Up + matching `session_hash` | `{"challenge_id":string,"credential":RegisterPublicKeyCredential}` | `{"ok":true,"credential_id":"<sha256-hex>","label":string}` |
-| `POST /api/v1/auth/login/start` | Rate-limit | — | `{"challenge_id":string,"options":RequestChallengeResponse}` (`404` if none registered) |
-| `POST /api/v1/auth/login/finish` | Rate-limit | `{"challenge_id":string,"credential":PublicKeyCredential}` | Sets session cookie + `{"authenticated":true,"step_up_active":true,"csrf_token":string,"expires_at_ms":i64,"step_up_until_ms":i64}` |
-| `POST /api/v1/auth/step-up/start` | Rate-limit + Session + Origin + CSRF | — | `{"challenge_id":string,"options":RequestChallengeResponse}` |
-| `POST /api/v1/auth/step-up/finish` | Rate-limit + Session + Origin + CSRF + matching `session_hash` | `{"challenge_id":string,"credential":PublicKeyCredential}` | `{"step_up_active":true,"step_up_until_ms":i64}` |
-| `POST /api/v1/auth/logout` | Session + Origin + CSRF | — | Clears cookie, broadcasts `4401` WS kill + `{"ok":true}` |
+| Where | What the client sees |
+| :--- | :--- |
+| Any HTTP request | `403` with `mTLS authentication failed` |
+| Open `/v1/ws` | Close frame with code `4403`, reason `device revoked`; in-flight requests are stopped as on any close (section 4.4) |
+| Open PTY WebSocket | The terminal process is terminated, then close code `4403` |
+| Host node | Removed from the node registry; its pending node calls fail |
 
-### 3.3 Devices & Audit Routes
-
-| Method & Path | Gates | Request / Query | Response (`200`) |
-| :--- | :--- | :--- | :--- |
-| `GET /api/v1/devices` | Session | — | `DeviceRecord[]` (sorted by `name ASC`) |
-| `POST /api/v1/devices/enroll-token` | Session + Origin + CSRF + Step-Up | `{"name":"<1..=64B>","role":"host_node"\|"mobile"\|"cli"\|"web","capabilities"?:string[],"ttl_secs"?:60..=3600}` | `{"token":string,"device_name":string,"role":DeviceRole,"expires_at_ms":i64,"ca_fingerprint":string}` |
-| `POST /api/v1/devices/{id}/revoke` | Session + Origin + CSRF + Step-Up | — | `{"id":string,"revoked":bool}` |
-| `GET /api/v1/audit` | Session | `?limit=100` (`1..=500`) | `AuditEvent[]` newest-first: `{"id":u64,"created_at":i64,"actor":string,"device_id"?:string,"turn_id"?:u64,"event_type":string,"summary":string,"outcome":"ok"\|"denied"\|"error","meta":{}}` |
-
-### 3.4 Integrations Health, Pairing & Two-Step `SameSite=Strict` OAuth Hub
-
-**`GET /api/v1/integrations/health`** (Session): probes all **11** integrations concurrently (2s cap per probe, 10s TTL `HealthCache` invalidated immediately after token/OAuth/pairing writes) and returns `{"integrations": IntegrationStatus[]}` with zero secret values (`SEC-10`):
-
-- **`id` (`IntegrationId`):** `agy`, `claude`, `google_workspace`, `linear`, `spotify`, `whatsapp`, `signal`, `tablet`, `vpn_gitlab`, `obsidian`, `mcp_slack`.
-- **`state` (`IntegrationState`):** `ok` | `warn` | `auth_required` | `offline` | `unconfigured`.
-- **`action_kind` (`IntegrationActionKind`):** `none` | `agy_login` | `claude_token` | `oauth` | `qr_pair` | `tablet_code` | `external_link`.
-- **Entry schema:** `{"id":..., "name":string, "state":..., "summary":string, "expires_at_ms"?:i64, "action_kind":..., "action_url"?:string, "last_checked_ms":i64}`.
-
-**Credential, Login & Read-Only Messenger Pairing Routes:**
-
-| Method & Path | Gates | Body / Stream Format | Response |
-| :--- | :--- | :--- | :--- |
-| `POST /api/v1/integrations/agy/login/start` | Session + Origin + CSRF + Step-Up | — (`409` if active; spawns `agy login --no-browser` in own pgrp, 15s URL wait, 120s timeout) | `{"job_id":string,"authorize_url":string}` |
-| `POST /api/v1/integrations/agy/login/finish` | Session + Origin + CSRF + Step-Up | `{"code":"<1..=4096 printable chars>"}` (piped once to stdin, buffer wiped, 30s finish timeout) | `{"ok":true}` |
-| `POST /api/v1/integrations/agy/login/cancel` | Session + Origin + CSRF + Step-Up | — (kills pgrp, awaits cleanup up to 3s) | `{"ok":true,"cancelled":bool}` |
-| `POST /api/v1/integrations/claude/token` | Session + Origin + CSRF + Step-Up | `{"token":"<1..=4096 non-ws printable chars>"}` (atomic `0600` write, wiped, invalidates health) | `{"ok":true}` |
-| `POST /api/v1/integrations/{platform}/pair/start` | Session + Origin + CSRF + Step-Up | `platform` ∈ `whatsapp \| signal`; acquires `.pairing.lock`, spawns read-only `baileys-reader --pair-only --json-qr` or `signal-cli link` (`SEC-9`, 120s hard timeout, `409` on conflict) | `{"ok":true,"platform":string,"job_id":string}` |
-| `GET /api/v1/integrations/{platform}/pair/stream` | Session + Step-Up | SSE (`text/event-stream`, 15s keep-alive, `404` if inactive). Replays latest snapshot, then streams `PairEvent` (`event:` = `started\|qr\|paired\|error\|cancelled\|timeout`): `{"type":"started","platform":"..."}`, `{"type":"qr","data":"..."}`, `{"type":"paired","detail":"..."}`, `{"type":"error","message":"..."}`, `{"type":"cancelled"}`, `{"type":"timeout"}` | SSE stream closes on terminal event |
-| `POST /api/v1/integrations/{platform}/pair/cancel` | Session + Origin + CSRF + Step-Up | — (kills pgrp, removes `.pairing.lock`, awaits cleanup up to 3s) | `{"platform":string,"cancelled":bool}` |
-| `POST /api/v1/integrations/tablet/pair-code` | Session + Origin + CSRF + Step-Up | — (invokes `tablet_pairing_cmd`, 10s timeout; code never logged) | `{"code":string}` |
-
-**Two-Step `SameSite=Strict` OAuth2 PKCE S256 Flow (`provider` ∈ `google_workspace` / `google-workspace`, `linear`, `spotify`):**
-
-1. **`POST /api/v1/oauth/{provider}/start`** (Session + Origin + CSRF + Step-Up): generates single-use CSPRNG `state` and PKCE S256 `code_verifier` bound to `session_hash` (5-min TTL, max 32 pending). Returns `{"authorize_url":string,"state":string}` (`google_workspace` appends `access_type=offline&prompt=consent`). `redirect_uri` is `<rp_origin>/api/v1/oauth/<provider>/callback`.
-2. **`GET /api/v1/oauth/{provider}/callback?code=...&state=...`** (cross-site browser redirect — **zero** token exchange or state mutation on `GET`): serves a minimal CSP-nonced HTML interstitial that strips query params via `history.replaceState`, performs a same-origin `GET /api/v1/auth/status` (which carries the `SameSite=Strict` `__Host-hc_session` cookie) to obtain `csrf_token`, then submits `POST /api/v1/oauth/{provider}/finish`.
-3. **`POST /api/v1/oauth/{provider}/finish`** (Session + Origin + CSRF): body `{"code":string,"state":string}` (max 4096 chars, no control chars). Atomically consumes `state` verifying `provider`, constant-time `session_hash` (`403` on mismatch), and TTL (`400` if invalid/expired/reused). Exchanges authorization code server-side (`15s` timeout, zero redirects, `64 KiB` response cap), wipes `client_secret` and `code_verifier` from memory, atomically persists `0600` token JSON, invalidates `HealthCache`, emits `DashboardEvent::HealthChanged`, and returns `{"ok":true,"provider":string,"expires_at_ms"?:i64}`.
+A client should stop reconnecting on `403` or close code `4403` and ask the user to
+enroll again.
 
 ---
 
-## 4. RPC & Multiplexed WebSocket Protocol
+## 4. Choosing a transport
 
-### 4.1 Transport Endpoints
+### 4.1 The three request transports
 
-| Surface | Unary RPC (`Reply`) | Streaming NDJSON (`application/x-ndjson`) | Multiplexed WebSocket (JSON text frames) |
-| :--- | :--- | :--- | :--- |
-| `<api-domain>` (mTLS) | `POST /v1/rpc` | `POST /v1/rpc/ndjson` | `GET /v1/ws` |
-| `<dashboard-domain>` (Passkey) | `POST /api/v1/rpc` (+ Origin + CSRF) | `POST /api/v1/rpc/ndjson` (+ Origin + CSRF) | `GET /api/v1/ws` (+ Origin) |
-
-- Unary `/rpc` returns the final `Reply` JSON object and rejects streaming variants (`ask` with `stream: true`, `attach`, `read_aloud`, `notify_hold`) with `400 Bad Request`.
-- `/rpc/ndjson` streams one JSON-encoded `Reply` per `\n`-terminated line until the request completes.
-- WebSockets use JSON **text** frames strictly (`WS_PROTOCOL_VERSION = 2`); binary frames are rejected with `WsServerFrame::Error`.
-
-### 4.2 WebSocket Frame Schemas
-
-**Server → Client (`WsServerFrame`, tagged by `"op"`):**
-
-| `op` | Fields | Notes |
+| Transport | Use for | Notes |
 | :--- | :--- | :--- |
-| `hello` | `protocol_version: 2`, `device_id?: string`, `role?: DeviceRole` | Always the first frame sent after upgrade (`role: "web"` and no `device_id` on dashboard WS) |
-| `reply` | `req_id: string`, `reply: Reply` | One reply event belonging to `req_id` |
-| `done` | `req_id: string` | Terminal marker for `req_id` (sent after normal completion or `cancel_request`) |
-| `pong` | `ts_ms?: i64` | Echoes `ts_ms` from client `ping` |
-| `error` | `req_id?: string`, `message: string` | Protocol/validation error (frame size, bad JSON, duplicate `req_id`, concurrency cap, role error) |
-| `node_rpc_request` | `rpc_id: string`, `rpc: NodeRpc` | Server-to-Host-Node capability RPC |
-| `push_event` | `event: PushEvent` | Server-to-Host-Node presentation/dismiss push |
-| `dashboard_event` | `event: DashboardEvent` | Dashboard WS only; invalidation signal: `threads_changed`, `health_changed`, `devices_changed`, `drafts_changed`, `audit_appended`, `coding_changed`, `schedules_changed`, `memory_changed` |
+| `POST /v1/rpc` | Requests with a single result. | Answers with the **last** `Reply` the server produced, as one JSON object. Refuses `ask` with `stream: true`, `attach`, `read_aloud` and `notify_hold` with `400` (`streaming request requires /rpc/ndjson or WebSocket`). An `ask` with `wait: true` blocks until the turn ends and returns its `answer` or `failed`. |
+| `POST /v1/rpc/ndjson` | One streaming request per HTTP request. | `Content-Type: application/x-ndjson`; every line is one `Reply` (the schema describes one line), in order; the body ends when the request is finished. Accepts every request type. |
+| `GET /v1/ws` | Several requests, streaming or not, over one connection. | Frame protocol in section 5; up to 32 requests in flight. |
 
-**Client → Server (`WsClientFrame`, tagged by `"op"`):**
+Errors detected before a request runs (authentication, a body that is not a valid
+`Request`) are ordinary HTTP errors with an `error` body. Once the daemon runs a request,
+refusals arrive as a `Reply` of type `error`: with status `200` on `/v1/rpc`, as a line on
+`/v1/rpc/ndjson`, and as a `reply` frame on `/v1/ws`.
 
-| `op` | Fields | Role / Notes |
-| :--- | :--- | :--- |
-| `request` | `req_id: string` (`1..=128B`), `request: Request` | Up to 32 concurrent in-flight `req_id`s; duplicate active `req_id` returns `error` |
-| `cancel_request` | `req_id: string` | Closes the request's reply channel (detaches interactive streams or cancels waiting turns) and emits `done` |
-| `ping` | `ts_ms?: i64` | Server responds with `pong` |
-| `node_presence` | `presence: NodePresence` | `host_node` role only |
-| `node_rpc_response` | `rpc_id: string`, `result: NodeRpcResult` | `host_node` role only; validated against owning `(device_id, conn_id)` |
-| `dismiss_event` | `conversation_id: u64`, `turn_id?: u64`, `reason?: string` | `host_node` role only; broadcasts `PushEvent::Dismiss` to all other connected nodes |
-| `coding_event` | `session_id: string`, `event: NodeCodingEvent` | `host_node` role only; `NodeCodingEvent` (`"kind"` tag): `conv_id_learned {conv_id}`, `needs_attention {question}`, `turn_running`, `turn_completed {conv_id?, title?, summary, final_text, truncated}`, `turn_failed {conv_id?, title?, error}`, `stopped {conv_id?}` |
+### 4.2 Lifecycle of an `ask`
 
-**`PushEvent` (`"kind"` tag, `deny_unknown_fields`):**
-- `{"kind":"present","event_id":"...","conversation_id"?:u64,"turn_id"?:u64,"item":NodePresentation}`
-- `{"kind":"dismiss","conversation_id":u64,"turn_id"?:u64,"reason":string}`
-- `{"kind":"draft_dismiss","id":u64,"token":string}`
-- `{"kind":"notify_ack","event_id":string}`
+`ask` (`RequestAsk`) starts or continues a conversation. Its replies depend on `wait` and
+`stream`:
 
-### 4.3 Core `Request` / `Reply` Families
+| Mode | Replies |
+| :--- | :--- |
+| neither | `accepted {id}`, then the request is finished. The answer is delivered by presentation (section 10.3). |
+| `wait: true` | `accepted`, then one `answer` or `failed`. |
+| `stream: true` (takes precedence over `wait`) | `accepted`, then any number of `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset`, then one `answer` or `failed`. |
 
-Every `Request` uses `"type"` (`snake_case`) with **`deny_unknown_fields`**. Every `Reply` uses `"type"` (`snake_case`).
+- `answer` and `failed` are terminal; on `/v1/ws` a `done` frame follows.
+- A request the server refuses before it starts produces a single `error` and no
+  `accepted`: for example empty text without attachments, `text` longer than 256 KiB
+  once JSON-encoded (`MAX_PROMPT_TEXT_BYTES`), `new` together with `reply_to`, `caller`
+  without `wait` or `stream`, an unknown profile, or an invalid attachment.
+- `accepted.id` is the **turn** id. The **conversation** id arrives in
+  `answer.conversation_id`, in `question`, in `thread_snapshot`, and in `history_feed`.
+- `reset {id}` tells the client to discard the chunks and widgets streamed so far for
+  that turn.
+- `question` means the turn is waiting for the user (`PendingQuestion`). Answer with
+  `answer_question {conversation_id, answer}` (reply `ok`); the stream then shows
+  `question_cleared`.
+- `failed.reason` is a `FailReason`. A cancelled turn ends with `failed` whose reason is
+  `cancelled`; when the server shuts down mid-turn, the stream ends with `failed` and
+  reason `agent_down`.
+- `reply_to: <turn id>` continues an earlier conversation; `new: true` forces a new one.
 
-**1. Interactive Ask, Threads & Speech**
-- **`ask`**: `{text, wait?=false, new?=false, profile?, suppress_token?, attachments?: Attachment[], source?:"cli"|"voice"|"typed", reply_to?:u64, interrupt?=false, thread_hop?:u8, stream?=false, distill?=false, schedule_id?:u64, automated?=false, project?, caller?:"claude"|"agy", caller_cwd?, depth?:u8, orchestrated_session_id?, origin?: OriginContext}`.
-  - `OriginContext` (`deny_unknown_fields`): `{device_id?, host?, platform?, location?, ambient_context?}`. Server authoritatively overwrites `origin.device_id` from the authenticated mTLS cert (or clears it to `null` for `WebSession`).
-  - `Attachment` (`deny_unknown_fields`): `{kind: "file"|"image", path?, name?, data_base64?, text?}`. Remote clients must send inline `text` (for `file`) or `data_base64` (for `image`/`file`) with `path` omitted.
-  - **Stream lifecycle:** `accepted {id}` → zero or more `chunk {id, text}`, `progress {id, status}`, `widget {id, widget: {id, kind, title, data}}`, `status_note {id, note: {at_ms, kind:"status"|"narration"|"question", text, answer?}}`, `question {id, conversation_id, question: {question, kind:"yes_no"|"open", asked_at_ms}}`, `question_cleared {id, conversation_id, answer}`, `inbox_queued {conversation_id, message: {at_ms, from, text}}`, `reset {id}` → terminal `answer {id, text, denied?, suppressed?, widgets?, conversation_id?, profile?, tool_icons?, project_slug?, status_notes?}` or `failed {id, reason, message}`.
-  - **`FailReason`:** `cancelled`, `timeout`, `limit_reached`, `agent_down`, `keyring_locked`, `agent_error`, `denied`, `empty`, `unconfigured`, `network_error`.
-  - **Disconnect semantics:** For interactive (`caller == null`) `stream: true`, disconnecting detaches passively and transitions completion to background `B2-1` routing/presentation; for `wait: true, stream: false` or `caller != null`, disconnecting cancels the turn.
-- **`attach {conversation_id}`** → `thread_snapshot {conversation_id, turn_id, status: "needs_attention"|"running"|"waiting_coding"|"queued", request, profile?, project_slug?, text_so_far, progress?, status_notes?, widgets?, pending_question?, queued_messages?}` followed by live stream frames (passive observer; disconnect never cancels).
-- **`answer_question {conversation_id, answer}`** → `ok {message}`.
-- **`cancel {id?: u64, keep_coding?: bool}`** → `cancelled {id: u64 | null}`.
-- **`status`** → `status {agent: "down"|"locked"|"starting"|"ready", automated_agent?, active_threads?, queued_threads, needs_attention_count, handled, speak?, speaking?, speaking_turn_id?, running_schedules?, mcp_oauth_warnings?}`.
-- **`speak {action: "on"|"off"|"toggle"|"stop"|"status"}`** → `speak_status {enabled, speaking?}`.
-- **`read_aloud {text}`** → `speak_started {id}`, then `speak_finished {id}` (disconnect stops speech).
-
-**2. History & Recall**
-- `history_feed {limit?, lane?, no_threads?, include_failed?, include_suppressed?, include_hidden?, project_slug?, since_ms?, query?}` → `history_feed {now_ms, items, active_threads}` (`lane` ∈ `thread|automated|caller|restricted`).
-- `turn_get {id}` → `turn {turn: TurnRecord | null}`.
-- `conversation_get {id, include_hidden?, limit?}` → `conversation {turns: TurnRecord[]}`.
-- `last_get {lane?}` → `last_answer {answer: LastAnswer | null}`.
-- `recall_search {query?, since_ms?, until_ms?, user_only?, project_slug?, lane?, sort?:"relevance"|"recent", match_any?, full?, max_chars?, raw_fts?, limit?}` → `recall_hits {hits: RecallHit[]}`.
-
-**3. Schedules & Drafts**
-- `schedule_list {include_disabled?}` → `schedule_list {schedules}`; `schedule_get {target, recent_turns_limit?}` → `schedule_detail {schedule, recent_turns}`; `schedule_add {name, schedule_spec, prompt?, profile?, script?, no_agent?, suppress_token?, failure_deliver?:"notify"|"log"|"silent", max_runs?, expires_at?}` *(requires fresh step-up on `WebSession`)* → `schedule {schedule}`; `schedule_set_enabled {target, enabled}` → `schedule {schedule}`; `schedule_remove {target}` / `schedule_reload` / `schedule_run {target}` → `ok`.
-- `draft_list {include_all?, limit?}` → `draft_list {drafts}`; `draft_get {target}` → `draft {draft}`; `draft_resume {token, action:"copy"|"paste"|"edit"|"dismiss"}` → `draft_resumed {id, turn_id?, action, status, message}`.
-
-**4. Memory & Projects**
-- `memory_inspect` → `memory_snapshot {snapshot}`; `memory_write {content}` / `memory_append {section?, text}` → `memory_written {bytes_written, total_chars, max_chars}`; `memory_reload` → `ok`.
-- `projects_list {include_all?}` → `projects_list {projects}`; `project_get {slug}` → `project_detail {detail}`; `project_memory_write {slug, content}` → `memory_written`; `projects_reload` / `tag_conversation_project {conversation_id?, project_slug?}` → `ok`.
-
-**5. Coding Orchestration** (`CodingTarget`: `"auto"`, `"local"`, `"local:<host_or_device_id>"`, `"sandbox"`)
-- Mutating RPCs (`coding_start`, `coding_send`, `coding_answer`, `coding_takeover`, `coding_handback`, `coding_stop`): require fresh step-up on `WebSession`, deny `SandboxCaller`, and restrict `HostNode` callers strictly to `sandbox` or their own `local:<device_id>`.
-- `coding_start {cli?, cwd?, prompt, project_slug?, title?, model?, target?, repo?, parent_turn_id?, from_agent_turn?}` → `coding_result {payload}`
-- `coding_list {limit?, query?, include_terminal?, target?}` → `coding_list {sessions: DiscoveredCodingSession[], warnings?}`
-- `coding_output {id, tail?}` → `coding_output {text, last_output_path?, truncated}`
-- `coding_send {id, prompt}` / `coding_answer {id, action?:"accept"|"decline"|"cancel", answers?, text?}` / `coding_status {id?}` / `coding_wait {ids, timeout_ms?, caller_turn_id?}` / `coding_takeover {id}` / `coding_handback {id, prompt?}` / `coding_stop {id}` → `coding_result {payload}`
-
-**6. Admin & Internal Host/Thread RPCs**
-- Admin: `device_list` → `device_list`, `server_ca_info` → `server_ca_info`, `audit_list {limit?}` → `audit_list`. Privileged (strictly `LocalUnix` or fresh step-up `WebSession`; denied to mTLS devices): `device_create_enroll_token {name, role, capabilities?, ttl_secs?}` → `enroll_token`, `device_revoke {id}` → `device_revoked`, `passkey_bootstrap_create {label, ttl_secs?}` → `passkey_bootstrap`.
-- Hosts (`mcp-hosts`): `host_list {caller_turn_id?, from_mcp?}` (denied to mTLS devices; `active_window_hint` stripped for non-MCP local CLI) → `host_list {hosts: HostSummary[]}`. Action RPCs (`host_probe_context`, `host_exec`, `host_present`, `host_clipboard_copy`, `host_open_url`) are strictly `LocalUnix`-only (agent MCP tools) and return `host_context`, `host_exec_result`, or `ok`.
-- Internal `mcp-threads` (`thread_notify`, `thread_list`, `thread_read`, `thread_attach`, `thread_send_message`, `thread_check_inbox`, `thread_cancel`, `thread_wait_coding`) and legacy `notify_hold` operate on local daemon coordination paths.
-
-### 4.4 Host Node Local Compatibility Unix Socket
-
-`hey-computer node` binds `$XDG_RUNTIME_DIR/hey-computer.sock` (or `[node].socket`) with mode **`0600`**. Each client sends one newline-delimited JSON `Request` (10s read timeout, `<= MAX_REQUEST_LINE`) and reads newline-delimited `Reply` lines. For `Request::Ask`, the Host Node automatically populates missing `origin` fields (`host`, `platform`, `location`, local `ambient_context`) and converts path-based `Attachment` items into inline payloads before forwarding via `WsClientFrame::Request`. Client EOF immediately sends `WsClientFrame::CancelRequest`.
-
----
-
-## 5. Host Node Capabilities, `NodeRpc` & `B2-1` Smart Routing
-
-### 5.1 `NodePresence` & Fail-Closed `NodeCapabilities`
-
-Host Nodes send `WsClientFrame::NodePresence` immediately after `Hello` and every `node.heartbeat_secs` (default `15s`, range `5..=300`):
+A streamed turn in conversation 40 on `/v1/rpc/ndjson` (one line each):
 
 ```json
-{
-  "locked": false,
-  "location_tag": "office",
-  "idle_secs": 12,
-  "active_window_hint": "Ghostty: repo",
-  "capabilities": {
-    "gather_context": true,
-    "present": true,
-    "dismiss": true,
-    "clipboard_copy": true,
-    "open_url": true,
-    "open_viewer": true,
-    "exec": true,
-    "tts": true,
-    "coding": true
-  }
-}
+{"type":"accepted","id":42}
+{"type":"progress","id":42,"status":"Reading calendar"}
+{"type":"chunk","id":42,"text":"You have two meetings "}
+{"type":"chunk","id":42,"text":"tomorrow."}
+{"type":"answer","id":42,"text":"You have two meetings tomorrow.","conversation_id":40}
 ```
 
-- All 9 `NodeCapabilities` booleans default to **`false`** on the wire (`deny_unknown_fields`) — missing flags fail closed.
-- **Server-side allowlist intersection:** If the device's enrollment `capabilities` list is non-empty, effective capabilities are `presence.capabilities.intersect(enrollment_allowed)`. On the node, `node.allow_exec = false` forces `exec = false`.
-- `location_tag` (max 64 chars) and `active_window_hint` (max 160 chars) are stripped of control characters.
-- Only one live WebSocket per `device_id` is active at a time; a newer connection replaces the stale socket cleanly and fails its orphaned pending RPCs with `offline`.
+### 4.3 Other streaming requests
 
-### 5.2 `NodeExecAuth`, Double-Enforcement (`SEC-4`) & Mandatory Deny Floor (`SEC-5`)
+- `attach {conversation_id}`: `thread_snapshot`, then the same incremental replies as a
+  streamed `ask`, normally ending with `answer` or `failed` (section 4.6).
+- `read_aloud {text}`: `speak_started`, then `speak_finished`. It speaks on the server's
+  own audio output; closing the connection stops the speech.
+- `notify_hold`: internal (section 6.2).
+
+### 4.4 Disconnecting mid-request
+
+Closing an NDJSON response, closing the WebSocket, or sending `cancel_request` for the
+request all close the request's reply channel. The server then acts as follows:
+
+| Request | Effect of a closed reply channel |
+| :--- | :--- |
+| `ask` without `wait`/`stream` | None; the request already finished with `accepted`. |
+| `ask` with `wait: true`, without `stream` | The turn is cancelled, and coding sessions started by it are stopped. |
+| `ask` with `stream: true`, without `caller` | The turn keeps running; its result is presented as if it had been asked without `wait` (section 10.3). |
+| `ask` with `stream: true` and `caller` | The turn is cancelled, and coding sessions started by it are stopped. |
+| `attach` | The observer goes away; the turn is not affected. |
+| `read_aloud` | Speech stops. |
+
+How quickly the server notices a dropped HTTP connection is up to the HTTP library; on
+`/v1/ws` a close or a `cancel_request` takes effect at once.
+
+### 4.5 Cancelling a turn
+
+Send `cancel {id}` (`RequestCancel`) with a turn id or a conversation id; the reply is
+`cancelled {id}`, with `id: null` when nothing matched. The turn's streams and observers
+end with
+`failed` (reason `cancelled`). Coding sessions started by the cancelled turn are stopped
+unless `keep_coding: true`. A `cancel` **without** `id` only stops the server's speech
+output; it cancels no turn. `cancel_request` on `/v1/ws` is not a cancel: it only closes
+the reply channel (section 4.4).
+
+### 4.6 Re-attaching after a reconnect
+
+To pick up a running turn after a reconnect, send `attach {conversation_id}` over
+`/v1/rpc/ndjson` or `/v1/ws`. The first reply is `thread_snapshot` (`ReplyThreadSnapshot`):
+the turn id, its state (`ThreadRunState`: `running`, `needs_attention`, `waiting_coding`,
+`queued`), the request text, `text_so_far`, the latest progress, status notes, widgets,
+a pending question and queued inbox messages. Live updates follow until `answer` or
+`failed` (a cancelled turn arrives as `failed` with reason `cancelled`); the stream can
+also end without a terminal reply when the server drops the observer, so treat the end
+of the stream as "look the turn up again". An observer never owns the turn:
+disconnecting does not affect it.
+
+`attach` answers with `error` when the conversation has no live thread
+(`thread #N is not active`), when it has no running or coding-wait turn
+(`thread #N is not currently running`), or when the turn is hidden, restricted or a
+`caller` turn (`thread #N cannot be observed`).
+
+To find the conversation id of a running turn, use `history_feed`: its `active_threads`
+(`HistoryActiveThread`) list up to 20 stored turns in state `needs_attention`, `running`
+or `queued` (hidden ones only with `include_hidden`, filtered by `project_slug` when
+given) with their `conversation_id` and pending question. If the turn finished while
+the client was away, read the result with `turn_get {id}` (turn id from `accepted`) or
+`conversation_get`.
+
+### 4.7 Keep-alive and timeouts
+
+The server sends no keep-alive data: no blank NDJSON lines and no WebSocket pings of its
+own. Between two replies of a turn (a tool call, a coding wait) the connection can be
+silent for a long time, so a client must not apply a short read timeout to a streaming
+request. On `/v1/ws` a client can keep intermediaries awake with the application-level
+`ping` frame (answered by `pong`); WebSocket protocol pings are answered by the
+WebSocket library (axum). The `/v1/ws` handler has no idle timeout.
+
+### 4.8 Limits
+
+| Limit | Value |
+| :--- | :--- |
+| HTTP body, both listeners | 24 MiB (`MAX_REQUEST_LINE`); larger bodies get `413` from the framework |
+| `ask.text`, JSON-encoded | 256 KiB (`MAX_PROMPT_TEXT_BYTES`) |
+| Attachments per `ask` | 8 (`MAX_ATTACHMENTS`) |
+| One text file attachment | 512 KiB (`MAX_FILE_BYTES`), UTF-8, no NUL bytes |
+| One image attachment | 10 MiB (`MAX_IMAGE_BYTES`), PNG, JPEG, WebP or GIF, detected from the bytes |
+| All attachments of one `ask` | 16 MiB raw (`MAX_TOTAL_RAW_BYTES`) |
+| Requests in flight per `/v1/ws` connection | 32 (`MAX_CONCURRENT_WS_REQUESTS`) |
+| `req_id` | 1 to 128 bytes |
+| `/v1/ws` message | 24 MiB (`MAX_REQUEST_LINE`); single WebSocket frame 16 MiB (library default) |
+| PTY WebSocket | section 7 |
+
+Send attachments inline: a `file` with `text` (or `data_base64`), an `image` with
+`data_base64`, and `path` left empty. The server reads a non-empty `path` from its own
+file system, which a remote client has no use for. `name` is reduced to its last path
+component and cut to 128 characters.
+
+---
+
+## 5. The `/v1/ws` frame protocol
+
+Every WebSocket message is a JSON **text** frame: `WsClientFrame` from the client,
+`WsServerFrame` from the server, both discriminated by `op`.
+
+**Hello.** Right after the upgrade the server sends `hello` (`WsServerFrameHello`) with
+`protocol_version` 2 and the device's id and role:
 
 ```json
-{
-  "turn_id": 42,
-  "conversation_id": 7,
-  "actor": "human",
-  "lane": "thread"
-}
+{"op":"hello","protocol_version":2,"device_id":"dev-0123456789abcdef0123456789abcdef","role":"mobile"}
 ```
 
-- **Double-enforced `SEC-4`:** Both `NodeRegistry::call_rpc` (server) and `node/{exec,coding}.rs` (Host Node) independently reject privileged RPCs (`exec`, `clipboard_copy`, `open_url`, `open_viewer`, and `coding_{start,send,answer,takeover,handback,stop,output}`) with `NodeErrorCode::UnauthorizedLane` unless `actor == "human" && lane == "thread" && turn_id > 0`.
-- **`DIRECT_HUMAN_CODING_TURN_ID` (`1 << 62` = `4611686018427387904`):** Issued strictly server-side for direct human-authenticated CLI/Web/mTLS coding RPCs when no LLM turn is active. **Never** accepted for `NodeRpc::Exec` and omitted from `audit_log.turn_id`.
-- **Cross-node response spoofing guard:** `NodeRegistry::resolve_rpc` accepts `NodeRpcResponse` solely from the exact `(device_id, conn_id)` that owns `rpc_id`.
-- **Mandatory `SEC-5` Deny Floor (`MANDATORY_NODE_EXEC_DENY`):**
-  ```text
-  ["sudo", "su", "doas", "pkexec", "run0", "nixos-rebuild", "rebuild"]
-  ```
-  Unconditionally merged with `[permissions].deny` on **both** server and Host Node even if `[permissions].deny = []`. Command inspection parses shell wrappers (`env`, `command`, `exec`, `nohup`, `time`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs`, `setsid`, `chrt`, `taskset`, `unbuffer`, `builtin`, `systemd-run`), subshells (`sh/bash/zsh/dash/fish/ksh -c`), and POSIX prefix keywords (`!`, `if`, `then`, `else`, `elif`, `do`, `while`, `until`, `coproc`).
-- **Host execution ceiling:** Linux `PR_SET_NO_NEW_PRIVS` applied at daemon start and child `pre_exec`; child runs in its own process group (`process_group(0)`), entire pgrp receives `SIGKILL` on timeout (`node.exec_timeout_secs`, default `60s`, `host_exec` clamped `1..=300s`); stdout/stderr capped at `node.exec_max_output_bytes` (default `256 KiB`, range `4 KiB..=4 MiB`). Audit records contain strictly metadata (`argv0`, `cmd_sha256`, `exit_code`, `duration_ms`, byte counts — never args or output).
+**Requests.** The client chooses a `req_id` (1 to 128 bytes, unique among its in-flight
+requests) and sends a `request` frame. Each reply comes back as a `reply` frame with the
+same `req_id`; when the request has finished, one `done` frame follows:
 
-### 5.3 Complete `NodeRpc` & `NodeRpcResult` Schemas
+```json
+{"op":"request","req_id":"r7","request":{"type":"ask","text":"Summarise my inbox","stream":true}}
+{"op":"reply","req_id":"r7","reply":{"type":"accepted","id":42}}
+{"op":"reply","req_id":"r7","reply":{"type":"chunk","id":42,"text":"Three new messages"}}
+{"op":"reply","req_id":"r7","reply":{"type":"answer","id":42,"text":"Three new messages …","conversation_id":40}}
+{"op":"done","req_id":"r7"}
+```
 
-**`NodeRpc`** (`"kind"` tag, `deny_unknown_fields`):
+A request leaves the in-flight set only after its task has finished, which can be just
+after its `done` frame was sent; use a fresh `req_id` for every request (a counter or a
+UUID) rather than reusing one.
 
-| `kind` | Required Capability | Fields |
+**Cancel.** `cancel_request {req_id}` stops delivering replies for that request (with the
+server-side effect in section 4.4) and is answered by `done`. An unknown or finished
+`req_id` is ignored and gets no `done`.
+
+**Ping.** `ping {ts_ms}` is answered by `pong` with the same `ts_ms`.
+
+**Errors.** Problems with a frame are reported as an `error` frame
+(`WsServerFrameError`); the connection stays open and no `done` follows:
+
+| Problem | `req_id` in the `error` frame |
+| :--- | :--- |
+| Not valid JSON, unknown `op`, or a `request` whose `Request` does not parse | none |
+| `req_id` empty or longer than 128 bytes | the given `req_id` |
+| `req_id` already in flight | the given `req_id` |
+| 32 requests already in flight | the given `req_id` |
+| Binary frame | none |
+| Host-node frame from a device whose role is not `host_node` | none |
+
+**Node frames.** `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event`
+(client to server) and `node_rpc_request` and `push_event` (server to client) exist only
+for host nodes (section 2.4). Other devices never receive them; an app can ignore them
+and their schemas (`NodePresence`, `NodeRpc`, `NodeRpcResult`, `PushEvent`,
+`NodeCodingEvent`).
+
+**Closing.**
+
+| Event | What happens |
+| :--- | :--- |
+| Client closes | Every in-flight request is stopped as by `cancel_request`. |
+| Device revoked | Close code `4403`, reason `device revoked`. |
+| Host node replaced by a newer connection of the same device | The older connection ends without a close code. |
+| Message over 24 MiB or frame over 16 MiB | The WebSocket layer ends the connection. No `error` frame is sent; do not rely on a particular close code. |
+
+---
+
+## 6. Request types by audience
+
+### 6.1 Refused for device callers
+
+These requests answer with a `Reply` of type `error` for any `MtlsDevice` caller,
+whatever its role (status `200` on `/v1/rpc`). Each refusal is written to the audit log.
+
+| Request | Condition |
+| :--- | :--- |
+| `device_create_enroll_token`, `device_revoke`, `passkey_bootstrap_create` | Only the server's local socket (`LocalUnix`; `… requires the server's local socket`). |
+| `host_list` | Refused for every device (`host listing is denied for mTLS device callers`). |
+| `host_probe_context`, `host_exec`, `host_present`, `host_clipboard_copy`, `host_open_url` | Only the local socket (`… is only permitted via local daemon socket`). |
+
+`device_list`, `audit_list` and `server_ca_info` are **not** refused: every enrolled
+device can list devices, read the audit log and fetch the CA certificate.
+
+In addition, `/v1/rpc` refuses the streaming requests listed in section 4.1, and
+`host_node` devices are limited in their coding targets (section 2.4).
+
+### 6.2 Internal plumbing an app can ignore
+
+| Requests | Purpose |
+| :--- | :--- |
+| `thread_notify`, `thread_list`, `thread_read`, `thread_attach`, `thread_send_message`, `thread_check_inbox`, `thread_cancel`, `thread_wait_coding` | Backends of the agent's own `mcp-threads` tools, tied to the agent turn that makes the call (`caller_turn_id`). |
+| `host_*` | Backends of the agent's `mcp-hosts` tools (refused for devices, section 6.1). |
+| `notify_hold` | Hook of the desktop notification daemon; streams `notify_accepted` and `notify_release`. |
+| `schedule_reload`, `memory_reload`, `projects_reload` | Wake the scheduler or reload memory files / project index after a change made outside the server. |
+
+Fields of `ask` that serve internal callers and that an app should leave unset:
+`caller`, `caller_cwd`, `depth`, `orchestrated_session_id`, `thread_hop`, `distill`,
+`schedule_id`, `automated`, `suppress_token`. They are not refused for devices:
+`automated: true` runs the turn as automated work on the API-key agent, and `caller`
+puts it into a hidden lane that `attach` cannot observe. `origin` may be sent; the server
+always overwrites `origin.device_id` with the caller's device id and fills `host` and
+`platform` from the device record when they are missing.
+
+### 6.3 Requests that matter to a phone app
+
+Request on the left, reply type(s) on the right; the schemas are `Request<Name>` and
+`Reply<Name>` in `openapi.json`.
+
+| Family | Requests → replies |
+| :--- | :--- |
+| Conversation | `ask` → section 4.2; `answer_question` → `ok`; `cancel` → `cancelled`; `attach` → `thread_snapshot` + updates |
+| History | `history_feed` → `history_feed`; `turn_get` → `turn`; `conversation_get` → `conversation`; `last_get` → `last_answer`; `recall_search` → `recall_hits` |
+| Schedules | `schedule_list` → `schedule_list`; `schedule_get` → `schedule_detail`; `schedule_add`, `schedule_set_enabled` → `schedule`; `schedule_remove`, `schedule_run` → `ok` |
+| Drafts | `draft_list` → `draft_list`; `draft_get` → `draft`; `draft_resume` → `draft_resumed` |
+| Projects | `projects_list` → `projects_list`; `project_get` → `project_detail`; `project_memory_write` → `memory_written`; `tag_conversation_project` → `ok` |
+| Memory | `memory_inspect` → `memory_snapshot`; `memory_write`, `memory_append` → `memory_written` |
+| Coding sessions | `coding_list` → `coding_list`; `coding_output` → `coding_output`; `coding_start`, `coding_status`, `coding_send`, `coding_answer`, `coding_wait`, `coding_takeover`, `coding_handback`, `coding_stop` → `coding_result`; terminal: section 7 |
+| Status | `status` → `status`; `speak` → `speak_status` and `read_aloud` → `speak_started`/`speak_finished` (both act on the server's own speech output) |
+| Devices | `device_list` → `device_list`; `audit_list` → `audit_list`; `server_ca_info` → `server_ca_info` |
+
+Every request can also be answered by `error`.
+
+---
+
+## 7. The coding terminal route `GET /v1/coding/{id}/pty`
+
+A WebSocket attached to the terminal of a running **sandbox** coding session.
+
+**Who.** Any enrolled device; the route checks no role.
+
+**Before the upgrade.** `{id}` must match `^[A-Za-z0-9][A-Za-z0-9_-]*$` and be at most 64
+bytes. Query parameters `cols` and `rows` (unsigned 16-bit, default 80 × 24) are clamped
+to 1..=500 and 1..=200. The request is refused with a JSON `error` body when:
+
+| Status | Reason |
+| :--- | :--- |
+| `400` | Invalid session id, or the session is not a sandbox session (an invalid upgrade or query string gets a plain-text `400` from the framework) |
+| `404` | No such session, or its sandbox is not active |
+| `409` | The session is being handed over, or already has a terminal attached (one attachment per session) |
+| `502` | Reading the session failed |
+| `503` | The server has no PTY backend, or no sandbox backend is configured |
+
+**Opening the terminal takes the session over.** After the upgrade the server closes the
+orchestrator's agent connection for the session, keeps the CLI's conversation id, opens
+the terminal resuming that conversation, and records the session with owner `user` and
+status `handed_off`. If the session has no conversation id yet or the terminal cannot be
+opened, the previous state is restored and the client gets an `error` frame and close
+code `1011`.
+
+**Frames.**
+
+- Binary frames carry raw terminal bytes: client to server is input (written with a
+  5-second timeout), server to client is output (in chunks of up to 16 KiB).
+- Text frames carry JSON control frames: `PtyClientControl` from the client (only
+  `{"op":"resize","cols":132,"rows":44}`, clamped like the query parameters) and
+  `PtyServerControl` from the server (`exit {code}` or `error {message}`).
+- An invalid control frame or a failed resize gets an `error` frame; the connection stays
+  open.
+
+**Limits.** A binary or text frame over 64 KiB (`MAX_PTY_FRAME_BYTES`) gets an `error`
+frame and close code `1009` (`WS_CLOSE_MESSAGE_TOO_BIG`). Messages over 128 KiB are
+refused by the WebSocket layer, which ends the connection without an `error` frame.
+
+**Closing.**
+
+| Event | What the client sees |
+| :--- | :--- |
+| Terminal process exits | `exit {code}` (`-1` if the exit code could not be read within 2 seconds), then close code `1000` |
+| Coding session stopped | Close code `1000`, no `exit` frame |
+| Device revoked | Terminal terminated, close code `4403` |
+| Attach failed after the upgrade | `error`, close code `1011` |
+| Terminal read error | `error`, then a close frame without code |
+| Write failed or took over 5 seconds | `error`, then the connection ends |
+| Client closes | The terminal process is terminated |
+
+Terminal bytes are never logged; the audit log records only attach and detach metadata
+(session id, size, detach reason, exit code).
+
+---
+
+## 8. Errors and limits
+
+### 8.1 Error bodies
+
+Every JSON error from a handler, and every refusal by the daemon, has the shape
+`ReplyError`:
+
+```json
+{"type":"error","message":"human-readable reason"}
+```
+
+Some rejections come from the HTTP framework before a handler runs and have a
+**plain-text** body: `400` (not a valid WebSocket upgrade, an invalid query string, or
+malformed JSON on `/api/v1/enroll`), `413` (body over 24 MiB), `415` (no
+`Content-Type: application/json` on `/api/v1/enroll`), `422` (JSON that does not match
+`EnrollRequest`) and `426` (connection cannot be upgraded). `/v1/rpc`,
+`/v1/rpc/ndjson` and `/v1/cert/renew` parse the body themselves, so for them a bad body
+is a JSON `400` with a message starting `invalid request JSON:`, whatever the
+`Content-Type`.
+
+### 8.2 Status codes on the device API
+
+| Status | Where | Meaning |
 | :--- | :--- | :--- |
-| `gather_context` | `gather_context` | `include_browser?: bool` |
-| `present` | `present` | `item: {title, body, urgency:"low"\|"normal", conversation_id?, turn_id?, kind:"notification"\|"question"\|"completion"\|"draft", speak:bool}` |
-| `dismiss_notification` | `dismiss` | `conversation_id: u64`, `turn_id?: u64`, `reason?: string` |
-| `clipboard_copy` | `clipboard_copy` (`SEC-4`) | `text: string` |
-| `open_url` | `open_url` (`SEC-4`) | `url: string` (node validates `http://` or `https://` with non-empty host, `<= 4096B`, no control chars) |
-| `open_viewer` | `open_viewer` (`SEC-4`) | `turn_id?: u64`, `markdown: string`, `focus_composer?: bool` |
-| `exec` | `exec` (`SEC-4` + `SEC-5`) | `command: string`, `cwd?: string`, `timeout_secs?: u64`, `auth: NodeExecAuth` |
-| `coding_start` | `coding` (`SEC-4`) | `session_id`, `cli`, `cwd`, `prompt`, `project_slug?`, `title?`, `model?`, `resume_conv_id?`, `auth: NodeExecAuth` |
-| `coding_send` | `coding` (`SEC-4`) | `session_id`, `prompt`, `auth: NodeExecAuth` |
-| `coding_answer` | `coding` (`SEC-4`) | `session_id`, `action?` (`"accept"`), `answers?`, `text?`, `auth: NodeExecAuth` |
-| `coding_takeover` | `coding` (`SEC-4`) | `session_id`, `conv_id`, `cli`, `cwd`, `auth: NodeExecAuth` |
-| `coding_handback` | `coding` (`SEC-4`) | `session_id`, `conv_id`, `cli`, `cwd`, `tmux_pane?`, `model?`, `followup_prompt?`, `handed_off_at_ms?`, `auth: NodeExecAuth` |
-| `coding_stop` | `coding` (`SEC-4`) | `session_id`, `auth: NodeExecAuth` |
-| `coding_output` | `coding` (`SEC-4`) | `session_id`, `tail?: usize`, `auth: NodeExecAuth` |
-| `coding_discover` | `coding` | `limit?: usize`, `query?: string` |
-| `coding_check_repo` | `coding` | `path?: string`, `repo_slug?: string` |
+| `200` | all | Success, and also every refusal by the daemon (`Reply` of type `error`) |
+| `400` | rpc routes, renew, PTY | Body is not a valid `Request`/`CertRenewRequest`; streaming request on `/v1/rpc`; `invalid CSR:`; PTY reasons in section 7 |
+| `401` | all | Certificate rejected (section 2.2) |
+| `403` | all | Device revoked |
+| `404` | whoami, PTY | Device record or coding session not found |
+| `409`, `502`, `503` | PTY | Section 7 |
+| `413` | all with a body | Body over 24 MiB |
+| `500` | all | Device lookup failed; `/v1/rpc` produced no reply; renew could not store the certificate |
 
-**`NodeRpcResult`** (`"kind"` tag, `deny_unknown_fields`):
-- `context {ambient_context?: string}`
-- `ok`
-- `exec_output {exit_code: i32 | null, stdout, stderr, truncated: bool, duration_ms: u64}`
-- `coding_started {conv_id?: string, title?: string}`
-- `coding_takeover_window {tmux_session_id, tmux_window_id, tmux_pane_id, resolved_cwd, cwd_fell_back, focused_window?}`
-- `coding_handback_ok {user_turn_summary?: string}`
-- `coding_output {text, last_output_path?: string, truncated: bool}`
-- `coding_sessions {sessions: DiscoveredCodingSession[]}`
-- `coding_repo_check {exists: bool, resolved_cwd?: string}`
-- `error {code: NodeErrorCode, message: string}`
+### 8.3 Rate limiting
 
-**`NodeErrorCode` (`snake_case`):** `unauthorized_lane`, `denied_command`, `offline`, `timeout`, `unsupported_capability`, `invalid_argument`, `failed`.
+The device API listener has no rate limit. On the dashboard listener, `POST
+/api/v1/enroll` and the routes marked "rate limit" in section 11 share one limiter:
+`server.auth_rate_limit_per_min` requests (default 20, range 1..=1000) per client IP in a
+sliding 60-second window, answered with `429` `rate limit exceeded`. Only requests that
+reach the handler count (for `/api/v1/enroll`, only those whose JSON body parsed), and a
+refused request is not counted. At most 4096 client IPs are tracked; when that table is
+full and no entry has expired, requests from new IPs are refused. The client IP is the
+TCP peer; only when `server.trust_proxy_mtls_headers` is set and the peer is loopback
+does the server use the rightmost address of the last `X-Forwarded-For` header, or else a
+single `X-Real-IP`.
 
-### 5.4 `B2-1` Active-Host Smart Routing & Bounded Offline Queue
+### 8.4 Response headers
 
-`MultiHostPresenter` routes notifications by priority:
-
-1. **Single-host passthrough:** If zero remote Host Nodes are connected **and** the turn has no remote `origin_device_id`, events pass directly to the local fallback presenter.
-2. **Origin fast-return & transient status:**
-   - `ThreadStatus` routes strictly to `origin_device_id` (dropped silently if offline; never spams other hosts).
-   - `ThreadComplete` routes back to `origin_device_id` (setting `speak = is_voice`) when `fast_return_secs > 0.0` (`DEFAULT_FAST_RETURN_SECS = 30.0`; note that `config.threads.fast_return_secs` defaults to `8.0` and takes precedence for live conductor turns) **and** `(is_voice || elapsed <= fast_return_secs)`. If the origin node is offline, falls through to step 3.
-   - `Failure` attempts `origin_device_id` first, then falls through to step 3.
-3. **Most active unlocked desktop:** Long-horizon completions (`elapsed > fast_return_secs`), proactive/scheduled briefs (`fast_return_secs <= 0.0`), `ThreadQuestion` (`ask_user`), `DraftReady`, `Notice`, and `Error` route to the single connected node where `!locked && capabilities.present == true` with **lowest `idle_secs`** (tie-breaking on newest `last_seen_at_ms`, then lexicographic `device_id`).
-4. **Bounded offline queue (`MAX_OFFLINE_QUEUE_LEN = 64`) + Web Push:** If no eligible desktop node is online/unlocked, payloads enqueue into `offline_queue` (dropping oldest on overflow) and asynchronously trigger `OfflinePushSink` (VAPID Web Push).
-5. **Cross-device dismissal:** `DismissThreadQuestion` and `ThreadSilentComplete` prune matching `conversation_id`/`turn_id` entries from `offline_queue` and broadcast `PushEvent::Dismiss` to all connected Host Nodes.
+Every response from both listeners carries `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`
+unless the handler set its own `Cache-Control`.
 
 ---
 
-## 6. WSS Coding PTY Takeover Protocol
+## 9. Generating a Kotlin client
 
-Interactive terminal takeover for active **sandbox** coding sessions is exposed over WebSocket on both surfaces:
+Observations from one run of the nixpkgs `openapi-generator-cli` against
+`docs/openapi.json`; not guarantees:
 
-| Endpoint | Surface | Auth Gates | Query Params |
+- The `kotlin` generator with its default serializer does not produce discriminated
+  sealed types for the `oneOf` unions.
+- With `--additional-properties serializationLibrary=kotlinx_serialization,library=jvm-retrofit2,generateOneOfAnyOfWrappers=true`
+  it generated sealed interfaces with discriminator-driven serializers for `Request`,
+  `Reply`, `WsClientFrame`, `WsServerFrame` and the other tagged unions.
+  `PtyClientControl`, a union with a single variant, was not generated as a union.
+- The generated serializers throw on an unknown tag. An app that should keep working
+  against a newer server needs its own fallback for unknown `type`/`op` values
+  (section 1.3).
+- The generator logs an error about the unsupported `mutualTLS` security scheme. It does
+  not affect model generation; the client certificate has to be configured on the HTTP
+  client by hand.
+
+---
+
+## 10. Known gaps in the contract
+
+### 10.1 Untyped and loosely typed fields
+
+Fields whose schema accepts any JSON value:
+
+| Field | Content |
+| :--- | :--- |
+| `ReplyCodingResult.payload` | Result object of the coding request; shape depends on the request |
+| `RequestCodingAnswer.answers`, `NodeRpcCodingAnswer.answers` | Answers to a coding CLI's structured question |
+| `CodingPendingQuestion.requested_schema` | JSON Schema of the answer the coding CLI asked for |
+| `WidgetSpec.data` | Widget payload; shape depends on `WidgetSpec.kind` |
+| `AuditEvent.meta` | Metadata of an audit event; shape depends on `event_type` |
+
+Fields published as plain strings although only certain values are meaningful:
+
+| Field | Values |
+| :--- | :--- |
+| `RequestCodingAnswer.action` | `accept` (default), `decline`, `cancel` |
+| `TurnRecord.fail_reason` | a `FailReason` value |
+| `ReplyDraftResumed.status` | a status word, for example `claimed`, `expired`, `already_used` |
+| `RequestCodingStart.target`, `RequestCodingList.target` | `auto`, `local`, `local:<host name or device id>`, `sandbox` |
+| `DeviceRecord.capabilities` | names of `NodeCapabilities` flags (meaningful for host nodes) |
+| `RequestNotifyHold.urgency` | desktop notification urgency (internal request) |
+
+### 10.2 What OpenAPI cannot express here
+
+- **NDJSON framing.** `/v1/rpc/ndjson` declares `application/x-ndjson` with the `Reply`
+  schema; that schema describes one line, not the body.
+- **The two WebSocket protocols.** They appear only in the path descriptions and in
+  `x-websocket`, a vendor extension of `/v1/ws` and `/v1/coding/{id}/pty` that names the
+  frame schemas.
+- **Which replies answer which request.** `Request` and `Reply` are independent unions;
+  the pairing is in sections 4 and 6.3 only.
+
+### 10.3 Delivery to devices that are not host nodes
+
+The server pushes notifications only to connected **host nodes**. An answer that is not
+returned on the request's own connection (an `ask` without `wait`/`stream`, or a streamed
+`ask` whose client disconnected) is presented as follows (`src/server/routing.rs`):
+
+- A device-originated turn always has the device as its origin. A completion that comes
+  back quickly (or was spoken) and a failed turn are pushed to the origin device **if it
+  is a connected host node**. Otherwise, and for slower completions, completions of
+  detached streams, questions (`ask_user`) and drafts, the item goes to the most active
+  unlocked connected host node that advertises `present`.
+- When no such host node is online, the item is put into a bounded in-memory queue
+  (`MAX_OFFLINE_QUEUE_LEN` = 64, oldest dropped first). **Nothing delivers that queue**:
+  it is lost on restart and never sent to a phone.
+- Status updates addressed to an origin device that is not a connected host node are
+  dropped.
+- Items without a device origin (for example scheduled turns), notices and errors go to
+  the server's own local presenter while no host node at all is connected, and are
+  routed as above otherwise.
+
+A phone app connected to `/v1/ws` therefore receives only `hello`, `reply`, `done`,
+`pong` and `error` frames: replies to its own requests and nothing unsolicited. To learn
+about results, questions and finished background work it has to hold a stream
+(`ask` with `stream: true`, `attach`) or poll (`history_feed` with its `active_threads`
+and pending questions, `turn_get`, `last_get`, `coding_list`).
+
+---
+
+## 11. Dashboard REST routes (internal)
+
+These routes serve the bundled web app on the dashboard listener. **They are not part of
+the device contract, are not in `docs/openapi.json`, and may change without notice.** A
+device uses only `POST /api/v1/enroll` (section 3.2).
+
+Requirements, as checked by each handler:
+
+- **session**: a valid passkey session cookie, else `401` `authentication required`;
+- **origin+CSRF**: `Origin` equal to `server.rp_origin` and a valid `X-HC-CSRF` header,
+  else `403`;
+- **step-up**: a passkey re-verification within `server.step_up_ttl_secs`, else `403`;
+- **rate limit**: the shared limiter of section 8.3;
+- **body ≤ N**: the handler rejects larger bodies with `413`.
+
+| Method | Path | Requires | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET /v1/coding/{id}/pty` | `<api-domain>` | Mandatory mTLS | `?cols=<u16>&rows=<u16>` (defaults `80`×`24`, clamped `cols: 1..=500`, `rows: 1..=200`) |
-| `GET /api/v1/coding/{id}/pty` | `<dashboard-domain>` | Passkey session + `Origin == rp_origin` + fresh step-up | `?cols=<u16>&rows=<u16>` |
-
-- **Session ID & Target Validation:** `{id}` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (`400` otherwise). Non-sandbox sessions return `400`; unknown or inactive sessions return `404`; missing PTY backend returns `503`.
-- **`409 Conflict` Single-Writer Lock:** `reserve_pty` runs **before** the HTTP `101` upgrade without mutating SQLite or closing the ACP driver. If the session is `transitioning` or already has a live PTY attachment, HTTP `409 Conflict` is returned immediately. Inside `on_upgrade`, `attach_pty` flushes the ACP driver to capture `conv_id`, spawns/adopts the sandbox PTY, and transitions the session to `owner = user`, `status = handed_off`. Post-upgrade attach errors send `{"op":"error","message":"..."}` and close with `1011`.
-- **Wire Framing (`MAX_PTY_FRAME_BYTES = 65,536 B`):**
-  - **Binary frames (Client → Server):** Raw stdin bytes (`<= 64 KiB`, 5s write timeout).
-  - **Binary frames (Server → Client):** Raw stdout/stderr bytes (streamed in up to `16 KiB` chunks).
-  - **Text frames (Client → Server, `deny_unknown_fields`):** `{"op":"resize","cols":132,"rows":44}` (clamped `1..=500` × `1..=200`, applies `TIOCSWINSZ`).
-  - **Text frames (Server → Client):** `{"op":"exit","code":0}` (followed by WS close `1000`) or `{"op":"error","message":"..."}`.
-  - **Oversized frames (`> 64 KiB` binary or text):** Server sends `{"op":"error","message":"..."}` and closes immediately with RFC 6455 **`1009`** (`Message Too Big`).
-- **Disconnect & Revocation:** Device revocation closes with **`4403`** and immediately kills the PTY child; dashboard session logout/expiry closes with **`4401`** and kills the PTY child; `CodingStop`/shutdown closes with **`1000`**. Raw PTY bytes are never logged or audited (`SEC-10`); only `coding_pty_attach` (`session_id`, `cols`, `rows`) and `coding_pty_detach` (`session_id`, `reason`, `exit_code`) metadata entries are written to `audit_log`.
-
----
-
-## 7. Web Push (VAPID / RFC 8291) Protocol
-
-Pure-Rust VAPID ES256 (RFC 8292, P-256 keys in `<state_dir>/vapid/{vapid.key (0600), vapid.pub (0644)}`, 12h JWT TTL) + `Content-Encoding: aes128gcm` encryption (RFC 8291 / RFC 8188 single-record framing, plaintext cap `3072 B`, `TTL: 3600`, `Urgency: normal`, `10s` per-endpoint timeout, `15s` batch cap, max `4` concurrent deliveries, zero HTTP redirects).
-
-| Method & Path (`<dashboard-domain>`) | Gates | Request Body / Query | Response (`200`) |
-| :--- | :--- | :--- | :--- |
-| `GET /api/v1/push/vapid-key` | Session | — | `{"enabled":true,"public_key":"<65B-P256-b64url>"}` or `{"enabled":false,"public_key":null}` |
-| `POST /api/v1/push/subscribe` | Session + Origin + CSRF | `{"endpoint":"https://...","keys":{"p256dh":"...","auth":"..."},"label"?:string}` *(also accepts flat `p256dh`/`auth`)* | `{"ok":true}` (`429` if cap of `32` exceeded; `503` if disabled) |
-| `DELETE /api/v1/push/subscribe` | Session + Origin + CSRF | `{"endpoint":"https://..."}` body **or** `?endpoint=...` query | `{"ok":true,"deleted":bool}` |
-| `POST /api/v1/push/test` | Rate-limit + Session + Origin + CSRF | — | `{"ok":true,"delivered":usize}` (`503` if disabled, `502` on error) |
-
-**Subscription & SSRF Validation:**
-- `endpoint`: `1..=2048 B`, strictly `https://`, no embedded credentials or control chars, no localhost/internal domains (`localhost`, `*.localhost`, `*.local`, `*.internal`, `metadata`, `instance-data`, `metadata.google.internal`).
-- `p256dh`: valid 65-byte uncompressed P-256 SEC1 point (`0x04...`, max 128B base64url); `auth`: 16-byte secret (max 64B base64url); `label`: max 64 non-control chars.
-- **Public-IP DNS Guard:** Validated at subscribe time (5s DNS timeout) **and** pinned at delivery time via `PublicIpDnsResolver` (eliminating DNS-rebinding TOCTOU). Rejects the entire resolution if **any** IP is non-public IPv4 (RFC 1918, loopback, link-local, CGNAT `100.64.0.0/10`, `192.0.0.0/24`, `198.18.0.0/15`, `>=240.0.0.0`, `0.0.0.0/8`, multicast/broadcast) or non-global-unicast IPv6 (anything outside `2000::/3`, plus ULA, link-local, site-local, IPv4-mapped/compat/translated, NAT64, discard, Teredo, `2001:db8::/32`, 6to4, loopback, unspecified, multicast).
-
-**Encrypted `PushPayload` JSON Schema** (strictly secret-free, length-clamped, relative `url` starting with `/` and never `//` or `\`):
-
-```json
-{
-  "event_id": "550e8400-e29b-41d4-a716-446655440000",
-  "kind": "completion",
-  "title": "Answer ready",
-  "body": "Summary preview (<= 240 chars)",
-  "conversation_id": "7",
-  "turn_id": 42,
-  "url": "/#/threads/7",
-  "tag": "hc-completion-7"
-}
-```
-
-*(Field limits: `event_id <= 64`, `kind <= 32` (`notification|question|completion|draft|test`), `title <= 120`, `body <= 240`, `conversation_id <= 64`, `url <= 256`, `tag <= 64`.)*
-
-**Delivery & Auto-Prune Semantics:**
-- `2xx`: updates `last_success_at`, resets `failure_count = 0`.
-- `404 Not Found` or `410 Gone`: deletes the stale subscription immediately.
-- Other non-`2xx` or transport error: increments `failure_count`; auto-deletes the subscription once `failure_count >= 10` (`MAX_WEB_PUSH_FAILURES`).
-
----
-
-## 8. Client Implementation Checklist & Sequence Diagrams
-
-### 8.1 Minimal Sequence Diagrams
-
-**Enrollment & Proactive Certificate Renewal**
-
-```mermaid
-sequenceDiagram
-  participant Admin as Dashboard (Passkey + Step-Up)
-  participant Dash as hc.example.com
-  participant Client as New Client / Host Node
-  participant Api as api.hc.example.com (mTLS)
-
-  Admin->>Dash: POST /api/v1/devices/enroll-token {name, role, capabilities}
-  Dash-->>Admin: 200 {token, expires_at_ms, ca_fingerprint}
-  Note over Client: Generate ECDSA P-256 key (0600) + CSR locally
-  Client->>Dash: POST /api/v1/enroll {token, csr_pem, platform}
-  Dash-->>Client: 200 {device_id, cert_pem, ca_cert_pem, ca_fingerprint, expires_at_ms}
-  Client->>Api: TLS 1.3 mTLS GET /v1/ws
-  Api-->>Client: {"op":"hello","protocol_version":2,"device_id":"dev-...","role":"host_node"}
-  Note over Client: When remaining validity < cert_renew_before_days
-  Client->>Api: POST /v1/cert/renew {new_csr_pem}
-  Api-->>Client: 200 {device_id, cert_pem, ca_cert_pem, ca_fingerprint, expires_at_ms}
-  Note over Client: Atomic write (0600 key) + reconnect /v1/ws
-```
-
-**Streaming Ask + `B2-1` Smart Routing & Cross-Device Dismissal**
-
-```mermaid
-sequenceDiagram
-  participant NodeA as workstation-a (mTLS /v1/ws)
-  participant Server as hey-computer Server
-  participant NodeB as Active Unlocked Desktop (/v1/ws)
-  participant Push as Web Push (PWA)
-
-  NodeA->>Server: {"op":"request","req_id":"r1","request":{"type":"ask","text":"...","stream":true,"origin":{...}}}
-  Server-->>NodeA: {"op":"reply","req_id":"r1","reply":{"type":"accepted","id":42}}
-  Server-->>NodeA: {"op":"reply","req_id":"r1","reply":{"type":"chunk","id":42,"text":"..."}}
-  alt Client stays connected
-    Server-->>NodeA: {"op":"reply","req_id":"r1","reply":{"type":"answer","id":42,...}}
-    Server-->>NodeA: {"op":"done","req_id":"r1"}
-  else Client detaches or long-horizon turn / ask_user completes
-    alt Active unlocked desktop online
-      Server-->>NodeB: {"op":"push_event","event":{"kind":"present","item":{...}}}
-    else All desktops offline or locked
-      Server->>Push: RFC 8291 aes128gcm PushPayload (queued <= 64)
-    end
-    NodeB->>Server: {"op":"dismiss_event","conversation_id":7,"reason":"answered"}
-    Server-->>NodeA: {"op":"push_event","event":{"kind":"dismiss","conversation_id":7,"reason":"answered"}}
-  end
-```
-
-**OAuth2 PKCE Two-Step `SameSite=Strict` Interstitial**
-
-```mermaid
-sequenceDiagram
-  participant Browser as Dashboard PWA
-  participant Dash as hc.example.com
-  participant IdP as OAuth Provider
-
-  Browser->>Dash: POST /api/v1/oauth/{provider}/start (Cookie + Origin + X-HC-CSRF + Step-Up)
-  Dash-->>Browser: 200 {authorize_url (PKCE S256), state}
-  Browser->>IdP: Redirect to authorize_url
-  IdP-->>Browser: 302 /api/v1/oauth/{provider}/callback?code=...&state=...
-  Browser->>Dash: GET /api/v1/oauth/{provider}/callback (cross-site; SameSite=Strict omits cookie)
-  Dash-->>Browser: 200 HTML interstitial (CSP nonce, strips URL query, zero token exchange)
-  Browser->>Dash: Same-origin GET /api/v1/auth/status (carries __Host-hc_session)
-  Dash-->>Browser: 200 {authenticated: true, csrf_token}
-  Browser->>Dash: POST /api/v1/oauth/{provider}/finish {code, state} (Cookie + Origin + X-HC-CSRF)
-  Dash->>IdP: Server-side token exchange (code + code_verifier + client_secret)
-  IdP-->>Dash: OAuth tokens (persisted atomically 0600)
-  Dash-->>Browser: 200 {ok: true, provider, expires_at_ms}
-```
-
-### 8.2 Security & Reliability Checklist (macOS, Android & Third-Party Clients)
-
-- **Private Key Protection:** Store client PKI under a `0700` directory with `0600` private key (`client.key`) and `device.json` (`0644` for `client.crt` / `ca.crt`), or hardware-backed Keychain / Android Keystore. Never transmit or log private keys.
-- **TLS 1.3 & mTLS Verification:** Enforce TLS 1.3 minimum, validate server certificate against system roots (or pinned `ca_fingerprint` / custom server CA), and always present the enrolled client leaf cert on `<api-domain>`.
-- **Zero Persistent Web Tokens:** For browser/WebView/PWA clients, never persist session tokens, `X-HC-CSRF`, enrollment tokens, or OAuth codes in `localStorage`, `sessionStorage`, IndexedDB, or URLs. Rely strictly on `HttpOnly; SameSite=Strict; Secure` cookies and in-memory `csrf_token` from `/api/v1/auth/status`.
-- **No Sensitive Logging (`SEC-10`):** Never log bearer tokens, CSRF tokens, enrollment tokens, prompt/answer bodies, memory contents, attachment base64 payloads, or raw PTY bytes.
-- **Protocol Handshake & Framing:** Always wait for `WsServerFrame::Hello` and verify `protocol_version == 2` before sending requests. Keep `req_id` unique (`1..=128` bytes), stay below 32 concurrent in-flight WS requests, enforce attachment caps (`<= 8` items, `<= 512 KiB` text, `<= 10 MiB` image, `<= 16 MiB` total raw) client-side, and chunk PTY binary writes to `<= 64 KiB` (handle `1009` cleanly).
-- **Host Node Presence & Backoff:** Send `WsClientFrame::NodePresence` immediately after `Hello` and on a steady heartbeat (`15s` default). Reconnect with exponential backoff + jitter (e.g. `500 ms` base → `30 s` cap, `+0..=25%` random jitter), resetting backoff after an established session.
-- **Explicit Auth Close Handling:**
-  - On **`4403`** (mTLS revoked) or HTTP `403` on `<api-domain>`: **stop** automatic reconnect loops, purge/mark credentials revoked, and prompt the user to re-enroll.
-  - On **`4401`** (web session invalidated) or HTTP `401` on `<dashboard-domain>`: clear in-memory `csrf_token` and prompt Passkey login.
-  - On HTTP **`409`** from `/coding/{id}/pty`: surface that another PTY client already owns the session instead of retrying aggressively.
+| `POST` | `/api/v1/enroll` | rate limit; enrollment token in the body | Device enrollment (section 3.2) |
+| `GET` | `/api/v1/auth/status` | — | Whether a passkey exists, session and step-up state, CSRF token |
+| `POST` | `/api/v1/auth/register/start` | rate limit; passkey bootstrap token, or session + origin+CSRF + step-up | Begin passkey registration |
+| `POST` | `/api/v1/auth/register/finish` | rate limit; bootstrap challenge, or session + origin+CSRF + step-up | Complete passkey registration |
+| `POST` | `/api/v1/auth/login/start` | rate limit | Begin passkey login |
+| `POST` | `/api/v1/auth/login/finish` | rate limit | Complete login, set the session cookie |
+| `POST` | `/api/v1/auth/step-up/start` | rate limit, session, origin+CSRF | Begin step-up verification |
+| `POST` | `/api/v1/auth/step-up/finish` | rate limit, session, origin+CSRF | Complete step-up verification |
+| `POST` | `/api/v1/auth/logout` | session, origin+CSRF | End the session |
+| `GET` | `/api/v1/devices` | session | List enrolled devices |
+| `POST` | `/api/v1/devices/enroll-token` | session, origin+CSRF, step-up | Mint an enrollment token (section 3.1) |
+| `POST` | `/api/v1/devices/{id}/revoke` | session, origin+CSRF, step-up | Revoke a device (section 3.4) |
+| `GET` | `/api/v1/audit` | session | Audit log (`?limit=`, default 100, 1..=500) |
+| `GET` | `/api/v1/integrations/health` | session | Integration health (`?refresh=`) |
+| `POST` | `/api/v1/integrations/agy/login/start` | session, origin+CSRF, step-up | Start an agent login |
+| `POST` | `/api/v1/integrations/agy/login/finish` | session, origin+CSRF, step-up | Submit the agent login code |
+| `POST` | `/api/v1/integrations/agy/login/cancel` | session, origin+CSRF, step-up | Cancel the agent login |
+| `POST` | `/api/v1/integrations/claude/token` | session, origin+CSRF, step-up | Store a Claude token |
+| `POST` | `/api/v1/integrations/{platform}/pair/start` | session, origin+CSRF, step-up | Start WhatsApp or Signal pairing |
+| `GET` | `/api/v1/integrations/{platform}/pair/stream` | session, step-up | Pairing progress as server-sent events |
+| `POST` | `/api/v1/integrations/{platform}/pair/cancel` | session, origin+CSRF, step-up | Cancel pairing |
+| `POST` | `/api/v1/integrations/google-workspace/oauth/start` | rate limit, session, origin+CSRF, step-up, body ≤ 4 KiB | Start Google Workspace authorization |
+| `POST` | `/api/v1/integrations/google-workspace/oauth/finish` | rate limit, session, origin+CSRF, step-up, body ≤ 16 KiB | Finish Google Workspace authorization (callback URL or code) |
+| `POST` | `/api/v1/integrations/spotify/credentials` | rate limit, session, origin+CSRF, step-up, body ≤ 24 KiB | Store Spotify credentials |
+| `POST` | `/api/v1/integrations/tablet/pair-code` | session, origin+CSRF, step-up | Generate a tablet pairing code |
+| `POST` | `/api/v1/integrations/tablet/register` | rate limit, session, origin+CSRF, step-up, body ≤ 4 KiB | Register a tablet with a one-time code |
+| `POST` | `/api/v1/integrations/vpn-gitlab/login/start` | rate limit, session, origin+CSRF, step-up, body ≤ 1 KiB | Start the VPN/GitLab sign-in |
+| `POST` | `/api/v1/oauth/{provider}/start` | rate limit, session, origin+CSRF, step-up, body ≤ 1 KiB | Start OAuth (`google_workspace`/`google-workspace`, `linear`, `spotify`) |
+| `GET` | `/api/v1/oauth/{provider}/callback` | — | OAuth redirect target; returns an HTML page that posts to `finish` |
+| `POST` | `/api/v1/oauth/{provider}/finish` | rate limit, session, origin+CSRF, body ≤ 16 KiB | Exchange the authorization code |
+| `GET`, `HEAD` | any other path | — | Static files of the web app (`index.html` for paths without an extension); unknown `/api/…` and `/v1/…` paths answer `404` JSON, other methods `405` |

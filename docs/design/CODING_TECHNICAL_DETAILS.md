@@ -1,5 +1,7 @@
 # Projects & Coding-CLI Integration — Technical Implementation Details
 
+> **Historical design notes.** This document was written before hey-computer was centralized into a server, host nodes and clients. It is kept for context and is not a description of the current system (for example, it refers to history schema v5/v6; the current schema is v13). For how things work now, see [README.md](../../README.md) and [docs/CENTRALIZED_ARCHITECTURE.md](../CENTRALIZED_ARCHITECTURE.md).
+
 > **Scope:** Engineering findings, version-matched CLI quirks, storage schemas, codebase touchpoints, and architectural trade-offs for **Wave 5, Track 3** (`TODO.md` + `CODING_USER_STORIES.md`).
 > **Verified Environment (2026-12-02 on `worknix`):**
 > - `tmux`: **`3.7b`** (live socket: `/run/user/1000/tmux-1000/default`, `TMUX_TMPDIR=/run/user/1000`)

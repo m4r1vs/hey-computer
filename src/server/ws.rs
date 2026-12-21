@@ -1,5 +1,5 @@
-//! Multiplexed JSON-frame WebSocket handler shared by `/v1/ws` (mTLS) and
-//! `/api/v1/ws` (Passkey session).
+//! Multiplexed JSON-frame WebSocket handler for `/v1/ws`. Only mTLS devices
+//! reach it: the browser dashboard has no WebSocket and cannot send requests.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -11,39 +11,15 @@ use tokio::task::JoinHandle;
 
 use crate::daemon::{self, CallerTrust, DaemonServices};
 use crate::protocol::{MAX_REQUEST_LINE, Reply, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame};
-use crate::server::auth;
-use crate::store;
 
 const MAX_CONCURRENT_WS_REQUESTS: usize = 32;
-const WS_CLOSE_SESSION_INVALID: u16 = 4401;
 const WS_CLOSE_REVOKED: u16 = 4403;
 const DISPATCH_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
-const SESSION_EXPIRY_POLL_CAP: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WsCloseReason {
     Normal,
     DeviceRevoked,
-    SessionInvalid,
-}
-
-fn duration_until_expiry(expires_at_ms: i64, now_ms: i64) -> Duration {
-    let rem_ms = expires_at_ms.saturating_sub(now_ms).max(0) as u64;
-    Duration::from_millis(rem_ms).min(SESSION_EXPIRY_POLL_CAP)
-}
-
-async fn lookup_valid_web_session(
-    svc: &DaemonServices,
-    session_hash: &str,
-    now_ms: i64,
-) -> Option<store::WebSessionRecord> {
-    let sd = svc.state_dir.clone();
-    let hash = session_hash.to_string();
-    tokio::task::spawn_blocking(move || store::get_valid_web_session(&sd, &hash, now_ms))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
 }
 
 /// Drop `reply_rx` first so `dispatch_request` observes `reply_tx.closed()` and
@@ -59,42 +35,17 @@ async fn shutdown_dispatch(reply_rx: mpsc::Receiver<Reply>, mut disp: JoinHandle
     }
 }
 
-/// Run one multiplexed WebSocket session until the peer disconnects, the
-/// authenticated device is revoked, or the web session is revoked/expired.
+/// Run one multiplexed WebSocket session until the peer disconnects or the
+/// authenticated device is revoked.
 pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust: CallerTrust) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    let (device_id, role, web_session_hash) = match &trust {
-        CallerTrust::MtlsDevice(dev) => (Some(dev.id.clone()), Some(dev.role), None),
-        CallerTrust::WebSession { session_hash, .. } => (
-            None,
-            Some(crate::store::DeviceRole::Web),
-            Some(session_hash.clone()),
-        ),
-        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => (None, None, None),
+    let (device_id, role) = match &trust {
+        CallerTrust::MtlsDevice(dev) => (Some(dev.id.clone()), Some(dev.role)),
+        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => (None, None),
     };
 
-    // Subscribe BEFORE checking SQLite so a concurrent logout cannot race past us.
     let mut revoked_rx = svc.revoked_device_tx.subscribe();
-    let mut revoked_web_session_rx = svc.revoked_web_session_tx.subscribe();
-
-    let initial_expiry_dur = if let Some(ref sess_hash) = web_session_hash {
-        let now_ms = store::unix_timestamp_ms();
-        match lookup_valid_web_session(&svc, sess_hash, now_ms).await {
-            Some(sess) => duration_until_expiry(sess.expires_at, now_ms),
-            None => {
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: WS_CLOSE_SESSION_INVALID,
-                        reason: "session revoked/expired".into(),
-                    })))
-                    .await;
-                return;
-            }
-        }
-    } else {
-        SESSION_EXPIRY_POLL_CAP
-    };
 
     let (out_tx, mut out_rx) = mpsc::channel::<WsServerFrame>(128);
 
@@ -121,10 +72,6 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         ws_tx
     });
 
-    let mut dash_events_rx = web_session_hash
-        .is_some()
-        .then(|| svc.dashboard_events_tx.subscribe());
-    let mut session_expiry_sleep = Box::pin(tokio::time::sleep(initial_expiry_dur));
     let mut node_session: Option<(
         String,
         u64,
@@ -167,79 +114,6 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                     svc.nodes.disconnect_revoked(&rev_id).await;
                     close_reason = WsCloseReason::DeviceRevoked;
                     break;
-                }
-            }
-            maybe_revoked_sess = revoked_web_session_rx.recv(), if web_session_hash.is_some() => {
-                let Some(ref sess_hash) = web_session_hash else {
-                    continue;
-                };
-                match maybe_revoked_sess {
-                    Ok(rev_hash) => {
-                        if auth::constant_time_eq(sess_hash, &rev_hash) {
-                            tracing::info!("closing WebSocket after web session logout");
-                            close_reason = WsCloseReason::SessionInvalid;
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let now_ms = store::unix_timestamp_ms();
-                        if lookup_valid_web_session(&svc, sess_hash, now_ms)
-                            .await
-                            .is_none()
-                        {
-                            tracing::info!("closing WebSocket after web session revocation");
-                            close_reason = WsCloseReason::SessionInvalid;
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        let now_ms = store::unix_timestamp_ms();
-                        if lookup_valid_web_session(&svc, sess_hash, now_ms)
-                            .await
-                            .is_none()
-                        {
-                            close_reason = WsCloseReason::SessionInvalid;
-                            break;
-                        }
-                    }
-                }
-            }
-            () = &mut session_expiry_sleep, if web_session_hash.is_some() => {
-                let Some(ref sess_hash) = web_session_hash else {
-                    continue;
-                };
-                let now_ms = store::unix_timestamp_ms();
-                if let Some(sess) = lookup_valid_web_session(&svc, sess_hash, now_ms).await {
-                    let next_dur = duration_until_expiry(sess.expires_at, now_ms);
-                    session_expiry_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + next_dur);
-                } else {
-                    tracing::info!("closing WebSocket after web session expiry");
-                    close_reason = WsCloseReason::SessionInvalid;
-                    break;
-                }
-            }
-            maybe_dash = async {
-                if let Some(rx) = dash_events_rx.as_mut() {
-                    Some(rx.recv().await)
-                } else {
-                    std::future::pending().await
-                }
-            }, if dash_events_rx.is_some() => {
-                match maybe_dash {
-                    Some(Ok(event)) => {
-                        if out_tx.send(WsServerFrame::DashboardEvent { event }).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        // Slow consumer skipped stale invalidations; stay connected.
-                    }
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                        dash_events_rx = None;
-                    }
-                    None => {}
                 }
             }
             maybe_msg = ws_rx.next() => {
@@ -309,28 +183,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                     continue;
                                 }
-                                let trust_c = if let Some(ref sess_hash) = web_session_hash {
-                                    let now_ms = store::unix_timestamp_ms();
-                                    let Some(sess) =
-                                        lookup_valid_web_session(&svc, sess_hash, now_ms).await
-                                    else {
-                                        let _ = out_tx
-                                            .send(WsServerFrame::Error {
-                                                req_id: Some(req_id),
-                                                message: "session revoked or expired".to_string(),
-                                            })
-                                            .await;
-                                        close_reason = WsCloseReason::SessionInvalid;
-                                        break;
-                                    };
-                                    CallerTrust::WebSession {
-                                        credential_id: sess.credential_id,
-                                        session_hash: sess.session_hash,
-                                        step_up_active: sess.step_up_until > now_ms,
-                                    }
-                                } else {
-                                    trust.clone()
-                                };
+                                let trust_c = trust.clone();
                                 let svc_c = svc.clone();
                                 let out_c = out_tx.clone();
                                 let req_id_c = req_id.clone();
@@ -484,14 +337,6 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                     .send(Message::Close(Some(CloseFrame {
                         code: WS_CLOSE_REVOKED,
                         reason: "device revoked".into(),
-                    })))
-                    .await;
-            }
-            WsCloseReason::SessionInvalid => {
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: WS_CLOSE_SESSION_INVALID,
-                        reason: "session revoked/expired".into(),
                     })))
                     .await;
             }

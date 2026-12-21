@@ -1780,7 +1780,7 @@ impl CodingManager {
         let backend = session_backend_for(&rec);
         if matches!(backend, SessionBackend::Sandbox { .. }) {
             bail!(
-                "sandbox coding session `{id}` uses interactive WSS PTY attach; run `hey-computer coding attach {id}` or attach from the dashboard"
+                "sandbox coding session `{id}` uses interactive WSS PTY attach; run `hey-computer coding attach {id}` from an enrolled device"
             );
         }
 

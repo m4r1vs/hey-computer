@@ -97,6 +97,17 @@ hey-computer coding list --limit 30 --query meetovo --json
 
 # Jump into any live tmux pane, standalone CLI window, or resume a stopped session in Ghostty/tmux
 hey-computer coding jump <cli> <conv-id>
+
+# Targets and server sandboxes (from `--help` alone, not run against a real server):
+# `--target auto|local|local:<host>|sandbox` chooses where the session runs; `--repo <URL_OR_SLUG>`
+# names a repository URL or a `[coding.sandbox.repos.<slug>]` key; `--cwd` is optional for a sandbox when `--repo` or `--project` is given.
+hey-computer coding start --target sandbox --repo my-repo --cli claude "Run the test suite and report failures."
+hey-computer coding start --target local:workstation-a --cwd ~/Projects/hey-computer "Fix the failing test."
+hey-computer coding list --target sandbox --json
+
+# Interactive terminal into a server sandbox session (from `--help` alone): needs an enrolled device
+# and `[client].api_url`; it puts the terminal in raw mode, so run it from an interactive terminal, not from inside an assistant turn. There is no browser terminal.
+hey-computer coding attach <session-id>
 ```
 
 ## Orchestration Best Practices
@@ -104,6 +115,7 @@ hey-computer coding jump <cli> <conv-id>
 - **Think briefly to scope; don't pre-solve:** A short sanity-check before spawning coding children is encouraged — verify the right `cwd`/existing worktree/branch (`git worktree list`), decide read-only vs. mutating boundaries, partition independent tasks cleanly, and give each child exact anchors (MR/PR/issue IDs, thread quotes, constraints, output format). However, **do not** perform deep architectural or code-level problem-solving in your own thinking trace before spawning the children — let the coding sessions inspect the repository and do the deep reasoning, then review their returned reports.
 - **Start narrow and verifiable:** Give each coding session a clear goal, exact `cwd`, `--project <slug>` (when relevant), and explicit verification instructions (`cargo test`, read-only review, etc.).
 - **Parallelize independent work & use async yield-and-wake waits:** You can run multiple sessions in parallel up to `[coding].max_concurrent` (default 4) across different repos or tasks (passing `--turn-id <turn_id>` from `[Turn metadata: ...]` so cancelling the parent thread cleanly cascades to its coding sessions), then wait via `threads` `wait_coding_sessions(ids, caller_turn_id)` (never poll in a loop or background `hey-computer coding wait` via `run_command`). Omitting `timeout_secs` waits briefly inline for 30 s (explicit values clamp to `<= 120` s; `0` checks and yields immediately). If it returns `waiting_async: true`, reply with the exact token `WAIT_CODING` alone (no extra text or tool calls) to yield — the thread releases its compute slot with zero polling, works for arbitrarily long coding sessions, and the daemon automatically wakes the conversation with `<coding_sessions_completed>` once all watched sessions finish. Stop finished sessions you no longer need (`hey-computer coding stop <id>`) to free `max_concurrent` slots before launching another wave.
+- **Targets (`--target`, `--repo`):** Omit `--target` unless the user names a place; the default comes from `[coding.routing]` (`default_target = "auto"`, and with `prefer_local_when_repo_exists` an online desktop host node that has the repo is preferred, else the server sandbox when enabled). `sandbox` requires `[coding.sandbox]` to be enabled and the repository to be allowed there; `local:<host>` requires that host node to be online. Sandbox sessions cannot start further coding sessions. The user reaches a sandbox session's terminal with `hey-computer coding attach <id>`; `takeover`/`handback` are the tmux path for local sessions. This paragraph comes from `--help` and the code's routing logic, not from a run against a real server.
 - **Full output retrieval (`last_output_path` / `coding output`):** `last_summary` is only a 600-char preview; read full child reports directly via `read_file` on `last_output_path` from `wait_coding_sessions` / `<coding_sessions_completed>` (or `hey-computer coding output <id>`), and never scrape `~/.claude/projects/.../*.jsonl` by hand.
 - **Transient network failure recovery:** If a session returns `status: "failed"` with a transient DNS/API error (`EAI_AGAIN`, network banner, timeout) and `conv_id` is present, verify `git status` (for mutating tasks) and resume it **in place** with `hey-computer coding send <id> "..."` rather than starting a brand-new session (preserving its prior context and prompt cache).
 - **Answering `needs_attention` questions (`AskUserQuestion`):** When `wait_coding_sessions` / `<coding_sessions_completed>` returns a session in `needs_attention` with `pending_question`, answer it via `hey-computer coding answer <id> ...` (either directly if known from context, or after asking the user with `ask_user`), then call `wait_coding_sessions` and yield with `WAIT_CODING` again.

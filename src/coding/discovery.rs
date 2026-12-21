@@ -46,7 +46,7 @@ pub struct TmuxPane {
 }
 
 /// High-level lifecycle status reported by unified discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveredSessionStatus {
     Running,
@@ -59,7 +59,7 @@ pub enum DiscoveredSessionStatus {
 }
 
 /// Managed orchestration metadata merged from `hey-computer`'s `coding_sessions` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ManagedSessionMeta {
     pub id: String,
     pub owner: CodingSessionOwner,
@@ -73,7 +73,7 @@ pub struct ManagedSessionMeta {
 }
 
 /// Unified coding session entry returned by [`discover_coding_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DiscoveredCodingSession {
     pub cli: CodingCli,
     pub session_id: String,

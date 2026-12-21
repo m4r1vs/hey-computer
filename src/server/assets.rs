@@ -1,4 +1,4 @@
-//! Static asset serving for the Passkey-gated dashboard PWA.
+//! Static asset serving for the Passkey-gated dashboard.
 //!
 //! Serves either from a configured `server.integrations.dashboard_dir` (strictly
 //! canonicalized within root, refusing traversal and escaping symlinks) or from
@@ -19,47 +19,14 @@ use crate::server::http::DashboardState;
 #[folder = "dashboard/dist"]
 struct EmbeddedDashboardAssets;
 
-fn is_valid_csp_host(host: &str) -> bool {
-    !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'[' | b']' | b':' | b'-'))
-}
+/// The dashboard talks to its own origin only, over REST and the pairing
+/// Server-Sent Events stream, which `connect-src 'self'` covers. It opens no
+/// WebSocket and registers no service worker, so neither gets a source.
+const DASHBOARD_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; worker-src 'none'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 /// Build the strict Content-Security-Policy header for dashboard assets.
-pub fn build_dashboard_csp(rp_origin: &str) -> HeaderValue {
-    let connect_ws = match url::Url::parse(rp_origin.trim()) {
-        Ok(u) => match u.host_str() {
-            Some(host) if is_valid_csp_host(host) => {
-                let host_port = match u.port() {
-                    Some(p) => format!("{host}:{p}"),
-                    None => host.to_string(),
-                };
-                if u.scheme() == "http" {
-                    format!("wss://{host_port} ws://{host_port}")
-                } else if u.scheme() == "https" {
-                    format!("wss://{host_port}")
-                } else {
-                    String::new()
-                }
-            }
-            _ => String::new(),
-        },
-        _ => String::new(),
-    };
-    let connect_src = if connect_ws.is_empty() {
-        "connect-src 'self'".to_string()
-    } else {
-        format!("connect-src 'self' {connect_ws}")
-    };
-    let policy = format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; {connect_src}; font-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-    );
-    HeaderValue::from_str(&policy).unwrap_or_else(|_| {
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        )
-    })
+pub fn build_dashboard_csp() -> HeaderValue {
+    HeaderValue::from_static(DASHBOARD_CSP)
 }
 
 /// Sanitize a request URI path into a relative asset path, rejecting path
@@ -255,10 +222,7 @@ pub async fn serve_dashboard_asset(
         HeaderValue::from_static(content_type_for(&served_path)),
     );
     headers.insert(CACHE_CONTROL, cache_control_for(&served_path));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        build_dashboard_csp(&state.webauthn.rp_origin),
-    );
+    headers.insert(CONTENT_SECURITY_POLICY, build_dashboard_csp());
     headers.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
@@ -293,35 +257,21 @@ mod tests {
 
     #[test]
     fn csp_contains_expected_strict_directives() {
-        let csp = build_dashboard_csp("https://hc.example.com");
+        let csp = build_dashboard_csp();
         let s = csp.to_str().unwrap();
         assert!(s.contains("default-src 'self'"));
         assert!(s.contains("script-src 'self'"));
-        assert!(s.contains("connect-src 'self' wss://hc.example.com"));
+        assert!(s.contains("connect-src 'self';"));
+        assert!(s.contains("worker-src 'none'"));
         assert!(s.contains("frame-ancestors 'none'"));
         assert!(s.contains("base-uri 'none'"));
+        assert!(!s.contains("ws:"), "{s}");
+        assert!(!s.contains("wss:"), "{s}");
+    }
 
-        // IPv6 host with port is allowed.
-        let ipv6_csp = build_dashboard_csp("https://[::1]:8444");
-        assert!(
-            ipv6_csp
-                .to_str()
-                .unwrap()
-                .contains("connect-src 'self' wss://[::1]:8444")
-        );
-
-        // Invalid host charset / directive injection falls back cleanly to `'self'`.
-        assert!(!is_valid_csp_host("evil.example;script-src"));
-        assert!(!is_valid_csp_host("evil.example/path"));
-        assert!(!is_valid_csp_host("evil example"));
-        assert!(is_valid_csp_host("[::1]"));
-        assert!(is_valid_csp_host("hc-01.example.com"));
-
-        let injected = build_dashboard_csp("https://evil.example;script-src 'unsafe-inline'");
-        let injected_s = injected.to_str().unwrap();
-        assert!(injected_s.contains("connect-src 'self';"));
-        assert!(!injected_s.contains("evil.example"));
-        assert!(!injected_s.contains("script-src 'unsafe-inline'"));
+    #[test]
+    fn no_service_worker_is_embedded() {
+        assert!(read_embedded_asset("sw.js").is_none());
     }
 
     #[test]
@@ -334,7 +284,6 @@ mod tests {
             cache_control_for("index.html").to_str().unwrap(),
             "no-store"
         );
-        assert_eq!(cache_control_for("sw.js").to_str().unwrap(), "no-store");
         assert_eq!(
             cache_control_for("manifest.webmanifest").to_str().unwrap(),
             "no-store"

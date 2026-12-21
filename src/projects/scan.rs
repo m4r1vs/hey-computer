@@ -24,7 +24,7 @@ const CACHE_FILENAME: &str = "projects_index_cache.json";
 const SKIP_DIRS: &[&str] = &[".obsidian", ".trash", ".git", "Templates", "Journal"];
 
 /// Summary metadata for a discovered Obsidian project hub note.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectSummary {
     pub slug: String,
     pub title: String,

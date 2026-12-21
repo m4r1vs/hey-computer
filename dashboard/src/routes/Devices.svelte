@@ -8,10 +8,8 @@
     listAudit,
     listDevices,
     revokeDevice,
-    rpc,
   } from '../lib/api';
   import {
-    formatDurationSeconds,
     formatExpiryCountdown,
     formatRelativeTime,
     formatTimestamp,
@@ -23,10 +21,8 @@
     DeviceRecord,
     DeviceRole,
     EnrollTokenResponse,
-    HostSummary,
-    NodeCapabilities,
   } from '../lib/types';
-  import { dashboardWs } from '../lib/ws';
+  import { startVisiblePolling } from '../lib/poll';
 
   const ALL_CAPABILITIES = [
     'gather_context',
@@ -41,7 +37,6 @@
   ] as const;
 
   let devices = $state<DeviceRecord[]>([]);
-  let hosts = $state<HostSummary[]>([]);
   let auditEvents = $state<AuditEvent[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -62,7 +57,7 @@
   let enrollError = $state<string | null>(null);
   let enrollResult = $state<EnrollTokenResponse | null>(null);
 
-  let unsubWs: (() => void) | null = null;
+  let stopPolling: (() => void) | null = null;
 
   let filteredAudit = $derived.by(() => {
     const q = auditQuery.trim().toLowerCase();
@@ -97,33 +92,11 @@
     });
   });
 
-  function capabilityNames(caps: NodeCapabilities): string[] {
-    const names: string[] = [];
-    if (caps.gather_context) names.push('context');
-    if (caps.present) names.push('present');
-    if (caps.dismiss) names.push('dismiss');
-    if (caps.clipboard_copy) names.push('clipboard');
-    if (caps.open_url) names.push('open_url');
-    if (caps.open_viewer) names.push('viewer');
-    if (caps.exec) names.push('exec');
-    if (caps.tts) names.push('tts');
-    if (caps.coding) names.push('coding');
-    return names;
-  }
-
   async function loadAll() {
     error = null;
     try {
-      const [devs, hostRes, audit] = await Promise.all([
-        listDevices(),
-        rpc<{ type: 'host_list'; hosts: HostSummary[] }>({ type: 'host_list' }).catch(() => ({
-          type: 'host_list' as const,
-          hosts: [],
-        })),
-        listAudit(200),
-      ]);
+      const [devs, audit] = await Promise.all([listDevices(), listAudit(200)]);
       devices = devs;
-      hosts = hostRes.hosts;
       auditEvents = audit;
     } catch (err) {
       error =
@@ -222,15 +195,12 @@
 
   onMount(() => {
     void loadAll();
-    unsubWs = dashboardWs.onDashboardEvent((ev) => {
-      if (ev === 'devices_changed' || ev === 'audit_appended') {
-        void loadAll();
-      }
-    });
+    stopPolling = startVisiblePolling(loadAll, 15_000);
   });
 
   onDestroy(() => {
-    unsubWs?.();
+    stopPolling?.();
+    stopPolling = null;
   });
 </script>
 
@@ -239,7 +209,7 @@
     <div>
       <h1 class="page-title">Devices &amp; Audit</h1>
       <p class="page-subtitle">
-        Live host-node presence, mTLS device enrollment and revocation, and metadata-only security audit log.
+        mTLS device enrollment and revocation, and metadata-only security audit log.
       </p>
     </div>
     <div class="row">
@@ -292,54 +262,6 @@
       <p class="empty-card-title">Loading devices and audit log…</p>
     </div>
   {:else}
-    <!-- Live Host Presence -->
-    <section class="stack">
-      <div class="section-heading">
-        <h2 class="section-kicker">Live Host Nodes</h2>
-        <span class="xs muted mono tabular">{hosts.length}</span>
-      </div>
-
-      {#if hosts.length === 0}
-        <div class="empty-card">
-          <span class="empty-card-icon"><Icon name="devices" size={18} /></span>
-          <p class="empty-card-title">No host nodes online</p>
-          <p class="empty-card-desc">Connected desktop and laptop host nodes will report live status here.</p>
-        </div>
-      {:else}
-        <div class="card-grid">
-          {#each hosts as host (host.device_id)}
-            <article class="card stack-sm host-card">
-              <div class="row-between">
-                <div class="row">
-                  <strong class="host-name">{host.name}</strong>
-                  {#if host.location_tag}
-                    <span class="chip">{host.location_tag}</span>
-                  {/if}
-                </div>
-                <span class="badge {host.online ? (host.locked ? 'badge-warn' : 'badge-ok') : 'badge-muted'}">
-                  <span class="dot {host.online && !host.locked ? 'dot-pulse' : ''}"></span>
-                  {host.online ? (host.locked ? 'Locked' : 'Online') : 'Offline'}
-                </span>
-              </div>
-
-              <div class="row-between xs secondary tabular">
-                <span class="mono">{host.platform || 'linux'} · idle {formatDurationSeconds(host.idle_secs)}</span>
-                <span class="muted">seen {formatRelativeTime(host.last_seen_at_ms)}</span>
-              </div>
-
-              {#if host.active_window_hint}
-                <div class="xs muted host-window">Window: {host.active_window_hint}</div>
-              {/if}
-
-              <div class="caps-line xs mono muted">
-                {capabilityNames(host.capabilities).join(' · ') || 'no capabilities'}
-              </div>
-            </article>
-          {/each}
-        </div>
-      {/if}
-    </section>
-
     <!-- Enrolled Devices Table -->
     <section class="stack">
       <div class="section-heading">
@@ -648,22 +570,9 @@
 {/if}
 
 <style>
-  .host-name,
   .dev-name {
     font-weight: 650;
     color: var(--text-primary);
-  }
-
-  .host-window {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .caps-line {
-    padding-top: 0.55rem;
-    border-top: 1px solid var(--border-subtle);
-    line-height: 1.5;
   }
 
   .audit-toolbar {

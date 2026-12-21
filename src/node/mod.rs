@@ -286,7 +286,6 @@ fn ws_server_frame_kind(frame: &WsServerFrame) -> &'static str {
         WsServerFrame::Pong { .. } => "pong",
         WsServerFrame::NodeRpcRequest { .. } => "node_rpc_request",
         WsServerFrame::PushEvent { .. } => "push_event",
-        WsServerFrame::DashboardEvent { .. } => "dashboard_event",
     }
 }
 
@@ -602,9 +601,7 @@ async fn run_ws_session(
                                         .await;
                                 });
                             }
-                            WsServerFrame::Hello { .. }
-                            | WsServerFrame::Pong { .. }
-                            | WsServerFrame::DashboardEvent { .. } => {}
+                            WsServerFrame::Hello { .. } | WsServerFrame::Pong { .. } => {}
                         }
                     }
                     WsMessage::Ping(payload) => {

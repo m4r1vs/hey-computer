@@ -9,8 +9,8 @@
 //! - Long-horizon completions, `ThreadQuestion` (`ask_user`), proactive briefs,
 //!   and drafts route to the most active unlocked desktop node.
 //! - If no eligible node is online, payloads enqueue into a bounded
-//!   `offline_queue` (cap 64, dropping oldest on overflow) ready for Web Push
-//!   delivery in later milestones.
+//!   `offline_queue` (cap 64, dropping oldest on overflow); nothing delivers it
+//!   yet, it is only exposed through [`MultiHostPresenter::drain_offline_queue`].
 //! - `DismissThreadQuestion` broadcasts [`PushEvent::Dismiss`] to all connected
 //!   nodes and forwards to the local fallback presenter.
 
@@ -23,7 +23,6 @@ use uuid::Uuid;
 use crate::present::{Presentation, Presenter, Urgency};
 use crate::protocol::{NodePresentation, NodePresentationKind, NodeUrgency, PushEvent};
 use crate::server::nodes::NodeRegistry;
-use crate::server::push::{OfflinePushSink, PushPayload};
 use crate::store;
 
 /// Maximum buffered offline push notifications before dropping the oldest.
@@ -103,7 +102,6 @@ pub struct MultiHostPresenter {
     offline_queue: Mutex<VecDeque<QueuedPush>>,
     origins: Mutex<OriginMap>,
     fast_return_secs_override: Option<f64>,
-    push_sink: Option<Arc<dyn OfflinePushSink>>,
 }
 
 impl MultiHostPresenter {
@@ -114,15 +112,7 @@ impl MultiHostPresenter {
             offline_queue: Mutex::new(VecDeque::new()),
             origins: Mutex::new(OriginMap::default()),
             fast_return_secs_override: None,
-            push_sink: None,
         }
-    }
-
-    /// Attach an optional [`OfflinePushSink`] triggered best-effort whenever an
-    /// event is queued for offline delivery.
-    pub fn with_push_sink(mut self, sink: Arc<dyn OfflinePushSink>) -> Self {
-        self.push_sink = Some(sink);
-        self
     }
 
     /// Override the fast-return threshold used to classify `ThreadComplete`
@@ -177,38 +167,6 @@ impl MultiHostPresenter {
     ) {
         let event_id = Uuid::new_v4().to_string();
         let kind = item.kind;
-        let push_payload = self.push_sink.as_ref().map(|_| {
-            let kind_str = match kind {
-                NodePresentationKind::Notification => "notification",
-                NodePresentationKind::Question => "question",
-                NodePresentationKind::Completion => "completion",
-                NodePresentationKind::Draft => "draft",
-            };
-            let url = match (kind, conversation_id) {
-                (NodePresentationKind::Draft, _) => "/#/drafts".to_string(),
-                (_, Some(cid)) => format!("/#/threads/{cid}"),
-                _ => "/#/".to_string(),
-            };
-            let tag = match conversation_id {
-                Some(cid) => format!("hc-{kind_str}-{cid}"),
-                None => format!("hc-{kind_str}"),
-            };
-            let push_title = if item.title.trim().is_empty() {
-                "Hey Computer".to_string()
-            } else {
-                item.title.clone()
-            };
-            PushPayload::clamped(
-                event_id.clone(),
-                kind_str,
-                push_title,
-                item.body.clone(),
-                conversation_id.map(|c| c.to_string()),
-                turn_id.map(|t| t as i64),
-                url,
-                tag,
-            )
-        });
         let queued = QueuedPush {
             event_id: event_id.clone(),
             conversation_id,
@@ -238,15 +196,6 @@ impl MultiHostPresenter {
             dropped_oldest = dropped,
             "queued notification for offline delivery (no eligible desktop node)"
         );
-        if let (Some(sink), Some(payload)) = (self.push_sink.clone(), push_payload)
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            rt.spawn(async move {
-                if let Err(e) = sink.send_push(&payload).await {
-                    tracing::debug!("offline web push delivery failed: {e:#}");
-                }
-            });
-        }
     }
 
     fn push_to_device(
@@ -884,70 +833,6 @@ mod tests {
         assert_eq!(router.offline_queue_len(), 0);
         reg.unregister("node-a", conn_a).await;
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn b2_1_offline_web_push_uses_fallback_title_when_completion_title_is_empty() {
-        struct RecordingPushSink {
-            payloads: Mutex<Vec<PushPayload>>,
-        }
-        impl OfflinePushSink for RecordingPushSink {
-            fn send_push<'a>(
-                &'a self,
-                payload: &'a PushPayload,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = anyhow::Result<usize>> + Send + 'a>,
-            > {
-                self.payloads.lock().unwrap().push(payload.clone());
-                Box::pin(async { Ok(1) })
-            }
-        }
-
-        let (dir, reg, store) = setup_registry().await;
-        let local = LocalRecorder::new();
-        let sink = Arc::new(RecordingPushSink {
-            payloads: Mutex::new(Vec::new()),
-        });
-        let router = MultiHostPresenter::new(local, Arc::clone(&reg)).with_push_sink(sink.clone());
-
-        let (conn_a, _rx_a) = register_node(&reg, &store, "node-a", true, 0).await;
-
-        // Titleless ThreadComplete -> offline queue item keeps empty title,
-        // while Web Push PushPayload gets the non-empty "Hey Computer" fallback.
-        router.record_turn_origin(11, 110, Some("node-a".to_string()));
-        router.present(completion(11, 110, 90, false));
-
-        // Non-empty Notice title passes through untouched to Web Push.
-        router.present(Presentation::Notice {
-            summary: "Brief".to_string(),
-            body: "Daily summary".to_string(),
-            urgency: Urgency::Normal,
-            replaces_id: None,
-        });
-
-        let drained = router.drain_offline_queue();
-        assert_eq!(drained.len(), 2);
-        assert!(drained[0].item.title.is_empty());
-        assert_eq!(drained[1].item.title, "Brief");
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while sink.payloads.lock().unwrap().len() < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed out waiting for offline push sink");
-
-        let sent = sink.payloads.lock().unwrap().clone();
-        let comp_push = sent.iter().find(|p| p.kind == "completion").unwrap();
-        assert_eq!(comp_push.title, "Hey Computer");
-        assert_eq!(comp_push.body, "answer");
-
-        let notice_push = sent.iter().find(|p| p.kind == "notification").unwrap();
-        assert_eq!(notice_push.title, "Brief");
-
-        reg.unregister("node-a", conn_a).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

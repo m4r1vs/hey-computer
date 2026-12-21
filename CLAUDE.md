@@ -12,16 +12,31 @@ optional DE/EN sentence-streamed TTS when asked via `--voice`), fast rich/widget
 auto-open in the native GTK4 + WebKitGTK 6.0 viewer (`hey-computer-viewer`), and slower rich
 answers show a focus-safe completion notification. README.md is the user-facing reference: command line, socket
 protocol, configuration, Home Manager module, permission model. Keep it, `Config` in
-`src/config.rs`, and the module's options in `nix/home-manager.nix` in sync when adding a key.
+`src/config.rs`, the module's options in `nix/home-manager.nix` and, for server keys,
+`nix/nixos-server.nix` in sync when adding a key. When a wire type in `src/protocol.rs` (or a
+type it embeds, or another root `server::openapi` covers, e.g. `store::DeviceRecord`,
+`http::EnrollRequest`, `pty_ws::PtyClientControl`) changes, regenerate `docs/openapi.json`
+(see Commands).
 
-The repository is public. Never commit local paths, host names, personal names, e-mail
-addresses (git's author field aside), credentials, or recorded agy logs: they carry account
-and session identifiers. Test fixtures and mock scripts are written by hand with invented
-values.
+One binary, several roles (README "Deployment modes"): the **local daemon** above
+(`hey-computer daemon`, the original mode); the **central server**, the same `daemon` with
+`[server].enabled`, which keeps the agents, `history.db`, scheduler, messenger bridge and
+coding sandboxes and adds an mTLS device API and a passkey dashboard (`src/server/`); the
+**host node** (`hey-computer node`, `src/node/`) on each workstation, which keeps one outbound
+mTLS WebSocket to the server, executes what the server routes to that machine (notifications,
+viewer, clipboard, URLs, TTS, ambient context, `exec`, coding sessions) and owns the local Unix
+socket there, proxying it to the server so existing front ends work unchanged; and **clients**
+(every other subcommand), which reach the local socket or the server's API through
+`src/transport.rs` (`--remote`, `[client]`).
+
+The repository is public. Never commit credentials, tokens, private keys or recorded agy logs:
+they carry account and session identifiers. The owner's name, employer, e-mail address, host
+names and similar otherwise-public details are fine. Test fixtures and mock scripts are
+written by hand, never recorded from real sessions.
 
 ## Commands
 
-Inside `nix develop` (cargo, clippy, rustfmt, rust-analyzer, alejandra, jq, socat,
+Inside `nix develop` (cargo, clippy, rustfmt, rust-analyzer, alejandra, jq, Node 22, socat,
 notify-send; `RUST_LOG=hey_computer=debug,info`):
 
 ```sh
@@ -32,26 +47,43 @@ cargo fmt --check
 alejandra -q flake.nix nix/*.nix                # Nix formatting (never `nix fmt` without a path)
 nix build                                       # ./result
 nix flake check                                 # build+tests, clippy, rustfmt+alejandra, module
+cargo run --quiet -- debug openapi > docs/openapi.json   # after changing a wire type
+(cd dashboard && npm run check && npm test && npm run build)   # svelte-check+tsc, vitest, Vite
 ```
 
-`nix flake check` is the gate; every commit should pass it. Flakes only see git-tracked
-files: `git add` new files before building.
+`nix flake check` is the gate; every commit should pass it. Its checks are `build` (tests in
+the debug profile), `clippy`, `fmt` and, on Linux, `dashboard` (`npm run check`, `npm test`,
+`npm run build` offline), `module` (`nix/module-check.nix`) and `nixos-server-module`
+(`nix/nixos-server-check.nix`). Flakes only see git-tracked files: `git add` new files (at least
+`git add -N`) before building.
 
 ## Architecture
 
-One workspace, two packages, three binaries: `packages.default` ships `hey-computer` (`daemon`,
-`ask`, `cancel`, `status`, `speak`, `distill`, `memory`, `view`, `history`, `last`, `tasks`,
-`recall`, `schedule`, `draft`, `projects`, `coding`, `browser`, internal `mcp-ui`,
-`mcp-threads`, and `debug` — pure Rust, never linking GTK4/WebKitGTK at runtime)
-and `hey-computer-viewer` (native GTK4 + WebKitGTK 6.0 viewer with `application_id =
-"hey_computer.answer"`, `NON_UNIQUE`); `packages.messenger-bridge` ships `hey-computer-bridge`
-wrapped with `hey-computer-baileys-reader` (Node 22 + Baileys v7) and `signal-cli` for strictly
-read-only WhatsApp & Signal context and phone self-chat. `daemon` owns the socket; every other
-subcommand is a client.
+One Cargo package (no workspace), four binaries: `hey-computer` (`daemon`, `node`, `ask`,
+`cancel`, `status`, `speak`, `distill`, `memory`, `view`, `history`, `last`, `tasks`, `recall`,
+`schedule`, `draft`, `projects`, `coding` (incl. `coding attach`), `browser`, `enroll`,
+`renew-cert`, `server` (`enroll-token`, `bootstrap-passkey`, `devices`, `revoke`, `audit`,
+`ca-info`, `init-pki`), hidden `mcp-ui`, `mcp-threads`, `mcp-hosts`, `viewer-bridge` and
+`debug` (incl. `debug openapi`); no WebKitGTK, and GTK4 only through the default `viewer`
+feature's dark-theme probe in `viewer_core::palette`), `hey-computer-viewer` (native GTK4 +
+WebKitGTK 6.0 viewer with `application_id = "hey_computer.answer"`, `NON_UNIQUE`; feature
+`viewer`), `hey-computer-bridge`, and `hc-sandbox-runner` (the coding-sandbox helper). Flake
+packages: `default` (Linux: all four, `hey-computer-bridge` in the `bridge` output; Darwin:
+`hey-computer` alone, `--no-default-features`), Linux `server` (headless,
+`--no-default-features`: `hey-computer`, `hc-sandbox-runner`, `hey-computer-bridge`),
+`dashboard` (the Vite build), `messenger-bridge` (`hey-computer-bridge` wrapped with
+`hey-computer-baileys-reader` (Node 22 + Baileys v7) and `signal-cli` for strictly read-only
+WhatsApp & Signal context and phone self-chat) and `tts` (`tts/hey-computer-tts.cpp`, sherpa-onnx),
+and Darwin `viewer` (the SwiftUI viewer in `macos/HeyComputerViewer`). Socket ownership: in
+local and server mode `daemon` owns the socket; on a host node `node` owns it (`node.socket`,
+default the same path) and proxies; every other subcommand is a client.
 
 - `protocol`, `ipc`: the JSON-lines socket protocol (documented at the top of
   `protocol.rs` and in README) and the client side. `lines`: bounded line reading shared by
-  both ends.
+  both ends. The same `Request`/`Reply` also travel over the server's `POST /v1/rpc`,
+  `/v1/rpc/ndjson` and `GET /v1/ws` (`WsClientFrame`/`WsServerFrame`, `WS_PROTOCOL_VERSION`,
+  node frames `NodeRpc`/`NodeRpcResult`/`NodePresence`/`PushEvent`/`NodeCodingEvent`), so a
+  change here is a change to the device API and to `docs/openapi.json`.
 - `daemon`: binds `$XDG_RUNTIME_DIR/hey-computer.sock` (0600) **before** preparing the agent
   directory, so a second daemon is refused without touching the first one's files; then
   serves clients (`Ask`, `Attach`, `AnswerQuestion`, `Cancel`, `Status`, `Speak`, internal
@@ -61,6 +93,26 @@ subcommand is a client.
   raced terminal fallback via `detach_stream_rx`) so the turn completes via background
   desktop presentation rather than cancelling; non-streaming `wait: true` and hidden
   `--caller` streams still cancel on disconnect.
+  Every `Request`, from every surface, goes through `dispatch_request(svc, request, CallerTrust,
+  reply_tx)` over the shared `DaemonServices`: `CallerTrust::LocalUnix` (the Unix socket),
+  `MtlsDevice(AuthenticatedDevice)` (the server's API and WebSocket, with the enrolled
+  `DeviceRole`), `SandboxCaller { session_id, sandbox_id, project_slug }` (the caller socket).
+  `SandboxCaller` is a fail-closed allowlist at the top of `dispatch_request_inner`: only `Ask`
+  (rewritten with forced fields — `depth: 1`, `caller_cwd: /workspace`,
+  `orchestrated_session_id`, the session's project — refusing host-path attachments and a
+  `reply_to` the session does not own, `CallerTokenRegistry::owns_turn_id`) and `CodingStatus`
+  for its own session; anything else is refused and audited as `sandbox_caller_denied`.
+  `is_admin_authorized` (true only for `LocalUnix`) gates `DeviceCreateEnrollToken`,
+  `DeviceRevoke` and `PasskeyBootstrapCreate`, so over RPC these work on the local socket only
+  (the dashboard has its own step-up-gated handlers for tokens and revocation).
+  `authorize_coding_request` (SEC-4) builds the server-side `NodeExecAuth` for coding RPCs:
+  denied for `SandboxCaller`, a `HostNode` device only on `sandbox` or its own host, and
+  `LocalUnix` only from a live human thread turn or the direct human CLI. When adding a
+  `CallerTrust` variant or a trust decision, list the variants explicitly as
+  `is_admin_authorized`, `actor_label` and `authorize_coding_request` do, so the compiler finds
+  every place to decide; do not add `_ =>` arms to trust decisions. With `[server].enabled`
+  the daemon also calls `server::spawn` after binding, and the presenter it hands the
+  conductor is always wrapped in `server::routing::MultiHostPresenter`.
 - `conductor`: runs a **unified non-superseding concurrent thread pool** on the shared warm
   `agy acp` process (`[threads]`: `max_concurrent`, `max_queued`), executing multiple user
   threads concurrently keyed by `conversation_id`. Completed human turns stay warm in an LRU
@@ -127,8 +179,9 @@ subcommand is a client.
   checks and size caps (`8` files, `512 KiB` text, `10 MiB` image, `16 MiB`
   total raw bytes).
 - `mcp`: builds `<agent_dir>/config/mcp_config.json` (mode `0600`) from
-  `[mcp.<name>]` stdio/HTTP/SSE definitions (reserving `"mcp-ui"` and `"threads"` for
-  internal stdio servers), loading `env_files` / `header_files` at prepare time
+  `[mcp.<name>]` stdio/HTTP/SSE definitions (reserving `"mcp-ui"`, `"threads"` and `"hosts"`
+  for internal stdio servers; `threads` and `hosts` only on the human agent), loading
+  `env_files` / `header_files` at prepare time
   (trimmed, `16 KiB` cap, skipping servers with missing secret files without logging secret
   values). Internal `mcp-threads` exposes `notify_user`, blocking `ask_user`,
   `attach_to_thread`, `list_threads`, `read_thread`, `send_thread_message`, `check_inbox`,
@@ -142,7 +195,10 @@ subcommand is a client.
   with cancelled `parent_turn_id`s (opt-out via `cancel --keep-coding`; user-owned takeover
   sessions and steer/attach redirects are never stopped). Per-profile `mcp_servers` allowlists
   and per-lane MCP/threads boundaries are enforced on `call_mcp_tool` / `mcp_*` permission
-  requests in `policy.rs`.
+  requests in `policy.rs`. Internal `mcp-hosts` (`run_stdio_hosts_server`, `HostsToolCall`)
+  exposes `list_hosts`, `probe_host_context`, `host_exec`, `host_present`,
+  `host_clipboard_copy` and `host_open_url`, sent as `Request::Host*` requests that the daemon
+  forwards to connected host nodes through `NodeRegistry::call_rpc` (see `server::nodes`).
 - `environment`: the agent's private `--gemini-dir` (`settings.json` with credential-split
   `toolPermission` — `"always-proceed"` for `OAuth` when isolated from restricted notification
   lanes, `"request-review"` for `ApiKey` and for `OAuth` under `SameAsOAuth` with
@@ -191,8 +247,13 @@ subcommand is a client.
   visible threads), `<untrusted_conversation_history>` cold-replay blocks, `<modality
   source="voice">`, `<caller ...>`, and project context/vault excerpts.
 - `store`: private `0600` SQLite WAL + FTS5 database at
-  `<state_dir>/history.db` (schema v10 with `turns`, `schedules`, `draft_checkpoints`, and
-  `coding_sessions`; `turns` stores `lane IN ('thread', 'automated', 'caller', 'restricted')`,
+  `<state_dir>/history.db` (schema v13 with `turns`, `schedules`, `draft_checkpoints`,
+  `coding_sessions`, and the centralization tables from `SCHEMA_V11`: `devices`,
+  `enrollment_tokens` (`token_hash`, single-use), `audit_log` (metadata-only,
+  `append_audit_event`), `webauthn_credentials` and `web_sessions` (`session_hash`,
+  `step_up_until`); `turns` also has `origin_device_id`/`origin_host`/`origin_platform`/
+  `origin_location`, `coding_sessions` `target_host` and `sandbox_id`; `turns` stores
+  `lane IN ('thread', 'automated', 'caller', 'restricted')`,
   `needs_attention` status, `status_notes_json`, `pending_question_json`, `tool_icons_json`,
   `thread_hop`, `hidden`, `caller`, and `project_slug`; `coding_sessions` includes `parent_turn_id`,
   `pending_question_json`, and `last_output_path` pointing to `<state_dir>/artifacts/coding-<id>.md`
@@ -203,7 +264,12 @@ subcommand is a client.
   legacy `last.json` migration, safe FTS5 query sanitizer + BM25/recency ranking,
   `<untrusted_recall>` formatter, and atomic `IMMEDIATE`-transaction single-use draft
   checkpoint claims) backing `history`, `last`, `tasks`, `recall`, `schedule`, `draft`, and
-  `coding`.
+  `coding`. Migrations live in one `migrate()` as cumulative `if version < N` steps inside one
+  transaction, additive where possible (`ALTER TABLE … ADD COLUMN` guarded by
+  `pragma_table_info`), ending in `user_version = DB_SCHEMA_VERSION`; a schema change bumps
+  `DB_SCHEMA_VERSION` and adds a step. A database newer than the
+  binary is refused (no downgrade), and read-only openers refuse an older one until the
+  daemon has migrated it.
 - `keyring`: zero-dep pure-Rust Freedesktop Secret Service (`org.freedesktop.secrets`) watcher over
   `tokio::net::UnixStream` (`DbusKeyringWatcher` + `MockKeyringWatcher`), driving `AgentState::Locked`,
   1.5 s unlock grace (`FailReason::KeyringLocked`), and queued thread drain on unlock.
@@ -228,6 +294,9 @@ subcommand is a client.
 - `policy`: `LanePolicy` (`standard`, `restricted`, `caller` — with `allow_threads`
   enabled only on visible human `standard` turns) + deny list matched as command words through
   wrappers, `sh -c`, pipes and `$(…)`, and behind `systemd-run`. A courtesy, not a boundary.
+  Host-node `exec` additionally always applies `MANDATORY_NODE_EXEC_DENY` (`sudo`, `su`, …;
+  SEC-5) through `with_mandatory_node_exec_deny` / `denied_node_exec_word`, even with
+  `permissions.deny = []`, on the server (`NodeRegistry::call_rpc`) and again on the node.
 - `present`: `Presenter` trait; `Desktop` manages per-thread `replaces_id` notification slots
   (`MAX_THREAD_SLOTS = 64` keyed by `conversation_id`, zero startup `"Thinking…"` popups),
   throttled (`400 ms`) tool progress / `ThreadStatus` narration toasts, persistent
@@ -241,7 +310,9 @@ subcommand is a client.
   opened"` toast), and delayed rich completions show a focus-safe `<headline>` notice
   (`THREAD_HEADLINE_MAX_CHARS = 90`, `Open`/`Reply`/`Copy`), while `Cancelled` quietly dismisses
   the slot. `Recorder` captures presentations in tests. `to_markup` cuts code spans out before
-  pairing `**`, and `disarm_html` sanitizes HTML/images before rendering.
+  pairing `**`, and `disarm_html` sanitizes HTML/images before rendering. The daemon wraps the
+  presenter in `server::routing::MultiHostPresenter`, which passes everything through to it
+  while no host node is connected.
 - `render`, `highlight`: pure-Rust Markdown-to-HTML rendering (`src/render.rs`,
   `src/highlight.rs`) via `pulldown-cmark` (GFM, tables, tasklists, footnotes, callouts),
   native MathML (`pulldown-latex`), disarmed HTML/images, and `syntect` + `two-face` syntax
@@ -271,18 +342,190 @@ subcommand is a client.
   `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via
   `elicitation/create` → `NeedsAttention` / `CodingAnswer`), pairing a `10 s`
   `ACP_WATCHDOG_INTERVAL` child-exit (`try_wait()`) watchdog with tmux `takeover`/`handback`
-  and startup orphan reconciliation in `store`.
+  and startup orphan reconciliation in `store`. In server mode a session has a target
+  (`protocol::CodingTarget`: `auto`, `sandbox`, `local`, `local:<host>`; `coding start --target`,
+  `--repo`): `CodingManager::resolve_coding_target` resolves `auto` per `[coding.routing]`
+  (`CodingRoutingConfig`: probe the origin node, then the active unlocked coding desktop, with
+  `NodeRpc::CodingCheckRepo` when `prefer_local_when_repo_exists`; else the sandbox when
+  enabled, else the daemon itself). Node-side sessions run in `node::coding`.
+- `coding::sandbox` + `hc-sandbox-runner` (`[coding.sandbox]`; README calls it a prototype):
+  `SandboxBackend` with `BwrapSandboxBackend` (direct `bwrap`, local dev/fallback),
+  `RunnerSocketSandboxBackend` (talks to `hc-sandbox-runner` over a Unix socket, `0660`,
+  4-byte length-prefixed JSON `RunnerRequest`/`RunnerResponse`, fds passed with
+  `send_fds_over_unix`) and the in-memory `FakeSandboxBackend` (real local PTY, no `bwrap`)
+  that the integration tests use, so real isolation is not exercised by `cargo test`. Isolation
+  per the code: `bwrap --unshare-all --unshare-net --die-with-parent --new-session`, a
+  worktree at `/workspace`, allowlisted read-only binds (`reject_sensitive_bind_path`),
+  `SANDBOX_FORBIDDEN_ENV` unset, secrets read-only under `/run/hc-sandbox/secrets`, the VPN
+  GitLab socket only for `CredentialScope::VpnGitlab`, and cgroup v2 limits (delegated cgroup,
+  else `systemd-run --user --scope`); the runner runs as a separate user only because the
+  NixOS module makes it so. The sandbox calls back through the caller socket
+  (`HEY_COMPUTER_CALLER_TOKEN`, `HEY_COMPUTER_CALLER_SOCKET`; see `server::caller_auth`).
+- `coding::pty`, `server::pty_ws`, `coding attach`: `GET /v1/coding/{id}/pty?cols&rows` (mTLS
+  only) reserves a PTY before the upgrade (`PtyAttachBackend::reserve_pty`, RAII
+  `PtyReservation`; sandbox sessions only, one attach per session, else 409), then bridges
+  binary frames (raw bytes, `MAX_PTY_FRAME_BYTES`) and text control frames
+  (`PtyClientControl::Resize`, `PtyServerControl::{Exit, Error}`); revocation closes with
+  `WS_CLOSE_REVOKED` (4403). `coding/pty.rs` opens the PTY (`open_local_pty`,
+  `clamp_pty_size`). The client is `coding_attach_cmd` in `main.rs`
+  (`RemoteClient::coding_pty_ws_url`, raw mode via `TermiosGuard`, resize on `SIGWINCH`).
+- `server` (`src/server/`, only with `[server].enabled`): `server::spawn` binds two listeners
+  next to the Unix socket and returns `ServerHandles` (bound addresses, `PrivateCa`, plus the
+  node registry, caller tokens, OAuth store, pairing manager and health cache for tests).
+  `http::api_router` (`server.api_listen`): `POST /v1/rpc` (non-streaming; streaming requests
+  are refused by `is_streaming_http_rejected`), `POST /v1/rpc/ndjson`, `GET /v1/ws`,
+  `GET /v1/coding/{id}/pty`, `POST /v1/cert/renew`, `GET /v1/whoami`, each handler calling
+  `require_mtls` and dispatching as `CallerTrust::MtlsDevice`; no rate limit.
+  `http::dashboard_router` (`server.dashboard_listen`): `/api/v1/auth/*` (status, login,
+  register, step-up, logout), `/api/v1/devices` (+ `enroll-token`, `{id}/revoke`),
+  `/api/v1/audit`, `/api/v1/integrations/*` (health, agy login, Claude token, pairing with an
+  SSE `pair/stream`, Google Workspace, Spotify, tablet, VPN GitLab), `/api/v1/oauth/{provider}/*`,
+  the token-gated `POST /api/v1/enroll`, and the embedded app as fallback. Auth is **per
+  handler, not middleware**: `require_web_session`, `require_origin_and_csrf` on mutations,
+  `require_step_up` on sensitive ones, `RateLimiter` on auth/enroll/credential routes; a new
+  handler must call the right ones itself. Only the API handlers and the caller socket call
+  `daemon::dispatch_request`; no `dashboard_router` handler does, so a browser session cannot
+  reach the agent, and `tests/dashboard_backend.rs` pins the dashboard's route set. Both
+  routers cap bodies at `MAX_REQUEST_LINE` and add `security_headers`. TLS is
+  terminated here (`api_tls_cert`/`api_tls_key`, TLS 1.3, client certs verified against the CA)
+  or by a reverse proxy; `ServerConfig::validate` refuses a plain API listener unless
+  `trust_proxy_mtls_headers` and a loopback bind, and a plain dashboard unless loopback.
+- `server::ca`: `PrivateCa` (ECDSA P-256 via `rcgen`, `ca.key` `0600` / `ca.crt` in
+  `server.pki_dir`, default `<state_dir>/pki`; `server init-pki`). `sign_client_csr` keeps only
+  the CSR's key and sets CN = device id, OU = `DeviceRole`, client-auth EKU, a random serial,
+  validity `server.cert_validity_days`. Enrollment: `server enroll-token` (local socket) or the
+  dashboard mints a single-use token stored as `token_hash`; `POST /api/v1/enroll`
+  (`dashboard_enroll`, rate-limited) claims it atomically (`claim_enrollment_token`) and
+  returns the signed certificate; the client writes it with `hey-computer enroll` to
+  `client.cert_dir`. Renewal is `POST /v1/cert/renew` (`api_cert_renew`, mTLS, same id and role;
+  `hey-computer renew-cert`, or the node by itself).
+- `server::auth`: `authenticate_mtls_request` on every API request: the certificate from the
+  TLS session (`PeerClientCertDer`) or, only with `trust_proxy_mtls_headers`, from
+  `X-SSL-Client-Verify: SUCCESS` + `X-SSL-Client-Cert` (`extract_proxy_mtls_cert_der`); then
+  CA signature and validity (`verify_client_cert_der`), the device by serial
+  (`get_device_by_cert_serial`, revoked → 403) and the fingerprint, each denial audited.
+  Dashboard: passkeys via `webauthn_rs` (`WebAuthnState`, single-use in-memory challenges;
+  the first passkey needs a `server bootstrap-passkey` token, a `web`-role enrollment token);
+  session cookie `__Host-hc_session` (`hc_session` without `cookie_secure`; `HttpOnly`,
+  `SameSite=Strict`), stored only as `sha256_hex` in `web_sessions`; `verify_origin_header`
+  against `rp_origin`; CSRF header `x-hc-csrf` carrying `csrf_token_for_session` (derived from
+  the session token, not stored); step-up window `server.step_up_ttl_secs`; per-IP
+  `RateLimiter` (`auth_rate_limit_per_min`), with `client_rate_limit_ip` trusting forwarded
+  headers only behind a loopback proxy.
+- `server::caller_auth`: sandbox callback tokens (`hc_ct_…`, `CallerTokenRegistry`, in memory,
+  keyed by SHA-256, scoped to one session and sandbox, TTL `coding.sandbox.idle_ttl_secs`,
+  revoked with the session) accepted only on the Unix socket `coding.sandbox.caller_socket`
+  (started only when the sandbox is enabled; `POST /v1/caller/ask`, `/v1/caller/status`),
+  never on the API listener; requests run as `CallerTrust::SandboxCaller` (see `daemon`).
+- `server::ws`, `server::nodes`: `/v1/ws` sends `WsServerFrame::Hello` first, then carries
+  JSON text frames (`op`-tagged; at most `MAX_CONCURRENT_WS_REQUESTS` in flight). A
+  `HostNode` connection registers in `NodeRegistry` (a newer connection replaces the old) and
+  may send node frames (presence, RPC responses, dismissals, coding events); other roles may
+  not. `NodeRegistry::call_rpc` is the gate for everything sent to a node: SEC-4 lane check
+  (`rpc_requires_human_thread`, `is_human_exec_auth`: human actor, thread lane, live turn;
+  `UnauthorizedLane`), the SEC-5 exec deny floor (`DeniedCommand`), the node's capability,
+  a timeout; `resolve_rpc` accepts a reply only from the owning connection, and coding events
+  are attributed to the mTLS device, never a client-supplied id. Revoking a device
+  (`revoked_device_tx`) closes its socket with 4403. `push_event`/`broadcast_dismiss` send
+  `PushEvent`s; `active_unlocked_desktop` picks the target for routed presentations.
+- `server::routing` (unrelated to the profile `routing` module): `MultiHostPresenter` wraps the
+  local `Presenter`. It remembers each turn's origin device (`record_turn_origin`); with no
+  origin and no connected node everything goes to the local presenter. Otherwise status goes to
+  the origin only, fast or voice completions to the origin, long completions, briefs,
+  `ask_user` questions and drafts to the most active unlocked desktop node; dismissals are
+  broadcast. When no node can take it, `enqueue_offline` keeps it in a bounded in-memory queue
+  (`MAX_OFFLINE_QUEUE_LEN = 64`, oldest dropped) that **nothing consumes**:
+  `drain_offline_queue` is called only by tests.
+- `server::{health, oauth, pairing}`: the connections hub's backend. `HealthCache` (10 s TTL)
+  over `probe_all_integrations` (`IntegrationId`: agy, Claude, Google Workspace, Linear,
+  Spotify, WhatsApp, Signal, tablet, VPN GitLab, Obsidian, Slack MCP; results secret-free,
+  SEC-10). `PendingOAuthStore` (in memory, single-use `state`, PKCE S256, 5 min) for
+  `OAuthProvider::{GoogleWorkspace, Linear, Spotify}` incl. Linear via MCP dynamic client
+  registration; tokens written with `atomic_write_0600`. `PairingManager`: one job at a time
+  (WhatsApp/Signal QR pairing streamed as `PairEvent`s over SSE, headless `agy` login, Claude
+  token, tablet pairing, Spotify credentials, VPN GitLab login), child process groups killed on
+  cancel or drop.
+- `server::ssrf`: `validate_public_https_endpoint` (+ `_dns`) for outbound URLs taken from
+  remote metadata (OAuth discovery/registration in `oauth.rs`): HTTPS only (plain HTTP to
+  loopback only with `allow_loopback_http`), no
+  internal/special names, every resolved address public (`is_forbidden_ipv4`/`_ipv6`), and
+  `PublicIpDnsResolver` pins the request to the validated addresses (no DNS rebinding).
+- `server::assets`: `EmbeddedDashboardAssets` (`rust-embed` of `dashboard/dist`) or
+  `server.integrations.dashboard_dir` (confined reads, `read_confined_file`), served with
+  `DASHBOARD_CSP` (`default-src 'self'`, `connect-src 'self'`, `worker-src 'none'`,
+  `frame-ancestors 'none'`, …), immutable caching for `assets/*`, SPA fallback to
+  `index.html`, JSON 404 under `/api` and `/v1`.
+- `server::openapi`: `openapi_document()` builds `docs/openapi.json` (OpenAPI 3.1) for the
+  device API plus `POST /api/v1/enroll`: paths, status codes and prose by hand, component
+  schemas from the wire types via `schemars` (twice: what a client sends and what it receives;
+  differing types get an `Out` copy). Printed by `debug openapi`; `REGENERATE_COMMAND` is the
+  command above. Tests: `openapi_spec_is_current` (committed file = generator output),
+  dangling `$ref`s, discriminator mappings, serialized values vs their schemas, and
+  `tests/server.rs` `openapi_paths_are_routed`. They do **not** catch a route added to a router
+  but not to the document, or status codes and prose that no longer match a handler: update
+  `openapi.rs` by hand when you touch a route.
+- `node` (`src/node/`, `hey-computer node`): `run` sets `PR_SET_NO_NEW_PRIVS` on Linux
+  (`apply_no_new_privs`; not a sandbox), needs `[client].api_url` and an enrolled certificate,
+  and keeps one mTLS WebSocket to `/v1/ws` (reconnect with jittered backoff
+  `node.reconnect_base_ms`..`node.reconnect_max_ms`; `NodePresence` every
+  `node.heartbeat_secs`, from `node.presence_cmd` or the macOS probe; `maybe_renew_cert`
+  within `node.cert_renew_before_days`). The local compat socket (`node.socket`, `0600`) takes
+  one `Request` per connection, adds origin (host, platform, `location_tag`, ambient context)
+  and inlines attachments for `Ask` (`attachments::inline_all`), and forwards it as a
+  `WsClientFrame::Request` (a local client hanging up sends `CancelRequest`). `handlers`
+  executes `NodeRpc`s (`dispatch_node_rpc_with_coding`), each behind a `[node.capabilities]` switch:
+  context, present (speech only with `tts`), dismiss, clipboard, open URL (http/https only),
+  viewer, `exec`, coding.
+  `exec::execute_node_command` re-checks on the node what the server checked (`allow_exec`, the
+  server-sent `NodeExecAuth` lane, the mandatory deny floor) and runs `sh -c` in its own process
+  group with `node.exec_timeout_secs` and `node.exec_max_output_bytes`. On macOS presentations
+  go to the viewer's `viewer.sock` (fallback `osascript`), clipboard/open via `pbcopy`/`open`.
+- `transport` (`src/transport.rs`): `Transport::resolve(config, socket, force_remote)` picks
+  `LocalSocket`, `NodeProxySocket` (a node's compat socket: state is remote, so never fall back
+  to a local `history.db`) or `Remote` (`RemoteClient`: `/v1/rpc`, `/v1/ws`, `/v1/whoami`,
+  `/v1/cert/renew`, the PTY URL, `/api/v1/enroll` on `dashboard_url`), from `--remote` and
+  `[client]` (`api_url` / `HEY_COMPUTER_API_URL`, `dashboard_url`, `cert_dir`,
+  `server_ca_cert`, `prefer_local_socket`). `build_client_tls_config`: TLS 1.3, web PKI roots
+  plus `server_ca_cert`, client certificate from `cert_dir`.
+- `dashboard/`: Svelte 5 + Vite app, the connections hub: passkey login (`AuthGate`,
+  `StepUpModal`) and two pages, `routes/Connections.svelte` and `routes/Devices.svelte`, which
+  poll REST endpoints through `lib/api.ts` (`apiFetch`, same-origin, `X-HC-CSRF` on mutations)
+  and `lib/poll.ts` (`startVisiblePolling`, only while the tab is visible); pairing progress
+  arrives over SSE. Tests are vitest (`src/**/*.test.ts`). `npm run build` writes
+  `dashboard/build` (gitignored); the committed `dashboard/dist` is a placeholder page, so a
+  plain `cargo build` embeds the placeholder, and only the flake (`mkDashboard`, copied into
+  `dashboard/dist` in `preBuild` of the Linux `default` and of `server`) or `dashboard_dir`
+  serves the real app. A new npm dependency changes `npmDepsHash` in `flake.nix`.
+- `viewer_core`, `viewer_bridge`, `macos/`: `viewer_core` (`loader`, `stream`, `actions`,
+  `palette`) is the toolkit-free viewer logic shared by `hey-computer-viewer` and the hidden
+  `viewer-bridge`, a stdio NDJSON sidecar (`{"id","cmd"}` → `{"id","ok","data"|"error"}` plus
+  `{"event","stream_id","data"}`) that resolves its transport like any client.
+  `macos/HeyComputerViewer` is a Swift package (SwiftUI app, `hey-computer-viewer` CLI,
+  `ViewerShared`) that runs `hey-computer viewer-bridge` as a child and receives node
+  presentations over `viewer.sock`; built by the flake's Darwin `viewer` package.
+- `nix/nixos-server.nix` (`nixosModules.server` = `default`, `services.hey-computer`): the
+  server as a dedicated-user system service, optional headless keyring, messenger bridge,
+  Obsidian sync, `hc-sandbox-runner` (own user, delegated cgroup slice) and
+  `hey-computer-init-pki`; nginx with separate API (client certificate required, TLS 1.3) and
+  dashboard hosts; `settings` rendered to TOML and checked at build time with
+  `hey-computer debug config` (`checkedConfig`), so an unknown key fails the build; assertions
+  on state dirs, domains, relying party, sandbox user and a read-only bridge.
+  `nix/nixos-server-check.nix` (`checks.nixos-server-module`) evaluates good and deliberately
+  bad configurations and runs `debug config` and `server init-pki` on the result.
 - `mock`: a scripted ACP agent, run as the hidden `debug mock-agent SCRIPT`, so the package
-  installs one binary. Script format and log lines are documented at the top of `mock.rs`.
+  needs no extra binary for it. Script format and log lines are documented at the top of
+  `mock.rs`.
 - `debug`: hidden commands that check one part at a time (`config`, `instructions`, `context`,
-  `browser-context`, `prepare`, `classify`, `present`, `prompt`, `mock-agent`).
+  `browser-context`, `prepare`, `classify`, `present`, `prompt`, `openapi`, `mock-agent`).
 - `nix/home-manager.nix`: the module (agent PATH including `cfg.package` and `poppler-utils`
   when `browser.enable`, obsidian shim, `recall.enable`, `browser.enable`, `context.browser`,
   `present.allowSilentCompletion`, `present.remarkableCommand`, `present.remarkableDir`,
   `threads.*`, `projects.*`, `caller.*`, `coding.*` including `claudeAcpBin`/`claudeChrome`/`direnv`, `mcp.servers` lowering `{ file = ...; }`
   to `env_files`/`header_files`, skills, viewer launched via `systemd-run --user --scope`,
-  service with `NoNewPrivileges`). `nix/module-check.nix` evaluates it in a minimal Home
-  Manager configuration (`checks.module`).
+  service with `NoNewPrivileges`; `mode = "daemon" | "node"` with `client.*` and `node.*`
+  options, the node running as `systemd.user.services.hey-computer-node` on Linux or
+  `launchd.agents.hey-computer-node` on macOS). `nix/module-check.nix` evaluates it in a
+  minimal Home Manager configuration (`checks.module`).
 - `skills/{browser,coding,day-plan,defuddle,desktop-context,gh,hyprland-desktop,messenger,openhue,projects,recall,schedule,tmux,yt-dlp}`:
   bundled skills installed to `$out/share/hey-computer/skills`. Write only what has been checked
   against a real system; say so where something comes from `--help` alone.
@@ -439,6 +682,26 @@ subcommand is a client.
   `tests/cli.rs` runs the binary as a voice front end would (every refusal of an `ask` without
   `--print` must be a notification), alongside `tests/bridge.rs`, `tests/coding.rs`, and
   `tests/projects.rs`.
+- Server-mode tests run a real server in-process (`daemon::serve_with_full_deps_and_ready` and
+  siblings, ephemeral ports, a scratch CA) against the mock agent:
+  `tests/server.rs`: mTLS enrollment, WebSocket, renewal and revocation, loopback-proxy
+  header mode, WebAuthn login with Origin/CSRF, step-up and logout, the rate limiter, the thin
+  CLI with no local state, `openapi_paths_are_routed`. `tests/dashboard_backend.rs`: assets,
+  CSP and path traversal, auth/step-up gating, every OAuth flow incl. negative cases, pairing
+  (SSE, lock, cancel, timeout), agy/Claude/Spotify/tablet/VPN setup, health probes with SEC-10
+  secret hygiene, and the dashboard's exact route set (nothing that dispatches to the agent).
+  `tests/node.rs`: a host node (`MockPlatform`) against the server — connect, presence,
+  renewal, revocation, roles, the compat-socket proxy and its attachment limits, typed RPCs,
+  SEC-4/SEC-5 enforced on both server and node, multi-host routing and dismissal, exec
+  timeout kills. `tests/coding_dual_mode.rs`: caller-token scoping, the mTLS PTY, node ACP
+  coding (`MockCodingPlatform`), the `--target auto` matrix, sandbox lifecycle on
+  `FakeSandboxBackend` (no real `bwrap` or runner), cross-node scoping, and audit rows that never
+  carry tokens or bodies.
+- `server::openapi`'s unit tests (`openapi_spec_is_current` and the schema checks) fail when a
+  wire type changes without regenerating `docs/openapi.json`; regenerate, do not edit the JSON.
+- `dashboard/`: vitest (`npm test`) over `src/lib/*.test.ts` (API client, connections,
+  polling, QR, security); run with `npm run check` and `npm run build` before committing a
+  dashboard change (`checks.dashboard` runs all three).
 - Keep `cancel_turn`'s `tokio::select!` `biased` (per-session `SessionSubscription` updates
   and permission cancellations drained ahead of the prompt response) and the conductor run
   loop `biased` (completions before inbox/timers) so late chunks from a cancelled or steered
@@ -464,8 +727,22 @@ recall queries/answers, MCP secret values, and the agent's stderr when it dies m
 answers can quote the user's notes; base64 payloads (attachments, browser screenshots, PDFs),
 memory contents, and MCP secrets are never logged even at `trace`.
 
+Server side, never logged at any level and never written to `audit_log` (SEC-10): enrollment
+and passkey bootstrap tokens (returned once, stored as `token_hash`), session cookies (stored
+as `session_hash`) and CSRF tokens (derived, not stored), sandbox caller tokens and
+`Authorization` headers, the CA key (`PrivateCa`'s `Debug` prints the fingerprint only) and
+client keys, OAuth tokens, `code_verifier`s and client secrets (`PendingOAuth`'s `Debug` hides
+them), pairing and tablet codes, and PTY bytes; `http.rs`, `ca.rs`, `oauth.rs`, `pairing.rs`
+and `health.rs` have no `tracing` calls at all. `audit_log` and the node's
+`hey_computer::audit` events are metadata only: ids, actor, lane, outcome, sizes, durations;
+for node `exec` the first word and a SHA-256 of the command, never the command line, output,
+prompts, clipboard text or message bodies.
+
 ## Conventions
 
 As in npu-dictate: comments explain why, not what; `tracing` for logs; hidden `debug …`
 subcommands for checking one part on its own; `#[serde(default, deny_unknown_fields)]` on
-every config section; few dependencies.
+every config section; few dependencies. `schemars::JsonSchema` derives exist only to feed
+`docs/openapi.json`: they must not change serde behaviour (no attribute that alters
+(de)serialization for the schema's sake), and a serde attribute change on a wire type means
+regenerating the document.

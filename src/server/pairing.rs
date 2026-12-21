@@ -31,7 +31,6 @@ use crate::bridge::config::{BridgeConfig, PairingLockGuard, ensure_private_dir};
 use crate::bridge::protocol::Platform;
 use crate::daemon::DaemonServices;
 use crate::lines::{self, Line};
-use crate::protocol::DashboardEvent;
 use crate::server::health::{force_kill_process_group, kill_process_group};
 use crate::server::oauth::{atomic_write_0600, wipe_bytes, wipe_string};
 use crate::store::{self, AuditOutcome, NewAuditEvent};
@@ -511,9 +510,6 @@ impl PairingManager {
             if matches!(final_event, PairEvent::Paired { .. }) {
                 svc_c.health_cache.invalidate();
                 let _ = svc_c
-                    .dashboard_events_tx
-                    .send(DashboardEvent::HealthChanged);
-                let _ = svc_c
                     .store
                     .append_audit_event(NewAuditEvent {
                         created_at: store::unix_timestamp_ms(),
@@ -924,7 +920,6 @@ impl PairingManager {
                     tokio::time::timeout(Duration::from_secs(10), svc.handle.warm_oauth_agent())
                         .await;
                 svc.health_cache.invalidate();
-                let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
                 let _ = svc
                     .store
                     .append_audit_event(NewAuditEvent {
@@ -1037,7 +1032,6 @@ pub(crate) async fn save_claude_token(
     match write_res {
         Ok(Ok(())) => {
             svc.health_cache.invalidate();
-            let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
             let _ = svc
                 .store
                 .append_audit_event(NewAuditEvent {
@@ -1277,7 +1271,6 @@ pub(crate) async fn save_spotify_credentials(
     match write_res {
         Ok(Ok(())) => {
             svc.health_cache.invalidate();
-            let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
             let _ = svc
                 .store
                 .append_audit_event(NewAuditEvent {
@@ -1474,7 +1467,6 @@ impl PairingManager {
                 child_guard.clear_pid();
                 if st.success() {
                     svc.health_cache.invalidate();
-                    let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
                     let _ = svc
                         .store
                         .append_audit_event(NewAuditEvent {
@@ -1698,7 +1690,6 @@ impl PairingManager {
         match parsed {
             Ok(VpnHelperReply::AlreadyConnected) => {
                 svc.health_cache.invalidate();
-                let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
                 let _ = svc
                     .store
                     .append_audit_event(NewAuditEvent {

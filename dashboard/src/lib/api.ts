@@ -8,18 +8,14 @@ import type {
   IntegrationsHealthResponse,
   LoginFinishResponse,
   PairStartResponse,
-  PushTestResponse,
   RegisterFinishResponse,
   RevokeDeviceResponse,
-  RpcReply,
-  RpcRequest,
   StartAgyLoginResponse,
   StartGoogleWorkspaceOAuthResponse,
   StartOAuthResponse,
   StartVpnLoginResponse,
   StepUpFinishResponse,
   TabletPairCodeResponse,
-  VapidKeyResponse,
   WebAuthnStartResponse,
 } from './types';
 
@@ -75,17 +71,13 @@ export function setStepUpUntilListener(listener: StepUpUntilListener | null): vo
   stepUpUntilListener = listener;
 }
 
-export function getStepUpUntilMs(): number | null {
-  return inMemoryStepUpUntilMs;
-}
-
 function updateStepUpState(active: boolean, untilMs: number | null): void {
   inMemoryStepUpUntilMs = active && typeof untilMs === 'number' && untilMs > 0 ? untilMs : null;
   stepUpActiveListener?.(active);
   stepUpUntilListener?.(inMemoryStepUpUntilMs);
 }
 
-export function isStepUpErrorMessage(message: string): boolean {
+function isStepUpErrorMessage(message: string): boolean {
   const lower = message.toLowerCase();
   return lower.includes('step-up') || lower.includes('step_up');
 }
@@ -98,11 +90,6 @@ async function runCoalescedStepUp(): Promise<boolean> {
     });
   }
   return inflightStepUp;
-}
-
-export async function ensureStepUp(currentlyActive: boolean): Promise<boolean> {
-  if (currentlyActive) return true;
-  return runCoalescedStepUp();
 }
 
 export interface ApiFetchOptions extends RequestInit {
@@ -176,30 +163,6 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   }
 
   return parsed as T;
-}
-
-export async function rpc<T extends RpcReply = RpcReply>(
-  request: RpcRequest,
-  opts: { allowStepUpRetry?: boolean } = {}
-): Promise<T> {
-  const { allowStepUpRetry = true } = opts;
-  const reply = await apiFetch<RpcReply>('/api/v1/rpc', {
-    method: 'POST',
-    body: JSON.stringify(request),
-    allowStepUpRetry,
-  });
-  if (reply.type === 'error') {
-    const needsStepUp = isStepUpErrorMessage(reply.message);
-    if (needsStepUp && allowStepUpRetry && stepUpHandler) {
-      updateStepUpState(false, null);
-      const verified = await runCoalescedStepUp();
-      if (verified) {
-        return rpc<T>(request, { allowStepUpRetry: false });
-      }
-    }
-    throw new ApiError(needsStepUp ? 403 : 400, reply.message, needsStepUp);
-  }
-  return reply as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -581,34 +544,3 @@ export function listAudit(limit = 150): Promise<AuditEvent[]> {
   return apiFetch<AuditEvent[]>(`/api/v1/audit?limit=${encodeURIComponent(String(limit))}`);
 }
 
-// ---------------------------------------------------------------------------
-// Web Push API
-// ---------------------------------------------------------------------------
-
-export function getVapidKey(): Promise<VapidKeyResponse> {
-  return apiFetch<VapidKeyResponse>('/api/v1/push/vapid-key');
-}
-
-export function subscribePushServer(params: {
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
-  label: string;
-}): Promise<{ ok: boolean }> {
-  return apiFetch<{ ok: boolean }>('/api/v1/push/subscribe', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-}
-
-export function unsubscribePushServer(endpoint: string): Promise<{ ok: boolean; deleted: boolean }> {
-  return apiFetch<{ ok: boolean; deleted: boolean }>('/api/v1/push/subscribe', {
-    method: 'DELETE',
-    body: JSON.stringify({ endpoint }),
-  });
-}
-
-export function sendTestPush(): Promise<PushTestResponse> {
-  return apiFetch<PushTestResponse>('/api/v1/push/test', {
-    method: 'POST',
-  });
-}

@@ -18,9 +18,25 @@ behaves like it can be configured instead.
 **Read [the permission model](#permission-model) before you enable it.** The
 agent runs commands without asking, and on many machines it can become root.
 
+## Deployment modes
+
+One binary, `hey-computer`, with several roles. The same daemon code runs in
+every mode; what changes is where it runs and how clients reach it.
+
+| Mode | What runs | Where the state lives |
+|---|---|---|
+| **Local daemon** (the original design) | `hey-computer daemon` as a systemd user service on one machine; every other subcommand talks to it over `$XDG_RUNTIME_DIR/hey-computer.sock`. | That machine. |
+| **Central server + host nodes** | `hey-computer daemon` with `[server].enabled = true` on an always-on machine (the [server](#server-mode)), plus `hey-computer node` on each workstation (a [host node](#host-node)). Nodes connect outbound over mTLS and keep a local Unix socket, so `hey-computer ask` and friends work unchanged there. | The server. |
+| **Remote client** | Any other subcommand with `--remote` or `[client].api_url`, reaching the server's mTLS API directly (`src/transport.rs`). | The server. |
+
+The [dashboard](#dashboard-connections-hub) is a separate, browser-facing
+surface of the server for managing integrations and devices. It cannot send
+requests to the agent.
+
 ## How it works
 
-One binary, two roles:
+This section describes the daemon itself, which is the same in every mode. In
+local mode:
 
 - `hey-computer daemon` is a systemd user service. It owns one agent process
   (`agy acp`), started with the daemon so that the first request does not wait
@@ -30,7 +46,10 @@ One binary, two roles:
   daemon over that socket and exit. `hey-computer history`, `last`, `tasks`,
   `recall`, `schedule`, `draft`, `projects`, and `coding` also read directly
   from the SQLite store at `$XDG_STATE_HOME/hey-computer/history.db`, so
-  inspection commands work even when the daemon is stopped.
+  inspection commands work even when the daemon is stopped. On a host that is
+  a node or has `[client].api_url` configured, the authoritative store is the
+  server's, and these commands go there instead of falling back to a stale
+  local file.
 
 Instead of a single interrupting slot, every user request (`typed`, `voice`,
 `cli`, or viewer composer) runs asynchronously as a non-superseding **Thread**
@@ -251,12 +270,16 @@ every command it would contain is then allowed to run outside it.
 ## Command line
 
 ```text
-hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
+hey-computer [--config FILE] [--socket PATH] [--remote] [-v|-vv] COMMAND
 ```
 
 | Command | What it does |
 |---|---|
 | `daemon` | Run the daemon. |
+| `node` | Run the workstation [host node](#host-node): an outbound mTLS WebSocket to the server plus a local compatibility socket. Applies `PR_SET_NO_NEW_PRIVS` to itself at start. |
+| `enroll --token TOKEN [--url URL] [--cert-dir DIR] [--ca-cert PEM] [--platform LABEL] [--json]` | Enroll this machine with a server using a single-use bootstrap token and store the client certificate (see [enrollment](#device-enrollment-and-certificate-renewal)). `--url` defaults to `[client].dashboard_url`, `--cert-dir` to `[client].cert_dir`. |
+| `renew-cert [--api-url URL] [--cert-dir DIR] [--ca-cert PEM] [--json]` | Renew this client's mTLS certificate over its current mTLS session (`POST /v1/cert/renew`). |
+| `server [enroll-token \| bootstrap-passkey \| devices \| revoke \| audit \| ca-info \| init-pki]` | Administer the server: mint enrollment tokens (`enroll-token --name NAME [--role host-node\|mobile\|cli] [--cap CAP]... [--ttl SECS]`) and passkey bootstrap tokens (`bootstrap-passkey [--label LABEL] [--ttl SECS]`), list devices, revoke a device by ID, show the metadata-only audit log (`audit [--limit N]`), show the CA certificate and fingerprint, or create the private CA and optionally export its public certificate (`init-pki [--export-ca PATH]`). `devices`, `audit`, `enroll-token` and `bootstrap-passkey` accept `--json`. |
 | `ask [--print] [--new \| --reply-to ID] [-I\|--interrupt] [--print-id] [--suppress-token TOKEN] [-p\|--profile NAME] [--voice \| --source cli\|voice\|typed] [--project SLUG] [--caller claude\|agy] [--cwd PATH] [--json] [-f\|--file PATH]... [-i\|--image PATH]... [--] [TEXT...]` | Hand the daemon a request: the arguments joined by spaces, or stdin when there are none (up to 256 KiB; skipped if stdin is a TTY and attachments were passed). Runs concurrently as a non-superseding thread. Without `--print`/`--json`/`--caller`, it exits 0 as soon as accepted (pass `--print-id` to print the turn ID to stdout). `--print` waits, prints the answer on stdout and exits 0 (silently when matched by `--suppress-token`), or prints the failure on stderr and exits 1 (with no desktop notification); `--json` waits and prints `{id, conversation_id, project_slug, text, denied, suppressed, profile, status_notes?}`. `--new` starts a fresh thread and opts out of `attach_to_thread`; `--reply-to ID` continues thread `ID` (reusing a warm ACP session or seeding from `history.db`, answering a pending `needs_attention` question, or queueing into an active thread's inbox); `-I`/`--interrupt` (with `--reply-to`) cancels the active turn via `session/cancel` without closing the session and runs the follow-up next; `-p`/`--profile` picks a `[profiles.<name>]` (or `default`); `--voice`/`--source` tags input origin for `[routing]` and voice-matched TTS; `--project SLUG` injects project context and vault excerpt; `--caller claude\|agy` (`--cwd PATH`) routes into the isolated, hidden caller lane (implies waiting and rejects recursion at depth `>= 2`); `-f`/`--file` attaches UTF-8 text files; `-i`/`--image` attaches PNG/JPEG/WebP/GIF images. Ctrl-C while waiting cancels the turn. |
 | `cancel [ID \| --id ID]` | Bare `cancel` stops active TTS speech only. Passing positional `ID` or `--id ID` cancels a matching running, queued, `waiting_coding`, or `needs_attention` thread/turn (`cancelled request N` or `nothing to cancel`). |
 | `status [--json]` | For example `agent ready, 1 active (1 needs reply), 12 handled` (or `agent ready, idle, 7 handled`), plus `active_threads`, `queued_threads`, `needs_attention_count`, `speak`/`speaking`/`speaking_turn_id`, `running_schedules`, and `automated_agent` in `--json`. |
@@ -271,7 +294,7 @@ hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
 | `draft [list \| show TARGET \| copy TARGET \| edit TARGET \| dismiss TARGET \| hold --app APP --sender SENDER --body BODY]` | Inspect, copy, open in the restricted viewer composer, dismiss, or test-hold persisted notification reply drafts (`draft_checkpoints` in `history.db`). `list`, `show`, `copy`, `edit`, and `dismiss` fall back offline to `history.db` when the daemon is stopped; WhatsApp and Signal remain strictly read-only. |
 | `recall [--since SPEC] [--until SPEC] [--on DATE] [--user-only] [--project SLUG] [--id ID \| --thread ID] [-n\|--limit N] [--lane thread\|automated\|caller\|restricted\|all] [--sort relevance\|recent] [--any] [--full] [--max-chars N] [--raw-fts] [--json] [--plain] [QUERY...]` | Full-text search (SQLite FTS5) over past completed answers (`--lane all` by default), wrapped in `<untrusted_recall>` by default (for agent skill use; `--plain` or `--json` for direct terminal/script use). Supports single-day `--on` (`today`, `yesterday`, `YYYY-MM-DD`), `--user-only`, `--project SLUG`, and sanitized single-turn (`--id`) or full-thread (`--thread`) inspection. Time specs accept relative (`24h`, `7d`, `2w`) and calendar (`today`, `yesterday`, `YYYY-MM-DD`; `--until` dates are inclusive of that entire day) forms. Works even when the daemon is stopped. |
 | `projects [list \| show \| create \| set \| switch \| rename \| memory \| doctor]` | Manage dual-store Obsidian vault hubs and private agent project directories (`projects/` under `state_dir`), inspect or update per-project `memory.md`, atomically retag conversations (`switch`), rename slugs, or validate project consistency (`doctor`). |
-| `coding [list \| jump \| start \| send \| status \| output \| wait \| answer \| takeover \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions over unified ACP (`AcpCodingDriver` driving `agy acp --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via `elicitation/create` → `needs_attention`). Completed turns persist their clean final report to `<state_dir>/artifacts/coding-<id>.md` (`last_output_path`, readable offline via `coding output <id> [--tail N] [--path] [--json]`). Use `coding answer <id> [TEXT] [--answers-json JSON] [--decline \| --cancel]` to answer pending prompts, `takeover`/`handback` for live tmux handoff, and `wait_coding_sessions` / `WAIT_CODING` for event-driven thread waits. |
+| `coding [list \| jump \| start \| send \| status \| output \| wait \| answer \| takeover \| attach \| handback \| stop]` | Discover Claude Code and Antigravity sessions, focus/jump to live sessions, or orchestrate daemon-managed coding sessions over unified ACP (`AcpCodingDriver` driving `agy acp --process-per-session` and `claude-agent-acp` with `direnv`, `--chrome`, background subagent `Turn.deferredSettle`, mid-turn `session/cancel`, AI titles, and `AskUserQuestion` via `elicitation/create` → `needs_attention`). Completed turns persist their clean final report to `<state_dir>/artifacts/coding-<id>.md` (`last_output_path`, readable offline via `coding output <id> [--tail N] [--path] [--json]`). Use `coding answer <id> [TEXT] [--answers-json JSON] [--decline \| --cancel]` to answer pending prompts, `takeover`/`handback` for live tmux handoff, and `wait_coding_sessions` / `WAIT_CODING` for event-driven thread waits. `coding start --target auto\|local\|local:<host>\|sandbox` picks where a session runs and `--repo URL_OR_SLUG` names a repository (a URL or a `[coding.sandbox.repos.<slug>]` key; `--cwd` is optional for a sandbox when `--repo` or `--project` is given); `coding list --target …` filters by target. `coding attach <ID>` opens an interactive terminal into a server sandbox session over mTLS (see [Coding sandboxes and `coding attach`](#coding-sandboxes-and-coding-attach)). |
 | `browser [status \| tabs \| search \| read \| read-many \| read-url \| ...]` | Inspect open tabs, search history, read cleaned page Markdown or screenshots, and inspect localhost diagnostics from connected browser bridge instances. |
 
 - An empty or whitespace-only request (with no attachments) is reported on stderr and exits 2.
@@ -290,6 +313,15 @@ hey-computer [--config FILE] [--socket PATH] [-v|-vv] COMMAND
   exports `HEY_COMPUTER_STATE_DIR` and `HEY_COMPUTER_ARTIFACTS_DIR`
   (`$HEY_COMPUTER_STATE_DIR/artifacts`) to the spawned agent so skills query
   the same database and offload bulky outputs to the private artifacts folder.
+- Which daemon a client talks to: with `--socket` or no remote configuration it
+  is the local Unix socket. If `[client].api_url` (or `HEY_COMPUTER_API_URL`) is
+  set, or `[node].enabled` is true, the client prefers the local socket when one
+  answers and `[client].prefer_local_socket` is true (on a host node that socket
+  is the node's compatibility proxy), and otherwise dials the server's mTLS API.
+  `--remote` skips the local socket and requires `[client].api_url`.
+- On macOS, `hey-computer view` and `tasks open` fail with `no native viewer
+  found (install hey-computer-viewer or set [present].viewer)` when neither is
+  available; they do not open a dashboard page.
 
 Hidden commands for checking one part at a time:
 `hey-computer debug config` (check the configuration and print it with every
@@ -298,8 +330,9 @@ default filled in), `debug instructions` (the generated `AGENTS.md`),
 prepended to a turn), `debug prepare` (prepare the agent's directory and print where everything
 is), `debug classify TEXT` (notification or viewer), `debug present TEXT`
 (show TEXT the way the daemon would), `debug prompt TEXT` (one request
-straight to the agent, no daemon; `-v` prints the timings), and
-`debug mock-agent SCRIPT` (the scripted ACP agent the tests use).
+straight to the agent, no daemon; `-v` prints the timings),
+`debug mock-agent SCRIPT` (the scripted ACP agent the tests use), and
+`debug openapi` (print the generated OpenAPI document; see [API](#api)).
 
 From a voice command (npu-dictate's prefix rules, for example), run
 `hey-computer ask` with the rest of the transcript on stdin.
@@ -446,6 +479,184 @@ not cancel other running threads unless it explicitly targets one with
 printf '%s\n' '{"type":"status"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/hey-computer.sock
 ```
 
+## Central server and host nodes
+
+This is the deployment that moves the daemon off the workstations onto one
+always-on machine. [`docs/CENTRALIZED_ARCHITECTURE.md`](docs/CENTRALIZED_ARCHITECTURE.md)
+is the design blueprint and records what has changed since it was written.
+
+### Server mode
+
+`hey-computer daemon` with `[server].enabled = true` is the server. It keeps the
+warm agent, `history.db`, the scheduler, the messenger bridge and the coding
+sandboxes, and in addition to the local Unix socket it serves two listeners
+(`src/server/`):
+
+- **Device API** (`server.api_listen`): authenticated by mTLS client
+  certificates from the server's private CA. Routes: `POST /v1/rpc`,
+  `POST /v1/rpc/ndjson`, `GET /v1/ws`, `GET /v1/coding/{id}/pty`,
+  `GET /v1/whoami`, `POST /v1/cert/renew`. Callbacks from coding sandboxes use
+  a separate Unix socket (`coding.sandbox.caller_socket`), never this listener.
+- **Dashboard** (`server.dashboard_listen`): authenticated by passkeys
+  (WebAuthn) with a session cookie, Origin and CSRF checks and a step-up for
+  sensitive actions, under `/api/v1/…`. It also hosts `POST /api/v1/enroll`,
+  the token-gated certificate enrollment used by `hey-computer enroll`. See
+  [Dashboard](#dashboard-connections-hub).
+
+TLS is either terminated by the daemon (`api_tls_cert` / `api_tls_key`,
+`dashboard_tls_cert` / `dashboard_tls_key`, each pair set together) or by a
+reverse proxy in front of loopback listeners. In the proxy case
+`trust_proxy_mtls_headers = true` makes the API listener trust
+`X-SSL-Client-Verify` and `X-SSL-Client-Cert`; without a TLS certificate the
+configuration is refused unless that flag is set and the address is loopback.
+The [NixOS module](#nixos-server-module) sets up the proxy case.
+
+The private CA lives in `server.pki_dir` (default `<state_dir>/pki`, files
+`ca.key` and `ca.crt`). `hey-computer server init-pki [--export-ca PATH]` creates
+it if absent and can export the public certificate (never the key).
+Client certificates are valid for `server.cert_validity_days` (default 90).
+
+Long-running completions, `ask_user` questions, proactive briefs and drafts are
+routed to the most active unlocked desktop host node; fast and voice answers go
+back to the host the request came from. When no desktop node is online and
+unlocked, the notification is only held in a bounded in-memory queue that
+nothing delivers yet, so the completion is visible in history only (see
+[Current limitations](#current-limitations)).
+
+### Host node
+
+`hey-computer node` is the thin process on a workstation (Linux or macOS).
+It keeps one outbound mTLS WebSocket to the server's `GET /v1/ws`, so the
+workstation needs no inbound port, and it executes what the server routes to
+that machine: notifications, the viewer, clipboard, opening URLs, TTS, ambient
+context, command execution and coding sessions. Each of these is a capability
+that can be switched off under `[node.capabilities]`, and `exec` additionally
+needs `node.allow_exec`. On Linux the node applies `PR_SET_NO_NEW_PRIVS` to
+itself; as everywhere in this document, that is not a sandbox.
+
+The node also keeps the local Unix socket (`node.socket`, default
+`$XDG_RUNTIME_DIR/hey-computer.sock`, mode `0600`) and proxies to the server
+over its connection, so `hey-computer ask`, the viewer, rofi launchers and
+other front ends work unchanged. It reports presence (`node.heartbeat_secs`,
+optionally from `node.presence_cmd`, a command printing JSON
+`{locked, idle_secs, active_window_hint}`), reconnects with back-off
+(`node.reconnect_base_ms` up to `node.reconnect_max_ms`) and renews its client
+certificate when fewer than `node.cert_renew_before_days` days remain.
+With the Home Manager module, `programs.hey-computer.mode = "node"` runs it as
+a systemd user service (Linux) or a launchd agent (macOS).
+
+### Device enrollment and certificate renewal
+
+A device gets its client certificate once, with a single-use bootstrap token:
+
+1. On the server host, mint a token. Admin operations (minting enrollment and
+   passkey bootstrap tokens, revoking devices) are accepted only on the
+   server's local Unix socket, not from an mTLS device:
+   `hey-computer server enroll-token --name workstation-a --role host-node`
+   (`--role` is `host-node`, `mobile` or `cli`; `--ttl` in seconds, default
+   `server.enrollment_ttl_secs` = 600, clamped to 60–3600). The dashboard's
+   Devices page can mint one too, after a passkey step-up.
+2. On the device, with `[client].dashboard_url` set (or `--url`):
+   `hey-computer enroll --token <TOKEN>`. The client generates its key and a
+   certificate signing request, posts it to `POST /api/v1/enroll` and stores
+   `client.key`, `client.crt`, `ca.crt` and `device.json` in `[client].cert_dir`
+   (default `<state_dir>/client-pki`).
+3. `hey-computer renew-cert` renews the certificate over the existing mTLS
+   session (`POST /v1/cert/renew`); a running node does this by itself.
+
+`hey-computer server devices` lists enrolled devices, `server revoke <ID>`
+revokes one at once, `server audit` shows the metadata-only audit log (no
+secrets, prompts or message bodies), and `server bootstrap-passkey` mints the
+token that registers the first passkey for the dashboard.
+
+### Dashboard (connections hub)
+
+The dashboard is a small Svelte/Vite single-page app (`dashboard/`), compiled
+into the server binary (or served from `server.integrations.dashboard_dir`).
+It is a **connections hub**, not a second front end for the assistant. It has
+two pages plus passkey login:
+
+- **Connections**: health of the integrations the server depends on, and the
+  flows to (re)connect them: the `agy` login (a two-step code exchange), the
+  Claude Code token, WhatsApp and Signal pairing, Google Workspace, Linear and
+  Spotify sign-ins and credentials, tablet pairing, and the VPN GitLab login
+  link. Setup guides for each can be extended in
+  `[server.integrations.guides.<id>]`.
+- **Devices**: the device list, enrollment tokens, revocation and the audit log.
+
+Sensitive actions (minting enrollment tokens, revoking devices, adding
+passkeys, and the credential, pairing and OAuth flows) need a fresh passkey
+step-up (`server.step_up_ttl_secs`, default 300 s). The pages poll plain REST
+endpoints; pairing progress streams over Server-Sent Events.
+
+What it cannot do: a browser session cannot send requests to the agent. There
+is no thread, coding, draft, memory or schedule page, no RPC endpoint, no
+WebSocket and no terminal.
+
+### Coding sandboxes and `coding attach`
+
+With `[coding.sandbox]` enabled (the NixOS module sets this up together with
+the `hc-sandbox-runner` service), the server can run coding sessions in
+sandboxes on its own machine, next to sessions on host nodes. The sandbox is a
+prototype. `hey-computer coding start --target sandbox --repo <slug>` starts
+one. `--target auto`, which is the default from `[coding.routing]`, prefers a
+connected desktop node that has the repository when
+`prefer_local_when_repo_exists` is on, and otherwise uses the sandbox when it
+is enabled.
+
+The terminal of a sandbox session is reached only through the mTLS route:
+`hey-computer coding attach <ID>` opens `GET /v1/coding/{id}/pty` as a raw
+terminal (it needs `[client].api_url` and an enrolled certificate).
+
+### NixOS server module
+
+`nixosModules.server` (also `nixosModules.default`, `nix/nixos-server.nix`)
+configures `services.hey-computer` on a NixOS host:
+
+- **Services.** `hey-computer.service` (the server, run as a dedicated user
+  with `NoNewPrivileges`, `ProtectSystem = "strict"` and an explicit
+  `ReadWritePaths`), and optionally `hey-computer-keyring.service` (a
+  boot-unlocked headless GNOME Keyring for the interactive `agy` login,
+  `headlessKeyring`), `hey-computer-messenger-bridge.service`
+  (`messengerBridge`), `hey-computer-obsidian-sync.service` (`obsidianSync`),
+  `hc-sandbox-runner.service` plus a cgroups v2 slice with memory, CPU and task
+  limits (`sandboxRunner`), and `hey-computer-init-pki.service`, which creates
+  the CA and exports the public certificate before nginx starts. Failure
+  alerting is wired through `onFailureUnits`.
+- **nginx** (`nginx.enable`, two distinct hostnames `nginx.apiDomain` and
+  `nginx.dashboardDomain`, optional ACME). TLS 1.3 only. The **API host**
+  requires a client certificate (`ssl_verify_client on` against the exported
+  CA) and proxies to the loopback device API listener, with long timeouts and
+  WebSocket upgrades for `/v1/ws` and `/v1/coding/`. The **dashboard host**
+  requires no client certificate, rate-limits `/api/v1/auth/` and
+  `/api/v1/enroll`, and blanks the client-certificate headers before proxying.
+- **Config generation.** `services.hey-computer.settings` is the TOML described
+  [below](#configuration), merged with defaults derived from the module options
+  (listen addresses, `rp_id` and `rp_origin` from the dashboard domain,
+  `[coding.sandbox]` from `sandboxRunner`, messenger and vault paths). The
+  generated file is checked at build time by running the package's own
+  `hey-computer debug config` on it, so an unknown key fails the build.
+- **Assertions** reject overlapping state directories, a missing relying-party
+  ID or origin when the dashboard is on, equal API and dashboard hostnames, a
+  sandbox user equal to the service user, and a messenger bridge that is not
+  read-only.
+
+### API
+
+The wire contract for writing a client (an Android app is planned) is
+[`docs/openapi.json`](docs/openapi.json) (OpenAPI 3.1, generated from the Rust
+wire types), with [`docs/API_SPEC.md`](docs/API_SPEC.md) as its prose
+companion. Regenerate the JSON after changing a wire type:
+
+```sh
+cargo run --quiet -- debug openapi > docs/openapi.json
+```
+
+The test `openapi_spec_is_current` fails when the committed file has drifted.
+The same request and reply types travel over the Unix socket (see
+[Socket protocol](#socket-protocol)) and over `POST /v1/rpc`,
+`POST /v1/rpc/ndjson` and `GET /v1/ws`.
+
 ## Configuration
 
 `~/.config/hey-computer/config.toml`. Every key is optional; a missing file
@@ -579,10 +790,112 @@ claude_bg_wait_ceiling_ms = 5000    # deprecated/ignored by the ACP Claude drive
 direnv = true                       # load `direnv export json` from each coding session's cwd before spawning the driver
 # agy_model = "gemini-4-hydrogen"   # optional default model override for orchestrated agy sessions
 
+[coding.routing]                    # where `coding start` runs when --target is omitted
+default_target = "auto"             # "auto" or "sandbox"
+prefer_local_when_repo_exists = true # auto: prefer a connected desktop node that has the repo, else the sandbox
+
+[coding.sandbox]                    # server-side coding sandboxes (a prototype; needs the sandbox runner)
+enabled = false
+backend = "runner_socket"           # "runner_socket" (unprivileged hc-sandbox-runner) or "bwrap"
+runner_socket = "/run/hc-sandbox-runner/runner.sock"
+caller_socket = "/run/hey-computer/caller.sock" # scoped callbacks from sandboxes, never the mTLS listener
+state_root = "/var/lib/hc-sandboxes" # dedicated directory; must not overlap state_dir or /var/lib/hey-computer
+uid_name = "hc-sandbox"             # unprivileged user the sandboxes run as
+bwrap_bin = "bwrap"
+ro_binds = ["/nix/store", "/etc/ssl/certs", "/etc/resolv.conf"] # absolute; sensitive paths such as /home are refused
+memory_high = "3G"                  # cgroup limits per sandbox slice
+memory_max = "4.5G"
+cpu_quota_percent = 150             # 10..=1600
+tasks_max = 512                     # 16..=65536
+max_concurrent = 1                  # 1..=16
+idle_ttl_secs = 3600                # 1..=2592000
+worktree_keep_hours = 24            # 0..=8760
+allowed_repo_hosts = ["github.com"] # must not be empty
+vpn_gitlab_host = ""                # host allowed with credential_scope = "vpn_gitlab"
+# claude_oauth_token_file = "/run/secrets/claude-token"   # absolute paths, read at start, never inline
+# agy_state_dir = "/var/lib/hc-sandboxes/agy"
+# github_key_file = "/run/secrets/github-key"
+# vpn_gitlab_key_file = "/run/secrets/gitlab-key"
+# vpn_gitlab_proxy_socket = "/run/vpn-gitlab/proxy.sock"
+# [coding.sandbox.repos.my-repo]    # declared repositories, referenced by slug with `coding start --repo my-repo`
+# url = "https://github.com/example/my-repo.git"
+# default_branch = "main"
+# credential_scope = "github"       # "none" (default), "github" or "vpn_gitlab"
+
 [history]
 retention_days = 90                 # prune completed/failed/cancelled turns older than this; 0 = keep
 max_entries = 10000                 # maximum rows kept in history.db; 0 = unlimited
 suppressed_days = 7                 # prune suppressed heartbeat turns older than this; 0 = keep
+
+[server]                            # the central server (see "Central server and host nodes"); off by default
+enabled = false
+api_listen = ""                     # device API (mTLS), e.g. "127.0.0.1:8443"; at least one listener is required
+dashboard_listen = ""               # dashboard (passkeys), e.g. "127.0.0.1:8444"
+# api_tls_cert = "/run/secrets/api.crt"        # direct TLS; cert and key are set together
+# api_tls_key = "/run/secrets/api.key"
+# dashboard_tls_cert = "/run/secrets/dash.crt"
+# dashboard_tls_key = "/run/secrets/dash.key"
+trust_proxy_mtls_headers = false    # trust X-SSL-Client-Verify/-Cert from a loopback reverse proxy; needed for a plain-HTTP api_listen
+pki_dir = ""                        # private CA (ca.key, ca.crt); empty: <state_dir>/pki
+rp_id = ""                          # WebAuthn relying-party ID, e.g. "hc.example.com"; required with dashboard_listen
+rp_origin = ""                      # e.g. "https://hc.example.com"; https, or loopback http
+rp_name = "Hey Computer"
+cert_validity_days = 90             # client certificate lifetime (1..=365)
+enrollment_ttl_secs = 600           # enrollment / passkey bootstrap tokens (60..=3600)
+session_ttl_secs = 86400            # dashboard session cookie (300..=604800)
+step_up_ttl_secs = 300              # freshness of a passkey step-up (60..=1800)
+cookie_secure = true                # Secure (and __Host- prefixed) session cookie
+auth_rate_limit_per_min = 20        # per-IP limit on enrollment and auth endpoints (1..=1000)
+# [server.oauth.linear]             # dashboard OAuth sign-ins: google_workspace, linear or spotify
+# client_id = "…"
+# client_secret_file = "/run/secrets/linear-secret"   # absolute paths; secrets are never inline
+# token_file = "/var/lib/hey-computer/oauth/linear.json"
+# authorize_url = "https://…"       # https (loopback http allowed)
+# token_url = "https://…"
+# scopes = ["read"]
+# [server.integrations]             # probes and pairing helpers behind the Connections page; every key is optional
+# dashboard_dir = "/srv/dashboard"  # serve the dashboard from disk instead of the embedded build
+# claude_oauth_token_file, spotify_credentials_file, google_workspace_client_secret_file,
+# google_workspace_accounts, google_workspace_scopes, google_workspace_redirect_uri,
+# agy_dbus_addr, agy_login_cmd, bridge_socket, obsidian_status_cmd, obsidian_vault_dir,
+# vpn_gitlab_health_url, vpn_gitlab_login_url, vpn_gitlab_auth_socket,
+# tablet_pairing_status_cmd, tablet_pairing_cmd, tablet_register_url, tablet_register_cmd,
+# whatsapp_session_dir, signal_config_dir, slack_probe_auth_test (false),
+# signal_device_name ("hey-computer"), baileys_reader_bin, signal_cli_bin,
+# [server.integrations.guides.<id>] (title, summary, steps = [{title, detail, command, url}])
+
+[client]                            # reaching a server from a CLI or a host node
+api_url = ""                        # mTLS API base URL, e.g. "https://api.hc.example.com"; also $HEY_COMPUTER_API_URL
+dashboard_url = ""                  # enrollment base URL, e.g. "https://hc.example.com"
+cert_dir = ""                       # client.key, client.crt, ca.crt, device.json; empty: <state_dir>/client-pki
+# server_ca_cert = "/path/to/ca.pem" # pin a custom server CA (self-signed setups, tests)
+prefer_local_socket = true          # use the local (node compatibility) socket first when one answers
+host_name = ""                      # friendly name stamped on requests; empty: the OS host name
+location = ""                       # optional location tag stamped on requests
+
+[node]                              # `hey-computer node`
+enabled = false                     # also makes every client on this host treat the server as authoritative
+socket = ""                         # compatibility socket; empty: $XDG_RUNTIME_DIR/hey-computer.sock
+heartbeat_secs = 15                 # presence heartbeat (5..=300)
+cert_renew_before_days = 14         # renew the client certificate this long before expiry (1..=60)
+allow_exec = true                   # permit non-root command execution routed from the server
+exec_timeout_secs = 60              # default exec timeout (1..=600)
+exec_max_output_bytes = 262144      # captured per stream (4096..=4194304)
+location_tag = ""                   # overrides client.location
+presence_cmd = []                   # prints JSON {locked, idle_secs, active_window_hint}
+reconnect_base_ms = 500             # WebSocket reconnect back-off, first delay
+reconnect_max_ms = 30000            # … and its cap (must be >= reconnect_base_ms)
+
+[node.capabilities]                 # advertised to the server; all default to true
+gather_context = true
+present = true
+dismiss = true
+clipboard_copy = true
+open_url = true
+open_viewer = true
+exec = true                         # also needs node.allow_exec
+tts = true
+coding = true
 
 # Named model/effort/MCP profiles selected via `ask -p <name>`.
 # "default" is reserved and selects the top-level [agent] settings.
@@ -715,6 +1028,9 @@ told about Obsidian.
 | `projects.{enable,vaultDir,memoryMaxChars,doneVisibleDays,indexMaxChars,hubExcerptMaxChars}` | `enable = true`, others `null` | installs the bundled `projects` skill (when enabled) and lowers non-null fields into `settings.projects` |
 | `caller.{maxConcurrent,maxQueued,profile}` | `null` | lowers non-null fields into `settings.caller` (`max_concurrent`, `max_queued`, `profile`) |
 | `coding.{enable,defaultCli,workCli,maxConcurrent,claudeBin,claudeAcpBin,agyBin,claudePermissionMode,claudeChrome,claudeBgWaitCeilingMs,direnv,agyModel}` | `enable = false`, others `null` | installs the bundled `coding` skill when `enable = true` and lowers non-null fields into `settings.coding` |
+| `mode` | `"daemon"` | `"daemon"` runs the full local assistant; `"node"` runs the thin [host node](#host-node) (`hey-computer node`) as a systemd user service on Linux or a launchd agent on macOS and sets `node.enabled = true`. The messenger bridge is refused in node mode. |
+| `client.{apiUrl,dashboardUrl,certDir,serverCaCert,preferLocalSocket,hostName,location}` | `null` | lowers non-null fields into `settings.client` (`api_url`, `dashboard_url`, `cert_dir`, `server_ca_cert`, `prefer_local_socket`, `host_name`, `location`) |
+| `node.{socket,heartbeatSecs,certRenewBeforeDays,allowExec,execTimeoutSecs,execMaxOutputBytes,locationTag,presenceCmd}` and `node.capabilities.{gatherContext,present,dismiss,clipboardCopy,openUrl,openViewer,exec,tts,coding}` | `null` / `[]` | lowers non-null fields into `settings.node` and `settings.node.capabilities` |
 | `mcp.servers` | `{}` | MCP server definitions written to `config/mcp_config.json` and gated per profile (`mcp-ui` and `threads` are reserved); `{ file = "/abs/path"; }` entries in `env`, `headers`, or `oauth.clientSecret` are lowered into `env_files` / `header_files` / `oauth.client_secret_file` so secrets stay out of `/nix/store` |
 | `mcp.oauthTokensFile` | `"${config.home.homeDirectory}/.gemini/antigravity-cli/mcp_oauth_tokens.json"` | optional path to an existing `mcp_oauth_tokens.json` symlinked into both the interactive OAuth and automated API-key agents' private directories so authorizing an MCP server in terminal `agy` immediately works in `hey-computer`; set `null` for isolated daemon token stores (missing files are skipped quietly) |
 | `skills.enable` | true | the bundled `hyprland-desktop` skill, plus `recall`, `tmux`, `schedule`, `day-plan`, `projects`, `defuddle` (on by default), `yt-dlp`, `gh`, `desktop-context`, `browser`, `coding`, Obsidian, `openhue`, and `messenger` skills when enabled |
@@ -946,6 +1262,38 @@ application for you also lets it start a command outside the service.
   password. Being in Nix's `trusted-users` (for example through `@wheel`), a
   `NOPASSWD` rule, or the `docker`/`libvirtd` groups each undo it.
 
+### Trust levels in server mode
+
+Every request reaches the daemon with one of three trust levels
+(`CallerTrust` in `src/daemon.rs`); the paragraphs above apply to all of them.
+
+- **Local Unix socket** (`0600`, owned by your account): full access, and the
+  only level accepted for admin operations such as minting enrollment or
+  passkey bootstrap tokens and revoking devices. On a server host that means
+  whoever can run `hey-computer` as the service user or root.
+- **mTLS device**, with the role it was enrolled with (`host-node`, `mobile` or
+  `cli`): can use the assistant over `POST /v1/rpc`, `POST /v1/rpc/ndjson` and
+  `GET /v1/ws`, but not the admin operations. A host node can start or control
+  coding sessions only on the sandbox or on itself, never on another host node.
+  A revoked or expired certificate is refused at the TLS handshake or in
+  middleware. Requests of the automated and restricted lanes are refused for
+  node command execution and local coding start, on the server and again on
+  the node.
+- **Sandbox caller**: a bearer token scoped to one coding session and sandbox,
+  hashed at rest and valid only on the Unix socket `coding.sandbox.caller_socket`.
+  It is dispatched against a fail-closed allowlist of requests and may not
+  invoke coding or node RPCs.
+
+A **browser session has no path to the agent**. The dashboard authenticates
+with passkeys and can manage integrations and devices, but it exposes no
+request endpoint, WebSocket or terminal; the browser-session trust level that
+an earlier design had no longer exists.
+
+The plain statements above stand in server mode too: the deny list is a
+courtesy, `NoNewPrivileges` / `PR_SET_NO_NEW_PRIVS` on the daemon or node is not
+a boundary, the coding sandbox is a prototype, and a host node's `exec`
+capability runs commands as the node's user.
+
 ## What is kept, and where
 
 - **The daemon's log** (the journal, under systemd) has request numbers,
@@ -961,12 +1309,19 @@ application for you also lets it start a command outside the service.
 - **Long answers** are files in `$XDG_RUNTIME_DIR/hey-computer/` (memory,
   gone at logout); the newest `present.keep_answers` are kept.
 - **History, threads, schedules, and coding sessions** are stored in
-  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v10, mode
+  `$XDG_STATE_HOME/hey-computer/history.db` (SQLite WAL + FTS5 schema v13, mode
   `0600` including `-wal`/`-shm` sidecars, `PRAGMA secure_delete = ON`) for
   `hey-computer history`, `last`, `tasks`, `recall`, `schedule`, `draft`, and
   `coding`, pruned according to `[history]` (`retention_days`, `max_entries`,
   `suppressed_days`). A legacy `last.json` from earlier versions is imported on
-  first open.
+  first open. The schema is v13: an older database is migrated when the daemon
+  starts, and an older binary refuses a newer database.
+- **Server state.** On a server, `history.db` is the authoritative store and the
+  private CA key (`ca.key`, `0600`) sits in `server.pki_dir`. The audit log
+  (`hey-computer server audit`, dashboard Devices page) keeps metadata only:
+  actor, device, outcome and operation names, never request or answer text,
+  tokens or message bodies. A client's own credentials (`client.key`,
+  `client.crt`, `ca.crt`, `device.json`) are in `[client].cert_dir`.
 - **agy keeps everything that was said**, as any agy session does: per
   conversation a database under `agy/antigravity-cli/conversations/`, full
   transcripts under `agy/antigravity-cli/brain/`, a log per agent process
@@ -995,16 +1350,50 @@ agy 1.5.13 on a Ryzen AI laptop (NixOS, Hyprland):
 | one shell command (`hyprctl version`) | 5.2–10.3 s |
 | idle memory of agy | about 236 MB |
 
+## Current limitations
+
+- **No mobile delivery yet.** When no desktop host node is online and
+  unlocked, a completion, an `ask_user` question or a draft is only visible in history
+  (`hey-computer history`, `tasks`); nothing reaches a phone until a mobile
+  client exists. The server's in-memory offline queue has no consumer yet.
+- **The dashboard cannot talk to the agent**, by design: it manages
+  integrations and devices only.
+- **Terminals** for sandbox coding sessions exist only as `hey-computer coding
+  attach` over mTLS, not in the browser.
+- **The coding sandbox is a prototype.**
+- On macOS, `hey-computer view` and `tasks open` need a native viewer and fail
+  without one.
+
 ## Development
 
 ```sh
-nix develop                     # cargo, clippy, rustfmt, alejandra, jq, socat, notify-send
+nix develop                     # cargo, clippy, rustfmt, alejandra, node, jq, socat, notify-send
 cargo test                      # unit tests and the integration tests against the mock agent
 cargo clippy --all-targets --all-features -- -D warnings
-nix flake check                 # build + tests, clippy, rustfmt and alejandra, the Home Manager module
+cargo fmt --check
+alejandra -q flake.nix nix/*.nix   # Nix formatting
+nix flake check                 # build + tests, clippy, rustfmt and alejandra, the Home Manager and NixOS modules
 ```
 
-See [CLAUDE.md](CLAUDE.md) for the architecture and how it is tested.
+The dashboard lives in `dashboard/` (Svelte 5 + Vite). The server binary embeds
+`dashboard/dist`: the committed copy is a placeholder page, the flake replaces it
+with the Vite build (`npm run build` writes to `dashboard/build`), and
+`server.integrations.dashboard_dir` serves a build from disk instead:
+
+```sh
+cd dashboard
+npm run check                   # svelte-check and tsc
+npm run build
+npm test                        # vitest
+```
+
+After changing a wire type, regenerate the API contract (see [API](#api)):
+`cargo run --quiet -- debug openapi > docs/openapi.json`.
+
+See [CLAUDE.md](CLAUDE.md) for the architecture and how it is tested,
+[docs/CENTRALIZED_ARCHITECTURE.md](docs/CENTRALIZED_ARCHITECTURE.md) for the
+server design, and [docs/design/](docs/design/) for older, historical design
+notes.
 
 ## Licence
 

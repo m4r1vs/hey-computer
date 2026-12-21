@@ -30,7 +30,7 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_RAW_BYTES: usize = 16 * 1024 * 1024;
 
 /// Metadata persisted in the history store (never raw contents or base64).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentMeta {
     pub kind: AttachmentKind,
     pub name: String,

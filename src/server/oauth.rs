@@ -13,7 +13,7 @@
 //! - `POST /api/v1/oauth/{provider}/finish` validates session + Origin +
 //!   `X-HC-CSRF` + single-use `state` + `session_hash` + TTL, exchanges the code
 //!   server-side, atomically persists `0600` tokens, invalidates `HealthCache`,
-//!   emits `DashboardEvent::HealthChanged`, and writes metadata-only `audit_log`.
+//!   and writes metadata-only `audit_log`.
 //! - Zero tokens, codes, `code_verifier`, or `client_secret` values are ever logged.
 
 use std::collections::{BTreeMap, HashMap};
@@ -40,8 +40,7 @@ use crate::config::{
     DEFAULT_GOOGLE_WORKSPACE_REDIRECT_URI, DEFAULT_GOOGLE_WORKSPACE_SCOPES, OAuthProviderConfig,
 };
 use crate::daemon::DaemonServices;
-use crate::protocol::DashboardEvent;
-use crate::server::{auth, health, push};
+use crate::server::{auth, health, ssrf};
 use crate::store::{self, AuditOutcome, NewAuditEvent};
 
 const MAX_PENDING_OAUTH: usize = 32;
@@ -1620,7 +1619,6 @@ async fn complete_google_workspace_oauth(
     }
 
     svc.health_cache.invalidate();
-    let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
     let mode_str = match mode {
         GoogleWorkspaceOAuthMode::WebCallback => "web_callback",
         GoogleWorkspaceOAuthMode::PasteRedirect => "paste_redirect",
@@ -1650,15 +1648,18 @@ async fn validate_mcp_endpoint_url(
     raw: &str,
     allow_loopback: bool,
 ) -> std::result::Result<url::Url, (StatusCode, String)> {
-    let parsed = push::validate_push_endpoint(raw, allow_loopback).map_err(|_| {
+    let parsed = ssrf::validate_public_https_endpoint(raw, allow_loopback).map_err(|_| {
         (
             StatusCode::BAD_GATEWAY,
             "MCP OAuth endpoint URL failed security validation".to_string(),
         )
     })?;
     if !allow_loopback {
-        match tokio::time::timeout(DNS_CHECK_TIMEOUT, push::validate_push_endpoint_dns(&parsed))
-            .await
+        match tokio::time::timeout(
+            DNS_CHECK_TIMEOUT,
+            ssrf::validate_public_https_endpoint_dns(&parsed),
+        )
+        .await
         {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => {
@@ -1685,7 +1686,7 @@ fn build_mcp_http_client(
         .timeout(OAUTH_EXCHANGE_TIMEOUT)
         .redirect(RedirectPolicy::none());
     if !allow_loopback {
-        builder = builder.dns_resolver(Arc::new(push::PublicIpDnsResolver));
+        builder = builder.dns_resolver(Arc::new(ssrf::PublicIpDnsResolver));
     }
     builder.build().map_err(|_| {
         (
@@ -2410,7 +2411,6 @@ async fn complete_mcp_dcr_oauth(
     }
 
     svc.health_cache.invalidate();
-    let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
     let _ = svc
         .store
         .append_audit_event(NewAuditEvent {
@@ -2728,7 +2728,6 @@ pub(crate) async fn finish_oauth(
     }
 
     svc.health_cache.invalidate();
-    let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
     record_oauth_audit(
         svc,
         provider,

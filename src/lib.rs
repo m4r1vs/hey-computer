@@ -1,13 +1,29 @@
-//! hey-computer: a voice assistant daemon that keeps one ACP agent warm and
-//! answers one-shot requests.
+//! hey-computer: a voice assistant that keeps one ACP agent warm and runs
+//! requests as concurrent threads, either as a local per-user daemon or as a
+//! central server that workstation host nodes and enrolled devices reach over
+//! mTLS.
 //!
-//! `daemon` owns the socket, `conductor` the agent and the conversation,
-//! `acp` the wire protocol to the agent, `environment` the agent's private
-//! directory, `context` opt-in ambient time/desktop headers, `store` persistent
-//! SQLite state (`history.db`), `present` notifications, TTS and the viewer,
-//! `render` and `highlight` pure-Rust Markdown/MathML/Flexoki rendering,
-//! `policy` the deny list, `protocol` and `ipc` the socket protocol, `mock` a
-//! scripted agent for the tests.
+//! `daemon` owns the socket and dispatches every request with its caller's
+//! trust level, `conductor` the agents and the threads, `acp` the wire protocol
+//! to the agent, `environment` the agent's private directory, `mcp` its MCP
+//! configuration and the internal stdio MCP servers, `context` opt-in ambient
+//! time/desktop headers, `store` persistent SQLite state (`history.db`),
+//! `present` notifications, TTS and the viewer, `viewer_core` the
+//! toolkit-agnostic viewer logic shared by the GTK viewer and `viewer_bridge`
+//! (the macOS viewer's stdio sidecar), `render` and `highlight` pure-Rust
+//! Markdown/MathML/Flexoki rendering, `policy` the deny list and lane policies,
+//! `routing` per-turn profile routing, `protocol` and `ipc` the socket
+//! protocol, `transport` a client's choice between the local socket and the
+//! remote server, `server` the central server's HTTPS/WSS listeners, private CA
+//! and dashboard backend, `node` the workstation host node, `coding` coding
+//! sessions (discovery, orchestration, sandboxes, PTYs), `scheduler` scheduled
+//! jobs, `projects` vault-backed projects, `memory` and `distill` durable
+//! memory, `browser` the browser bridge client, `bridge` and `messenger` the
+//! read-only messenger context, `notify_filter` notification triage,
+//! `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
+//! `--file`/`--image` loading, `lines` bounded line reading, `debug` the hidden
+//! check commands, `config` the TOML configuration, `mock` a scripted agent
+//! for the tests.
 
 pub mod acp;
 pub mod attachments;

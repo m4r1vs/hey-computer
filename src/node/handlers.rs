@@ -1009,41 +1009,6 @@ pub(crate) fn build_macos_osascript_notification_args(
     }
 }
 
-/// Build the validated dashboard thread URL used by macOS `open_viewer`.
-/// Returns `UnsupportedCapability` whenever `turn_id` is absent or
-/// `dashboard_url` is unset / not a valid `http(s)` URL.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn build_macos_viewer_url(
-    dashboard_url: Option<&str>,
-    turn_id: Option<u64>,
-) -> Result<Url, (NodeErrorCode, String)> {
-    let Some(id) = turn_id else {
-        return Err((
-            NodeErrorCode::UnsupportedCapability,
-            "macOS viewer requires a turn_id to open in the web dashboard".to_string(),
-        ));
-    };
-    let Some(base) = dashboard_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err((
-            NodeErrorCode::UnsupportedCapability,
-            "macOS viewer requires [client].dashboard_url to be configured".to_string(),
-        ));
-    };
-    validate_open_url(base).map_err(|msg| {
-        (
-            NodeErrorCode::UnsupportedCapability,
-            format!("invalid client.dashboard_url for viewer: {msg}"),
-        )
-    })?;
-    let target = format!("{}/#/threads/{id}", base.trim_end_matches('/'));
-    validate_open_url(&target).map_err(|msg| {
-        (
-            NodeErrorCode::UnsupportedCapability,
-            format!("invalid viewer target URL: {msg}"),
-        )
-    })
-}
-
 /// Sanitize `body` using `present`'s speech pipeline and pipe it to the
 /// configured TTS command (`argv`, `{lang}` replaced without shell
 /// interpolation) with a bounded wall-clock timeout.
@@ -1720,37 +1685,31 @@ async fn spawn_macos_viewer(
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-async fn open_macos_viewer_with<F, Fut>(
+async fn open_macos_viewer_with(
     configured_viewer: &[String],
     detected_viewer_bin: Option<PathBuf>,
-    dashboard_url: Option<&str>,
     turn_id: Option<u64>,
     markdown: &str,
     focus_composer: bool,
     runtime_dir_override: Option<&Path>,
-    open_url_fn: F,
-) -> Result<(), (NodeErrorCode, String)>
-where
-    F: FnOnce(Url) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-{
-    if let Some(cmd) = resolve_macos_native_viewer_cmd(configured_viewer, detected_viewer_bin) {
-        return spawn_macos_viewer(
-            &cmd,
-            turn_id,
-            markdown,
-            focus_composer,
-            runtime_dir_override,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|msg| (NodeErrorCode::Failed, msg));
-    }
-    let url = build_macos_viewer_url(dashboard_url, turn_id)?;
-    open_url_fn(url)
-        .await
-        .map_err(|msg| (NodeErrorCode::Failed, msg))
+) -> Result<(), (NodeErrorCode, String)> {
+    let Some(cmd) = resolve_macos_native_viewer_cmd(configured_viewer, detected_viewer_bin) else {
+        return Err((
+            NodeErrorCode::UnsupportedCapability,
+            "no native viewer found (install hey-computer-viewer or set [present].viewer)"
+                .to_string(),
+        ));
+    };
+    spawn_macos_viewer(
+        &cmd,
+        turn_id,
+        markdown,
+        focus_composer,
+        runtime_dir_override,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|msg| (NodeErrorCode::Failed, msg))
 }
 
 /// Default workstation platform implementation using standard desktop tools.
@@ -1760,8 +1719,6 @@ pub struct SystemNodePlatform {
     speak_cmd: Vec<String>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     speak_config: Option<SpeakConfig>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    dashboard_url: Option<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     present_viewer_cmd: Vec<String>,
     allow_present: bool,
@@ -1783,21 +1740,16 @@ pub struct SystemNodePlatform {
 
 impl Default for SystemNodePlatform {
     fn default() -> Self {
-        Self::new(Vec::new(), None)
+        Self::new(Vec::new())
     }
 }
 
 impl SystemNodePlatform {
-    /// Create a system node platform with optional TTS command vector and
-    /// remote dashboard base URL (for macOS viewer deep-links).
-    pub fn new(speak_cmd: Vec<String>, dashboard_url: Option<String>) -> Self {
-        let dashboard_url = dashboard_url
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty());
+    /// Create a system node platform with an optional TTS command vector.
+    pub fn new(speak_cmd: Vec<String>) -> Self {
         Self {
             speak_cmd,
             speak_config: None,
-            dashboard_url,
             present_viewer_cmd: Vec::new(),
             allow_present: true,
             allow_tts: true,
@@ -1827,9 +1779,7 @@ impl SystemNodePlatform {
         } else {
             config.present.speak.command_de.clone()
         };
-        let dashboard_url = (!config.client.dashboard_url.trim().is_empty())
-            .then(|| config.client.dashboard_url.trim().to_string());
-        let mut plat = Self::new(speak_cmd, dashboard_url);
+        let mut plat = Self::new(speak_cmd);
         plat.speak_config = Some(config.present.speak.clone());
         plat.present_viewer_cmd = config.present.viewer.clone();
         plat.allow_present = config.node.capabilities.present;
@@ -2342,12 +2292,10 @@ impl NodePlatform for SystemNodePlatform {
                 open_macos_viewer_with(
                     &self.present_viewer_cmd,
                     crate::distill::find_viewer_binary(),
-                    self.dashboard_url.as_deref(),
                     turn_id,
                     &markdown,
                     focus_composer,
                     None,
-                    |url| self.open_url(url),
                 )
                 .await
                 .map_err(|(_, msg)| msg)
@@ -2389,12 +2337,10 @@ impl NodePlatform for SystemNodePlatform {
                 match open_macos_viewer_with(
                     &self.present_viewer_cmd,
                     crate::distill::find_viewer_binary(),
-                    self.dashboard_url.as_deref(),
                     turn_id,
                     &markdown,
                     focus_composer,
                     None,
-                    |url| self.open_url(url),
                 )
                 .await
                 {
@@ -2618,27 +2564,6 @@ After verifying the manifest hashes against the archive store, the cleanup job p
         assert_eq!(utf8_body.as_deref(), Some("Click to open"));
         assert!(utf8_summary.ends_with("..."));
         assert_eq!(utf8_summary.chars().count(), COMPLETION_TITLE_TARGET_CHARS);
-    }
-
-    #[test]
-    fn macos_viewer_url_builds_thread_link_or_returns_unsupported() {
-        let ok = build_macos_viewer_url(Some("https://hc.example.com/"), Some(42)).unwrap();
-        assert_eq!(ok.as_str(), "https://hc.example.com/#/threads/42");
-
-        let ok_loopback = build_macos_viewer_url(Some("http://127.0.0.1:8444"), Some(7)).unwrap();
-        assert_eq!(ok_loopback.as_str(), "http://127.0.0.1:8444/#/threads/7");
-
-        // Missing turn_id -> UnsupportedCapability
-        let err_no_id = build_macos_viewer_url(Some("https://hc.example.com"), None).unwrap_err();
-        assert_eq!(err_no_id.0, NodeErrorCode::UnsupportedCapability);
-
-        // Missing dashboard_url -> UnsupportedCapability
-        let err_no_url = build_macos_viewer_url(None, Some(42)).unwrap_err();
-        assert_eq!(err_no_url.0, NodeErrorCode::UnsupportedCapability);
-
-        // Disallowed scheme -> UnsupportedCapability
-        let err_scheme = build_macos_viewer_url(Some("javascript:alert(1)"), Some(42)).unwrap_err();
-        assert_eq!(err_scheme.0, NodeErrorCode::UnsupportedCapability);
     }
 
     #[tokio::test]
@@ -3406,8 +3331,7 @@ printf 'default\n'
             "-c".to_string(),
             format!("cat > \"{}\"", spoken_log.display()),
         ];
-        let platform =
-            SystemNodePlatform::new(speak_cmd, None).with_test_bins(mock_notify, mock_viewer);
+        let platform = SystemNodePlatform::new(speak_cmd).with_test_bins(mock_notify, mock_viewer);
 
         let full_body = "Finished auditing every workspace dependency and rebuilding the release artifacts across all target profiles. \
 All unit tests, integration tests, and static lint checks succeeded without regressions, and the final deployment manifest is ready for review. \
@@ -3839,7 +3763,7 @@ wait
     }
 
     #[tokio::test]
-    async fn macos_open_viewer_prefers_native_viewer_and_falls_back_to_dashboard_url() {
+    async fn macos_open_viewer_prefers_native_viewer_and_refuses_without_one() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temp_private_socket_dir("mac-v");
@@ -3871,26 +3795,18 @@ wait
         .unwrap();
         std::fs::set_permissions(&det_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        // 1. Configured `present.viewer` takes precedence over detected binary and dashboard_url,
+        // 1. Configured `present.viewer` takes precedence over the detected binary,
         //    and writes private 0600 temp `.md` file when `turn_id` is None.
-        let opened_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let urls_ref = Arc::clone(&opened_urls);
         open_macos_viewer_with(
             &[cfg_viewer.to_string_lossy().into_owned()],
             Some(det_viewer.clone()),
-            Some("https://hc.example.com"),
             None,
             "# Ad-hoc note\n\nBody text.",
             true,
             Some(&rt_dir),
-            move |u| {
-                urls_ref.lock().unwrap().push(u.to_string());
-                async { Ok(()) }
-            },
         )
         .await
         .expect("configured native viewer should succeed");
-        assert!(opened_urls.lock().unwrap().is_empty());
 
         let logged = std::fs::read_to_string(&args_log_cfg).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
@@ -3906,23 +3822,16 @@ wait
         );
 
         // 2. Empty `present.viewer` uses auto-detected `hey-computer-viewer` with `--turn-id`.
-        let urls_ref = Arc::clone(&opened_urls);
         open_macos_viewer_with(
             &[],
             Some(det_viewer.clone()),
-            Some("https://hc.example.com"),
             Some(42),
             "ignored because turn_id present",
             false,
             Some(&rt_dir),
-            move |u| {
-                urls_ref.lock().unwrap().push(u.to_string());
-                async { Ok(()) }
-            },
         )
         .await
         .expect("detected native viewer should succeed");
-        assert!(opened_urls.lock().unwrap().is_empty());
         let det_lines: Vec<String> = std::fs::read_to_string(&args_log_det)
             .unwrap()
             .lines()
@@ -3930,44 +3839,13 @@ wait
             .collect();
         assert_eq!(det_lines, vec!["--turn-id", "42"]);
 
-        // 3. No native viewer -> falls back cleanly to `build_macos_viewer_url`.
-        let urls_ref = Arc::clone(&opened_urls);
-        open_macos_viewer_with(
-            &[],
-            None,
-            Some("https://hc.example.com/"),
-            Some(77),
-            "",
-            false,
-            Some(&rt_dir),
-            move |u| {
-                urls_ref.lock().unwrap().push(u.to_string());
-                async { Ok(()) }
-            },
-        )
-        .await
-        .expect("dashboard fallback should succeed");
-        assert_eq!(
-            opened_urls.lock().unwrap().as_slice(),
-            &["https://hc.example.com/#/threads/77"]
-        );
-
-        // 4. No native viewer and no dashboard URL -> UnsupportedCapability.
-        let err = open_macos_viewer_with(
-            &[],
-            None,
-            None,
-            Some(77),
-            "",
-            false,
-            Some(&rt_dir),
-            |_u| async { Ok(()) },
-        )
-        .await
-        .unwrap_err();
+        // 3. No native viewer -> UnsupportedCapability; there is no browser fallback.
+        let err = open_macos_viewer_with(&[], None, Some(77), "", false, Some(&rt_dir))
+            .await
+            .unwrap_err();
         assert_eq!(err.0, NodeErrorCode::UnsupportedCapability);
 
-        // 5. Symlinked runtime directory is rejected by `write_viewer_markdown_file`.
+        // 4. Symlinked runtime directory is rejected by `write_viewer_markdown_file`.
         let link_dir = dir.join("symlink-rt");
         std::os::unix::fs::symlink(&rt_dir, &link_dir).unwrap();
         assert!(write_viewer_markdown_file(&link_dir, "hello").is_err());

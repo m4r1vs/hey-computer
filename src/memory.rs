@@ -29,7 +29,7 @@ pub const MAX_MEMORY_WRITE_BYTES: usize = 256 * 1024;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// One read-only memory source inspected alongside the mutable target file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReadOnlyMemoryFile {
     pub path: PathBuf,
     pub content: String,
@@ -37,7 +37,7 @@ pub struct ReadOnlyMemoryFile {
 }
 
 /// Resolved read-only sources, mutable target file, and exact character budget.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemorySnapshot {
     pub read_only: Vec<ReadOnlyMemoryFile>,
     pub target_file: PathBuf,

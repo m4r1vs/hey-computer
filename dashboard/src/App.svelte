@@ -12,57 +12,23 @@
     setUnauthenticatedHandler,
   } from './lib/api';
   import { parseHashRoute, type RouteKey } from './lib/format';
-  import {
-    disablePushNotifications,
-    enablePushNotifications,
-    getPushStatus,
-    registerServiceWorker,
-    triggerTestPush,
-    type PushStatus,
-  } from './lib/push';
   import type { AuthStatusResponse } from './lib/types';
-  import { dashboardWs, type WsConnectionState } from './lib/ws';
-  import Coding from './routes/Coding.svelte';
   import Connections from './routes/Connections.svelte';
   import Devices from './routes/Devices.svelte';
-  import Drafts from './routes/Drafts.svelte';
-  import Memory from './routes/Memory.svelte';
-  import Schedules from './routes/Schedules.svelte';
-  import Threads from './routes/Threads.svelte';
 
   interface NavItem {
     key: RouteKey;
     label: string;
-    mobileLabel: string;
     icon: IconName;
-    group: 'workspace' | 'system';
   }
 
   const NAV_ITEMS: ReadonlyArray<NavItem> = [
-    { key: 'threads', label: 'Threads', mobileLabel: 'Threads', icon: 'threads', group: 'workspace' },
-    { key: 'coding', label: 'Coding', mobileLabel: 'Coding', icon: 'coding', group: 'workspace' },
-    { key: 'drafts', label: 'Drafts', mobileLabel: 'Drafts', icon: 'drafts', group: 'workspace' },
-    { key: 'connections', label: 'Connections', mobileLabel: 'Connect', icon: 'connections', group: 'system' },
-    { key: 'schedules', label: 'Schedules', mobileLabel: 'Schedules', icon: 'schedules', group: 'system' },
-    { key: 'memory', label: 'Memory', mobileLabel: 'Memory', icon: 'memory', group: 'system' },
-    { key: 'devices', label: 'Devices', mobileLabel: 'Devices', icon: 'devices', group: 'system' },
+    { key: 'connections', label: 'Connections', icon: 'connections' },
+    { key: 'devices', label: 'Devices', icon: 'devices' },
   ];
-
-  const WORKSPACE_NAV = NAV_ITEMS.filter((i) => i.group === 'workspace');
-  const SYSTEM_NAV = NAV_ITEMS.filter((i) => i.group === 'system');
-
-  const MOBILE_PRIMARY_KEYS: ReadonlyArray<RouteKey> = ['threads', 'connections', 'coding', 'drafts'];
-  const MOBILE_PRIMARY_NAV = MOBILE_PRIMARY_KEYS.map(
-    (k) => NAV_ITEMS.find((i) => i.key === k) as NavItem
-  );
-  const MOBILE_MORE_KEYS: ReadonlyArray<RouteKey> = ['memory', 'schedules', 'devices'];
-  const MOBILE_MORE_NAV = MOBILE_MORE_KEYS.map(
-    (k) => NAV_ITEMS.find((i) => i.key === k) as NavItem
-  );
 
   let authStatus = $state<AuthStatusResponse | null>(null);
   let bootError = $state<string | null>(null);
-  let wsState = $state<WsConnectionState>('disconnected');
   let initialBootstrapToken = $state<string | null>(null);
   let stepUpUntilMs = $state<number | null>(null);
   let stepUpExpiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -82,8 +48,6 @@
     NAV_ITEMS.find((i) => i.key === parsedRoute.route) ?? NAV_ITEMS[0]
   );
 
-  let isMoreRouteActive = $derived(MOBILE_MORE_KEYS.includes(parsedRoute.route));
-
   let effectiveStepUpActive = $derived(
     Boolean(authStatus?.step_up_active) &&
       (stepUpUntilMs === null || Date.now() < stepUpUntilMs)
@@ -94,18 +58,6 @@
   let stepUpReason = $state('Fresh Passkey verification is required for this privileged action.');
   let stepUpResolver: ((verified: boolean) => void) | null = null;
 
-  // Web Push UI state
-  let pushStatus = $state<PushStatus>({
-    supported: false,
-    serverEnabled: false,
-    permission: 'unsupported',
-    subscribed: false,
-  });
-  let pushBusy = $state(false);
-  let pushToast = $state<string | null>(null);
-
-  let unsubWsState: (() => void) | null = null;
-  let unsubWsUnauthorized: (() => void) | null = null;
   let colorSchemeMedia: MediaQueryList | null = null;
 
   function applyThemeAttribute(mode: 'dark' | 'light' | null) {
@@ -124,7 +76,6 @@
   }
 
   function clearAuthState() {
-    dashboardWs.disconnect();
     scheduleStepUpExpiry(null);
     moreSheetOpen = false;
     if (authStatus) {
@@ -193,10 +144,6 @@
       scheduleStepUpExpiry(st.step_up_active ? (st.step_up_until_ms ?? null) : null);
       if (st.authenticated) {
         initialBootstrapToken = null;
-        dashboardWs.connect();
-        pushStatus = await getPushStatus();
-      } else {
-        dashboardWs.disconnect();
       }
     } catch (err) {
       bootError = err instanceof Error ? err.message : 'Unable to reach dashboard server.';
@@ -205,43 +152,8 @@
 
   async function handleLogout() {
     moreSheetOpen = false;
-    dashboardWs.disconnect();
     await logout().catch(() => {});
     await refreshAuthStatus();
-  }
-
-  async function togglePush() {
-    pushBusy = true;
-    pushToast = null;
-    try {
-      if (pushStatus.subscribed) {
-        pushStatus = await disablePushNotifications();
-        pushToast = 'Web Push disabled for this browser.';
-      } else {
-        pushStatus = await enablePushNotifications();
-        pushToast = 'Web Push notifications enabled.';
-      }
-    } catch (err) {
-      pushToast = err instanceof Error ? err.message : 'Web Push update failed.';
-    } finally {
-      pushBusy = false;
-    }
-  }
-
-  async function handleTestPush() {
-    pushBusy = true;
-    pushToast = null;
-    try {
-      const delivered = await triggerTestPush();
-      pushToast =
-        delivered > 0
-          ? `Sent test notification to ${delivered} subscription(s).`
-          : 'No active push subscriptions received the test notification.';
-    } catch (err) {
-      pushToast = err instanceof Error ? err.message : 'Test push failed.';
-    } finally {
-      pushBusy = false;
-    }
   }
 
   function onHashChange() {
@@ -274,7 +186,7 @@
     if (boot && boot.trim()) {
       initialBootstrapToken = boot.trim();
     }
-    const targetHash = window.location.hash || '#/threads';
+    const targetHash = window.location.hash || '#/connections';
     if (window.location.search || !window.location.hash) {
       try {
         window.history.replaceState(null, '', window.location.pathname + targetHash);
@@ -300,12 +212,6 @@
     });
     setUnauthenticatedHandler(clearAuthState);
 
-    unsubWsState = dashboardWs.onStateChange((state) => {
-      wsState = state;
-    });
-    unsubWsUnauthorized = dashboardWs.onUnauthorized(clearAuthState);
-
-    void registerServiceWorker();
     void refreshAuthStatus();
   });
 
@@ -321,9 +227,6 @@
     setStepUpActiveListener(null);
     setStepUpUntilListener(null);
     setUnauthenticatedHandler(null);
-    unsubWsState?.();
-    unsubWsUnauthorized?.();
-    dashboardWs.disconnect();
   });
 </script>
 
@@ -368,41 +271,16 @@
     <!-- Desktop Left Sidebar -->
     <aside class="sidebar" aria-label="Dashboard navigation">
       <div class="sidebar-brand">
-        <a class="brand" href="#/threads">
+        <a class="brand" href="#/connections">
           <span class="brand-mark">&gt;_</span>
           <span>Hey Computer</span>
         </a>
-        <span
-          class="badge {wsState === 'connected'
-            ? 'badge-ok'
-            : wsState === 'connecting'
-              ? 'badge-warn'
-              : 'badge-err'}"
-          title="Live WebSocket stream"
-        >
-          <span class="dot {wsState === 'connected' ? 'dot-pulse' : ''}"></span>
-          {wsState === 'connected' ? 'Live' : wsState === 'connecting' ? 'Sync' : 'Offline'}
-        </span>
       </div>
 
       <nav class="sidebar-nav" aria-label="Primary navigation">
         <div class="nav-group">
-          <div class="nav-group-label">Workspace</div>
-          {#each WORKSPACE_NAV as item (item.key)}
-            <a
-              class="nav-link {parsedRoute.route === item.key ? 'active' : ''}"
-              href="#/{item.key}"
-              aria-current={parsedRoute.route === item.key ? 'page' : undefined}
-            >
-              <Icon name={item.icon} size={16} />
-              <span>{item.label}</span>
-            </a>
-          {/each}
-        </div>
-
-        <div class="nav-group">
           <div class="nav-group-label">System</div>
-          {#each SYSTEM_NAV as item (item.key)}
+          {#each NAV_ITEMS as item (item.key)}
             <a
               class="nav-link {parsedRoute.route === item.key ? 'active' : ''}"
               href="#/{item.key}"
@@ -433,35 +311,6 @@
           <span class="dot {effectiveStepUpActive ? 'dot-ok' : 'dot-warn'}"></span>
         </button>
 
-        {#if pushStatus.supported && pushStatus.serverEnabled}
-          <div class="push-control-row">
-            <button
-              type="button"
-              class="sidebar-action {pushStatus.subscribed ? 'is-active' : ''}"
-              disabled={pushBusy}
-              title={pushStatus.subscribed ? 'Disable Web Push notifications' : 'Enable Web Push notifications'}
-              onclick={togglePush}
-            >
-              <span class="sidebar-action-left">
-                <Icon name={pushStatus.subscribed ? 'bell' : 'bell-off'} size={15} />
-                <span>{pushStatus.subscribed ? 'Push Active' : 'Enable Push'}</span>
-              </span>
-              <span class="dot {pushStatus.subscribed ? 'dot-ok' : ''}"></span>
-            </button>
-            {#if pushStatus.subscribed}
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                disabled={pushBusy}
-                title="Send test push notification"
-                onclick={handleTestPush}
-              >
-                Test
-              </button>
-            {/if}
-          </div>
-        {/if}
-
         <div class="sidebar-utility-row">
           <button
             type="button"
@@ -486,25 +335,13 @@
       <!-- Compact Mobile Top Header (<= 860px) -->
       <header class="mobile-topbar">
         <div class="mobile-topbar-left">
-          <a class="brand" href="#/threads" aria-label="Hey Computer Home">
+          <a class="brand" href="#/connections" aria-label="Hey Computer Home">
             <span class="brand-mark">&gt;_</span>
           </a>
           <span class="mobile-route-name">{activeNavItem.label}</span>
         </div>
 
         <div class="mobile-topbar-right">
-          <span
-            class="badge {wsState === 'connected'
-              ? 'badge-ok'
-              : wsState === 'connecting'
-                ? 'badge-warn'
-                : 'badge-err'}"
-            title="Live WebSocket status"
-          >
-            <span class="dot {wsState === 'connected' ? 'dot-pulse' : ''}"></span>
-            {wsState === 'connected' ? 'Live' : wsState === 'connecting' ? 'Sync' : 'Offline'}
-          </span>
-
           <button
             type="button"
             class="btn btn-sm {effectiveStepUpActive ? 'mobile-verified-btn' : ''}"
@@ -521,31 +358,9 @@
         </div>
       </header>
 
-      <main class="main-content {parsedRoute.route === 'threads' ? 'is-wide' : ''}">
-        {#if pushToast}
-          <div class="alert alert-ok" style="margin-bottom: 1rem">
-            <span class="alert-body">
-              <Icon name="bell" size={15} />
-              <span>{pushToast}</span>
-            </span>
-            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (pushToast = null)}>
-              Dismiss
-            </button>
-          </div>
-        {/if}
-
+      <main class="main-content">
         {#if parsedRoute.route === 'connections'}
           <Connections routeParams={parsedRoute.params} />
-        {:else if parsedRoute.route === 'threads'}
-          <Threads initialThreadId={parsedRoute.threadId} />
-        {:else if parsedRoute.route === 'coding'}
-          <Coding stepUpActive={effectiveStepUpActive} {stepUpUntilMs} />
-        {:else if parsedRoute.route === 'memory'}
-          <Memory />
-        {:else if parsedRoute.route === 'schedules'}
-          <Schedules />
-        {:else if parsedRoute.route === 'drafts'}
-          <Drafts />
         {:else if parsedRoute.route === 'devices'}
           <Devices />
         {/if}
@@ -554,20 +369,20 @@
 
     <!-- Mobile 5-Slot Ergonomic Bottom Nav Bar -->
     <nav class="mobile-nav" aria-label="Mobile navigation">
-      {#each MOBILE_PRIMARY_NAV as item (item.key)}
+      {#each NAV_ITEMS as item (item.key)}
         <a
           class="mobile-nav-link {parsedRoute.route === item.key ? 'active' : ''}"
           href="#/{item.key}"
           aria-current={parsedRoute.route === item.key ? 'page' : undefined}
         >
           <Icon name={item.icon} size={19} />
-          <span>{item.mobileLabel}</span>
+          <span>{item.label}</span>
         </a>
       {/each}
 
       <button
         type="button"
-        class="mobile-nav-link {isMoreRouteActive || moreSheetOpen ? 'active' : ''}"
+        class="mobile-nav-link {moreSheetOpen ? 'active' : ''}"
         aria-expanded={moreSheetOpen}
         aria-controls="mobile-more-sheet"
         onclick={() => (moreSheetOpen = !moreSheetOpen)}
@@ -605,45 +420,7 @@
             </button>
           </div>
 
-          <div class="sheet-nav-grid">
-            {#each MOBILE_MORE_NAV as item (item.key)}
-              <a
-                class="sheet-nav-tile {parsedRoute.route === item.key ? 'active' : ''}"
-                href="#/{item.key}"
-                onclick={() => (moreSheetOpen = false)}
-              >
-                <Icon name={item.icon} size={18} />
-                <span>{item.label}</span>
-              </a>
-            {/each}
-          </div>
-
           <div class="sheet-controls">
-            {#if pushStatus.supported && pushStatus.serverEnabled}
-              <div class="row">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  style="flex: 1"
-                  disabled={pushBusy}
-                  onclick={togglePush}
-                >
-                  <Icon name={pushStatus.subscribed ? 'bell' : 'bell-off'} size={15} />
-                  <span>{pushStatus.subscribed ? 'Disable Push' : 'Enable Push'}</span>
-                </button>
-                {#if pushStatus.subscribed}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={pushBusy}
-                    onclick={handleTestPush}
-                  >
-                    Test Push
-                  </button>
-                {/if}
-              </div>
-            {/if}
-
             <div class="row">
               <button type="button" class="btn btn-sm" style="flex: 1" onclick={toggleTheme}>
                 <Icon name={effectiveTheme === 'dark' ? 'sun' : 'moon'} size={15} />
@@ -683,17 +460,6 @@
     text-align: center;
   }
 
-  .push-control-row {
-    display: flex;
-    align-items: center;
-    gap: 0.25rem;
-  }
-
-  .push-control-row .sidebar-action {
-    flex: 1;
-    min-width: 0;
-  }
-
   .util-btn {
     flex: 1;
     justify-content: center;
@@ -705,44 +471,9 @@
     color: var(--ok-text);
   }
 
-  .sheet-nav-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 0.55rem;
-  }
-
-  .sheet-nav-tile {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 0.4rem;
-    padding: 0.85rem 0.5rem;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    color: var(--text-primary);
-    font-size: 0.82rem;
-    font-weight: 600;
-    text-align: center;
-  }
-
-  .sheet-nav-tile:hover {
-    text-decoration: none;
-    background: var(--bg-hover);
-  }
-
-  .sheet-nav-tile.active {
-    background: var(--accent-bg);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
   .sheet-controls {
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
-    padding-top: 0.65rem;
-    border-top: 1px solid var(--border-subtle);
   }
 </style>

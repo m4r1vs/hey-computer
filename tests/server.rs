@@ -855,8 +855,8 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
     for (method, path) in [
         ("GET", "/api/v1/devices"),
         ("GET", "/api/v1/audit"),
-        ("POST", "/api/v1/rpc"),
         ("POST", "/api/v1/devices/enroll-token"),
+        ("POST", "/api/v1/devices/dev-x/revoke"),
     ] {
         let req = if method == "GET" {
             client.get(format!("{base}{path}"))
@@ -967,8 +967,8 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
     let login_body: serde_json::Value = login_finish.json().await.unwrap();
     let csrf_token = login_body["csrf_token"].as_str().unwrap().to_string();
 
-    // 4. Origin & CSRF checks on POST /api/v1/rpc.
-    let status_body = serde_json::to_value(Request::Status).unwrap();
+    // 4. Origin & CSRF checks on a state-changing REST route (login grants step-up).
+    let enroll_body = serde_json::json!({ "name": "phone", "role": "host_node" });
     let cases = [
         (None, Some(csrf_token.as_str()), 403),
         (Some("http://evil.example"), Some(csrf_token.as_str()), 403),
@@ -978,9 +978,9 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
     ];
     for (origin, csrf, expected) in cases {
         let mut req = client
-            .post(format!("{base}/api/v1/rpc"))
+            .post(format!("{base}/api/v1/devices/enroll-token"))
             .header(reqwest::header::COOKIE, &cookie_pair)
-            .json(&status_body);
+            .json(&enroll_body);
         if let Some(o) = origin {
             req = req.header(reqwest::header::ORIGIN, o);
         }
@@ -990,47 +990,7 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
         assert_eq!(req.send().await.unwrap().status(), expected);
     }
 
-    // 5. WebSocket Origin enforcement.
-    let mut bad_ws_req = format!(
-        "ws://127.0.0.1:{}/api/v1/ws",
-        h.handles.dashboard_addr.unwrap().port()
-    )
-    .into_client_request()
-    .unwrap();
-    bad_ws_req
-        .headers_mut()
-        .insert("Cookie", cookie_pair.parse().unwrap());
-    bad_ws_req
-        .headers_mut()
-        .insert("Origin", "http://evil.example".parse().unwrap());
-    assert!(tokio_tungstenite::connect_async(bad_ws_req).await.is_err());
-
-    let mut good_ws_req = format!(
-        "ws://127.0.0.1:{}/api/v1/ws",
-        h.handles.dashboard_addr.unwrap().port()
-    )
-    .into_client_request()
-    .unwrap();
-    good_ws_req
-        .headers_mut()
-        .insert("Cookie", cookie_pair.parse().unwrap());
-    good_ws_req
-        .headers_mut()
-        .insert("Origin", rp_origin.parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(good_ws_req).await.unwrap();
-    let hello: WsServerFrame =
-        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    assert_eq!(
-        hello,
-        WsServerFrame::Hello {
-            protocol_version: WS_PROTOCOL_VERSION,
-            device_id: None,
-            role: Some(DeviceRole::Web),
-        }
-    );
-    drop(ws);
-
-    // 6. Step-up gate: expire step_up_until in SQLite, verify 403, re-verify via SoftPasskey, verify 200.
+    // 5. Step-up gate: expire step_up_until in SQLite, verify 403, re-verify via SoftPasskey, verify 200.
     {
         let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
         conn.execute("UPDATE web_sessions SET step_up_until = 1", [])
@@ -1120,7 +1080,7 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
         200
     );
 
-    // 7. Logout revokes session.
+    // 6. Logout revokes session.
     assert_eq!(
         client
             .post(format!("{base}/api/v1/auth/logout"))
@@ -1456,4 +1416,57 @@ async fn m1c_thin_cli_and_transport_work_with_zero_local_state() {
     h.stop().await;
     let _ = std::fs::remove_dir_all(&client_dir);
     let _ = std::fs::remove_dir_all(&server_mem_dir);
+}
+
+/// Every operation in the OpenAPI document reaches a real route: without a
+/// client certificate the answer may be 400, 401 or 422, but never the router's
+/// 404 (no such path) or 405 (no such method). Limit: the paths come from
+/// `server::openapi`, so a route added to the routers but not to the document
+/// is not caught here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openapi_paths_are_routed() {
+    let h = ServerHarness::start(|cfg, _| {
+        cfg.server.api_listen = "127.0.0.1:0".to_string();
+        cfg.server.trust_proxy_mtls_headers = true;
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+    })
+    .await;
+    let api_base = format!("http://127.0.0.1:{}", h.handles.api_addr.unwrap().port());
+    let dash_base = format!(
+        "http://127.0.0.1:{}",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let client = reqwest::Client::new();
+
+    let doc = hey_computer::server::openapi::openapi_document();
+    let paths = doc["paths"].as_object().unwrap();
+    let mut checked = 0;
+    for (path, item) in paths {
+        // Only the enrollment route overrides `servers`: it lives on the dashboard listener.
+        let base = if item.get("servers").is_some() {
+            &dash_base
+        } else {
+            &api_base
+        };
+        let url = format!("{base}{}", path.replace("{id}", "abc"));
+        for method in item.as_object().unwrap().keys() {
+            let req = match method.as_str() {
+                "get" => client.get(&url),
+                "post" => client.post(&url).json(&serde_json::json!({})),
+                _ => continue,
+            };
+            let status = req.send().await.unwrap().status();
+            assert!(
+                status != 404 && status != 405,
+                "{method} {path} answered {status}: not routed"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 7);
+
+    h.stop().await;
 }

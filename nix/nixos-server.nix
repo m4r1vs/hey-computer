@@ -329,7 +329,7 @@ in {
     stateDir = mkOption {
       type = types.str;
       default = "/var/lib/hey-computer/state";
-      description = "Private `0700` state directory holding SQLite WAL DB, private CA, agent workspaces, and VAPID keys.";
+      description = "Private `0700` state directory holding SQLite WAL DB, private CA, and agent workspaces.";
     };
 
     runtimeDir = mkOption {
@@ -702,7 +702,7 @@ in {
         type = types.str;
         default = "";
         example = "hc.example.com";
-        description = "Public hostname for the Passkey-gated web dashboard PWA surface (`SEC-2`).";
+        description = "Public hostname for the Passkey-gated web dashboard (`SEC-2`).";
       };
 
       enableACME = mkOption {
@@ -1234,42 +1234,6 @@ in {
               proxyPass = dashboardUpstream;
               extraConfig = ''
                 limit_req zone=hc_auth burst=10 nodelay;
-                ${dashboardProxyHeaders}
-              '';
-            };
-            "= /api/v1/rpc" = {
-              proxyPass = dashboardUpstream;
-              extraConfig = ''
-                proxy_read_timeout 3600s;
-                ${dashboardProxyHeaders}
-              '';
-            };
-            "= /api/v1/rpc/ndjson" = {
-              proxyPass = dashboardUpstream;
-              extraConfig = ''
-                proxy_buffering off;
-                proxy_cache off;
-                proxy_http_version 1.1;
-                proxy_set_header Connection "";
-                proxy_read_timeout 3600s;
-                ${dashboardProxyHeaders}
-              '';
-            };
-            "= /api/v1/ws" = {
-              proxyPass = dashboardUpstream;
-              proxyWebsockets = true;
-              extraConfig = ''
-                proxy_read_timeout 3600s;
-                proxy_send_timeout 3600s;
-                ${dashboardProxyHeaders}
-              '';
-            };
-            "/api/v1/coding/" = {
-              proxyPass = dashboardUpstream;
-              proxyWebsockets = true;
-              extraConfig = ''
-                proxy_read_timeout 3600s;
-                proxy_send_timeout 3600s;
                 ${dashboardProxyHeaders}
               '';
             };

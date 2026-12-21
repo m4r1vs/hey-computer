@@ -1,5 +1,6 @@
-//! Binary + JSON-control WebSocket PTY bridge for `/v1/coding/{id}/pty` (mTLS)
-//! and `/api/v1/coding/{id}/pty` (Passkey session + fresh step-up).
+//! Binary + JSON-control WebSocket PTY bridge for `/v1/coding/{id}/pty`. Only
+//! mTLS devices reach it (`hey-computer coding attach`); the browser dashboard
+//! has no terminal.
 //!
 //! Protocol:
 //! - Binary frames (<= 64 KiB): raw PTY stdin (client -> server) and stdout
@@ -28,7 +29,6 @@ use tokio::sync::watch;
 use crate::coding::pty::{PtySession, clamp_pty_size};
 use crate::coding::sandbox::FakeSandboxBackend;
 use crate::daemon::DaemonServices;
-use crate::server::auth;
 use crate::store::{self, AuditOutcome, NewAuditEvent};
 
 /// Boxed `Send` future alias for [`PtyAttachBackend`].
@@ -36,8 +36,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Maximum binary or text WebSocket frame size accepted on PTY endpoints (64 KiB).
 pub const MAX_PTY_FRAME_BYTES: usize = 64 * 1024;
-/// WebSocket close code sent immediately when an authenticated web session is revoked or expired.
-pub const WS_CLOSE_SESSION_INVALID: u16 = 4401;
 /// WebSocket close code sent immediately when an authenticated mTLS device is revoked.
 pub const WS_CLOSE_REVOKED: u16 = 4403;
 /// RFC 6455 close code for oversized frames (`Message Too Big`).
@@ -46,26 +44,6 @@ pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 const PTY_READ_CHUNK_BYTES: usize = 16 * 1024;
 const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const PTY_EXIT_WAIT_GRACE: Duration = Duration::from_secs(2);
-const SESSION_EXPIRY_POLL_CAP: Duration = Duration::from_secs(3600);
-
-fn duration_until_expiry(expires_at_ms: i64, now_ms: i64) -> Duration {
-    let rem_ms = expires_at_ms.saturating_sub(now_ms).max(0) as u64;
-    Duration::from_millis(rem_ms).min(SESSION_EXPIRY_POLL_CAP)
-}
-
-async fn lookup_valid_web_session(
-    svc: &DaemonServices,
-    session_hash: &str,
-    now_ms: i64,
-) -> Option<store::WebSessionRecord> {
-    let sd = svc.state_dir.clone();
-    let hash = session_hash.to_string();
-    tokio::task::spawn_blocking(move || store::get_valid_web_session(&sd, &hash, now_ms))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-}
 
 /// Classification for pre-upgrade PTY attach failures so HTTP handlers return exact
 /// status codes (`400`, `404`, `409`, `503`, `502`).
@@ -192,15 +170,15 @@ impl PtyAttachBackend for FakeSandboxBackend {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum PtyClientControl {
+pub(super) enum PtyClientControl {
     Resize { cols: u16, rows: u16 },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum PtyServerControl {
+pub(super) enum PtyServerControl {
     Exit { code: i32 },
     Error { message: String },
 }
@@ -226,7 +204,6 @@ pub(crate) async fn handle_reserved_pty_socket(
     svc: DaemonServices,
     actor: &'static str,
     device_id: Option<String>,
-    web_session_hash: Option<String>,
     cols: u16,
     rows: u16,
 ) {
@@ -250,18 +227,7 @@ pub(crate) async fn handle_reserved_pty_socket(
             return;
         }
     };
-    handle_pty_socket(
-        socket,
-        pty,
-        session_id,
-        svc,
-        actor,
-        device_id,
-        web_session_hash,
-        cols,
-        rows,
-    )
-    .await;
+    handle_pty_socket(socket, pty, session_id, svc, actor, device_id, cols, rows).await;
 }
 
 /// Bridge one upgraded PTY WebSocket to an attached [`PtySession`].
@@ -276,7 +242,6 @@ pub(crate) async fn handle_pty_socket(
     svc: DaemonServices,
     actor: &'static str,
     device_id: Option<String>,
-    web_session_hash: Option<String>,
     cols: u16,
     rows: u16,
 ) {
@@ -302,46 +267,7 @@ pub(crate) async fn handle_pty_socket(
     let (mut pty_reader, mut pty_writer, mut pty_ctrl) = pty.split();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut revoked_rx = svc.revoked_device_tx.subscribe();
-    let mut revoked_web_session_rx = svc.revoked_web_session_tx.subscribe();
     let mut read_buf = vec![0u8; PTY_READ_CHUNK_BYTES];
-
-    let initial_expiry_dur = if let Some(ref sess_hash) = web_session_hash {
-        let now_ms = store::unix_timestamp_ms();
-        match lookup_valid_web_session(&svc, sess_hash, now_ms).await {
-            Some(sess) => duration_until_expiry(sess.expires_at, now_ms),
-            None => {
-                pty_ctrl.terminate().await;
-                let exit_code = pty_ctrl.try_exit_code();
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: WS_CLOSE_SESSION_INVALID,
-                        reason: "session revoked/expired".into(),
-                    })))
-                    .await;
-                let _ = svc
-                    .store
-                    .append_audit_event(NewAuditEvent {
-                        created_at: store::unix_timestamp_ms(),
-                        actor: actor.to_string(),
-                        device_id,
-                        turn_id: None,
-                        event_type: "coding_pty_detach".to_string(),
-                        summary: format!("detached PTY for coding session {session_id}"),
-                        outcome: AuditOutcome::Ok,
-                        meta: serde_json::json!({
-                            "session_id": session_id,
-                            "reason": "session_revoked",
-                            "exit_code": exit_code,
-                        }),
-                    })
-                    .await;
-                return;
-            }
-        }
-    } else {
-        SESSION_EXPIRY_POLL_CAP
-    };
-    let mut session_expiry_sleep = Box::pin(tokio::time::sleep(initial_expiry_dur));
 
     let detach_reason;
     let mut exit_code: Option<i32> = None;
@@ -364,63 +290,6 @@ pub(crate) async fn handle_pty_socket(
                         .send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_REVOKED,
                             reason: "device revoked".into(),
-                        })))
-                        .await;
-                    break;
-                }
-            }
-            maybe_revoked_sess = revoked_web_session_rx.recv(), if web_session_hash.is_some() => {
-                let Some(ref sess_hash) = web_session_hash else {
-                    continue;
-                };
-                let should_close = match maybe_revoked_sess {
-                    Ok(rev_hash) => auth::constant_time_eq(sess_hash, &rev_hash),
-                    Err(
-                        tokio::sync::broadcast::error::RecvError::Lagged(_)
-                        | tokio::sync::broadcast::error::RecvError::Closed,
-                    ) => lookup_valid_web_session(&svc, sess_hash, store::unix_timestamp_ms())
-                        .await
-                        .is_none(),
-                };
-                if should_close {
-                    tracing::info!(
-                        session_id = %session_id,
-                        "closing PTY WebSocket after web session logout"
-                    );
-                    detach_reason = "session_revoked";
-                    pty_ctrl.terminate().await;
-                    exit_code = pty_ctrl.try_exit_code();
-                    let _ = ws_tx
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_INVALID,
-                            reason: "session revoked/expired".into(),
-                        })))
-                        .await;
-                    break;
-                }
-            }
-            () = &mut session_expiry_sleep, if web_session_hash.is_some() => {
-                let Some(ref sess_hash) = web_session_hash else {
-                    continue;
-                };
-                let now_ms = store::unix_timestamp_ms();
-                if let Some(sess) = lookup_valid_web_session(&svc, sess_hash, now_ms).await {
-                    let next_dur = duration_until_expiry(sess.expires_at, now_ms);
-                    session_expiry_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + next_dur);
-                } else {
-                    tracing::info!(
-                        session_id = %session_id,
-                        "closing PTY WebSocket after web session expiry"
-                    );
-                    detach_reason = "session_expired";
-                    pty_ctrl.terminate().await;
-                    exit_code = pty_ctrl.try_exit_code();
-                    let _ = ws_tx
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_INVALID,
-                            reason: "session revoked/expired".into(),
                         })))
                         .await;
                     break;

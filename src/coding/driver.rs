@@ -58,7 +58,7 @@ const ACP_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 const ACP_CANCEL_GRACE: Duration = Duration::from_secs(3);
 
 /// Supported coding CLIs for orchestration, discovery, and jump-in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CodingCli {
     Agy,

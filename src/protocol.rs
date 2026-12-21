@@ -48,6 +48,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// The longest request line the daemon reads. Allows up to 16 MiB of raw
@@ -62,7 +63,7 @@ pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 /// Version advertised in [`WsServerFrame::Hello`].
 pub const WS_PROTOCOL_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
     File,
@@ -73,7 +74,7 @@ fn path_is_empty(path: &std::path::Path) -> bool {
     path.as_os_str().is_empty()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Attachment {
     pub kind: AttachmentKind,
@@ -89,7 +90,7 @@ pub struct Attachment {
 
 /// Multi-host invocation provenance and optional remote ambient context pushed
 /// alongside `Request::Ask`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct OriginContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,7 +107,7 @@ pub struct OriginContext {
 
 /// Structured widget card or custom interactive HTML/SVG surface captured from
 /// `hey-computer mcp-ui` (`show_widget` / `propose_widget_template`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WidgetSpec {
     pub id: String,
     pub kind: String,
@@ -120,7 +121,7 @@ pub struct WidgetSpec {
 /// (scheduled jobs, notification and messenger enrichment, phone self-chat,
 /// and distill) uses the API-key agent from `[automation]`.
 /// There is deliberately no `Default`: every caller has to choose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Actor {
     Human,
@@ -164,7 +165,7 @@ pub fn automated_from_env() -> bool {
 
 /// Where an `ask` request originated; used by automatic routing and voice-only
 /// spoken TTS responses.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InputSource {
     #[default]
@@ -180,7 +181,7 @@ impl InputSource {
 }
 
 /// Control action for runtime spoken-answer (`present.speak`) state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakAction {
     On,
@@ -191,7 +192,7 @@ pub enum SpeakAction {
 }
 
 /// Kind of runtime clarification question emitted by a thread (`mcp-threads`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionKind {
     YesNo,
@@ -222,7 +223,7 @@ impl std::fmt::Display for QuestionKind {
 }
 
 /// Notification mode for `mcp-threads` `notify_user`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyKind {
     Status,
@@ -230,7 +231,7 @@ pub enum NotifyKind {
 }
 
 /// Classification for a thread's persisted status log entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusNoteKind {
     Status,
@@ -239,7 +240,7 @@ pub enum StatusNoteKind {
 }
 
 /// One milestone, tool narration, or resolved question in a thread's status log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusNote {
     pub at_ms: i64,
     pub kind: StatusNoteKind,
@@ -249,7 +250,7 @@ pub struct StatusNote {
 }
 
 /// Unanswered runtime clarification question pausing a `needs_attention` thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingQuestion {
     pub question: String,
     pub kind: QuestionKind,
@@ -257,7 +258,7 @@ pub struct PendingQuestion {
 }
 
 /// Queued follow-up or peer-thread message waiting in a thread's runtime inbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxMessage {
     pub at_ms: i64,
     /// Sender label (e.g. `"user"` or `"thread:#42"`).
@@ -266,7 +267,7 @@ pub struct InboxMessage {
 }
 
 /// Live execution state of an active or queued user thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadRunState {
     NeedsAttention,
@@ -276,7 +277,7 @@ pub enum ThreadRunState {
 }
 
 /// Summary of an active or queued thread returned by `status` and `thread_list`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActiveThreadSummary {
     pub conversation_id: u64,
     pub turn_id: u64,
@@ -296,7 +297,7 @@ pub struct ActiveThreadSummary {
 }
 
 /// Summary of a recently completed visible human thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RecentThreadSummary {
     pub conversation_id: u64,
     pub latest_turn_id: u64,
@@ -313,7 +314,7 @@ pub struct RecentThreadSummary {
 }
 
 /// Action applied when resuming a persisted notification draft checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftAction {
     Copy,
@@ -323,7 +324,7 @@ pub enum DraftAction {
 }
 
 /// Release action sent back to SwayNC (or CLI) for a held desktop notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyReleaseAction {
     ShowRaw,
@@ -359,7 +360,7 @@ impl std::fmt::Display for DraftAction {
 
 /// Coding-CLI caller identity (`--caller claude|agy`) for isolated, hidden
 /// assistant callbacks from external coding CLIs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CallerKind {
     Claude,
@@ -401,7 +402,7 @@ pub const DIRECT_HUMAN_CODING_TURN_ID: u64 = 1u64 << 62;
 
 /// Execution target for dual-mode coding orchestration (`auto`, `local`,
 /// `local:<device_id_or_name>`, or `sandbox`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CodingTarget {
     #[default]
@@ -490,7 +491,7 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Ask {
@@ -641,7 +642,7 @@ pub enum Request {
         caller_turn_id: Option<u64>,
     },
     Cancel {
-        /// When omitted, cancels the active thread (or ongoing TTS speech);
+        /// When omitted, only stops ongoing TTS speech and cancels no thread;
         /// when set, cancels the matching turn or conversation id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<u64>,
@@ -1092,7 +1093,7 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     /// The request has a number and will run.
@@ -1391,7 +1392,7 @@ pub enum Reply {
 /// Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`].
 ///
 /// Missing fields deserialize as `false` (fail-closed on the wire).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeCapabilities {
     pub gather_context: bool,
@@ -1470,7 +1471,7 @@ impl NodeCapabilities {
 }
 
 /// Live presence heartbeat reported by a connected host node.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodePresence {
     pub locked: bool,
@@ -1484,7 +1485,7 @@ pub struct NodePresence {
 /// Execution provenance carried by privileged [`NodeRpc::Exec`] and mutating
 /// `NodeRpc::Coding*` calls so both the server and host node can independently
 /// enforce `SEC-4`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeExecAuth {
     pub turn_id: u64,
@@ -1507,7 +1508,7 @@ impl NodeExecAuth {
 }
 
 /// Notification urgency level for remote [`NodePresentation`] payloads.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeUrgency {
     Low,
@@ -1516,7 +1517,7 @@ pub enum NodeUrgency {
 }
 
 /// Classification of a remote [`NodePresentation`] payload.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodePresentationKind {
     #[default]
@@ -1527,7 +1528,7 @@ pub enum NodePresentationKind {
 }
 
 /// Serializable presentation payload sent to remote host nodes.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodePresentation {
     pub title: String,
@@ -1543,7 +1544,7 @@ pub struct NodePresentation {
 
 /// Structured error codes returned by [`NodeRpcResult::Error`] and
 /// server-side `NodeRegistry` resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeErrorCode {
     UnauthorizedLane,
@@ -1556,7 +1557,7 @@ pub enum NodeErrorCode {
 }
 
 /// Typed capability RPC issued by the server to a connected host node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeRpc {
     GatherContext {
@@ -1671,7 +1672,7 @@ pub enum NodeRpc {
 }
 
 /// Typed result returned by a host node for a [`NodeRpc`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeRpcResult {
     Context {
@@ -1729,7 +1730,7 @@ pub enum NodeRpcResult {
 
 /// Asynchronous lifecycle event emitted by a Host Node's coding driver pool
 /// back to the central server over `/v1/ws`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeCodingEvent {
     ConvIdLearned {
@@ -1765,7 +1766,7 @@ pub enum NodeCodingEvent {
 }
 
 /// Server-pushed event delivered over `/v1/ws` to connected host nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PushEvent {
     Present {
@@ -1793,7 +1794,7 @@ pub enum PushEvent {
 }
 
 /// Read-only view of a connected host node's presence and capabilities.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostSummary {
     pub device_id: String,
@@ -1811,8 +1812,8 @@ pub struct HostSummary {
     pub last_seen_at_ms: i64,
 }
 
-/// Client-to-server multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Client-to-server multiplexed WebSocket JSON frame (`/v1/ws`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WsClientFrame {
     Request {
@@ -1846,23 +1847,8 @@ pub enum WsClientFrame {
     },
 }
 
-/// Lightweight live invalidation event pushed to authenticated dashboard
-/// WebSocket clients (`/api/v1/ws`) when backend state changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DashboardEvent {
-    ThreadsChanged,
-    HealthChanged,
-    DevicesChanged,
-    DraftsChanged,
-    AuditAppended,
-    CodingChanged,
-    SchedulesChanged,
-    MemoryChanged,
-}
-
-/// Server-to-client multiplexed WebSocket JSON frame (`/v1/ws`, `/api/v1/ws`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Server-to-client multiplexed WebSocket JSON frame (`/v1/ws`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WsServerFrame {
     Hello {
@@ -1895,13 +1881,10 @@ pub enum WsServerFrame {
     PushEvent {
         event: Box<PushEvent>,
     },
-    DashboardEvent {
-        event: DashboardEvent,
-    },
 }
 
 /// Why a request produced no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FailReason {
     /// `cancel`, or the waiting client went away.
@@ -1946,7 +1929,7 @@ impl FailReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Status {
     /// `down`, `locked`, `starting` or `ready`.
     pub agent: AgentState,
@@ -1983,7 +1966,9 @@ pub struct Status {
     pub mcp_oauth_warnings: Vec<McpOAuthWarning>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum McpOAuthWarningKind {
     MissingToken,
@@ -1993,7 +1978,7 @@ pub enum McpOAuthWarningKind {
     UnreadableTokenFile,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub struct McpOAuthWarning {
     /// Configured MCP server name (or sanitized host when unmatched).
     pub server: String,
@@ -2002,7 +1987,7 @@ pub struct McpOAuthWarning {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
     Down,

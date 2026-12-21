@@ -2,7 +2,7 @@
 //! - Static asset serving, strict CSP, cache headers, path traversal defense,
 //!   `/api/v1/nonexistent` 404 JSON, and mTLS `api_router` isolation.
 //! - Unauthenticated 401 and un-stepped-up 403 -> SoftPasskey step-up 200
-//!   gating across integrations, OAuth, pairing, and Web Push routes.
+//!   gating across integrations, OAuth, and pairing routes.
 //! - Full SameSite=Strict OAuth2 PKCE S256 flow (start -> CSP interstitial
 //!   callback -> finish against local mock token endpoint) + negative CSRF,
 //!   Origin, state replay, expiry, and cross-session checks.
@@ -11,13 +11,13 @@
 //!   Signal `sgnl://linkdevice`, headless `agy login`, Claude token `0600`,
 //!   and tablet pairing code generation.
 //! - 11-integration `probe_all_integrations` + `SEC-10` secret-hygiene checks.
-//! - Schema v12 VAPID Web Push (`0600`/`0644`, RFC 8291 decrypt, `201` + `410`
-//!   stale deletion, SSRF rejection, `MultiHostPresenter` offline push wiring).
-//! - Live `DashboardEvent` broadcast over `/api/v1/ws` `WebSession`.
+//! - The removed browser data plane (`/api/v1/rpc`, `/api/v1/rpc/ndjson`,
+//!   `/api/v1/ws`, `/api/v1/coding/{id}/pty`) answers 404 even to a stepped-up
+//!   session, and logout revokes the session server-side.
 
 use std::collections::HashSet;
 use std::io::BufReader;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,39 +29,24 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use futures_util::{SinkExt, StreamExt};
 use hey_computer::bridge::protocol::{BridgeEvent, parse_request as parse_bridge_request};
-use hey_computer::coding::sandbox::FakeSandboxBackend;
-use hey_computer::config::{Config, History, OAuthProviderConfig, SandboxConfig};
+use hey_computer::config::{Config, OAuthProviderConfig};
 use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc;
 use hey_computer::keyring::{KeyringStatus, KeyringWatcher};
-use hey_computer::policy::Policy;
 use hey_computer::present::{Presentation, Presenter};
-use hey_computer::protocol::{DashboardEvent, Reply, Request, WsClientFrame, WsServerFrame};
+use hey_computer::protocol::{Reply, Request};
 use hey_computer::server::ServerHandles;
 use hey_computer::server::auth::CSRF_HEADER;
 use hey_computer::server::ca::generate_self_signed_server_cert;
 use hey_computer::server::health::{IntegrationId, IntegrationStatus};
-use hey_computer::server::nodes::NodeRegistry;
 use hey_computer::server::oauth::pkce_s256_challenge;
-use hey_computer::server::pty_ws::PtyAttachBackend;
-use hey_computer::server::push::{
-    OfflinePushSink, PushPayload, VapidKeys, WebPushSink, decrypt_web_push_payload,
-};
-use hey_computer::server::routing::MultiHostPresenter;
-use hey_computer::store::{self, DeviceRole, Store, WebPushSubscription};
-use p256::SecretKey;
-use p256::elliptic_curve::sec1::ToSec1Point;
-use rand::RngCore;
+use hey_computer::store;
 use rustls::RootCertStore;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_tungstenite::Connector;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use url::Url;
 use webauthn_authenticator_rs::WebauthnAuthenticator;
@@ -117,13 +102,6 @@ struct DashboardHarness {
 
 impl DashboardHarness {
     async fn start(tweak: impl FnOnce(&mut Config, &Path)) -> Self {
-        Self::start_with_pty(tweak, None).await
-    }
-
-    async fn start_with_pty(
-        tweak: impl FnOnce(&mut Config, &Path),
-        pty_backend: Option<Arc<dyn PtyAttachBackend>>,
-    ) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("hc-dash-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -184,7 +162,7 @@ impl DashboardHarness {
                     let _ = shutdown_rx.await;
                 },
                 Some(ready_tx),
-                pty_backend,
+                None,
             )
             .await
         });
@@ -389,21 +367,6 @@ fn write_executable_script(path: &Path, script: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn random_ua_keypair_and_auth() -> (SecretKey, String, String) {
-    let mut raw = [0u8; 32];
-    let sk = loop {
-        rand::rngs::OsRng.fill_bytes(&mut raw);
-        if let Ok(sk) = SecretKey::from_bytes(&raw.into()) {
-            break sk;
-        }
-    };
-    let pub_b64 = URL_SAFE_NO_PAD.encode(sk.public_key().to_sec1_point(false).as_bytes());
-    let mut auth = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut auth);
-    let auth_b64 = URL_SAFE_NO_PAD.encode(auth);
-    (sk, pub_b64, auth_b64)
-}
-
 #[tokio::test]
 async fn static_assets_csp_cache_headers_path_traversal_and_mtls_isolation() {
     let h = DashboardHarness::start(|cfg, dir| {
@@ -417,7 +380,6 @@ async fn static_assets_csp_cache_headers_path_traversal_and_mtls_isolation() {
         )
         .unwrap();
         std::fs::write(assets_dir.join("bundle-abc123.js"), "console.log('ok');").unwrap();
-        std::fs::write(dash_dir.join("sw.js"), "// sw").unwrap();
         std::fs::write(dash_dir.join("manifest.webmanifest"), r#"{"name":"HC"}"#).unwrap();
 
         let secret_outside = dir.join("outside-secret.txt");
@@ -459,7 +421,9 @@ async fn static_assets_csp_cache_headers_path_traversal_and_mtls_isolation() {
             .unwrap();
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));
-        assert!(csp.contains("connect-src 'self' wss://localhost"));
+        assert!(csp.contains("connect-src 'self';"));
+        assert!(csp.contains("worker-src 'none'"));
+        assert!(!csp.contains("wss:"));
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(csp.contains("base-uri 'none'"));
         assert_eq!(
@@ -508,19 +472,35 @@ async fn static_assets_csp_cache_headers_path_traversal_and_mtls_isolation() {
     );
     assert!(asset_resp.text().await.unwrap().contains("console.log"));
 
-    // 3. sw.js & manifest.webmanifest get no-store.
-    for path in ["/sw.js", "/manifest.webmanifest"] {
-        let r = client
-            .get(format!("{}{path}", h.dash_base))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        assert_eq!(
-            r.headers().get("cache-control").unwrap().to_str().unwrap(),
-            "no-store"
-        );
-    }
+    // 3. manifest.webmanifest gets no-store; there is no service worker to serve.
+    let manifest = client
+        .get(format!("{}/manifest.webmanifest", h.dash_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest.status(), StatusCode::OK);
+    assert_eq!(
+        manifest
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    let sw = client
+        .get(format!("{}/sw.js", h.dash_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !sw.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .contains("javascript")
+    );
 
     // 4. Raw un-normalized path traversal over TLS (`GET /../../etc/passwd` and
     //    `GET /%2e%2e/...`) must be rejected with 400 Bad Request, along with
@@ -669,8 +649,6 @@ async fn auth_step_up_gating_integrations_and_sec10_secret_hygiene() {
                 token_url: "https://api.linear.app/oauth/token".to_string(),
             },
         );
-        cfg.server.web_push.enabled = true;
-        cfg.server.web_push.subject = "mailto:ops@example.com".to_string();
     })
     .await;
 
@@ -687,9 +665,6 @@ async fn auth_step_up_gating_integrations_and_sec10_secret_hygiene() {
         ("POST", "/api/v1/integrations/tablet/pair-code"),
         ("POST", "/api/v1/oauth/linear/start"),
         ("POST", "/api/v1/oauth/linear/finish"),
-        ("GET", "/api/v1/push/vapid-key"),
-        ("POST", "/api/v1/push/subscribe"),
-        ("POST", "/api/v1/push/test"),
     ] {
         let req = match method {
             "GET" => client.get(format!("{}{path}", h.dash_base)),
@@ -1470,350 +1445,17 @@ exit 0
     h.stop().await;
 }
 
+/// The browser dashboard is a connections hub only: a fully authenticated,
+/// stepped-up session with a valid Origin and CSRF token still reaches no
+/// request, event-socket or terminal endpoint. The fallback answers each with
+/// its generic 404 JSON, so no handler sits behind these paths any more.
 #[tokio::test]
-async fn web_push_vapid_rfc8291_ssrf_and_offline_sink_delivery() {
-    // 1. Test HTTP endpoints: VAPID key + SSRF rejection + subscribe/unsubscribe.
-    let h = DashboardHarness::start(|cfg, _dir| {
-        cfg.server.web_push.enabled = true;
-        cfg.server.web_push.subject = "mailto:ops@example.com".to_string();
-    })
-    .await;
+async fn removed_dashboard_data_plane_routes_are_not_served() {
+    let h = DashboardHarness::start(|_cfg, _dir| {}).await;
 
     let client = h.client();
-    let (_authn, cookie, csrf) = h.register_and_login(&client).await;
-
-    let vk_resp: serde_json::Value = client
-        .get(format!("{}/api/v1/push/vapid-key", h.dash_base))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(vk_resp["enabled"], true);
-    let pub_key = vk_resp["public_key"].as_str().unwrap();
-    assert_eq!(URL_SAFE_NO_PAD.decode(pub_key).unwrap().len(), 65);
-
-    let vapid_dir = h.state_dir.join("vapid");
-    assert_eq!(
-        std::fs::metadata(vapid_dir.join("vapid.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::metadata(vapid_dir.join("vapid.pub"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o644
-    );
-
-    let (_ua_sk, ua_pub, ua_auth) = random_ua_keypair_and_auth();
-
-    // SSRF targets, NAT64/IPv6 special ranges, and unresolvable domains rejected by POST /api/v1/push/subscribe.
-    for bad_ep in [
-        "http://127.0.0.1:8080/sub",
-        "https://127.0.0.1/sub",
-        "https://10.0.0.1/sub",
-        "https://169.254.169.254/latest/meta-data",
-        "https://metadata.google.internal/computeMetadata/v1/",
-        "https://[::1]/sub",
-        "https://[64:ff9b::169.254.169.254]/sub",
-        "https://[::127.0.0.1]/sub",
-        "https://[2002::1]/sub",
-        "https://[2001:db8::1]/sub",
-        "https://nonexistent.invalid/sub",
-    ] {
-        let r = client
-            .post(format!("{}/api/v1/push/subscribe", h.dash_base))
-            .header("Cookie", &cookie)
-            .header("Origin", &h.origin)
-            .header(CSRF_HEADER, &csrf)
-            .json(&serde_json::json!({
-                "endpoint": bad_ep,
-                "keys": { "p256dh": ua_pub, "auth": ua_auth },
-                "label": "bad",
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status(),
-            StatusCode::BAD_REQUEST,
-            "expected SSRF/DNS rejection for {bad_ep}"
-        );
-    }
-
-    // Oversized p256dh/auth keys rejected pre-decode with 400.
-    let bad_keys = client
-        .post(format!("{}/api/v1/push/subscribe", h.dash_base))
-        .header("Cookie", &cookie)
-        .header("Origin", &h.origin)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({
-            "endpoint": "https://203.0.113.10/sub/oversized",
-            "keys": { "p256dh": "A".repeat(129), "auth": ua_auth },
-            "label": "bad-keys",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_keys.status(), StatusCode::BAD_REQUEST);
-
-    // Valid public HTTPS endpoint accepted and then cleanly deleted.
-    let sub_ok = client
-        .post(format!("{}/api/v1/push/subscribe", h.dash_base))
-        .header("Cookie", &cookie)
-        .header("Origin", &h.origin)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({
-            "endpoint": "https://203.0.113.10/sub/valid-1",
-            "keys": { "p256dh": ua_pub, "auth": ua_auth },
-            "label": "Phone",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sub_ok.status(), StatusCode::OK);
-    assert_eq!(
-        store::list_web_push_subscriptions(&h.state_dir)
-            .unwrap()
-            .len(),
-        1
-    );
-
-    // Hard cap of 32 subscriptions enforced over HTTP (33rd returns 429).
-    for i in 1..store::MAX_WEB_PUSH_SUBSCRIPTIONS {
-        let r = client
-            .post(format!("{}/api/v1/push/subscribe", h.dash_base))
-            .header("Cookie", &cookie)
-            .header("Origin", &h.origin)
-            .header(CSRF_HEADER, &csrf)
-            .json(&serde_json::json!({
-                "endpoint": format!("https://203.0.113.10/sub/cap-{i}"),
-                "keys": { "p256dh": ua_pub, "auth": ua_auth },
-                "label": format!("Dev {i}"),
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-    }
-    let over_cap = client
-        .post(format!("{}/api/v1/push/subscribe", h.dash_base))
-        .header("Cookie", &cookie)
-        .header("Origin", &h.origin)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({
-            "endpoint": "https://203.0.113.10/sub/cap-overflow",
-            "keys": { "p256dh": ua_pub, "auth": ua_auth },
-            "label": "Overflow",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(over_cap.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    // Cleanly delete the original subscription.
-    let unsub = client
-        .delete(format!("{}/api/v1/push/subscribe", h.dash_base))
-        .header("Cookie", &cookie)
-        .header("Origin", &h.origin)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "endpoint": "https://203.0.113.10/sub/valid-1" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unsub.status(), StatusCode::OK);
-    assert_eq!(
-        store::list_web_push_subscriptions(&h.state_dir)
-            .unwrap()
-            .len(),
-        store::MAX_WEB_PUSH_SUBSCRIPTIONS - 1
-    );
-
-    h.stop().await;
-
-    // 2. End-to-end WebPushSink delivery (201 decrypt + 410 stale deletion)
-    //    and MultiHostPresenter offline_queue push trigger against a mock push server.
-    type CapturedPush = (HeaderMap, Vec<u8>);
-
-    #[derive(Clone, Default)]
-    struct MockPushServer {
-        received: Arc<Mutex<Vec<CapturedPush>>>,
-    }
-    let push_state = MockPushServer::default();
-    let push_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let push_addr: SocketAddr = push_listener.local_addr().unwrap();
-    let ps = push_state.clone();
-    let push_app = Router::new()
-        .route(
-            "/ok",
-            post(
-                |State(st): State<MockPushServer>, headers: HeaderMap, body: Bytes| async move {
-                    st.received.lock().unwrap().push((headers, body.to_vec()));
-                    StatusCode::CREATED
-                },
-            ),
-        )
-        .route("/gone", post(|| async { StatusCode::GONE }))
-        .with_state(ps);
-    let push_task = tokio::spawn(async move {
-        let _ = axum::serve(push_listener, push_app).await;
-    });
-
-    let sink_dir = std::env::temp_dir().join(format!(
-        "hc-push-sink-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let _ = std::fs::remove_dir_all(&sink_dir);
-    let (store_handle, _) = Store::open(&sink_dir, &History::default()).unwrap();
-    let vapid = Arc::new(VapidKeys::load_or_init(&sink_dir.join("vapid")).unwrap());
-    let (ua_sk_a, ua_pub_a, ua_auth_a) = random_ua_keypair_and_auth();
-    let (_ua_sk_b, ua_pub_b, ua_auth_b) = random_ua_keypair_and_auth();
-
-    let ep_ok = format!("http://127.0.0.1:{}/ok", push_addr.port());
-    let ep_gone = format!("http://127.0.0.1:{}/gone", push_addr.port());
-    let now_ms = store::unix_timestamp_ms();
-    store_handle
-        .upsert_web_push_subscription(WebPushSubscription {
-            endpoint: ep_ok.clone(),
-            p256dh: ua_pub_a,
-            auth: ua_auth_a.clone(),
-            label: "Active".to_string(),
-            created_at: now_ms,
-            last_success_at: None,
-            failure_count: 0,
-        })
-        .await
-        .unwrap();
-    store_handle
-        .upsert_web_push_subscription(WebPushSubscription {
-            endpoint: ep_gone.clone(),
-            p256dh: ua_pub_b,
-            auth: ua_auth_b,
-            label: "Stale".to_string(),
-            created_at: now_ms,
-            last_success_at: None,
-            failure_count: 0,
-        })
-        .await
-        .unwrap();
-
-    let sink = Arc::new(
-        WebPushSink::new(
-            sink_dir.clone(),
-            store_handle.clone(),
-            Arc::clone(&vapid),
-            "mailto:ops@example.com".to_string(),
-        )
-        .unwrap()
-        .with_allow_loopback_http(true),
-    );
-
-    let test_payload = PushPayload::clamped(
-        "evt-push-1",
-        "completion",
-        "Answer ready",
-        "Summary delivered over RFC 8291.",
-        Some("15".to_string()),
-        Some(42),
-        "/#/threads/15",
-        "hc-completion-15",
-    );
-    let delivered = sink.send_push(&test_payload).await.unwrap();
-    assert_eq!(delivered, 1);
-
-    // Verify 201 payload decrypts cleanly and VAPID header is valid.
-    let captured = push_state.received.lock().unwrap().clone();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0]
-            .0
-            .get("content-encoding")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "aes128gcm"
-    );
-    let auth_hdr = captured[0]
-        .0
-        .get("authorization")
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(auth_hdr.starts_with("vapid t="));
-    assert!(auth_hdr.contains(&format!(", k={}", vapid.public_key_b64url())));
-
-    let decrypted = decrypt_web_push_payload(&ua_sk_a, &ua_auth_a, &captured[0].1).unwrap();
-    let decoded: PushPayload = serde_json::from_slice(&decrypted).unwrap();
-    assert_eq!(decoded, test_payload);
-
-    // Verify stale 410 subscription was deleted and active subscription recorded last_success_at.
-    let remaining = store::list_web_push_subscriptions(&sink_dir).unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].endpoint, ep_ok);
-    assert!(remaining[0].last_success_at.is_some());
-    assert_eq!(remaining[0].failure_count, 0);
-
-    // Verify MultiHostPresenter triggers OfflinePushSink when queuing offline!
-    let nodes = Arc::new(NodeRegistry::new(store_handle.clone(), Policy::default()));
-    let router = MultiHostPresenter::new(Arc::new(NoopPresenter), nodes).with_push_sink(sink);
-    router.record_turn_origin(88, 880, Some("offline-dev".to_string()));
-    router.present(Presentation::ThreadComplete {
-        conversation_id: 88,
-        turn_id: 880,
-        request: "run build".to_string(),
-        text: "Build passed".to_string(),
-        denied: Vec::new(),
-        profile: None,
-        project_slug: None,
-        widgets: Vec::new(),
-        icons: Vec::new(),
-        elapsed: Duration::from_secs(90),
-        is_voice: false,
-        fast_return_secs: 30.0,
-    });
-    assert_eq!(router.offline_queue_len(), 1);
-
-    let mut received_second = false;
-    for _ in 0..40 {
-        if push_state.received.lock().unwrap().len() >= 2 {
-            received_second = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        received_second,
-        "MultiHostPresenter did not trigger offline WebPushSink"
-    );
-    let second_body = push_state.received.lock().unwrap()[1].1.clone();
-    let dec2 = decrypt_web_push_payload(&ua_sk_a, &ua_auth_a, &second_body).unwrap();
-    let p2: PushPayload = serde_json::from_slice(&dec2).unwrap();
-    assert_eq!(p2.kind, "completion");
-    assert_eq!(p2.turn_id, Some(880));
-
-    store_handle.shutdown().await;
-    push_task.abort();
-    let _ = std::fs::remove_dir_all(&sink_dir);
-}
-
-#[tokio::test]
-async fn live_dashboard_events_stream_over_web_session_ws() {
-    let h = DashboardHarness::start(|cfg, dir| {
-        cfg.server.integrations.claude_oauth_token_file = Some(dir.join("claude-token"));
-    })
-    .await;
-
-    let client = h.client();
-    // Verify compile-time embedded assets (`rust-embed` from `dashboard/dist`) serve cleanly.
+    // Compile-time embedded assets (`rust-embed` from `dashboard/dist`) still serve,
+    // but there is no service worker among them.
     let emb_root = client
         .get(format!("{}/", h.dash_base))
         .send()
@@ -1827,315 +1469,111 @@ async fn live_dashboard_events_stream_over_web_session_ws() {
             .unwrap()
             .contains("Hey Computer Dashboard")
     );
-    let emb_sw = client
-        .get(format!("{}/sw.js", h.dash_base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(emb_sw.status(), StatusCode::OK);
     let emb_manifest = client
         .get(format!("{}/manifest.webmanifest", h.dash_base))
         .send()
         .await
         .unwrap();
     assert_eq!(emb_manifest.status(), StatusCode::OK);
-
-    let (_authn, cookie, csrf) = h.register_and_login(&client).await;
-
-    // Connect WebSocket to /api/v1/ws with authenticated Passkey session cookie + Origin.
-    let ws_url = format!(
-        "wss://127.0.0.1:{}/api/v1/ws",
-        h.handles.dashboard_addr.unwrap().port()
-    );
-    let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
-    req.headers_mut()
-        .insert("Origin", h.origin.parse().unwrap());
-
-    let connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
-            .await
-            .unwrap();
-
-    // First frame must be Hello with role Web.
-    let first = ws.next().await.unwrap().unwrap();
-    let WsMessage::Text(hello_txt) = first else {
-        panic!("expected Text Hello frame");
-    };
-    let hello: WsServerFrame = serde_json::from_str(&hello_txt).unwrap();
-    assert!(matches!(
-        hello,
-        WsServerFrame::Hello {
-            role: Some(DeviceRole::Web),
-            ..
-        }
-    ));
-
-    // Trigger HealthChanged via Claude token update, MemoryChanged via MemoryReload,
-    // and ThreadsChanged via a quick Ask RPC.
-    let r = client
-        .post(format!("{}/api/v1/integrations/claude/token", h.dash_base))
-        .header("Cookie", &cookie)
-        .header("Origin", &h.origin)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "token": "live-ws-test-token" }))
+    let emb_sw = client
+        .get(format!("{}/sw.js", h.dash_base))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(emb_sw.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !emb_sw
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .contains("javascript")
+    );
 
-    let _ = ipc::request(&h.socket, &Request::MemoryReload)
+    let (mut authn, cookie, csrf) = h.register_and_login(&client).await;
+    h.perform_step_up(&client, &mut authn, &cookie, &csrf).await;
+    let status: serde_json::Value = client
+        .get(format!("{}/api/v1/auth/status", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    let _ = ipc::request(&h.socket, &Request::ScheduleReload)
-        .await
-        .unwrap();
-    let _ = ipc::request(
-        &h.socket,
-        &Request::Ask {
-            text: "ping".to_string(),
-            wait: true,
-            new: true,
-            profile: None,
-            suppress_token: None,
-            attachments: vec![],
-            source: hey_computer::protocol::InputSource::Cli,
-            reply_to: None,
-            interrupt: false,
-            thread_hop: 0,
-            stream: false,
-            distill: false,
-            schedule_id: None,
-            automated: false,
-            project: None,
-            caller: None,
-            caller_cwd: None,
-            depth: 0,
-            orchestrated_session_id: None,
-            origin: None,
-        },
-    )
-    .await
-    .unwrap();
+    assert_eq!(status["authenticated"], true);
+    assert_eq!(status["step_up_active"], true);
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline
-        && !(seen.contains("health_changed")
-            && seen.contains("memory_changed")
-            && seen.contains("schedules_changed")
-            && seen.contains("threads_changed"))
-    {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
-            Ok(Some(Ok(WsMessage::Text(txt)))) => {
-                if let Ok(WsServerFrame::DashboardEvent { event }) =
-                    serde_json::from_str::<WsServerFrame>(&txt)
-                {
-                    let name = match event {
-                        DashboardEvent::ThreadsChanged => "threads_changed",
-                        DashboardEvent::HealthChanged => "health_changed",
-                        DashboardEvent::DevicesChanged => "devices_changed",
-                        DashboardEvent::DraftsChanged => "drafts_changed",
-                        DashboardEvent::AuditAppended => "audit_appended",
-                        DashboardEvent::CodingChanged => "coding_changed",
-                        DashboardEvent::SchedulesChanged => "schedules_changed",
-                        DashboardEvent::MemoryChanged => "memory_changed",
-                    };
-                    seen.insert(name.to_string());
-                }
-            }
-            _ => break,
-        }
+    let assert_fallback_404 = |path: &str, status: StatusCode, body: &[u8]| {
+        assert_eq!(status, StatusCode::NOT_FOUND, "path={path}");
+        let body: serde_json::Value = serde_json::from_slice(body)
+            .unwrap_or_else(|e| panic!("path={path}: non-JSON 404 body: {e}"));
+        assert_eq!(body["type"], "error", "path={path}");
+        assert_eq!(body["message"], "not found", "path={path}");
+    };
+
+    let rpc_body = serde_json::to_vec(&Request::ScheduleReload).unwrap();
+    for path in ["/api/v1/rpc", "/api/v1/rpc/ndjson"] {
+        let r = client
+            .post(format!("{}{path}", h.dash_base))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .header("content-type", "application/json")
+            .body(rpc_body.clone())
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        let body = r.bytes().await.unwrap();
+        assert_fallback_404(path, status, &body);
     }
 
-    assert!(seen.contains("health_changed"), "seen={seen:?}");
-    assert!(seen.contains("memory_changed"), "seen={seen:?}");
-    assert!(seen.contains("schedules_changed"), "seen={seen:?}");
-    assert!(seen.contains("threads_changed"), "seen={seen:?}");
+    let port = h.handles.dashboard_addr.unwrap().port();
+    for path in ["/api/v1/ws", "/api/v1/coding/1/pty?cols=80&rows=24"] {
+        let mut req = format!("wss://127.0.0.1:{port}{path}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        req.headers_mut()
+            .insert("Origin", h.origin.parse().unwrap());
+        req.headers_mut().insert(CSRF_HEADER, csrf.parse().unwrap());
+        let connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
+        match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+            .await
+        {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_fallback_404(
+                    path,
+                    resp.status(),
+                    resp.body().as_deref().unwrap_or_default(),
+                );
+            }
+            Err(e) => panic!("path={path}: expected an HTTP 404 handshake refusal, got {e}"),
+            Ok(_) => panic!("path={path}: WebSocket upgrade must not be served"),
+        }
+    }
 
     h.stop().await;
 }
 
 #[tokio::test]
-async fn ws_dynamic_step_up_recheck_logout_close_pty_logout_and_rate_limits() {
-    let fake_pty = Arc::new(
-        FakeSandboxBackend::new(SandboxConfig::default()).with_pty_command(vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "printf 'PTY_READY\\n'; sleep 30".to_string(),
-        ]),
-    );
-
-    let h = DashboardHarness::start_with_pty(
-        |cfg, _dir| {
-            cfg.server.web_push.enabled = true;
-            cfg.server.web_push.subject = "mailto:ops@example.com".to_string();
-        },
-        Some(fake_pty),
-    )
-    .await;
+async fn logout_revokes_web_session_and_auth_routes_are_rate_limited() {
+    let h = DashboardHarness::start(|_cfg, _dir| {}).await;
 
     let client = h.client();
-    let (mut authn, cookie, csrf) = h.register_and_login(&client).await;
+    let (_authn, cookie, csrf) = h.register_and_login(&client).await;
 
-    // 1. Connect to /api/v1/ws while step-up is active.
-    let ws_url = format!(
-        "wss://127.0.0.1:{}/api/v1/ws",
-        h.handles.dashboard_addr.unwrap().port()
-    );
-    let mut req = ws_url.clone().into_client_request().unwrap();
-    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
-    req.headers_mut()
-        .insert("Origin", h.origin.parse().unwrap());
-    let connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
-            .await
-            .unwrap();
-    // Consume Hello.
-    let _ = ws.next().await.unwrap().unwrap();
+    let before = client
+        .get(format!("{}/api/v1/devices", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
 
-    // Send ScheduleAdd while step-up is active -> succeeds!
-    let add_ok = WsClientFrame::Request {
-        req_id: "sched-1".to_string(),
-        request: Box::new(Request::ScheduleAdd {
-            name: "ws-stepup-ok".to_string(),
-            schedule_spec: "every 1h".to_string(),
-            prompt: "ping".to_string(),
-            profile: String::new(),
-            script: String::new(),
-            no_agent: false,
-            suppress_token: None,
-            failure_deliver: store::FailureDeliver::Log,
-            max_runs: None,
-            expires_at: None,
-        }),
-    };
-    ws.send(WsMessage::Text(
-        serde_json::to_string(&add_ok).unwrap().into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut got_schedule = false;
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if let WsMessage::Text(txt) = msg
-            && let Ok(frame) = serde_json::from_str::<WsServerFrame>(&txt)
-        {
-            match frame {
-                WsServerFrame::Reply { req_id, reply } if req_id == "sched-1" => {
-                    assert!(
-                        matches!(*reply, Reply::Schedule { .. }),
-                        "expected Schedule reply, got {reply:?}"
-                    );
-                    got_schedule = true;
-                }
-                WsServerFrame::Done { req_id } if req_id == "sched-1" => break,
-                _ => {}
-            }
-        }
-    }
-    assert!(got_schedule);
-
-    // 2. Expire step_up_until in SQLite WITHOUT reconnecting WebSocket!
-    h.expire_all_step_ups();
-
-    // Send another ScheduleAdd on the SAME WebSocket -> MUST be denied dynamically!
-    let add_denied = WsClientFrame::Request {
-        req_id: "sched-2".to_string(),
-        request: Box::new(Request::ScheduleAdd {
-            name: "ws-stepup-denied".to_string(),
-            schedule_spec: "every 1h".to_string(),
-            prompt: "ping".to_string(),
-            profile: String::new(),
-            script: String::new(),
-            no_agent: false,
-            suppress_token: None,
-            failure_deliver: store::FailureDeliver::Log,
-            max_runs: None,
-            expires_at: None,
-        }),
-    };
-    ws.send(WsMessage::Text(
-        serde_json::to_string(&add_denied).unwrap().into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut got_stepup_err = false;
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if let WsMessage::Text(txt) = msg
-            && let Ok(frame) = serde_json::from_str::<WsServerFrame>(&txt)
-        {
-            match frame {
-                WsServerFrame::Reply { req_id, reply } if req_id == "sched-2" => match *reply {
-                    Reply::Error { message } => {
-                        assert!(
-                            message.to_lowercase().contains("step-up"),
-                            "expected step-up denial, got: {message}"
-                        );
-                        got_stepup_err = true;
-                    }
-                    other => panic!("expected Error after step-up expiry, got {other:?}"),
-                },
-                WsServerFrame::Done { req_id } if req_id == "sched-2" => break,
-                _ => {}
-            }
-        }
-    }
-    assert!(got_stepup_err);
-
-    // 3. Re-step-up and also open an active dashboard PTY on the same session,
-    //    then call POST /api/v1/auth/logout -> BOTH /api/v1/ws AND /api/v1/coding/{id}/pty
-    //    MUST close immediately with WebSocket code 4401!
-    h.perform_step_up(&client, &mut authn, &cookie, &csrf).await;
-
-    let pty_url = format!(
-        "wss://127.0.0.1:{}/api/v1/coding/cs-logout-test/pty?cols=80&rows=24",
-        h.handles.dashboard_addr.unwrap().port()
-    );
-    let mut pty_req = pty_url.into_client_request().unwrap();
-    pty_req
-        .headers_mut()
-        .insert("Cookie", cookie.parse().unwrap());
-    pty_req
-        .headers_mut()
-        .insert("Origin", h.origin.parse().unwrap());
-    let pty_connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
-    let (mut pty_ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(pty_req, None, false, Some(pty_connector))
-            .await
-            .unwrap();
-
-    // Confirm PTY is live and emitting output.
-    let mut saw_ready = false;
-    for _ in 0..10 {
-        let m = tokio::time::timeout(Duration::from_secs(3), pty_ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if let WsMessage::Binary(b) = m
-            && String::from_utf8_lossy(&b).contains("PTY_READY")
-        {
-            saw_ready = true;
-            break;
-        }
-    }
-    assert!(saw_ready, "PTY did not emit PTY_READY");
-
-    // Now log out!
+    // 1. Logout revokes the session server-side: the old cookie is refused afterwards
+    //    and the stored row carries `revoked_at`.
     let logout_resp = client
         .post(format!("{}/api/v1/auth/logout", h.dash_base))
         .header("Cookie", &cookie)
@@ -2146,51 +1584,40 @@ async fn ws_dynamic_step_up_recheck_logout_close_pty_logout_and_rate_limits() {
         .unwrap();
     assert_eq!(logout_resp.status(), StatusCode::OK);
 
-    // /api/v1/ws must immediately receive Close(4401).
-    let mut ws_closed_4401 = false;
-    let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < ws_deadline {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
-            Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
-                assert_eq!(u16::from(cf.code), 4401, "unexpected WS close code");
-                ws_closed_4401 = true;
-                break;
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => break,
-        }
+    let after = client
+        .get(format!("{}/api/v1/devices", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    let status: serde_json::Value = client
+        .get(format!("{}/api/v1/auth/status", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["authenticated"], false);
+    {
+        let conn = rusqlite::Connection::open(h.state_dir.join(store::DB_FILE)).unwrap();
+        let live: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM web_sessions WHERE revoked_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(live, 0, "logout must revoke the stored session");
     }
-    assert!(
-        ws_closed_4401,
-        "/api/v1/ws did not close with 4401 on logout"
-    );
-
-    // /api/v1/coding/{id}/pty must immediately receive Close(4401).
-    let mut pty_closed_4401 = false;
-    let pty_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < pty_deadline {
-        match tokio::time::timeout(Duration::from_millis(500), pty_ws.next()).await {
-            Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
-                assert_eq!(u16::from(cf.code), 4401, "unexpected PTY close code");
-                pty_closed_4401 = true;
-                break;
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => break,
-        }
-    }
-    assert!(
-        pty_closed_4401,
-        "/api/v1/coding/{{id}}/pty did not close with 4401 on logout"
-    );
 
     h.stop().await;
 
-    // 4. Verify rate limiter applies to /api/v1/auth/step-up/start and /api/v1/push/test.
+    // 2. Verify rate limiter applies to /api/v1/auth/step-up/start and /api/v1/oauth/{provider}/start.
     let h_rl = DashboardHarness::start(|cfg, _dir| {
         cfg.server.auth_rate_limit_per_min = 6;
-        cfg.server.web_push.enabled = true;
-        cfg.server.web_push.subject = "mailto:ops@example.com".to_string();
     })
     .await;
     let rl_client = h_rl.client();
@@ -2217,8 +1644,8 @@ async fn ws_dynamic_step_up_recheck_logout_close_pty_logout_and_rate_limits() {
         "/api/v1/auth/step-up/start was not rate limited"
     );
 
-    let push_test_rl = rl_client
-        .post(format!("{}/api/v1/push/test", h_rl.dash_base))
+    let oauth_start_rl = rl_client
+        .post(format!("{}/api/v1/oauth/linear/start", h_rl.dash_base))
         .header("Cookie", &cookie2)
         .header("Origin", &h_rl.origin)
         .header(CSRF_HEADER, &csrf2)
@@ -2226,9 +1653,9 @@ async fn ws_dynamic_step_up_recheck_logout_close_pty_logout_and_rate_limits() {
         .await
         .unwrap();
     assert_eq!(
-        push_test_rl.status(),
+        oauth_start_rl.status(),
         StatusCode::TOO_MANY_REQUESTS,
-        "/api/v1/push/test must be rate limited"
+        "/api/v1/oauth/{{provider}}/start must be rate limited"
     );
 
     h_rl.stop().await;
@@ -2513,7 +1940,7 @@ exit 0
 }
 
 #[tokio::test]
-async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_broadcasts_health() {
+async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_invalidates_health() {
     let h = DashboardHarness::start(|cfg, dir| {
         cfg.agent.warm_start = false;
         let mock_agy = dir.join("mock-agy-login.sh");
@@ -2546,23 +1973,7 @@ async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_broadcasts_healt
         .expect("agy row present");
     assert_eq!(agy_before["state"], "offline");
 
-    // 2. Subscribe to /api/v1/ws to observe live DashboardEvent::HealthChanged.
-    let ws_url = format!(
-        "wss://127.0.0.1:{}/api/v1/ws",
-        h.handles.dashboard_addr.unwrap().port()
-    );
-    let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
-    req.headers_mut()
-        .insert("Origin", h.origin.parse().unwrap());
-    let connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
-    let (mut ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
-            .await
-            .unwrap();
-    let _hello = ws.next().await.unwrap().unwrap();
-
-    // 3. Complete headless agy login start + finish.
+    // 2. Complete headless agy login start + finish.
     let start_resp = client
         .post(format!(
             "{}/api/v1/integrations/agy/login/start",
@@ -2590,27 +2001,8 @@ async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_broadcasts_healt
         .unwrap();
     assert_eq!(finish_resp.status(), StatusCode::OK);
 
-    // 4. Verify HealthChanged was broadcast over /api/v1/ws and agy is now Ok.
-    let mut saw_health_changed = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !saw_health_changed {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
-            Ok(Some(Ok(WsMessage::Text(txt)))) => {
-                if let Ok(WsServerFrame::DashboardEvent {
-                    event: DashboardEvent::HealthChanged,
-                }) = serde_json::from_str::<WsServerFrame>(&txt)
-                {
-                    saw_health_changed = true;
-                }
-            }
-            _ => break,
-        }
-    }
-    assert!(
-        saw_health_changed,
-        "expected DashboardEvent::HealthChanged after headless agy login"
-    );
-
+    // 3. The health cache was invalidated: agy reads Ok at once, not the cached
+    //    Offline row from step 1.
     let health_after: serde_json::Value = client
         .get(format!("{}/api/v1/integrations/health", h.dash_base))
         .header("Cookie", &cookie)

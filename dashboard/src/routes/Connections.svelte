@@ -38,7 +38,7 @@
     IntegrationStatus,
     PairEvent,
   } from '../lib/types';
-  import { dashboardWs } from '../lib/ws';
+  import { startVisiblePolling } from '../lib/poll';
 
   interface Props {
     routeParams: URLSearchParams;
@@ -140,7 +140,7 @@
   let oauthBusyId = $state<string | null>(null);
 
   let clockTimer: ReturnType<typeof setInterval> | null = null;
-  let unsubWs: (() => void) | null = null;
+  let stopPolling: (() => void) | null = null;
 
   let counts = $derived.by(() => {
     let ok = 0;
@@ -815,11 +815,8 @@
     clockTimer = setInterval(() => {
       nowMs = Date.now();
     }, 1000);
-    unsubWs = dashboardWs.onDashboardEvent((ev) => {
-      if (ev === 'health_changed') {
-        void loadHealth(false, false);
-      }
-    });
+    // No `refresh`: the server caches health for 10 s; a forced refresh re-probes external services.
+    stopPolling = startVisiblePolling(() => loadHealth(false, false), 30_000);
   });
 
   onDestroy(() => {
@@ -834,7 +831,8 @@
       void cancelPlatformPair(plat, { allowStepUpRetry: false }).catch(() => {});
     }
     if (clockTimer !== null) clearInterval(clockTimer);
-    unsubWs?.();
+    stopPolling?.();
+    stopPolling = null;
     // Clear all sensitive in-memory credential / token / code buffers on unmount.
     agyCode = '';
     agyAuthorizeUrl = null;
