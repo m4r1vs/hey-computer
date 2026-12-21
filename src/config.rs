@@ -297,6 +297,8 @@ pub struct ServerIntegrationsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_oauth_token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spotify_credentials_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_dbus_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agy_login_cmd: Vec<String>,
@@ -329,6 +331,7 @@ impl Default for ServerIntegrationsConfig {
     fn default() -> Self {
         Self {
             claude_oauth_token_file: None,
+            spotify_credentials_file: None,
             agy_dbus_addr: None,
             agy_login_cmd: Vec::new(),
             bridge_socket: None,
@@ -545,6 +548,10 @@ impl ServerConfig {
             (
                 "server.integrations.claude_oauth_token_file",
                 &self.integrations.claude_oauth_token_file,
+            ),
+            (
+                "server.integrations.spotify_credentials_file",
+                &self.integrations.spotify_credentials_file,
             ),
             (
                 "server.integrations.bridge_socket",
@@ -4017,6 +4024,7 @@ mod tests {
 
             [server.integrations]
             claude_oauth_token_file = "/run/secrets/claude-oauth"
+            spotify_credentials_file = "/var/lib/hey-computer/.cache/spotify-player/credentials.json"
             vpn_gitlab_health_url = "https://git.example.com/-/health"
             vpn_gitlab_login_url = "https://sso.example.com/login"
             obsidian_vault_dir = "/var/lib/hey-computer/vault"
@@ -4074,6 +4082,19 @@ mod tests {
         bad_trav.server.integrations.claude_oauth_token_file =
             Some(PathBuf::from("/run/secrets/../etc/shadow"));
         assert!(bad_trav.validate().is_err());
+
+        // Relative and traversal spotify_credentials_file rejected.
+        let mut bad_spotify_rel = valid.clone();
+        bad_spotify_rel.server.integrations.spotify_credentials_file =
+            Some(PathBuf::from("relative/spotify/credentials.json"));
+        assert!(bad_spotify_rel.validate().is_err());
+
+        let mut bad_spotify_trav = valid.clone();
+        bad_spotify_trav
+            .server
+            .integrations
+            .spotify_credentials_file = Some(PathBuf::from("/var/lib/hc/../etc/passwd"));
+        assert!(bad_spotify_trav.validate().is_err());
 
         // Invalid vpn_gitlab_health_url scheme rejected.
         let mut bad_vpn = valid.clone();

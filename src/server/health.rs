@@ -5,7 +5,10 @@
 //! preserving `SEC-10`: zero tokens, secrets, or pairing codes ever appear in
 //! [`IntegrationStatus`] payloads or logs.
 
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -30,6 +33,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
 const EXPIRING_SOON_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_TOKEN_INSPECT_BYTES: u64 = 128 * 1024;
+const MAX_MCP_OAUTH_INSPECT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Canonical identifier for each of the 11 monitored integrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -148,8 +152,8 @@ pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<Integrat
         probe_agy(svc, now_ms),
         probe_claude(svc, now_ms),
         probe_google_workspace(svc, now_ms),
-        probe_oauth_integration(svc, IntegrationId::Linear, "Linear", &["linear"], now_ms),
-        probe_oauth_integration(svc, IntegrationId::Spotify, "Spotify", &["spotify"], now_ms),
+        probe_linear(svc, now_ms),
+        probe_spotify(svc, now_ms),
         probe_messengers(svc, now_ms),
         probe_tablet(svc, now_ms),
         probe_vpn_gitlab(svc, now_ms),
@@ -424,6 +428,360 @@ fn inspect_google_workspace_credentials_dir(
             action_url: None,
             last_checked_ms: now_ms,
         }
+    }
+}
+
+async fn probe_linear(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
+    if svc.config.server.oauth.contains_key("linear") {
+        return probe_oauth_integration(svc, IntegrationId::Linear, "Linear", &["linear"], now_ms)
+            .await;
+    }
+
+    let cfg = svc.config.clone();
+    let sd = svc.state_dir.clone();
+    tokio::task::spawn_blocking(move || inspect_linear_mcp(&cfg, &sd, now_ms))
+        .await
+        .unwrap_or_else(|_| IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::Warn,
+            summary: "Linear MCP OAuth inspection failed".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::AgyLogin,
+            action_url: None,
+            last_checked_ms: now_ms,
+        })
+}
+
+fn find_enabled_linear_mcp_server(
+    config: &crate::config::Config,
+) -> Option<(&str, &crate::config::McpServer)> {
+    if let Some((name, server)) = config.mcp.get_key_value("linear")
+        && server.enabled
+    {
+        return Some((name.as_str(), server));
+    }
+    config.mcp.iter().find_map(|(name, server)| {
+        if server.enabled
+            && (name.eq_ignore_ascii_case("linear")
+                || server.url.to_ascii_lowercase().contains("linear.app"))
+        {
+            Some((name.as_str(), server))
+        } else {
+            None
+        }
+    })
+}
+
+enum McpTokenEntryStatus {
+    Found { expires_at_ms: Option<i64> },
+    Missing,
+    Unreadable,
+}
+
+/// Strictly read-only metadata lookup for a single MCP server entry inside
+/// `mcp_oauth_tokens.json` (`<state_dir>/agy/antigravity-cli/mcp_oauth_tokens.json`
+/// or `config.agent.mcp_oauth_tokens_file`). Checks only key presence and
+/// expiry metadata — NEVER retains, logs, or returns token strings (`SEC-10`).
+fn inspect_mcp_oauth_token_entry(
+    config: &crate::config::Config,
+    state_dir: &Path,
+    server_url: &str,
+) -> McpTokenEntryStatus {
+    let mut candidates = vec![
+        state_dir
+            .join("agy")
+            .join("antigravity-cli")
+            .join("mcp_oauth_tokens.json"),
+    ];
+    if !config.agent.mcp_oauth_tokens_file.as_os_str().is_empty() {
+        candidates.push(config.agent.mcp_oauth_tokens_file.clone());
+    }
+
+    let target_url = server_url.trim().trim_end_matches('/');
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut had_unreadable = false;
+
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_files.insert(canonical) {
+            continue;
+        }
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&path)
+        else {
+            had_unreadable = true;
+            continue;
+        };
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            had_unreadable = true;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if Read::by_ref(&mut file)
+            .take(MAX_MCP_OAUTH_INSPECT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_MCP_OAUTH_INSPECT_BYTES
+        {
+            had_unreadable = true;
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            had_unreadable = true;
+            continue;
+        };
+        let Some(root) = parsed.as_object() else {
+            had_unreadable = true;
+            continue;
+        };
+
+        let mut matched: Option<Option<i64>> = None;
+        for (url, entry) in root {
+            let normalized = url.trim().trim_end_matches('/');
+            let is_match = if !target_url.is_empty() {
+                normalized == target_url
+            } else {
+                normalized.to_ascii_lowercase().contains("linear.app")
+            };
+            if !is_match {
+                continue;
+            }
+            let Some(entry_obj) = entry.as_object() else {
+                continue;
+            };
+            let token_obj = entry_obj
+                .get("token")
+                .and_then(serde_json::Value::as_object)
+                .unwrap_or(entry_obj);
+            if token_obj.is_empty() {
+                continue;
+            }
+            let expires_at_ms = extract_expiry_ms(token_obj, None).filter(|&ms| ms > 0);
+            matched = Some(expires_at_ms);
+            break;
+        }
+
+        // Explicitly drop parsed JSON value before returning metadata only.
+        drop(parsed);
+
+        if let Some(expires_at_ms) = matched {
+            return McpTokenEntryStatus::Found { expires_at_ms };
+        }
+    }
+
+    if had_unreadable {
+        McpTokenEntryStatus::Unreadable
+    } else {
+        McpTokenEntryStatus::Missing
+    }
+}
+
+fn inspect_linear_mcp(
+    config: &crate::config::Config,
+    state_dir: &Path,
+    now_ms: i64,
+) -> IntegrationStatus {
+    let Some((server_name, server)) = find_enabled_linear_mcp_server(config) else {
+        return IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::Unconfigured,
+            summary: "Not configured".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::None,
+            action_url: None,
+            last_checked_ms: now_ms,
+        };
+    };
+
+    let warnings = crate::mcp::inspect_mcp_oauth_warnings(config, state_dir);
+    let entry_status = inspect_mcp_oauth_token_entry(config, state_dir, &server.url);
+    let expires_at_ms = match entry_status {
+        McpTokenEntryStatus::Found { expires_at_ms } => expires_at_ms,
+        McpTokenEntryStatus::Missing | McpTokenEntryStatus::Unreadable => None,
+    };
+
+    let linear_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|w| {
+            w.server.eq_ignore_ascii_case(server_name)
+                || w.server.to_ascii_lowercase().contains("linear")
+        })
+        .collect();
+
+    let has_auth_required = linear_warnings.iter().any(|w| {
+        matches!(
+            w.kind,
+            McpOAuthWarningKind::MissingToken
+                | McpOAuthWarningKind::TokenExpired
+                | McpOAuthWarningKind::RefreshFailed
+        )
+    });
+    if has_auth_required {
+        return IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::AuthRequired,
+            summary: "Re-authenticate Linear MCP token".to_string(),
+            expires_at_ms,
+            action_kind: IntegrationActionKind::AgyLogin,
+            action_url: None,
+            last_checked_ms: now_ms,
+        };
+    }
+
+    let has_missing_refresh = linear_warnings
+        .iter()
+        .any(|w| w.kind == McpOAuthWarningKind::MissingRefreshToken);
+    if has_missing_refresh {
+        return IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::Warn,
+            summary: "Linear MCP token missing refresh token".to_string(),
+            expires_at_ms,
+            action_kind: IntegrationActionKind::AgyLogin,
+            action_url: None,
+            last_checked_ms: now_ms,
+        };
+    }
+
+    match entry_status {
+        McpTokenEntryStatus::Found { expires_at_ms } => IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::Ok,
+            summary: "Authenticated via MCP OAuth".to_string(),
+            expires_at_ms,
+            action_kind: IntegrationActionKind::None,
+            action_url: None,
+            last_checked_ms: now_ms,
+        },
+        McpTokenEntryStatus::Missing => IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::AuthRequired,
+            summary: "Re-authenticate Linear MCP token".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::AgyLogin,
+            action_url: None,
+            last_checked_ms: now_ms,
+        },
+        McpTokenEntryStatus::Unreadable => IntegrationStatus {
+            id: IntegrationId::Linear,
+            name: "Linear".to_string(),
+            state: IntegrationState::Warn,
+            summary: "MCP OAuth token file unreadable".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::AgyLogin,
+            action_url: None,
+            last_checked_ms: now_ms,
+        },
+    }
+}
+
+async fn probe_spotify(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
+    if svc.config.server.oauth.contains_key("spotify") {
+        return probe_oauth_integration(
+            svc,
+            IntegrationId::Spotify,
+            "Spotify",
+            &["spotify"],
+            now_ms,
+        )
+        .await;
+    }
+
+    let creds_path = svc
+        .config
+        .server
+        .integrations
+        .spotify_credentials_file
+        .clone();
+
+    tokio::task::spawn_blocking(move || {
+        inspect_spotify_credentials_fallback(creds_path.as_deref(), now_ms)
+    })
+    .await
+    .unwrap_or_else(|_| IntegrationStatus {
+        id: IntegrationId::Spotify,
+        name: "Spotify".to_string(),
+        state: IntegrationState::Warn,
+        summary: "Spotify credentials file unreadable".to_string(),
+        expires_at_ms: None,
+        action_kind: IntegrationActionKind::None,
+        action_url: None,
+        last_checked_ms: now_ms,
+    })
+}
+
+fn inspect_spotify_credentials_fallback(path: Option<&Path>, now_ms: i64) -> IntegrationStatus {
+    let Some(path) = path else {
+        return IntegrationStatus {
+            id: IntegrationId::Spotify,
+            name: "Spotify".to_string(),
+            state: IntegrationState::Unconfigured,
+            summary: "Not configured".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::None,
+            action_url: None,
+            last_checked_ms: now_ms,
+        };
+    };
+    inspect_spotify_credentials_file(path, now_ms)
+}
+
+/// Strictly metadata-only inspection of `spotify-player`'s `credentials.json`.
+/// Uses `fs::symlink_metadata` exclusively — rejects symlinks and non-regular
+/// files, and NEVER opens, reads, logs, or returns file contents (`SEC-10`).
+fn inspect_spotify_credentials_file(path: &Path, now_ms: i64) -> IntegrationStatus {
+    let (state, summary) = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                (
+                    IntegrationState::Warn,
+                    "Spotify credentials path must be a regular file (symlink rejected)",
+                )
+            } else if !ft.is_file() {
+                (
+                    IntegrationState::Warn,
+                    "Spotify credentials path is not a regular file",
+                )
+            } else if meta.len() == 0 {
+                (
+                    IntegrationState::AuthRequired,
+                    "Authenticate spotify-player credentials",
+                )
+            } else {
+                (IntegrationState::Ok, "Authenticated via spotify-player")
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            IntegrationState::AuthRequired,
+            "Authenticate spotify-player credentials",
+        ),
+        Err(_) => (
+            IntegrationState::Warn,
+            "Spotify credentials file unreadable",
+        ),
+    };
+
+    IntegrationStatus {
+        id: IntegrationId::Spotify,
+        name: "Spotify".to_string(),
+        state,
+        summary: summary.to_string(),
+        expires_at_ms: None,
+        action_kind: IntegrationActionKind::None,
+        action_url: None,
+        last_checked_ms: now_ms,
     }
 }
 
@@ -1341,6 +1699,291 @@ mod tests {
             state_dir.join("google-workspace-mcp").join("credentials")
         );
         assert!(!via_mcp);
+    }
+
+    #[test]
+    fn linear_mcp_fallback_probe_states_and_secret_hygiene() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-health-linear-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let now_ms = store::unix_timestamp_ms();
+
+        // 1. No Linear MCP server -> Unconfigured.
+        let mut cfg = crate::config::Config::default();
+        let uncfg = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(uncfg.id, IntegrationId::Linear);
+        assert_eq!(uncfg.state, IntegrationState::Unconfigured);
+        assert_eq!(uncfg.summary, "Not configured");
+
+        // Disabled Linear MCP server -> still Unconfigured.
+        cfg.mcp.insert(
+            "linear".to_string(),
+            crate::config::McpServer {
+                enabled: false,
+                url: "https://mcp.linear.app/mcp".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            inspect_linear_mcp(&cfg, &dir, now_ms).state,
+            IntegrationState::Unconfigured
+        );
+
+        // 2. Enabled Linear MCP server with missing token file -> AuthRequired.
+        cfg.mcp.get_mut("linear").unwrap().enabled = true;
+        let missing = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(missing.state, IntegrationState::AuthRequired);
+        assert_eq!(missing.summary, "Re-authenticate Linear MCP token");
+        assert_eq!(missing.action_kind, IntegrationActionKind::AgyLogin);
+
+        // 3. Valid token entry via config.agent.mcp_oauth_tokens_file -> Ok + expiry + SEC-10.
+        let tokens_path = dir.join("mcp_oauth_tokens.json");
+        cfg.agent.mcp_oauth_tokens_file = tokens_path.clone();
+        let access_canary = "LIN-ACCESS-CANARY-SECRET-111";
+        let refresh_canary = "LIN-REFRESH-CANARY-SECRET-222";
+        let client_canary = "LIN-CLIENT-CANARY-SECRET-333";
+        let future_expiry = "2028-06-15T15:04:01.448926141+01:00";
+
+        // Include another unrelated enabled MCP server with missing token to verify isolation.
+        cfg.mcp.insert(
+            "other-remote".to_string(),
+            crate::config::McpServer {
+                enabled: true,
+                url: "https://mcp.other.example.com/mcp".to_string(),
+                ..Default::default()
+            },
+        );
+
+        fs::write(
+            &tokens_path,
+            serde_json::json!({
+                "https://mcp.linear.app/mcp": {
+                    "client_id": client_canary,
+                    "token": {
+                        "access_token": access_canary,
+                        "refresh_token": refresh_canary,
+                        "expiry": future_expiry,
+                        "token_type": "Bearer",
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ok = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(ok.state, IntegrationState::Ok);
+        assert_eq!(ok.summary, "Authenticated via MCP OAuth");
+        assert_eq!(ok.action_kind, IntegrationActionKind::None);
+        let expected_exp = (time::OffsetDateTime::parse(
+            future_expiry,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp_nanos()
+            / 1_000_000) as i64;
+        assert_eq!(ok.expires_at_ms, Some(expected_exp));
+
+        let serialized = serde_json::to_string(&ok).unwrap();
+        for forbidden in [access_canary, refresh_canary, client_canary] {
+            assert!(
+                !serialized.contains(forbidden),
+                "SEC-10 violation: {forbidden} leaked into Linear health status"
+            );
+        }
+
+        // 4. URL-matched Linear server (non-"linear" key) + Go zero-time expiry -> Ok with None expiry.
+        let mut custom_key_cfg = crate::config::Config::default();
+        custom_key_cfg.agent.mcp_oauth_tokens_file = tokens_path.clone();
+        custom_key_cfg.mcp.insert(
+            "work-issues".to_string(),
+            crate::config::McpServer {
+                enabled: true,
+                url: "https://mcp.linear.app/mcp/".to_string(),
+                ..Default::default()
+            },
+        );
+        fs::write(
+            &tokens_path,
+            serde_json::json!({
+                "https://mcp.linear.app/mcp": {
+                    "token": {
+                        "access_token": access_canary,
+                        "refresh_token": refresh_canary,
+                        "expiry": "0001-01-01T00:00:00Z",
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let zero_exp_ok = inspect_linear_mcp(&custom_key_cfg, &dir, now_ms);
+        assert_eq!(zero_exp_ok.state, IntegrationState::Ok);
+        assert_eq!(zero_exp_ok.summary, "Authenticated via MCP OAuth");
+        assert_eq!(zero_exp_ok.expires_at_ms, None);
+
+        // 5. Missing refresh_token -> Warn.
+        fs::write(
+            &tokens_path,
+            serde_json::json!({
+                "https://mcp.linear.app/mcp": {
+                    "token": {
+                        "access_token": access_canary,
+                        "expiry": future_expiry,
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let no_refresh = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(no_refresh.state, IntegrationState::Warn);
+        assert_eq!(no_refresh.action_kind, IntegrationActionKind::AgyLogin);
+
+        // 6. Expired access token -> AuthRequired.
+        fs::write(
+            &tokens_path,
+            serde_json::json!({
+                "https://mcp.linear.app/mcp": {
+                    "token": {
+                        "access_token": access_canary,
+                        "refresh_token": refresh_canary,
+                        "expiry": "2020-01-01T00:00:00Z",
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let expired = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(expired.state, IntegrationState::AuthRequired);
+        assert_eq!(expired.summary, "Re-authenticate Linear MCP token");
+
+        // 7. Corrupt/unreadable token file -> Warn.
+        fs::write(&tokens_path, "{corrupt json").unwrap();
+        let corrupt = inspect_linear_mcp(&cfg, &dir, now_ms);
+        assert_eq!(corrupt.state, IntegrationState::Warn);
+        assert_eq!(corrupt.summary, "MCP OAuth token file unreadable");
+
+        // 8. Token file under <state_dir>/agy/antigravity-cli/mcp_oauth_tokens.json works when
+        //    config.agent.mcp_oauth_tokens_file is unset, and ACP log RefreshFailed -> AuthRequired.
+        let mut agy_only_cfg = crate::config::Config::default();
+        agy_only_cfg.mcp.insert(
+            "linear".to_string(),
+            crate::config::McpServer {
+                enabled: true,
+                url: "https://mcp.linear.app/mcp".to_string(),
+                ..Default::default()
+            },
+        );
+        let agy_cli_dir = dir.join("agy").join("antigravity-cli");
+        let agy_log_dir = agy_cli_dir.join("log");
+        fs::create_dir_all(&agy_log_dir).unwrap();
+        fs::write(
+            agy_cli_dir.join("mcp_oauth_tokens.json"),
+            serde_json::json!({
+                "https://mcp.linear.app/mcp": {
+                    "token": {
+                        "access_token": access_canary,
+                        "refresh_token": refresh_canary,
+                        "expiry": future_expiry,
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_linear_mcp(&agy_only_cfg, &dir, now_ms).state,
+            IntegrationState::Ok
+        );
+
+        fs::write(
+            agy_log_dir.join("acp-server-1.log"),
+            "ERROR Failed to refresh token for linear: invalid_grant\n",
+        )
+        .unwrap();
+        let refresh_failed = inspect_linear_mcp(&agy_only_cfg, &dir, now_ms);
+        assert_eq!(refresh_failed.state, IntegrationState::AuthRequired);
+        assert_eq!(refresh_failed.summary, "Re-authenticate Linear MCP token");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spotify_credentials_file_fallback_probe_and_symlink_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-health-spotify-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let now_ms = store::unix_timestamp_ms();
+
+        // 0. Unconfigured when spotify_credentials_file is None.
+        let uncfg = inspect_spotify_credentials_fallback(None, now_ms);
+        assert_eq!(uncfg.id, IntegrationId::Spotify);
+        assert_eq!(uncfg.state, IntegrationState::Unconfigured);
+        assert_eq!(uncfg.summary, "Not configured");
+
+        // 1. Missing file -> AuthRequired.
+        let creds_path = dir.join("credentials.json");
+        let missing = inspect_spotify_credentials_fallback(Some(&creds_path), now_ms);
+        assert_eq!(missing.id, IntegrationId::Spotify);
+        assert_eq!(missing.state, IntegrationState::AuthRequired);
+        assert_eq!(missing.summary, "Authenticate spotify-player credentials");
+        assert_eq!(missing.action_kind, IntegrationActionKind::None);
+
+        // 2. Empty file -> AuthRequired.
+        fs::write(&creds_path, "").unwrap();
+        let empty = inspect_spotify_credentials_file(&creds_path, now_ms);
+        assert_eq!(empty.state, IntegrationState::AuthRequired);
+        assert_eq!(empty.summary, "Authenticate spotify-player credentials");
+
+        // 3. Non-empty regular file -> Ok, zero content leaked (SEC-10).
+        let secret_canary = "SPOTIFY-OAUTH-CREDENTIAL-CANARY-987654321";
+        fs::write(
+            &creds_path,
+            serde_json::json!({
+                "username": "listener-canary",
+                "auth_data": secret_canary,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ok = inspect_spotify_credentials_file(&creds_path, now_ms);
+        assert_eq!(ok.state, IntegrationState::Ok);
+        assert_eq!(ok.summary, "Authenticated via spotify-player");
+        assert_eq!(ok.expires_at_ms, None);
+        assert_eq!(ok.action_kind, IntegrationActionKind::None);
+
+        let ok_serialized = serde_json::to_string(&ok).unwrap();
+        for forbidden in [secret_canary, "listener-canary", "credentials.json"] {
+            assert!(
+                !ok_serialized.contains(forbidden),
+                "SEC-10 violation: {forbidden} leaked into Spotify health status"
+            );
+        }
+
+        // 4. Symlink pointing to valid credentials file -> rejected (NOT Ok), zero content leaked.
+        let sym_path = dir.join("credentials-link.json");
+        std::os::unix::fs::symlink(&creds_path, &sym_path).unwrap();
+        let sym = inspect_spotify_credentials_file(&sym_path, now_ms);
+        assert_eq!(sym.state, IntegrationState::Warn);
+        assert!(sym.summary.contains("symlink rejected"));
+        let sym_serialized = serde_json::to_string(&sym).unwrap();
+        assert!(!sym_serialized.contains(secret_canary));
+
+        // 5. Directory instead of regular file -> rejected (NOT Ok).
+        let sub_dir = dir.join("not-a-file");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let dir_status = inspect_spotify_credentials_file(&sub_dir, now_ms);
+        assert_eq!(dir_status.state, IntegrationState::Warn);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
