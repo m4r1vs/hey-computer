@@ -825,12 +825,7 @@ pub fn is_lazy_mcp_tool(name: Option<&str>) -> bool {
     )
 }
 
-/// Extract the target MCP server name from a lazy MCP call (`call_mcp_tool`,
-/// `list_resources`, or `read_resource`), if any.
-pub fn mcp_server_name(call: &Value) -> Option<String> {
-    if !is_lazy_mcp_tool(call.get("name").and_then(Value::as_str)) {
-        return None;
-    }
+fn raw_mcp_server_name(call: &Value) -> Option<String> {
     ["rawInput", "args"].into_iter().find_map(|key| {
         call.get(key)
             .and_then(|input| input.get("ServerName").or_else(|| input.get("serverName")))
@@ -840,11 +835,7 @@ pub fn mcp_server_name(call: &Value) -> Option<String> {
     })
 }
 
-/// Extract the target MCP tool name from a lazy `call_mcp_tool` call, if any.
-pub fn mcp_tool_name(call: &Value) -> Option<String> {
-    if call.get("name").and_then(Value::as_str) != Some("call_mcp_tool") {
-        return None;
-    }
+fn raw_mcp_tool_name(call: &Value) -> Option<String> {
     ["rawInput", "args"].into_iter().find_map(|key| {
         call.get(key)
             .and_then(|input| input.get("ToolName").or_else(|| input.get("toolName")))
@@ -852,6 +843,23 @@ pub fn mcp_tool_name(call: &Value) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(String::from)
     })
+}
+
+/// Extract the target MCP server name from a lazy MCP call (`call_mcp_tool`,
+/// `list_resources`, or `read_resource`), if any.
+pub fn mcp_server_name(call: &Value) -> Option<String> {
+    if !is_lazy_mcp_tool(call.get("name").and_then(Value::as_str)) {
+        return None;
+    }
+    raw_mcp_server_name(call)
+}
+
+/// Extract the target MCP tool name from a lazy `call_mcp_tool` call, if any.
+pub fn mcp_tool_name(call: &Value) -> Option<String> {
+    if call.get("name").and_then(Value::as_str) != Some("call_mcp_tool") {
+        return None;
+    }
+    raw_mcp_tool_name(call)
 }
 
 /// Resolve an ACP MCP tool call (lazy `call_mcp_tool`/`list_resources`/`read_resource`
@@ -1052,13 +1060,30 @@ pub struct McpThreadsCall {
 /// `threads` server from ACP `tool_call`, `tool_call_update`, or
 /// `session/request_permission` params.
 pub fn extract_mcp_threads_call(params: &Value) -> Option<McpThreadsCall> {
+    extract_mcp_threads_call_for_lazy(params, false)
+}
+
+/// Like [`extract_mcp_threads_call`], additionally treating a nameless or
+/// `name: null` `tool_call_update` as a lazy `call_mcp_tool` dispatch when
+/// `known_lazy_call` is `true` (because an earlier `tool_call` / permission
+/// event for the same `toolCallId` had `name == "call_mcp_tool"`). An explicit
+/// non-`call_mcp_tool` `name` (including any non-string, non-null value) is
+/// never treated as lazy.
+pub fn extract_mcp_threads_call_for_lazy(
+    params: &Value,
+    known_lazy_call: bool,
+) -> Option<McpThreadsCall> {
     let call = params.get("toolCall").unwrap_or(params);
-    let name = call.get("name").and_then(Value::as_str);
-    if name == Some("call_mcp_tool") {
-        if mcp_server_name(call).as_deref() != Some(crate::mcp::INTERNAL_THREADS_MCP_SERVER) {
+    let is_lazy = match call.get("name") {
+        Some(Value::String(s)) if s == "call_mcp_tool" => true,
+        None | Some(Value::Null) => known_lazy_call,
+        _ => false,
+    };
+    if is_lazy {
+        if raw_mcp_server_name(call).as_deref() != Some(crate::mcp::INTERNAL_THREADS_MCP_SERVER) {
             return None;
         }
-        let tool_name = mcp_tool_name(call)?;
+        let tool_name = raw_mcp_tool_name(call)?;
         let args = extract_mcp_ui_arguments(call, true);
         let caller_turn_id = args
             .as_ref()
@@ -1069,8 +1094,9 @@ pub fn extract_mcp_threads_call(params: &Value) -> Option<McpThreadsCall> {
             caller_turn_id,
         });
     }
+    let name = call.get("name").and_then(Value::as_str)?;
     let prefix = format!("mcp_{}_", crate::mcp::INTERNAL_THREADS_MCP_SERVER);
-    let tool_name = name?.strip_prefix(&prefix)?;
+    let tool_name = name.strip_prefix(&prefix)?;
     if tool_name.is_empty() {
         return None;
     }
@@ -1097,13 +1123,30 @@ pub struct McpHostsCall {
 /// `hosts` server from ACP `tool_call`, `tool_call_update`, or
 /// `session/request_permission` params.
 pub fn extract_mcp_hosts_call(params: &Value) -> Option<McpHostsCall> {
+    extract_mcp_hosts_call_for_lazy(params, false)
+}
+
+/// Like [`extract_mcp_hosts_call`], additionally treating a nameless or
+/// `name: null` `tool_call_update` as a lazy `call_mcp_tool` dispatch when
+/// `known_lazy_call` is `true` (because an earlier `tool_call` / permission
+/// event for the same `toolCallId` had `name == "call_mcp_tool"`). An explicit
+/// non-`call_mcp_tool` `name` (including any non-string, non-null value) is
+/// never treated as lazy.
+pub fn extract_mcp_hosts_call_for_lazy(
+    params: &Value,
+    known_lazy_call: bool,
+) -> Option<McpHostsCall> {
     let call = params.get("toolCall").unwrap_or(params);
-    let name = call.get("name").and_then(Value::as_str);
-    if name == Some("call_mcp_tool") {
-        if mcp_server_name(call).as_deref() != Some(crate::config::INTERNAL_HOSTS_MCP_SERVER) {
+    let is_lazy = match call.get("name") {
+        Some(Value::String(s)) if s == "call_mcp_tool" => true,
+        None | Some(Value::Null) => known_lazy_call,
+        _ => false,
+    };
+    if is_lazy {
+        if raw_mcp_server_name(call).as_deref() != Some(crate::config::INTERNAL_HOSTS_MCP_SERVER) {
             return None;
         }
-        let tool_name = mcp_tool_name(call)?;
+        let tool_name = raw_mcp_tool_name(call)?;
         let args = extract_mcp_ui_arguments(call, true);
         let caller_turn_id = args
             .as_ref()
@@ -1114,8 +1157,9 @@ pub fn extract_mcp_hosts_call(params: &Value) -> Option<McpHostsCall> {
             caller_turn_id,
         });
     }
+    let name = call.get("name").and_then(Value::as_str)?;
     let prefix = format!("mcp_{}_", crate::config::INTERNAL_HOSTS_MCP_SERVER);
-    let tool_name = name?.strip_prefix(&prefix)?;
+    let tool_name = name.strip_prefix(&prefix)?;
     if tool_name.is_empty() {
         return None;
     }
@@ -2290,5 +2334,217 @@ done
             "rawInput": { "ServerName": "threads", "ToolName": "notify_user" }
         });
         assert_eq!(extract_mcp_hosts_call(&other), None);
+    }
+
+    #[test]
+    fn extracts_nameless_lazy_mcp_updates_only_when_known_lazy() {
+        let hosts_update_obj = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_1",
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec",
+                "Arguments": { "host": "node-a", "caller_turn_id": 7 }
+            }
+        });
+        assert_eq!(extract_mcp_hosts_call(&hosts_update_obj), None);
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_update_obj, false),
+            None
+        );
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_update_obj, true),
+            Some(McpHostsCall {
+                tool_name: "host_exec".to_string(),
+                caller_turn_id: Some(7),
+            })
+        );
+
+        let hosts_update_str = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_2",
+            "args": {
+                "serverName": "hosts",
+                "toolName": "list_hosts",
+                "arguments": "{\"caller_turn_id\": 9}"
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_update_str, true),
+            Some(McpHostsCall {
+                tool_name: "list_hosts".to_string(),
+                caller_turn_id: Some(9),
+            })
+        );
+
+        let hosts_wrong_server = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_3",
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "notify_user",
+                "Arguments": { "caller_turn_id": 11 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_wrong_server, true),
+            None
+        );
+
+        let hosts_explicit_other_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_4",
+            "name": "run_command",
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec",
+                "Arguments": { "caller_turn_id": 13 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_explicit_other_name, true),
+            None
+        );
+
+        let threads_update_obj = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_5",
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "ask_user",
+                "Arguments": { "message": "hi", "caller_turn_id": 15 }
+            }
+        });
+        assert_eq!(extract_mcp_threads_call(&threads_update_obj), None);
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_update_obj, false),
+            None
+        );
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_update_obj, true),
+            Some(McpThreadsCall {
+                tool_name: "ask_user".to_string(),
+                caller_turn_id: Some(15),
+            })
+        );
+
+        let threads_update_str = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_6",
+            "args": {
+                "serverName": "threads",
+                "toolName": "notify_user",
+                "arguments": "{\"caller_turn_id\": 17}"
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_update_str, true),
+            Some(McpThreadsCall {
+                tool_name: "notify_user".to_string(),
+                caller_turn_id: Some(17),
+            })
+        );
+
+        let threads_wrong_server = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_7",
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec"
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_wrong_server, true),
+            None
+        );
+
+        let threads_explicit_other_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_8",
+            "name": "view_file",
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "notify_user",
+                "Arguments": { "caller_turn_id": 19 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_explicit_other_name, true),
+            None
+        );
+
+        let hosts_null_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_9",
+            "name": null,
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec",
+                "Arguments": { "caller_turn_id": 21 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_null_name, false),
+            None
+        );
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_null_name, true),
+            Some(McpHostsCall {
+                tool_name: "host_exec".to_string(),
+                caller_turn_id: Some(21),
+            })
+        );
+
+        let hosts_non_string_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_10",
+            "name": 123,
+            "rawInput": {
+                "ServerName": "hosts",
+                "ToolName": "host_exec",
+                "Arguments": { "caller_turn_id": 23 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_hosts_call_for_lazy(&hosts_non_string_name, true),
+            None
+        );
+
+        let threads_null_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_11",
+            "name": null,
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "ask_user",
+                "Arguments": { "caller_turn_id": 25 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_null_name, false),
+            None
+        );
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_null_name, true),
+            Some(McpThreadsCall {
+                tool_name: "ask_user".to_string(),
+                caller_turn_id: Some(25),
+            })
+        );
+
+        let threads_non_string_name = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "lazy_12",
+            "name": 123,
+            "rawInput": {
+                "ServerName": "threads",
+                "ToolName": "notify_user",
+                "Arguments": { "caller_turn_id": 27 }
+            }
+        });
+        assert_eq!(
+            extract_mcp_threads_call_for_lazy(&threads_non_string_name, true),
+            None
+        );
     }
 }

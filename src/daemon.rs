@@ -2829,9 +2829,10 @@ async fn dispatch_request_inner(
             }
             if matches!(trust, CallerTrust::LocalUnix)
                 && (from_mcp || caller_turn_id.is_some())
-                && let Err(reason) =
-                    svc.handle
-                        .authorize_host_rpc("list_hosts", caller_turn_id, false)
+                && let Err(reason) = svc
+                    .handle
+                    .authorize_host_rpc("list_hosts", caller_turn_id, false)
+                    .await
             {
                 audit_host_denied(
                     svc,
@@ -2874,24 +2875,24 @@ async fn dispatch_request_inner(
                 )
                 .await;
             }
-            let auth =
-                match svc
-                    .handle
-                    .authorize_host_rpc("probe_host_context", caller_turn_id, false)
-                {
-                    Ok(auth) => auth,
-                    Err(reason) => {
-                        audit_host_denied(
-                            svc,
-                            &trust,
-                            caller_turn_id,
-                            "node.gather_context",
-                            "unauthorized_lane",
-                        )
-                        .await;
-                        return send_reply(&reply_tx, Reply::Error { message: reason }).await;
-                    }
-                };
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("probe_host_context", caller_turn_id, false)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.gather_context",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
             let target_info = match svc.nodes.resolve_host(&host) {
                 Ok(info) => info,
                 Err(code) => {
@@ -2954,6 +2955,7 @@ async fn dispatch_request_inner(
             let auth = match svc
                 .handle
                 .authorize_host_rpc("host_exec", caller_turn_id, true)
+                .await
             {
                 Ok(auth) => auth,
                 Err(reason) => {
@@ -3052,6 +3054,7 @@ async fn dispatch_request_inner(
             let auth = match svc
                 .handle
                 .authorize_host_rpc("host_present", caller_turn_id, true)
+                .await
             {
                 Ok(auth) => auth,
                 Err(reason) => {
@@ -3135,24 +3138,24 @@ async fn dispatch_request_inner(
                 )
                 .await;
             }
-            let auth =
-                match svc
-                    .handle
-                    .authorize_host_rpc("host_clipboard_copy", caller_turn_id, true)
-                {
-                    Ok(auth) => auth,
-                    Err(reason) => {
-                        audit_host_denied(
-                            svc,
-                            &trust,
-                            caller_turn_id,
-                            "node.clipboard_copy",
-                            "unauthorized_lane",
-                        )
-                        .await;
-                        return send_reply(&reply_tx, Reply::Error { message: reason }).await;
-                    }
-                };
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("host_clipboard_copy", caller_turn_id, true)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.clipboard_copy",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
             let target_info = match svc.nodes.resolve_host(&host) {
                 Ok(info) => info,
                 Err(code) => {
@@ -3216,6 +3219,7 @@ async fn dispatch_request_inner(
             let auth = match svc
                 .handle
                 .authorize_host_rpc("host_open_url", caller_turn_id, true)
+                .await
             {
                 Ok(auth) => auth,
                 Err(reason) => {

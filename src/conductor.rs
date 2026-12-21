@@ -683,6 +683,7 @@ struct RunningHandles {
     saw_side_effect_tool: Arc<AtomicBool>,
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+    hosts_inflight_notify: Arc<Notify>,
     pending_coding_wait: Arc<Mutex<Option<Vec<String>>>>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
 }
@@ -950,6 +951,10 @@ struct Shared {
     /// `self.threads` for synchronous `SEC-4` host RPC authorization.
     human_host_auth: Vec<ActiveTurnAuth>,
     automated_host_auth: Vec<ActiveTurnAuth>,
+    /// Shared notifier woken whenever `inflight_hosts_calls` or active host
+    /// auth turn tables change, so `Handle::authorize_host_rpc` can bridge
+    /// transient MCP-before-ACP IPC ordering races without polling.
+    hosts_inflight_notify: Arc<Notify>,
     /// Total running and `waiting_coding` threads (including hidden) per
     /// conductor for active-work lockfile maintenance.
     human_running_all: usize,
@@ -1115,12 +1120,24 @@ enum AutomatedRoute {
     Unconfigured,
 }
 
+/// Grace window for `Handle::authorize_host_rpc` when an eligible interactive
+/// human thread turn is actively running but the ACP `tool_call` / permission
+/// event has not yet been recorded (MCP-before-ACP IPC ordering race).
+const HOST_RPC_ACP_RACE_GRACE: Duration = Duration::from_millis(500);
+
+enum HostAuthCheck {
+    Authorized(NodeExecAuth),
+    Denied(String),
+    PendingAcp { fallback_err: String },
+}
+
 #[derive(Clone)]
 pub struct Handle {
     config: Arc<Config>,
     presenter: Arc<dyn Presenter>,
     state_dir: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
+    hosts_inflight_notify: Arc<Notify>,
     /// The OAuth agent's conductor.
     messages: mpsc::UnboundedSender<Message>,
     automated: AutomatedRoute,
@@ -2201,21 +2218,15 @@ impl Handle {
         }
     }
 
-    /// Authoritatively authorize a host-node MCP RPC (`mcp-hosts`) strictly
-    /// from the conductor's live turn table and ACP-observed in-flight `hosts`
-    /// tool calls (`SEC-4`), never trusting any model-supplied actor or lane
-    /// and never falling back to an unrelated running human turn.
-    pub fn authorize_host_rpc(
+    fn try_authorize_host_rpc(
         &self,
         tool_name: &str,
         caller_turn_id: Option<u64>,
-        require_human_exec: bool,
-    ) -> std::result::Result<NodeExecAuth, String> {
+    ) -> HostAuthCheck {
         let (is_restricted_tid, is_caller_tid, all_turns) = {
-            let shared = self
-                .shared
-                .lock()
-                .map_err(|_| "conductor shared state unavailable".to_string())?;
+            let Ok(shared) = self.shared.lock() else {
+                return HostAuthCheck::Denied("conductor shared state unavailable".to_string());
+            };
             let is_restricted_tid =
                 caller_turn_id.is_some_and(|tid| shared.restricted_tasks.contains_key(&tid));
             let is_caller_tid =
@@ -2243,58 +2254,130 @@ impl Handle {
 
         let target = if let Some(tid) = caller_turn_id {
             if is_restricted_tid {
-                return Err(format!(
+                return HostAuthCheck::Denied(format!(
                     "`{tool_name}` is denied on restricted lane turn #{tid}"
                 ));
             }
             if is_caller_tid {
-                return Err(format!(
+                return HostAuthCheck::Denied(format!(
                     "`{tool_name}` is denied on caller lane turn #{tid}"
                 ));
             }
-            let turn = all_turns
-                .iter()
-                .find(|t| t.turn_id == tid)
-                .ok_or_else(|| format!("turn #{tid} is not currently running"))?;
+            let Some(turn) = all_turns.iter().find(|t| t.turn_id == tid) else {
+                return HostAuthCheck::Denied(format!("turn #{tid} is not currently running"));
+            };
             if turn.restricted || turn.is_caller {
-                return Err(format!("`{tool_name}` is denied on {:?} lane", turn.lane));
+                return HostAuthCheck::Denied(format!(
+                    "`{tool_name}` is denied on {:?} lane",
+                    turn.lane
+                ));
             }
             if !is_eligible(turn) {
-                return Err(format!(
+                return HostAuthCheck::Denied(format!(
                     "`{tool_name}` requires an interactive human thread turn (SEC-4)"
                 ));
             }
             if !has_inflight_call(turn) {
-                return Err(format!(
-                    "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)"
-                ));
+                return HostAuthCheck::PendingAcp {
+                    fallback_err: format!(
+                        "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)"
+                    ),
+                };
             }
             turn
         } else {
-            let matching: Vec<&ActiveTurnAuth> = all_turns
+            let eligible: Vec<&ActiveTurnAuth> =
+                all_turns.iter().filter(|t| is_eligible(t)).collect();
+            let matching: Vec<&ActiveTurnAuth> = eligible
                 .iter()
-                .filter(|t| is_eligible(t) && has_inflight_call(t))
+                .copied()
+                .filter(|t| has_inflight_call(t))
                 .collect();
             if matching.len() == 1 {
                 matching[0]
             } else if matching.is_empty() {
-                return Err(format!(
+                let fallback_err = format!(
                     "`{tool_name}` requires an active ACP-approved `hosts/{tool_name}` call on an interactive human thread turn (SEC-4)"
-                ));
+                );
+                if eligible.is_empty() {
+                    return HostAuthCheck::Denied(fallback_err);
+                }
+                return HostAuthCheck::PendingAcp { fallback_err };
             } else {
-                return Err(format!(
+                return HostAuthCheck::Denied(format!(
                     "ambiguous caller for `{tool_name}`: pass caller_turn_id from [Turn metadata: ...]"
                 ));
             }
         };
 
-        let _ = require_human_exec;
-        Ok(NodeExecAuth {
+        HostAuthCheck::Authorized(NodeExecAuth {
             turn_id: target.turn_id,
             conversation_id: target.conversation_id,
             actor: target.actor,
             lane: target.lane,
         })
+    }
+
+    async fn authorize_host_rpc_with_grace(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        grace: Duration,
+    ) -> std::result::Result<NodeExecAuth, String> {
+        match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+            HostAuthCheck::Authorized(auth) => return Ok(auth),
+            HostAuthCheck::Denied(err) => return Err(err),
+            HostAuthCheck::PendingAcp { .. } => {}
+        }
+
+        let deadline = Instant::now() + grace;
+        loop {
+            let notified = self.hosts_inflight_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let fallback_err = match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+                HostAuthCheck::Authorized(auth) => return Ok(auth),
+                HostAuthCheck::Denied(err) => return Err(err),
+                HostAuthCheck::PendingAcp { fallback_err } => fallback_err,
+            };
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(fallback_err);
+            }
+
+            tokio::select! {
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(remaining) => {
+                    return match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+                        HostAuthCheck::Authorized(auth) => Ok(auth),
+                        HostAuthCheck::Denied(err) => Err(err),
+                        HostAuthCheck::PendingAcp { fallback_err } => Err(fallback_err),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Authoritatively authorize a host-node MCP RPC (`mcp-hosts`) strictly
+    /// from the conductor's live turn table and ACP-observed in-flight `hosts`
+    /// tool calls (`SEC-4`), never trusting any model-supplied actor or lane
+    /// and never falling back to an unrelated running human turn.
+    ///
+    /// When an eligible interactive human thread turn is actively running but
+    /// the ACP `tool_call` / permission event has not yet been recorded (an
+    /// MCP-before-ACP IPC ordering race), waits up to
+    /// [`HOST_RPC_ACP_RACE_GRACE`] for the ACP event or turn state change.
+    pub async fn authorize_host_rpc(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        require_human_exec: bool,
+    ) -> std::result::Result<NodeExecAuth, String> {
+        let _ = require_human_exec;
+        self.authorize_host_rpc_with_grace(tool_name, caller_turn_id, HOST_RPC_ACP_RACE_GRACE)
+            .await
     }
 
     /// Return the server-authenticated `origin_device_id` recorded for `turn_id`, if any.
@@ -2642,6 +2725,7 @@ pub fn spawn_with_full_deps(
                 .flatten()
         });
 
+    let hosts_inflight_notify = Arc::new(Notify::new());
     let shared = Arc::new(Mutex::new(Shared {
         next_id: initial_last_id,
         turn_meta: HashMap::new(),
@@ -2669,6 +2753,7 @@ pub fn spawn_with_full_deps(
         node_registry: None,
         human_host_auth: Vec::new(),
         automated_host_auth: Vec::new(),
+        hosts_inflight_notify: Arc::clone(&hosts_inflight_notify),
         human_running_all: 0,
         automated_running_all: 0,
         human_waiting_coding: 0,
@@ -2746,6 +2831,7 @@ pub fn spawn_with_full_deps(
             presenter,
             state_dir,
             shared,
+            hosts_inflight_notify,
             messages,
             automated,
             stop,
@@ -4594,6 +4680,10 @@ impl Conductor {
                 buffer.subscribers.append(&mut ask.extra_subscribers);
                 Arc::new(Mutex::new(buffer))
             };
+            let hosts_inflight_notify = match self.shared.lock() {
+                Ok(s) => Arc::clone(&s.hosts_inflight_notify),
+                Err(e) => Arc::clone(&e.into_inner().hosts_inflight_notify),
+            };
             let handles = RunningHandles {
                 steer_flag: Arc::new(AtomicBool::new(false)),
                 attach_target: Arc::new(Mutex::new(None)),
@@ -4602,6 +4692,7 @@ impl Conductor {
                 saw_side_effect_tool: Arc::new(AtomicBool::new(false)),
                 inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
                 inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
+                hosts_inflight_notify,
                 pending_coding_wait: Arc::new(Mutex::new(None)),
                 snapshot,
             };
@@ -6865,7 +6956,7 @@ impl Conductor {
             .filter(|t| t.waiting_coding.is_some())
             .count();
 
-        if let Ok(mut shared) = self.shared.lock() {
+        let notify = if let Ok(mut shared) = self.shared.lock() {
             match self.credential {
                 Credential::OAuth => {
                     shared.human_active_count = active_compute;
@@ -6885,6 +6976,12 @@ impl Conductor {
                 }
             }
             shared.sync_active_work_lock();
+            Some(Arc::clone(&shared.hosts_inflight_notify))
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify.notify_waiters();
         }
     }
 
@@ -10625,11 +10722,59 @@ impl TurnOutput {
     }
 }
 
+fn lazy_mcp_tool_name(call: &Value) -> Option<&'static str> {
+    match call.get("name").and_then(Value::as_str) {
+        Some("call_mcp_tool") => Some("call_mcp_tool"),
+        Some("list_resources") => Some("list_resources"),
+        Some("read_resource") => Some("read_resource"),
+        _ => None,
+    }
+}
+
+fn has_raw_mcp_dispatch_fields(call: &Value) -> bool {
+    ["rawInput", "args"].into_iter().any(|key| {
+        call.get(key).is_some_and(|input| {
+            input.get("ServerName").is_some()
+                || input.get("serverName").is_some()
+                || input.get("ToolName").is_some()
+                || input.get("toolName").is_some()
+        })
+    })
+}
+
+fn synthesize_lazy_update(effective: &Value, tracked_name: &'static str) -> Option<Value> {
+    if !matches!(effective.get("name"), None | Some(Value::Null))
+        || !has_raw_mcp_dispatch_fields(effective)
+    {
+        return None;
+    }
+    let mut cloned = effective.clone();
+    cloned
+        .as_object_mut()?
+        .insert("name".to_string(), Value::String(tracked_name.to_string()));
+    Some(cloned)
+}
+
+fn synthesize_lazy_permission(params: &Value, tracked_name: &'static str) -> Option<Value> {
+    let tc = params.get("toolCall")?;
+    if !matches!(tc.get("name"), None | Some(Value::Null)) {
+        return None;
+    }
+    let mut cloned = params.clone();
+    cloned
+        .get_mut("toolCall")?
+        .as_object_mut()?
+        .insert("name".to_string(), Value::String(tracked_name.to_string()));
+    Some(cloned)
+}
+
 fn record_threads_inflight(
     running: Option<&RunningHandles>,
+    allows_threads: bool,
     call: &Value,
     tc_id_override: Option<&str>,
     status: Option<&str>,
+    known_lazy_call: bool,
 ) {
     let Some(r) = running else {
         return;
@@ -10644,7 +10789,10 @@ fn record_threads_inflight(
         }
         return;
     }
-    if let Some(tc) = acp::extract_mcp_threads_call(call) {
+    if !allows_threads {
+        return;
+    }
+    if let Some(tc) = acp::extract_mcp_threads_call_for_lazy(call, known_lazy_call) {
         let key = tc_id.unwrap_or("__threads_call").to_string();
         if !calls.iter().any(|(cid, _)| cid == &key) {
             calls.push_back((key, tc.tool_name));
@@ -10656,10 +10804,17 @@ struct ClearInflightHostsGuard<'a>(Option<&'a RunningHandles>);
 
 impl Drop for ClearInflightHostsGuard<'_> {
     fn drop(&mut self) {
-        if let Some(r) = self.0
-            && let Ok(mut calls) = r.inflight_hosts_calls.lock()
-        {
-            calls.clear();
+        if let Some(r) = self.0 {
+            let cleared = if let Ok(mut calls) = r.inflight_hosts_calls.lock() {
+                let had_entries = !calls.is_empty();
+                calls.clear();
+                had_entries
+            } else {
+                false
+            };
+            if cleared {
+                r.hosts_inflight_notify.notify_waiters();
+            }
         }
     }
 }
@@ -10668,11 +10823,18 @@ fn clear_hosts_inflight(running: Option<&RunningHandles>, tc_id: Option<&str>) {
     let Some(r) = running else {
         return;
     };
-    let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
-        return;
+    let removed = {
+        let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
+            return;
+        };
+        let key = tc_id.unwrap_or("__hosts_call");
+        let before = calls.len();
+        calls.retain(|(cid, _)| cid != key);
+        calls.len() != before
     };
-    let key = tc_id.unwrap_or("__hosts_call");
-    calls.retain(|(cid, _)| cid != key);
+    if removed {
+        r.hosts_inflight_notify.notify_waiters();
+    }
 }
 
 fn record_hosts_inflight(
@@ -10681,29 +10843,55 @@ fn record_hosts_inflight(
     call: &Value,
     tc_id_override: Option<&str>,
     status: Option<&str>,
+    known_lazy_call: bool,
 ) {
     let Some(r) = running else {
         return;
     };
-    let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
-        return;
-    };
-    let tc_id = tc_id_override.or_else(|| acp::tool_call_id(call));
-    if matches!(status, Some("completed" | "failed" | "cancelled")) {
-        let key = tc_id.unwrap_or("__hosts_call");
-        calls.retain(|(cid, _)| cid != key);
-        return;
-    }
-    if !allows_hosts {
-        return;
-    }
-    if let Some(hc) = acp::extract_mcp_hosts_call(call) {
-        let key = tc_id.unwrap_or("__hosts_call").to_string();
-        if let Some((_, existing_tool)) = calls.iter_mut().find(|(cid, _)| cid == &key) {
-            *existing_tool = hc.tool_name;
+    let changed = {
+        let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
+            return;
+        };
+        let effective = call.get("toolCall").unwrap_or(call);
+        let tc_id = tc_id_override
+            .or_else(|| acp::tool_call_id(call))
+            .or_else(|| acp::tool_call_id(effective));
+        if matches!(status, Some("completed" | "failed" | "cancelled")) {
+            let key = tc_id.unwrap_or("__hosts_call");
+            let before = calls.len();
+            calls.retain(|(cid, _)| cid != key);
+            calls.len() != before
+        } else if !allows_hosts {
+            false
+        } else if let Some(hc) = acp::extract_mcp_hosts_call_for_lazy(call, known_lazy_call) {
+            let key = tc_id.unwrap_or("__hosts_call").to_string();
+            if let Some((_, existing_tool)) = calls.iter_mut().find(|(cid, _)| cid == &key) {
+                *existing_tool = hc.tool_name;
+            } else {
+                calls.push_back((key, hc.tool_name));
+            }
+            true
         } else {
-            calls.push_back((key, hc.tool_name));
+            let hosts_prefix = format!("mcp_{}_", crate::config::INTERNAL_HOSTS_MCP_SERVER);
+            let overwritten = has_raw_mcp_dispatch_fields(effective)
+                || effective
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| {
+                        !acp::is_lazy_mcp_tool(Some(n)) && !n.starts_with(&hosts_prefix)
+                    });
+            if overwritten {
+                let key = tc_id.unwrap_or("__hosts_call");
+                let before = calls.len();
+                calls.retain(|(cid, _)| cid != key);
+                calls.len() != before
+            } else {
+                false
+            }
         }
+    };
+    if changed {
+        r.hosts_inflight_notify.notify_waiters();
     }
 }
 
@@ -10741,6 +10929,7 @@ async fn turn(
     let mut denied_call_ids: HashSet<String> = HashSet::new();
     let mut pending_denied_calls: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut allowed_call_ids: HashSet<String> = HashSet::new();
+    let mut lazy_mcp_call_names: HashMap<String, &'static str> = HashMap::new();
     let mut last_progress: Option<String> = None;
     let mut last_emitted_icons_len: usize = icon_tracker.icons().len();
     let mut first_text: Option<Duration> = None;
@@ -10968,6 +11157,7 @@ async fn turn(
                                 }
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
                                     allowed_call_ids.remove(tc_id);
+                                    lazy_mcp_call_names.remove(tc_id);
                                     pending_widgets.remove(tc_id);
                                     ui_calls.remove(tc_id);
                                     pending_denied_calls.insert(
@@ -10986,16 +11176,30 @@ async fn turn(
                                 let is_wait_coding_call = threads_call
                                     .as_ref()
                                     .is_some_and(|tc| tc.tool_name == "wait_coding_sessions");
-                                record_threads_inflight(ctx.running, &update, None, status);
+                                record_threads_inflight(
+                                    ctx.running,
+                                    policy.allows_threads(),
+                                    &update,
+                                    None,
+                                    status,
+                                    false,
+                                );
                                 record_hosts_inflight(
                                     ctx.running,
                                     policy.allows_hosts(),
                                     &update,
                                     None,
                                     status,
+                                    false,
                                 );
                                 if let Some(tc_id) = acp::tool_call_id(&update) {
                                     allowed_call_ids.insert(tc_id.to_string());
+                                    if matches!(status, Some("completed" | "failed" | "cancelled"))
+                                    {
+                                        lazy_mcp_call_names.remove(tc_id);
+                                    } else if let Some(lazy_name) = lazy_mcp_tool_name(&update) {
+                                        lazy_mcp_call_names.insert(tc_id.to_string(), lazy_name);
+                                    }
                                 }
                                 stage_widget(
                                     &update,
@@ -11051,16 +11255,30 @@ async fn turn(
                             }
                         }
                         Some("tool_call_update") => {
-                            let tc_id = acp::tool_call_id(&update);
-                            let status = update.get("status").and_then(Value::as_str);
+                            let effective = update.get("toolCall").unwrap_or(&update);
+                            let tc_id =
+                                acp::tool_call_id(&update).or_else(|| acp::tool_call_id(effective));
+                            let status = update
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .or_else(|| effective.get("status").and_then(Value::as_str));
                             let is_denied_call =
                                 tc_id.is_some_and(|id| denied_call_ids.contains(id));
+                            let tracked_lazy_name =
+                                tc_id.and_then(|id| lazy_mcp_call_names.get(id).copied());
+                            let known_lazy_call = tracked_lazy_name == Some("call_mcp_tool");
+                            let synthesized_lazy = tracked_lazy_name
+                                .and_then(|name| synthesize_lazy_update(effective, name));
+                            let policy_update = synthesized_lazy.as_ref().unwrap_or(effective);
                             let is_allowed_status_delta = tc_id
                                 .is_some_and(|id| allowed_call_ids.contains(id))
-                                && update.get("name").is_none()
-                                && update.get("kind").is_none()
-                                && acp::tool_command(&update).is_none()
-                                && crate::policy::extract_read_paths(&update).is_empty();
+                                && synthesized_lazy.is_none()
+                                && matches!(effective.get("name"), None | Some(Value::Null))
+                                && effective.get("kind").is_none()
+                                && acp::tool_command(effective).is_none()
+                                && crate::policy::extract_read_paths(effective).is_empty()
+                                && !(tracked_lazy_name.is_some()
+                                    && has_raw_mcp_dispatch_fields(effective));
                             if !is_denied_call {
                                 // If an argument-less `pending` read stub was provisionally held
                                 // only because its file path had not arrived yet, clear the
@@ -11069,8 +11287,8 @@ async fn turn(
                                     && pending_denied_calls
                                         .get(id_str)
                                         .is_some_and(|(_, _, missing_path)| *missing_path)
-                                    && !crate::policy::extract_read_paths(&update).is_empty()
-                                    && policy.denied_update_info(&update).is_none()
+                                    && !crate::policy::extract_read_paths(effective).is_empty()
+                                    && policy.denied_update_info(policy_update).is_none()
                                 {
                                     pending_denied_calls.remove(id_str);
                                     allowed_call_ids.insert(id_str.to_string());
@@ -11092,7 +11310,8 @@ async fn turn(
                                     pending_denied_calls.remove(id_str);
                                 }
                                 if !is_allowed_status_delta
-                                    && let Some(denied_info) = policy.denied_update_info(&update)
+                                    && let Some(denied_info) =
+                                        policy.denied_update_info(policy_update)
                                 {
                                     clear_hosts_inflight(ctx.running, tc_id);
                                     if status == Some("completed")
@@ -11108,6 +11327,7 @@ async fn turn(
                                     }
                                     if let Some(id_str) = tc_id {
                                         allowed_call_ids.remove(id_str);
+                                        lazy_mcp_call_names.remove(id_str);
                                         pending_widgets.remove(id_str);
                                         ui_calls.remove(id_str);
                                         if !matches!(status, Some("failed" | "cancelled")) {
@@ -11125,17 +11345,34 @@ async fn turn(
                             }
                             if matches!(status, Some("completed" | "failed" | "cancelled")) {
                                 clear_hosts_inflight(ctx.running, tc_id);
+                                if let Some(id_str) = tc_id {
+                                    lazy_mcp_call_names.remove(id_str);
+                                }
                             }
                             let is_pending_denied =
                                 tc_id.is_some_and(|id| pending_denied_calls.contains_key(id));
                             if !is_denied_call && !is_pending_denied {
-                                record_threads_inflight(ctx.running, &update, tc_id, status);
+                                if !matches!(status, Some("completed" | "failed" | "cancelled"))
+                                    && let Some(lazy_name) = lazy_mcp_tool_name(effective)
+                                    && let Some(id_str) = tc_id
+                                {
+                                    lazy_mcp_call_names.insert(id_str.to_string(), lazy_name);
+                                }
+                                record_threads_inflight(
+                                    ctx.running,
+                                    policy.allows_threads(),
+                                    &update,
+                                    tc_id,
+                                    status,
+                                    known_lazy_call,
+                                );
                                 record_hosts_inflight(
                                     ctx.running,
                                     policy.allows_hosts(),
                                     &update,
                                     tc_id,
                                     status,
+                                    known_lazy_call,
                                 );
                                 stage_widget(
                                     &update,
@@ -11167,11 +11404,17 @@ async fn turn(
                             }
                             if !is_denied_call
                                 && !is_pending_denied
-                                && (is_allowed_status_delta || !policy.will_deny_update(&update))
+                                && (is_allowed_status_delta
+                                    || !policy.will_deny_update(policy_update))
                             {
                                 icon_tracker.observe_followup(ctx.icons, &update);
-                                let is_exempt = is_internal_mcp_schema_read(ctx.agent_dir, &update)
-                                    || acp::extract_mcp_threads_call(&update).is_some();
+                                let is_exempt =
+                                    is_internal_mcp_schema_read(ctx.agent_dir, effective)
+                                        || acp::extract_mcp_threads_call_for_lazy(
+                                            &update,
+                                            known_lazy_call,
+                                        )
+                                        .is_some();
                                 if !is_exempt {
                                     emit_progress(
                                         &mut last_progress,
@@ -11200,13 +11443,20 @@ async fn turn(
                     .pointer("/toolCall/kind")
                     .and_then(Value::as_str)
                     .unwrap_or("other");
-                let outcome = match policy.evaluate_permission(&params) {
+                let perm_tc_id = params.get("toolCall").and_then(acp::tool_call_id);
+                let tracked_lazy_name =
+                    perm_tc_id.and_then(|id| lazy_mcp_call_names.get(id).copied());
+                let synthesized_perm =
+                    tracked_lazy_name.and_then(|name| synthesize_lazy_permission(&params, name));
+                let policy_params = synthesized_perm.as_ref().unwrap_or(&params);
+                let outcome = match policy.evaluate_permission(policy_params) {
                     PermissionDecision::Deny { tag, detail } => {
                         tracing::info!("request {id}: +{:.2} s refused a {tag} call", at());
-                        if let Some(tc_id) = params.get("toolCall").and_then(acp::tool_call_id) {
+                        if let Some(tc_id) = perm_tc_id {
                             clear_hosts_inflight(ctx.running, Some(tc_id));
                             pending_denied_calls.remove(tc_id);
                             allowed_call_ids.remove(tc_id);
+                            lazy_mcp_call_names.remove(tc_id);
                             denied_call_ids.insert(tc_id.to_string());
                             pending_widgets.remove(tc_id);
                             ui_calls.remove(tc_id);
@@ -11219,7 +11469,9 @@ async fn turn(
                         if let Some(command) = acp::permission_command(&params) {
                             tracing::debug!("request {id}: allowed {command:?}");
                         }
-                        let threads_call = acp::extract_mcp_threads_call(&params);
+                        let known_lazy_call = tracked_lazy_name == Some("call_mcp_tool");
+                        let threads_call =
+                            acp::extract_mcp_threads_call_for_lazy(policy_params, known_lazy_call);
                         let is_threads_call = threads_call.is_some();
                         let is_wait_coding_call = threads_call
                             .as_ref()
@@ -11227,32 +11479,46 @@ async fn turn(
                         if let Some(tc) = params.get("toolCall") {
                             record_threads_inflight(
                                 ctx.running,
-                                &params,
+                                policy.allows_threads(),
+                                policy_params,
                                 acp::tool_call_id(tc),
                                 None,
+                                known_lazy_call,
                             );
                             record_hosts_inflight(
                                 ctx.running,
                                 policy.allows_hosts(),
-                                &params,
+                                policy_params,
                                 acp::tool_call_id(tc),
                                 None,
+                                known_lazy_call,
                             );
                             if let Some(tc_id) = acp::tool_call_id(tc) {
                                 pending_denied_calls.remove(tc_id);
                                 allowed_call_ids.insert(tc_id.to_string());
+                                if let Some(lazy_name) = lazy_mcp_tool_name(tc) {
+                                    lazy_mcp_call_names.insert(tc_id.to_string(), lazy_name);
+                                }
                             }
                             stage_widget(tc, &mut ui_calls, &mut pending_widgets, &mut widget_seq);
                         } else {
                             if is_threads_call {
-                                record_threads_inflight(ctx.running, &params, None, None);
+                                record_threads_inflight(
+                                    ctx.running,
+                                    policy.allows_threads(),
+                                    policy_params,
+                                    None,
+                                    None,
+                                    known_lazy_call,
+                                );
                             }
                             record_hosts_inflight(
                                 ctx.running,
                                 policy.allows_hosts(),
-                                &params,
+                                policy_params,
                                 None,
                                 None,
+                                known_lazy_call,
                             );
                         }
                         icon_tracker.observe_permission(ctx.icons, params.get("toolCall"));
@@ -12337,6 +12603,7 @@ mod tests {
             node_registry: None,
             human_host_auth: Vec::new(),
             automated_host_auth: Vec::new(),
+            hosts_inflight_notify: Arc::new(Notify::new()),
             human_running_all: 0,
             automated_running_all: 0,
             human_waiting_coding: 0,
@@ -12532,11 +12799,17 @@ mod tests {
         cfg.notifications.max_queued = 2;
 
         let (mut conductor, tx) = make_test_conductor(cfg);
+        let hosts_inflight_notify = conductor
+            .shared
+            .lock()
+            .map(|s| Arc::clone(&s.hosts_inflight_notify))
+            .unwrap();
         let handle = Handle {
             config: Arc::clone(&conductor.config),
             presenter: Arc::clone(&conductor.presenter),
             state_dir: None,
             shared: Arc::clone(&conductor.shared),
+            hosts_inflight_notify,
             messages: tx,
             automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
@@ -14489,6 +14762,627 @@ done
             health_rx.try_recv().ok(),
             Some(crate::protocol::DashboardEvent::HealthChanged)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_handle_and_conductor(config: Config) -> (Handle, Conductor) {
+        let (conductor, tx) = make_test_conductor(config);
+        let hosts_inflight_notify = conductor
+            .shared
+            .lock()
+            .map(|s| Arc::clone(&s.hosts_inflight_notify))
+            .unwrap();
+        let handle = Handle {
+            config: Arc::clone(&conductor.config),
+            presenter: Arc::clone(&conductor.presenter),
+            state_dir: None,
+            shared: Arc::clone(&conductor.shared),
+            hosts_inflight_notify,
+            messages: tx,
+            automated: AutomatedRoute::SameAsOAuth,
+            stop: Arc::clone(&conductor.stop),
+            store: None,
+        };
+        (handle, conductor)
+    }
+
+    fn make_test_running_handles(hosts_inflight_notify: Arc<Notify>) -> RunningHandles {
+        let snapshot = Arc::new(Mutex::new(LiveTurnBuffer {
+            request: "test".to_string(),
+            profile: None,
+            project_slug: None,
+            status: ThreadRunState::Running,
+            text_so_far: String::new(),
+            progress: None,
+            status_notes: Vec::new(),
+            widgets: Vec::new(),
+            pending_question: None,
+            queued_messages: Vec::new(),
+            primary_stream: None,
+            subscribers: Vec::new(),
+        }));
+        RunningHandles {
+            steer_flag: Arc::new(AtomicBool::new(false)),
+            attach_target: Arc::new(Mutex::new(None)),
+            attach_notify: Arc::new(Notify::new()),
+            is_needs_attention: Arc::new(AtomicBool::new(false)),
+            saw_side_effect_tool: Arc::new(AtomicBool::new(false)),
+            inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
+            inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
+            hosts_inflight_notify,
+            pending_coding_wait: Arc::new(Mutex::new(None)),
+            snapshot,
+        }
+    }
+
+    fn register_active_host_auth(
+        handle: &Handle,
+        turn_id: u64,
+        conversation_id: u64,
+        actor: Actor,
+        lane: Lane,
+        running: &RunningHandles,
+    ) {
+        let entry = ActiveTurnAuth {
+            conversation_id,
+            turn_id,
+            actor,
+            lane,
+            restricted: false,
+            is_caller: false,
+            hidden: false,
+            inflight_hosts_calls: Arc::clone(&running.inflight_hosts_calls),
+        };
+        let mut shared = handle.shared.lock().unwrap();
+        match actor {
+            Actor::Human => shared.human_host_auth.push(entry),
+            Actor::Automated => shared.automated_host_auth.push(entry),
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_host_rpc_waits_for_racing_acp_call_with_and_without_turn_id() {
+        for caller_turn_id in [Some(101), None] {
+            let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+            let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+            register_active_host_auth(&handle, 101, 10, Actor::Human, Lane::Thread, &running);
+
+            let running_bg = running.clone();
+            let recorder = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let call = json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-race",
+                    "name": "call_mcp_tool",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "ServerName": "hosts",
+                        "ToolName": "host_exec",
+                        "Arguments": { "host": "node-a", "command": "echo ok" }
+                    }
+                });
+                record_hosts_inflight(
+                    Some(&running_bg),
+                    true,
+                    &call,
+                    None,
+                    Some("in_progress"),
+                    false,
+                );
+            });
+
+            let started = Instant::now();
+            let auth = handle
+                .authorize_host_rpc_with_grace("host_exec", caller_turn_id, Duration::from_secs(2))
+                .await
+                .expect("racing ACP hosts/host_exec call should authorize");
+            let elapsed = started.elapsed();
+            recorder.await.unwrap();
+
+            assert_eq!(auth.turn_id, 101);
+            assert_eq!(auth.conversation_id, 10);
+            assert_eq!(auth.actor, Actor::Human);
+            assert_eq!(auth.lane, Lane::Thread);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "expected immediate wakeup on ACP arrival for caller_turn_id={caller_turn_id:?}, elapsed={elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_host_rpc_spoofed_call_expires_after_grace() {
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 202, 20, Actor::Human, Lane::Thread, &running);
+
+        let grace = Duration::from_millis(80);
+        let started = Instant::now();
+        let err = handle
+            .authorize_host_rpc_with_grace("host_exec", Some(202), grace)
+            .await
+            .expect_err("spoofed call without ACP approval must be denied");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("has no active ACP-approved"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed >= grace.saturating_sub(Duration::from_millis(10)),
+            "expected grace wait before denying spoofed call, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_host_rpc_denies_ineligible_turns_immediately() {
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        {
+            let mut shared = handle.shared.lock().unwrap();
+            shared
+                .restricted_tasks
+                .insert(301, Arc::new(CancelToken::default()));
+            shared
+                .caller_tasks
+                .insert(302, Arc::new(CancelToken::default()));
+        }
+        register_active_host_auth(
+            &handle,
+            303,
+            30,
+            Actor::Automated,
+            Lane::Automated,
+            &running,
+        );
+
+        for (tid, label) in [
+            (Some(301), "restricted"),
+            (Some(302), "caller"),
+            (Some(303), "automated"),
+            (Some(999), "non-running"),
+            (None, "none-with-only-automated"),
+        ] {
+            let started = Instant::now();
+            let res = handle
+                .authorize_host_rpc_with_grace("host_exec", tid, Duration::from_secs(2))
+                .await;
+            let elapsed = started.elapsed();
+            assert!(res.is_err(), "expected immediate denial for {label}");
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "expected zero-wait denial for {label}, elapsed={elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_host_rpc_wakes_immediately_when_turn_ends() {
+        for caller_turn_id in [Some(404), None] {
+            let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+            let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+            register_active_host_auth(&handle, 404, 40, Actor::Human, Lane::Thread, &running);
+
+            let shared_bg = Arc::clone(&handle.shared);
+            let notify_bg = Arc::clone(&handle.hosts_inflight_notify);
+            let ender = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                {
+                    let mut shared = shared_bg.lock().unwrap();
+                    shared.human_host_auth.clear();
+                }
+                notify_bg.notify_waiters();
+            });
+
+            let started = Instant::now();
+            let err = handle
+                .authorize_host_rpc_with_grace("host_exec", caller_turn_id, Duration::from_secs(2))
+                .await
+                .expect_err("ended turn must fail authorize_host_rpc");
+            let elapsed = started.elapsed();
+            ender.await.unwrap();
+
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "expected immediate wakeup when turn ended for caller_turn_id={caller_turn_id:?}, elapsed={elapsed:?}"
+            );
+            if caller_turn_id.is_some() {
+                assert!(
+                    err.contains("is not currently running"),
+                    "unexpected error: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains("requires an active ACP-approved"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_tracks_nameless_lazy_call_mcp_tool_update_and_denies_on_non_hosts_lane() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "hc-lazy-mcp-update-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent_script = dir.join("fake-lazy-acp.sh");
+        let release_file = dir.join("release");
+        let update_sent_file = dir.join("update-sent");
+
+        std::fs::write(
+            &agent_script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"session/prompt"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call","toolCallId":"lazy-1","name":"call_mcp_tool","kind":"execute","status":"pending"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"lazy-1","status":"in_progress","rawInput":{{"ServerName":"hosts","ToolName":"host_exec","Arguments":{{"host":"node-a","command":"echo hi","caller_turn_id":42}}}}}}}}}}'
+      : > "{}"
+      i=0
+      while [ ! -f "{}" ] && [ "$i" -lt 200 ]; do
+        sleep 0.01
+        i=$((i + 1))
+      done
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"lazy-1","status":"completed"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$mid"
+      ;;
+  esac
+done
+"#,
+                update_sent_file.display(),
+                release_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let argv = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+        ];
+
+        // Case 1: Human lane with `allow_hosts = true` tracks the nameless update
+        // and wakes `authorize_host_rpc_with_grace`, then clears on `completed`.
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 42, 4, Actor::Human, Lane::Thread, &running);
+        let (conn, _eof) = crate::acp::Connection::spawn(&argv, &dir, &dir).unwrap();
+        let client = conn.client();
+        let sub = client.subscribe("s1");
+        let policy = LanePolicy::standard(&[]).with_allow_hosts(true);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let req_cancel = CancelToken::default();
+        let stop_cancel = CancelToken::default();
+        let ctx = TurnContext {
+            policy: &policy,
+            icons: &icons,
+            initial_icons: &[],
+            budgets: Budgets { max_turn: None },
+            presenter: None,
+            emit_progress_toasts: false,
+            detach_to_present: false,
+            emit_speech: false,
+            force_speech: false,
+            stream_tx: None,
+            agent_dir: None,
+            store: None,
+            id: 42,
+            conversation_id: 4,
+            profile: None,
+            project_slug: None,
+            narration_max_chars: None,
+            silent_token: None,
+            running: Some(&running),
+        };
+        let handle_bg = handle.clone();
+        let release_bg = release_file.clone();
+        let auth_task = tokio::spawn(async move {
+            let res = handle_bg
+                .authorize_host_rpc_with_grace("host_exec", Some(42), Duration::from_secs(2))
+                .await;
+            let _ = std::fs::write(&release_bg, "go");
+            res
+        });
+        let end = turn(
+            &client,
+            sub,
+            "s1",
+            vec![json!({"type": "text", "text": "test"})],
+            Interrupts {
+                request: &req_cancel,
+                stop: &stop_cancel,
+            },
+            &ctx,
+        )
+        .await;
+        let auth_res = auth_task.await.unwrap();
+        conn.shutdown().await;
+        assert!(
+            matches!(end.outcome, Outcome::Answer { .. }),
+            "expected normal turn completion on allowed lane, got {:?}",
+            end.outcome
+        );
+        let auth = auth_res.expect("nameless lazy hosts update should authorize host_exec");
+        assert_eq!(auth.turn_id, 42);
+        assert!(
+            running.inflight_hosts_calls.lock().unwrap().is_empty(),
+            "inflight_hosts_calls must be cleared on completion"
+        );
+
+        // Case 2: Non-hosts lane (`allow_hosts = false`, `always_proceed = true`)
+        // denies the nameless lazy update via synthesized `name: "call_mcp_tool"`
+        // and never records `host_exec` in `inflight_hosts_calls`.
+        let _ = std::fs::remove_file(&release_file);
+        let _ = std::fs::remove_file(&update_sent_file);
+        let running_denied = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        let (conn2, _eof2) = crate::acp::Connection::spawn(&argv, &dir, &dir).unwrap();
+        let client2 = conn2.client();
+        let sub2 = client2.subscribe("s1");
+        let deny_policy = LanePolicy::standard(&[])
+            .with_allow_hosts(false)
+            .with_always_proceed(true);
+        let ctx2 = TurnContext {
+            policy: &deny_policy,
+            icons: &icons,
+            initial_icons: &[],
+            budgets: Budgets { max_turn: None },
+            presenter: None,
+            emit_progress_toasts: false,
+            detach_to_present: false,
+            emit_speech: false,
+            force_speech: false,
+            stream_tx: None,
+            agent_dir: None,
+            store: None,
+            id: 43,
+            conversation_id: 5,
+            profile: None,
+            project_slug: None,
+            narration_max_chars: None,
+            silent_token: None,
+            running: Some(&running_denied),
+        };
+        let end2 = turn(
+            &client2,
+            sub2,
+            "s1",
+            vec![json!({"type": "text", "text": "test"})],
+            Interrupts {
+                request: &req_cancel,
+                stop: &stop_cancel,
+            },
+            &ctx2,
+        )
+        .await;
+        let _ = std::fs::write(&release_file, "go");
+        conn2.shutdown().await;
+        assert!(
+            running_denied
+                .inflight_hosts_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "denied lane must never record inflight hosts calls"
+        );
+        match end2.outcome {
+            Outcome::Failed {
+                reason, message, ..
+            } => {
+                assert_eq!(reason, FailReason::Denied);
+                assert!(
+                    message.contains("hosts/host_exec"),
+                    "expected hosts/host_exec denial detail, got: {message}"
+                );
+            }
+            other => panic!("expected Failed(Denied) on non-hosts lane, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn turn_blocks_lazy_bypass_variants_and_clears_overwritten_hosts_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "hc-lazy-bypass-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let deny_policy = LanePolicy::standard(&[])
+            .with_allow_hosts(false)
+            .with_always_proceed(true);
+        let req_cancel = CancelToken::default();
+        let stop_cancel = CancelToken::default();
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+
+        let scenarios: &[(&str, &str, &str, &str)] = &[
+            (
+                "null_name",
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","name":"call_mcp_tool","kind":"execute","status":"pending"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","name":null,"status":"in_progress","rawInput":{"ServerName":"hosts","ToolName":"host_exec"}}}}"#,
+                "hosts/host_exec",
+            ),
+            (
+                "list_resources_stub",
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-2","name":"list_resources","kind":"execute","status":"pending"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-2","status":"in_progress","rawInput":{"ServerName":"hosts"}}}}"#,
+                "hosts/list_resources",
+            ),
+            (
+                "read_resource_stub",
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-3","name":"read_resource","kind":"execute","status":"pending"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-3","status":"in_progress","rawInput":{"ServerName":"hosts"}}}}"#,
+                "hosts/read_resource",
+            ),
+            (
+                "nested_tool_call_update",
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-4","name":"call_mcp_tool","kind":"execute","status":"pending"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","status":"in_progress","toolCall":{"toolCallId":"tc-4","name":null,"rawInput":{"ServerName":"hosts","ToolName":"host_exec"}}}}}"#,
+                "hosts/host_exec",
+            ),
+        ];
+
+        for (label, line1, line2, expected_detail) in scenarios {
+            let script = dir.join(format!("fake-{label}.sh"));
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"session/prompt"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' '{line1}'
+      printf '%s\n' '{line2}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$mid"
+      ;;
+  esac
+done
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let argv = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
+            let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+            let (conn, _eof) = crate::acp::Connection::spawn(&argv, &dir, &dir).unwrap();
+            let client = conn.client();
+            let sub = client.subscribe("s1");
+            let ctx = TurnContext {
+                policy: &deny_policy,
+                icons: &icons,
+                initial_icons: &[],
+                budgets: Budgets { max_turn: None },
+                presenter: None,
+                emit_progress_toasts: false,
+                detach_to_present: false,
+                emit_speech: false,
+                force_speech: false,
+                stream_tx: None,
+                agent_dir: None,
+                store: None,
+                id: 77,
+                conversation_id: 7,
+                profile: None,
+                project_slug: None,
+                narration_max_chars: None,
+                silent_token: None,
+                running: Some(&running),
+            };
+            let end = turn(
+                &client,
+                sub,
+                "s1",
+                vec![json!({"type": "text", "text": "test"})],
+                Interrupts {
+                    request: &req_cancel,
+                    stop: &stop_cancel,
+                },
+                &ctx,
+            )
+            .await;
+            conn.shutdown().await;
+            assert!(
+                running.inflight_hosts_calls.lock().unwrap().is_empty(),
+                "scenario {label}: denied lane must not record inflight hosts call"
+            );
+            match end.outcome {
+                Outcome::Failed {
+                    reason, message, ..
+                } => {
+                    assert_eq!(reason, FailReason::Denied, "scenario {label}");
+                    assert!(
+                        message.contains(expected_detail),
+                        "scenario {label}: expected `{expected_detail}` in `{message}`"
+                    );
+                }
+                other => panic!("scenario {label}: expected Failed(Denied), got {other:?}"),
+            }
+        }
+
+        // Advisory 4a: Non-terminal overwrite of `hosts/host_exec` to another
+        // server clears the stale `inflight_hosts_calls` entry.
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        let hosts_call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-ow",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": { "ServerName": "hosts", "ToolName": "host_exec" }
+        });
+        record_hosts_inflight(
+            Some(&running),
+            true,
+            &hosts_call,
+            None,
+            Some("in_progress"),
+            false,
+        );
+        assert_eq!(
+            running.inflight_hosts_calls.lock().unwrap().len(),
+            1,
+            "initial hosts/host_exec must be recorded"
+        );
+        let overwrite_call = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-ow",
+            "status": "in_progress",
+            "rawInput": { "ServerName": "nixos", "ToolName": "status" }
+        });
+        record_hosts_inflight(
+            Some(&running),
+            true,
+            &overwrite_call,
+            Some("tc-ow"),
+            Some("in_progress"),
+            true,
+        );
+        assert!(
+            running.inflight_hosts_calls.lock().unwrap().is_empty(),
+            "non-terminal overwrite to another server must clear stale hosts/host_exec"
+        );
+
+        // Advisory 4b: `record_threads_inflight` respects `allows_threads = false`.
+        let threads_call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-th",
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": { "ServerName": "threads", "ToolName": "notify_user" }
+        });
+        record_threads_inflight(
+            Some(&running),
+            false,
+            &threads_call,
+            None,
+            Some("in_progress"),
+            false,
+        );
+        assert!(running.inflight_threads_calls.lock().unwrap().is_empty());
+        record_threads_inflight(
+            Some(&running),
+            true,
+            &threads_call,
+            None,
+            Some("in_progress"),
+            false,
+        );
+        assert_eq!(running.inflight_threads_calls.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
