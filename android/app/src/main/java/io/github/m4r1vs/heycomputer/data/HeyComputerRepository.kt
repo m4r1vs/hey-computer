@@ -1,0 +1,669 @@
+package io.github.m4r1vs.heycomputer.data
+
+import io.github.m4r1vs.heycomputer.crypto.MtlsKeyProvider
+import io.github.m4r1vs.heycomputer.net.ApiResult
+import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
+import io.github.m4r1vs.heycomputer.net.EnrollmentApi
+import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
+import io.github.m4r1vs.heycomputer.net.HttpClientProvider
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.wire.DeviceRecord
+import io.github.m4r1vs.heycomputer.wire.EnrollRequest
+import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.InputSource
+import io.github.m4r1vs.heycomputer.wire.OriginContext
+import io.github.m4r1vs.heycomputer.wire.PendingQuestion
+import io.github.m4r1vs.heycomputer.wire.Reply
+import io.github.m4r1vs.heycomputer.wire.Request
+import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+data class ActiveTurnSnapshot(
+    val turnId: Long? = null,
+    val conversationId: Long? = null,
+    val promptText: String,
+    val progressStatus: String? = null,
+    val statusNotes: List<StatusNote> = emptyList(),
+    val streamedMarkdown: String = "",
+    val pendingQuestion: PendingQuestion? = null,
+    val isStreaming: Boolean = true,
+    val isCompleted: Boolean = false,
+    val failReason: FailReason? = null,
+    val errorMessage: String? = null,
+    val isRevoked: Boolean = false,
+)
+
+interface HeyComputerBackend {
+    val enrollmentState: StateFlow<EnrollmentState>
+    val connectionState: StateFlow<WsConnectionState>
+    val activeTurn: StateFlow<ActiveTurnSnapshot?>
+
+    fun startAsk(
+        text: String,
+        source: InputSource,
+        replyToTurnId: Long? = null,
+        forceNew: Boolean = false,
+    )
+
+    fun attachToConversation(conversationId: Long)
+
+    suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit>
+
+    suspend fun cancelTurn(turnId: Long): Result<Unit>
+
+    fun clearActiveTurn()
+
+    suspend fun fetchHistoryFeed(limit: Long = 50): Result<Reply.HistoryFeed>
+
+    suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>>
+
+    suspend fun fetchTurn(turnId: Long): Result<TurnRecord?>
+
+    suspend fun fetchStatus(): Result<Reply.Status>
+
+    suspend fun enroll(dashboardUrl: String, apiUrl: String, token: String): Result<DeviceRecord>
+
+    suspend fun verifyConnection(): Result<DeviceRecord>
+
+    suspend fun renewCertificateIfNeeded(force: Boolean = false): Result<Unit>
+
+    suspend fun unenroll()
+
+    suspend fun setPreferredLanguageTag(tag: String)
+
+    suspend fun setRemoteControlEnabled(enabled: Boolean)
+}
+
+class HeyComputerRepository(
+    private val applicationScope: CoroutineScope,
+    private val store: EnrollmentStore,
+    private val keyProvider: MtlsKeyProvider,
+    private val httpClientProvider: HttpClientProvider,
+    private val enrollmentApi: EnrollmentApi,
+    private val wsClient: HeyComputerWsClient,
+    private val deviceModel: String = "Android",
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) : HeyComputerBackend {
+    override val enrollmentState: StateFlow<EnrollmentState> = store.state
+    override val connectionState: StateFlow<WsConnectionState> = wsClient.connectionState
+
+    private val _activeTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
+    override val activeTurn: StateFlow<ActiveTurnSnapshot?> = _activeTurn.asStateFlow()
+
+    private val renewMutex = Mutex()
+    private var nextRenewAllowedAtMs: Long = 0L
+    private var activeTurnJob: Job? = null
+
+    init {
+        applicationScope.launch {
+            store.state.collect { state ->
+                if (state.isEnrolled) {
+                    val wsUrl = UrlNormalizer.deriveWsUrl(state.apiBaseUrl)
+                    val client = try {
+                        httpClientProvider.mtlsClientFor(state.activeKeyAlias, state.certPem)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (client != null) {
+                        wsClient.start(wsUrl, client)
+                    } else {
+                        wsClient.stop()
+                    }
+                } else {
+                    wsClient.stop()
+                }
+            }
+        }
+    }
+
+    override fun startAsk(
+        text: String,
+        source: InputSource,
+        replyToTurnId: Long?,
+        forceNew: Boolean,
+    ) {
+        activeTurnJob?.cancel()
+        val trimmed = text.trim()
+        val currentEnrollment = store.state.value
+        _activeTurn.value = ActiveTurnSnapshot(
+            promptText = trimmed,
+            isStreaming = true,
+        )
+
+        val request = Request.Ask(
+            text = trimmed,
+            new = forceNew,
+            source = source,
+            replyTo = replyToTurnId,
+            stream = true,
+            origin = OriginContext(
+                deviceId = currentEnrollment.deviceId.ifBlank { null },
+                platform = "android",
+            ),
+        )
+
+        activeTurnJob = applicationScope.launch {
+            try {
+                wsClient.sendRequest(request, cancelOnFlowClose = false).collect { reply ->
+                    applyTurnReply(reply)
+                }
+            } catch (e: DeviceRevokedException) {
+                _activeTurn.update { current ->
+                    current?.copy(
+                        isStreaming = false,
+                        isRevoked = true,
+                        errorMessage = e.message,
+                    )
+                }
+                handleRevocation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _activeTurn.update { current ->
+                    current?.copy(
+                        isStreaming = false,
+                        errorMessage = e.message ?: "Request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun attachToConversation(conversationId: Long) {
+        activeTurnJob?.cancel()
+        _activeTurn.value = ActiveTurnSnapshot(
+            conversationId = conversationId,
+            promptText = "",
+            isStreaming = true,
+        )
+
+        activeTurnJob = applicationScope.launch {
+            try {
+                wsClient.sendRequest(
+                    Request.Attach(conversationId = conversationId),
+                    cancelOnFlowClose = true,
+                ).collect { reply ->
+                    when (reply) {
+                        is Reply.ThreadSnapshot -> {
+                            _activeTurn.value = ActiveTurnSnapshot(
+                                turnId = reply.turnId,
+                                conversationId = reply.conversationId,
+                                promptText = reply.request,
+                                progressStatus = reply.progress,
+                                statusNotes = reply.statusNotes,
+                                streamedMarkdown = reply.textSoFar,
+                                pendingQuestion = reply.pendingQuestion,
+                                isStreaming = true,
+                                isCompleted = false,
+                            )
+                        }
+
+                        else -> applyTurnReply(reply)
+                    }
+                }
+            } catch (e: DeviceRevokedException) {
+                _activeTurn.update { current ->
+                    current?.copy(
+                        isStreaming = false,
+                        isRevoked = true,
+                        errorMessage = e.message,
+                    )
+                }
+                handleRevocation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _activeTurn.update { current ->
+                    current?.copy(
+                        isStreaming = false,
+                        errorMessage = e.message ?: "Failed to attach to conversation",
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
+        try {
+            val reply = wsClient.sendRequest(
+                Request.AnswerQuestion(conversationId = conversationId, answer = answer),
+            ).firstOrNull()
+            when (reply) {
+                is Reply.Ok -> {
+                    _activeTurn.update { current ->
+                        if (current != null && current.conversationId == conversationId) {
+                            current.copy(pendingQuestion = null)
+                        } else {
+                            current
+                        }
+                    }
+                    Result.success(Unit)
+                }
+
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                null -> Result.failure(IOException("No reply received for answer_question"))
+                else -> Result.success(Unit)
+            }
+        } catch (e: DeviceRevokedException) {
+            handleRevocation()
+            Result.failure(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+
+    override suspend fun cancelTurn(turnId: Long): Result<Unit> =
+        try {
+            val reply = wsClient.sendRequest(
+                Request.Cancel(id = turnId),
+            ).firstOrNull()
+            when (reply) {
+                is Reply.Cancelled, is Reply.Ok -> {
+                    _activeTurn.update { current ->
+                        if (current != null && (current.turnId == null || current.turnId == turnId)) {
+                            current.copy(
+                                isStreaming = false,
+                                failReason = FailReason.CANCELLED,
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                    Result.success(Unit)
+                }
+
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                null -> Result.failure(IOException("No reply received for cancel"))
+                else -> Result.success(Unit)
+            }
+        } catch (e: DeviceRevokedException) {
+            handleRevocation()
+            Result.failure(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+
+    override fun clearActiveTurn() {
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        _activeTurn.value = null
+    }
+
+    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> =
+        singleReplyRequest(Request.HistoryFeed(limit = limit)) { reply ->
+            when (reply) {
+                is Reply.HistoryFeed -> Result.success(reply)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> =
+        singleReplyRequest(Request.ConversationGet(id = conversationId)) { reply ->
+            when (reply) {
+                is Reply.Conversation -> Result.success(reply.turns)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =
+        singleReplyRequest(Request.TurnGet(id = turnId)) { reply ->
+            when (reply) {
+                is Reply.Turn -> Result.success(reply.turn)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override suspend fun fetchStatus(): Result<Reply.Status> =
+        singleReplyRequest(Request.Status) { reply ->
+            when (reply) {
+                is Reply.Status -> Result.success(reply)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override suspend fun enroll(
+        dashboardUrl: String,
+        apiUrl: String,
+        token: String,
+    ): Result<DeviceRecord> {
+        val normDash = UrlNormalizer.normalizeBaseUrl(dashboardUrl)
+            .getOrElse { return Result.failure(it) }
+        val normApi = UrlNormalizer.normalizeBaseUrl(apiUrl)
+            .getOrElse { return Result.failure(it) }
+        val trimmedToken = token.trim()
+        if (trimmedToken.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enrollment token cannot be empty"))
+        }
+
+        val previousAlias = store.state.value.activeKeyAlias
+        val staging = try {
+            keyProvider.generateStagingKeyPair()
+        } catch (e: Throwable) {
+            return Result.failure(e)
+        }
+
+        var saved = false
+        try {
+            val csrPem = keyProvider.buildCsrPem(staging.alias)
+            val response = enrollmentApi.enroll(
+                dashboardBaseUrl = normDash,
+                request = EnrollRequest(
+                    token = trimmedToken,
+                    csrPem = csrPem,
+                    platform = "android",
+                ),
+            ).getOrElse { error ->
+                safeDeleteKey(staging.alias)
+                return Result.failure(error)
+            }
+
+            store.saveEnrollment(
+                dashboardBaseUrl = normDash,
+                apiBaseUrl = normApi,
+                deviceId = response.deviceId,
+                deviceName = deviceModel,
+                activeKeyAlias = staging.alias,
+                certPem = response.certPem,
+                caCertPem = response.caCertPem,
+                caFingerprint = response.caFingerprint,
+                expiresAtMs = response.expiresAtMs,
+            )
+            saved = true
+
+            val client = httpClientProvider.mtlsClientFor(staging.alias, response.certPem)
+            return when (val whoamiResult = enrollmentApi.whoami(normApi, client)) {
+                is ApiResult.Success -> {
+                    val record = whoamiResult.value
+                    if (record.name.isNotBlank()) {
+                        store.updateDeviceName(record.name)
+                    }
+                    wsClient.reconnectWith(UrlNormalizer.deriveWsUrl(normApi), client)
+                    if (previousAlias.isNotBlank() && previousAlias != staging.alias) {
+                        httpClientProvider.evictMtlsClient(previousAlias)
+                        safeDeleteKey(previousAlias)
+                    }
+                    nextRenewAllowedAtMs = 0L
+                    Result.success(record)
+                }
+
+                is ApiResult.Revoked -> {
+                    handleRevocation()
+                    Result.failure(DeviceRevokedException(whoamiResult.message))
+                }
+
+                is ApiResult.Unauthorized -> Result.failure(IOException(whoamiResult.message))
+                is ApiResult.Failure -> Result.failure(IOException(whoamiResult.message))
+            }
+        } catch (e: CancellationException) {
+            if (!saved) safeDeleteKey(staging.alias)
+            throw e
+        } catch (e: Throwable) {
+            if (!saved) safeDeleteKey(staging.alias)
+            return Result.failure(e)
+        }
+    }
+
+    override suspend fun verifyConnection(): Result<DeviceRecord> {
+        val state = store.state.value
+        if (!state.isEnrolled) {
+            return Result.failure(IllegalStateException("Device is not enrolled"))
+        }
+        val client = try {
+            httpClientProvider.mtlsClientFor(state.activeKeyAlias, state.certPem)
+        } catch (e: Throwable) {
+            return Result.failure(e)
+        }
+        return when (val result = enrollmentApi.whoami(state.apiBaseUrl, client)) {
+            is ApiResult.Success -> {
+                val record = result.value
+                if (record.name.isNotBlank() && record.name != state.deviceName) {
+                    store.updateDeviceName(record.name)
+                }
+                Result.success(record)
+            }
+
+            is ApiResult.Revoked -> {
+                handleRevocation()
+                Result.failure(DeviceRevokedException(result.message))
+            }
+
+            is ApiResult.Unauthorized -> Result.failure(IOException(result.message))
+            is ApiResult.Failure -> Result.failure(IOException(result.message))
+        }
+    }
+
+    override suspend fun renewCertificateIfNeeded(force: Boolean): Result<Unit> =
+        renewMutex.withLock {
+            val state = store.state.value
+            if (!state.isEnrolled) {
+                return@withLock Result.success(Unit)
+            }
+            val now = nowMs()
+            if (!force) {
+                if (now < nextRenewAllowedAtMs) {
+                    return@withLock Result.success(Unit)
+                }
+                if (state.expiresAtMs > 0L && (state.expiresAtMs - now) > RENEWAL_WINDOW_MS) {
+                    return@withLock Result.success(Unit)
+                }
+            }
+
+            val currentClient = try {
+                httpClientProvider.mtlsClientFor(state.activeKeyAlias, state.certPem)
+            } catch (e: Throwable) {
+                nextRenewAllowedAtMs = now + RENEW_FAILURE_COOLDOWN_MS
+                return@withLock Result.failure(e)
+            }
+
+            val staging = try {
+                keyProvider.generateStagingKeyPair()
+            } catch (e: Throwable) {
+                nextRenewAllowedAtMs = now + RENEW_FAILURE_COOLDOWN_MS
+                return@withLock Result.failure(e)
+            }
+
+            try {
+                val csrPem = keyProvider.buildCsrPem(
+                    alias = staging.alias,
+                    commonName = state.deviceId.ifBlank { "pending" },
+                )
+                when (val result = enrollmentApi.renewCert(state.apiBaseUrl, currentClient, csrPem)) {
+                    is ApiResult.Success -> {
+                        val response = result.value
+                        val oldAlias = state.activeKeyAlias
+                        store.updateRotatedCert(staging.alias, response)
+                        httpClientProvider.evictMtlsClient(oldAlias)
+                        val newClient = httpClientProvider.mtlsClientFor(staging.alias, response.certPem)
+                        wsClient.reconnectWith(UrlNormalizer.deriveWsUrl(state.apiBaseUrl), newClient)
+                        if (oldAlias.isNotBlank() && oldAlias != staging.alias) {
+                            safeDeleteKey(oldAlias)
+                        }
+                        nextRenewAllowedAtMs = if (
+                            response.expiresAtMs > 0L &&
+                            (response.expiresAtMs - now) <= RENEWAL_WINDOW_MS
+                        ) {
+                            now + RENEW_NO_PROGRESS_COOLDOWN_MS
+                        } else {
+                            0L
+                        }
+                        Result.success(Unit)
+                    }
+
+                    is ApiResult.Revoked -> {
+                        safeDeleteKey(staging.alias)
+                        handleRevocation()
+                        Result.failure(DeviceRevokedException(result.message))
+                    }
+
+                    is ApiResult.Unauthorized -> {
+                        safeDeleteKey(staging.alias)
+                        nextRenewAllowedAtMs = now + RENEW_FAILURE_COOLDOWN_MS
+                        Result.failure(IOException(result.message))
+                    }
+
+                    is ApiResult.Failure -> {
+                        safeDeleteKey(staging.alias)
+                        nextRenewAllowedAtMs = now + RENEW_FAILURE_COOLDOWN_MS
+                        Result.failure(IOException(result.message))
+                    }
+                }
+            } catch (e: CancellationException) {
+                safeDeleteKey(staging.alias)
+                throw e
+            } catch (e: Throwable) {
+                safeDeleteKey(staging.alias)
+                nextRenewAllowedAtMs = now + RENEW_FAILURE_COOLDOWN_MS
+                Result.failure(e)
+            }
+        }
+
+    override suspend fun unenroll() {
+        val currentAlias = store.state.value.activeKeyAlias
+        clearActiveTurn()
+        wsClient.stop()
+        if (currentAlias.isNotBlank()) {
+            httpClientProvider.evictMtlsClient(currentAlias)
+            safeDeleteKey(currentAlias)
+        }
+        nextRenewAllowedAtMs = 0L
+        store.clearEnrollment()
+    }
+
+    override suspend fun setPreferredLanguageTag(tag: String) {
+        store.setPreferredLanguageTag(tag)
+    }
+
+    override suspend fun setRemoteControlEnabled(enabled: Boolean) {
+        store.setRemoteControlEnabled(enabled)
+    }
+
+    private suspend fun <T> singleReplyRequest(
+        request: Request,
+        transform: (Reply) -> Result<T>,
+    ): Result<T> = try {
+        val reply = wsClient.sendRequest(request).firstOrNull()
+            ?: return Result.failure(IOException("No reply received from server"))
+        transform(reply)
+    } catch (e: DeviceRevokedException) {
+        handleRevocation()
+        Result.failure(e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+    private fun applyTurnReply(reply: Reply) {
+        _activeTurn.update { current ->
+            if (current == null) return@update null
+            when (reply) {
+                is Reply.Accepted -> current.copy(turnId = reply.id)
+
+                is Reply.Progress -> current.copy(
+                    turnId = reply.id,
+                    progressStatus = reply.status,
+                )
+
+                is Reply.StatusNoteReply -> current.copy(
+                    turnId = reply.id,
+                    statusNotes = current.statusNotes + reply.note,
+                )
+
+                is Reply.Chunk -> current.copy(
+                    turnId = reply.id,
+                    streamedMarkdown = current.streamedMarkdown + reply.text,
+                )
+
+                is Reply.Reset -> current.copy(
+                    turnId = reply.id,
+                    streamedMarkdown = "",
+                )
+
+                is Reply.Question -> current.copy(
+                    turnId = reply.id,
+                    conversationId = reply.conversationId,
+                    pendingQuestion = reply.question,
+                )
+
+                is Reply.QuestionCleared -> current.copy(
+                    turnId = reply.id,
+                    conversationId = reply.conversationId,
+                    pendingQuestion = null,
+                )
+
+                is Reply.Answer -> current.copy(
+                    turnId = reply.id,
+                    conversationId = reply.conversationId ?: current.conversationId,
+                    streamedMarkdown = reply.text,
+                    statusNotes = if (reply.statusNotes.isNotEmpty()) reply.statusNotes else current.statusNotes,
+                    pendingQuestion = null,
+                    isStreaming = false,
+                    isCompleted = true,
+                )
+
+                is Reply.Failed -> current.copy(
+                    turnId = reply.id,
+                    isStreaming = false,
+                    isCompleted = false,
+                    failReason = reply.reason,
+                    errorMessage = reply.message,
+                )
+
+                is Reply.Cancelled -> current.copy(
+                    turnId = reply.id ?: current.turnId,
+                    isStreaming = false,
+                    failReason = FailReason.CANCELLED,
+                )
+
+                else -> current
+            }
+        }
+    }
+
+    private suspend fun handleRevocation() {
+        _activeTurn.update { current ->
+            current?.copy(isStreaming = false, isRevoked = true)
+        }
+        store.markRevoked()
+        wsClient.stop()
+    }
+
+    private fun safeDeleteKey(alias: String) {
+        try {
+            keyProvider.deleteKey(alias)
+        } catch (_: Throwable) {
+            // Best-effort cleanup of staging/old keys.
+        }
+    }
+
+    private companion object {
+        const val RENEWAL_WINDOW_MS = 14L * 86_400_000L
+        const val RENEW_FAILURE_COOLDOWN_MS = 5_000L
+        const val RENEW_NO_PROGRESS_COOLDOWN_MS = 3_600_000L
+    }
+}

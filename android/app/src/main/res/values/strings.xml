@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hey Computer</string>
+    <string name="accessibility_service_label">Hey Computer Control</string>
+    <string name="accessibility_service_description">Lets your paired Hey Computer assistant inspect and operate apps on your screen when you ask.</string>
+    <string name="notification_listener_label">Hey Computer Notifications</string>
+</resources>

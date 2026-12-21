@@ -680,7 +680,7 @@ fn paths(s: &Schemas) -> Value {
                 "operationId": "websocket",
                 "summary": "Multiplexed WebSocket",
                 "description": format!(
-                    "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` {WS_PROTOCOL_VERSION} and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`.\n- `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); the server sends host nodes `node_rpc_request` and `push_event` frames.\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code {WS_CLOSE_REVOKED}. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over {body_limit_mib} MiB are refused by the WebSocket layer, which ends the connection."
+                    "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` {WS_PROTOCOL_VERSION} and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`.\n- `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); `node_presence` and `node_rpc_response` are accepted from host nodes and mobile devices (device role `mobile`). The server sends host nodes `node_rpc_request` and `push_event` frames, and sends mobile devices typed phone/device `node_rpc_request` frames (never desktop `push_event`, `exec`, `present`, `gather_context`, or `coding` frames).\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code {WS_CLOSE_REVOKED}. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over {body_limit_mib} MiB are refused by the WebSocket layer, which ends the connection."
                 ),
                 "x-websocket": {
                     "clientFrame": s.sent("WsClientFrame"),
@@ -1165,6 +1165,7 @@ mod tests {
                 hosts: vec![HostSummary {
                     device_id: "dev-2".into(),
                     name: "desk".into(),
+                    role: DeviceRole::HostNode,
                     platform: String::new(),
                     location_tag: "home".into(),
                     online: true,
@@ -1238,6 +1239,22 @@ mod tests {
                 rpc_id: "p1".into(),
                 result: Box::new(NodeRpcResult::Ok),
             },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p2".into(),
+                result: Box::new(NodeRpcResult::PhoneJson {
+                    data: json!({ "ok": true, "battery_percent": 82 }),
+                }),
+            },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p3".into(),
+                result: Box::new(NodeRpcResult::PhoneScreenshot {
+                    mime_type: "image/jpeg".into(),
+                    data_base64: "/9j/4AAQ".into(),
+                    width: 1080,
+                    height: 2400,
+                    package_name: Some("com.example.app".into()),
+                }),
+            },
             WsClientFrame::CodingEvent {
                 session_id: "s1".into(),
                 event: Box::new(NodeCodingEvent::TurnRunning),
@@ -1272,6 +1289,20 @@ mod tests {
                     command: "true".into(),
                     cwd: None,
                     timeout_secs: Some(5),
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p2".into(),
+                rpc: Box::new(NodeRpc::PhoneClock {
+                    action: crate::protocol::PhoneClockAction::SetAlarm {
+                        hour: 7,
+                        minute: 30,
+                        message: Some("Wake up".into()),
+                        days: Some(vec![crate::protocol::Weekday::Mon]),
+                        vibrate: Some(true),
+                        skip_ui: None,
+                    },
                     auth: NodeExecAuth::direct_human_coding(),
                 }),
             },

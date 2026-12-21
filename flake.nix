@@ -35,6 +35,19 @@
     ];
     forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
     pkgsFor = system: import nixpkgs {inherit system;};
+    pkgsAndroidFor = system:
+      import nixpkgs {
+        inherit system;
+        config = {
+          allowUnfree = true;
+          android_sdk.accept_license = true;
+        };
+      };
+    androidFor = system:
+      import ./nix/android.nix {
+        pkgs = pkgsAndroidFor system;
+        root = ./.;
+      };
 
     # Tools the daemon itself shells out to. The agent's own PATH (agy and
     # whatever it should be able to run) is the service's business.
@@ -439,7 +452,8 @@
 
     packages = forAllSystems (system: let
       pkgs = pkgsFor system;
-      inherit (pkgs.stdenv.hostPlatform) isLinux;
+      inherit (pkgs.stdenv.hostPlatform) isLinux isx86_64;
+      android = androidFor system;
     in
       {
         default = mkPackage pkgs;
@@ -449,9 +463,44 @@
         dashboard = mkDashboard pkgs;
         messenger-bridge = mkBridgePackage pkgs;
         tts = mkTtsPackage pkgs;
+        android = android.apk;
+      }
+      // pkgs.lib.optionalAttrs (isLinux && isx86_64) {
+        android-avd-create = android.avdCreate;
+        android-emulator = android.emulator;
       }
       // pkgs.lib.optionalAttrs (!isLinux) {
         viewer = mkDarwinViewerPackage pkgs;
+      });
+
+    apps = forAllSystems (system: let
+      pkgs = pkgsFor system;
+      inherit (pkgs.stdenv.hostPlatform) isLinux isx86_64;
+      android = androidFor system;
+    in
+      pkgs.lib.optionalAttrs isLinux {
+        android-update-deps = {
+          type = "app";
+          program = "${android.apk.mitmCache.updateScript}";
+          meta.description = "Update android/deps.json offline Gradle dependency lockfile";
+        };
+        android-sign = {
+          type = "app";
+          program = "${android.sign}/bin/android-sign";
+          meta.description = "Sign the Android APK with the persistent local PKCS12 keystore";
+        };
+        android-install = {
+          type = "app";
+          program = "${android.install}/bin/android-install";
+          meta.description = "Sign and install the Android APK onto a connected ADB device";
+        };
+      }
+      // pkgs.lib.optionalAttrs (isLinux && isx86_64) {
+        android-emulator = {
+          type = "app";
+          program = "${android.emulator}/bin/android-emulator";
+          meta.description = "Launch the hey-computer Android emulator";
+        };
       });
 
     homeManagerModules.default = homeManagerModule;
@@ -552,40 +601,44 @@
     devShells = forAllSystems (system: let
       pkgs = pkgsFor system;
       inherit (pkgs.stdenv.hostPlatform) isLinux;
-    in {
-      default = pkgs.mkShell {
-        nativeBuildInputs = [pkgs.pkg-config];
-        buildInputs =
-          [pkgs.sqlite]
-          ++ pkgs.lib.optionals isLinux [
-            pkgs.glib-networking
-            pkgs.gtk4
-            pkgs.webkitgtk_6_0
-          ];
-        packages = with pkgs;
-          [
-            cargo
-            rustc
-            clippy
-            rustfmt
-            rust-analyzer
-            alejandra
-            jq
-            nodejs_22
-            socat
-            sqlcipher
-          ]
-          ++ (runtimeTools pkgs);
+    in
+      {
+        default = pkgs.mkShell {
+          nativeBuildInputs = [pkgs.pkg-config];
+          buildInputs =
+            [pkgs.sqlite]
+            ++ pkgs.lib.optionals isLinux [
+              pkgs.glib-networking
+              pkgs.gtk4
+              pkgs.webkitgtk_6_0
+            ];
+          packages = with pkgs;
+            [
+              cargo
+              rustc
+              clippy
+              rustfmt
+              rust-analyzer
+              alejandra
+              jq
+              nodejs_22
+              socat
+              sqlcipher
+            ]
+            ++ (runtimeTools pkgs);
 
-        env = {
-          RUST_LOG = "hey_computer=debug,info";
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          env = {
+            RUST_LOG = "hey_computer=debug,info";
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          };
+
+          shellHook = pkgs.lib.optionalString isLinux ''
+            export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+          '';
         };
-
-        shellHook = pkgs.lib.optionalString isLinux ''
-          export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
-        '';
-      };
-    });
+      }
+      // pkgs.lib.optionalAttrs isLinux {
+        android = (androidFor system).devShell;
+      });
   };
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Primary four-point assistant sparkle -->
+    <path
+        android:fillColor="#E3EBFF"
+        android:pathData="M52,30 C53.8,43.5 58.5,48.2 72,50 C58.5,51.8 53.8,56.5 52,70 C50.2,56.5 45.5,51.8 32,50 C45.5,48.2 50.2,43.5 52,30 Z" />
+    <!-- Secondary accent sparkle -->
+    <path
+        android:fillColor="#8AB4F8"
+        android:pathData="M68,62 C68.9,66.8 70.7,68.6 75.5,69.5 C70.7,70.4 68.9,72.2 68,77 C67.1,72.2 65.3,70.4 60.5,69.5 C65.3,68.6 67.1,66.8 68,62 Z" />
+    <!-- Subtle inner diamond core -->
+    <path
+        android:fillColor="#8AB4F8"
+        android:pathData="M52,44 L58,50 L52,56 L46,50 Z" />
+</vector>

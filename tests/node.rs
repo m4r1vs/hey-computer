@@ -98,6 +98,10 @@ impl MockPlatform {
                     exec: true,
                     tts: true,
                     coding: true,
+                    phone_clock: false,
+                    phone_device: false,
+                    phone_notifications: false,
+                    phone_ui: false,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),
@@ -2511,5 +2515,476 @@ async fn host_node_compat_proxy_never_reads_stale_local_history_db() {
 
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
+async fn connect_mobile_ws(
+    srv: &ServerHarness,
+    cert_dir: &Path,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let client = RemoteClient::new(&srv.api_url, cert_dir, Some(&srv.server_ca_cert)).unwrap();
+    let ws_url = format!("{}/v1/ws", srv.api_url.replacen("https://", "wss://", 1));
+    let req = ws_url.into_client_request().unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        req,
+        None,
+        false,
+        Some(Connector::Rustls(client.tls_config())),
+    )
+    .await
+    .unwrap();
+    let hello = match ws.next().await.unwrap().unwrap() {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected Hello frame, got {other:?}"),
+    };
+    assert!(matches!(
+        hello,
+        WsServerFrame::Hello {
+            protocol_version: WS_PROTOCOL_VERSION,
+            role: Some(DeviceRole::Mobile),
+            ..
+        }
+    ));
+    ws
+}
+
+#[tokio::test]
+async fn mobile_ws_role_enforcement_and_desktop_isolation() {
+    let srv = ServerHarness::start().await;
+    let cert_m = srv.dir.join("mobile-pki");
+    let mob_id = srv.enroll("pixel", DeviceRole::Mobile, &cert_m).await;
+
+    let mut ws = connect_mobile_ws(&srv, &cert_m).await;
+
+    // Claim EVERY capability (desktop + phone); server must strip desktop caps
+    // while allowing phone_* + clipboard_copy + open_url despite empty enrollment caps.
+    let presence_frame = WsClientFrame::NodePresence {
+        presence: NodePresence {
+            locked: false,
+            location_tag: "pocket".to_string(),
+            idle_secs: 0,
+            active_window_hint: Some("launcher".to_string()),
+            capabilities: NodeCapabilities {
+                gather_context: true,
+                present: true,
+                dismiss: true,
+                clipboard_copy: true,
+                open_url: true,
+                open_viewer: true,
+                exec: true,
+                tts: true,
+                coding: true,
+                phone_clock: true,
+                phone_device: true,
+                phone_notifications: true,
+                phone_ui: true,
+            },
+        },
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&presence_frame).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait for presence update to land.
+    let reg = srv.handles.node_registry();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(m) = reg.resolve_device(&mob_id)
+                && m.capabilities.phone_clock
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for mobile presence");
+
+    // Zero leakage: desktop host queries MUST exclude the mobile device.
+    assert!(reg.list_hosts().is_empty());
+    assert_eq!(reg.resolve_host("pixel"), Err(NodeErrorCode::Offline));
+    assert_eq!(reg.resolve_host(&mob_id), Err(NodeErrorCode::Offline));
+    assert!(reg.active_unlocked_desktop(None).is_none());
+    assert!(reg.active_unlocked_coding_desktop(None).is_none());
+
+    let mobile = reg.resolve_device(&mob_id).unwrap();
+    assert_eq!(mobile.role, DeviceRole::Mobile);
+    assert_eq!(
+        mobile.capabilities,
+        NodeCapabilities::allowed_for_role(DeviceRole::Mobile)
+    );
+
+    // HostList over Unix socket includes mobile with role=mobile.
+    match ipc::request(
+        &srv.socket,
+        &Request::HostList {
+            caller_turn_id: None,
+            from_mcp: false,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::HostList { hosts } => {
+            assert_eq!(hosts.len(), 1);
+            assert_eq!(hosts[0].device_id, mob_id);
+            assert_eq!(hosts[0].role, DeviceRole::Mobile);
+        }
+        other => panic!("expected HostList, got {other:?}"),
+    }
+
+    // Mobile MUST receive Error for DismissEvent and CodingEvent.
+    for forbidden in [
+        WsClientFrame::DismissEvent {
+            conversation_id: 1,
+            turn_id: None,
+            reason: "spoof".to_string(),
+        },
+        WsClientFrame::CodingEvent {
+            session_id: "cs-1".to_string(),
+            event: Box::new(hey_computer::protocol::NodeCodingEvent::TurnRunning),
+        },
+    ] {
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&forbidden).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let reply = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+            other => panic!("expected Error frame, got {other:?}"),
+        };
+        assert!(
+            matches!(reply, WsServerFrame::Error { ref message, .. } if message.contains("requires host_node role")),
+            "expected host_node role rejection, got {reply:?}"
+        );
+    }
+
+    // MultiHostPresenter must pass through locally and never push desktop events to Mobile.
+    let local_rec = Arc::new(Recorder::default());
+    let presenter =
+        MultiHostPresenter::new(Arc::clone(&local_rec) as Arc<dyn Presenter>, reg.clone());
+    presenter.present(Presentation::Notice {
+        summary: "Desk note".to_string(),
+        body: "desktop only".to_string(),
+        urgency: hey_computer::present::Urgency::Normal,
+        replaces_id: None,
+    });
+    presenter.present(Presentation::ThreadQuestion {
+        conversation_id: 10,
+        turn_id: 11,
+        profile: None,
+        project_slug: None,
+        question: "Proceed?".to_string(),
+        kind: QuestionKind::YesNo,
+    });
+    presenter.present(Presentation::DismissThreadQuestion {
+        conversation_id: 10,
+    });
+    assert_eq!(local_rec.items().len(), 3);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "mobile device must never receive desktop PushEvent frames"
+    );
+
+    // Desktop-only RPCs targeting mobile fail cleanly.
+    let auth = NodeExecAuth {
+        turn_id: 1,
+        conversation_id: 1,
+        actor: Actor::Human,
+        lane: Lane::Thread,
+    };
+    assert_eq!(
+        reg.call_rpc(
+            &mob_id,
+            NodeRpc::Exec {
+                command: "echo hi".to_string(),
+                cwd: None,
+                timeout_secs: Some(5),
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err(),
+        NodeErrorCode::UnsupportedCapability
+    );
+
+    drop(ws);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn mobile_phone_rpcs_end_to_end_and_metadata_only_audit() {
+    use hey_computer::protocol::{
+        AudioStream, PhoneClockAction, PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction,
+    };
+
+    let srv = ServerHarness::start().await;
+    let cert_m = srv.dir.join("mobile-e2e-pki");
+    let mob_id = srv.enroll("pixel-e2e", DeviceRole::Mobile, &cert_m).await;
+
+    let mut ws = connect_mobile_ws(&srv, &cert_m).await;
+
+    let presence_frame = WsClientFrame::NodePresence {
+        presence: NodePresence {
+            locked: false,
+            location_tag: "desk".to_string(),
+            idle_secs: 2,
+            active_window_hint: None,
+            capabilities: NodeCapabilities::allowed_for_role(DeviceRole::Mobile),
+        },
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&presence_frame).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let reg = srv.handles.node_registry();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(m) = reg.resolve_device(&mob_id)
+                && m.capabilities.phone_ui
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for mobile presence");
+
+    // Non-local mTLS callers MUST be rejected on every Request::Phone* handler (SEC-4).
+    let mtls_client = RemoteClient::new(&srv.api_url, &cert_m, Some(&srv.server_ca_cert)).unwrap();
+    for req in [
+        Request::PhoneClock {
+            device: Some(mob_id.clone()),
+            action: PhoneClockAction::ShowAlarms,
+            caller_turn_id: None,
+        },
+        Request::PhoneDevice {
+            device: Some(mob_id.clone()),
+            action: PhoneDeviceAction::GetState,
+            caller_turn_id: None,
+        },
+        Request::PhoneNotifications {
+            device: Some(mob_id.clone()),
+            action: PhoneNotificationAction::List {
+                package_name: None,
+                limit: Some(5),
+            },
+            caller_turn_id: None,
+        },
+        Request::PhoneUi {
+            device: Some(mob_id.clone()),
+            action: PhoneUiAction::CaptureTree {
+                max_nodes: Some(50),
+                include_non_interactive: None,
+            },
+            caller_turn_id: None,
+        },
+        Request::PhoneScreenshot {
+            device: Some(mob_id.clone()),
+            max_width: Some(720),
+            quality: Some(75),
+            caller_turn_id: None,
+        },
+    ] {
+        let reply = mtls_client.request(&req).await.unwrap();
+        assert!(
+            matches!(reply, Reply::Error { ref message } if message.contains("local daemon socket")),
+            "expected local-only rejection for mTLS caller, got {reply:?}"
+        );
+    }
+
+    // Spawn mock phone WS responder for all 5 phone operations.
+    let responder = tokio::spawn(async move {
+        let mut handled = 0usize;
+        while handled < 5 {
+            let Some(Ok(WsMessage::Text(text))) = ws.next().await else {
+                break;
+            };
+            let frame: WsServerFrame = serde_json::from_str(&text).unwrap();
+            let WsServerFrame::NodeRpcRequest { rpc_id, rpc } = frame else {
+                continue;
+            };
+            let result = match *rpc {
+                NodeRpc::PhoneClock { .. } => NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "ok": true, "alarm": "SECRET_ALARM_DATA" }),
+                },
+                NodeRpc::PhoneDevice { .. } => NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "ok": true, "volume": 40 }),
+                },
+                NodeRpc::PhoneNotifications { .. } => NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "ok": true, "text": "SECRET_NOTIF_DATA" }),
+                },
+                NodeRpc::PhoneUi {
+                    action: PhoneUiAction::Screenshot { .. },
+                    ..
+                } => NodeRpcResult::PhoneScreenshot {
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: "SECRET_IMAGE_B64".to_string(),
+                    width: 1080,
+                    height: 2400,
+                    package_name: Some("com.example.ui".to_string()),
+                },
+                NodeRpc::PhoneUi { .. } => NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "ok": true, "typed": "SECRET_TYPED_DATA" }),
+                },
+                other => panic!("unexpected RPC on mobile node: {other:?}"),
+            };
+            let resp = WsClientFrame::NodeRpcResponse {
+                rpc_id,
+                result: Box::new(result),
+            };
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&resp).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            handled += 1;
+        }
+    });
+
+    // Auto-target originating phone via resolve_mobile(None, Some(&mob_id)).
+    let target = reg.resolve_mobile(None, Some(&mob_id)).unwrap();
+    assert_eq!(target.device_id, mob_id);
+
+    let auth = NodeExecAuth {
+        turn_id: 77,
+        conversation_id: 12,
+        actor: Actor::Human,
+        lane: Lane::Thread,
+    };
+    let r1 = reg
+        .call_rpc(
+            &target.device_id,
+            NodeRpc::PhoneClock {
+                action: PhoneClockAction::SetAlarm {
+                    hour: 7,
+                    minute: 0,
+                    message: Some("SECRET_ALARM_MSG".to_string()),
+                    days: None,
+                    vibrate: None,
+                    skip_ui: None,
+                },
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r1, NodeRpcResult::PhoneJson { .. }));
+
+    let r2 = reg
+        .call_rpc(
+            &target.device_id,
+            NodeRpc::PhoneDevice {
+                action: PhoneDeviceAction::SetVolume {
+                    stream: AudioStream::Media,
+                    level_percent: Some(40),
+                    delta_steps: None,
+                    mute: None,
+                },
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r2, NodeRpcResult::PhoneJson { .. }));
+
+    let r3 = reg
+        .call_rpc(
+            &target.device_id,
+            NodeRpc::PhoneNotifications {
+                action: PhoneNotificationAction::Reply {
+                    key: "k1".to_string(),
+                    text: "SECRET_REPLY_TEXT".to_string(),
+                },
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r3, NodeRpcResult::PhoneJson { .. }));
+
+    let r4 = reg
+        .call_rpc(
+            &target.device_id,
+            NodeRpc::PhoneUi {
+                action: PhoneUiAction::SetText {
+                    index: 2,
+                    text: "SECRET_TYPED_UI".to_string(),
+                    submit: Some(false),
+                },
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(r4, NodeRpcResult::PhoneJson { .. }));
+
+    let r5 = reg
+        .call_rpc(
+            &target.device_id,
+            NodeRpc::PhoneUi {
+                action: PhoneUiAction::Screenshot {
+                    max_width: Some(720),
+                    quality: Some(75),
+                },
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r5,
+        NodeRpcResult::PhoneScreenshot {
+            width: 1080,
+            height: 2400,
+            ..
+        }
+    ));
+
+    responder.await.unwrap();
+
+    // Verify metadata-only audit log never leaks any sensitive payload/text/image bytes.
+    let audits = store::list_audit_events(&srv.state_dir, 50).unwrap();
+    let dumped = serde_json::to_string(&audits).unwrap();
+    for canary in [
+        "SECRET_ALARM_DATA",
+        "SECRET_ALARM_MSG",
+        "SECRET_NOTIF_DATA",
+        "SECRET_REPLY_TEXT",
+        "SECRET_TYPED_DATA",
+        "SECRET_TYPED_UI",
+        "SECRET_IMAGE_B64",
+    ] {
+        assert!(
+            !dumped.contains(canary),
+            "audit log leaked `{canary}`: {dumped}"
+        );
+    }
+
     srv.stop().await;
 }

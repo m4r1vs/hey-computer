@@ -6,3 +6,21 @@
 /dashboard/node_modules
 /macos/HeyComputerViewer/.build
 /macos/HeyComputerViewer/.swiftpm
+
+# Android companion app
+/android/.gradle/
+/android/build/
+/android/**/build/
+/android/local.properties
+/android/*.apk
+/android/**/*.apk
+/android/**/*.aab
+/android/**/*.ap_
+/android/**/*.dex
+/android/.android/
+/android/.kotlin/
+/android/.idea/
+/android/**/*.iml
+/android/captures/
+/android/.externalNativeBuild/
+/android/.cxx/

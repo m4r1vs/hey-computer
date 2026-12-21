@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<voice-interaction-service
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionSessionService"
+    android:recognitionService="io.github.m4r1vs.heycomputer.assistant.NoOpRecognitionService"
+    android:settingsActivity="io.github.m4r1vs.heycomputer.MainActivity"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true"
+    android:supportsLocalInteraction="false" />

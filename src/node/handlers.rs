@@ -575,6 +575,10 @@ pub async fn dispatch_node_rpc_with_coding(
             };
             pool.check_repo(path, repo_slug)
         }
+        NodeRpc::PhoneClock { .. } => unsupported("phone_clock"),
+        NodeRpc::PhoneDevice { .. } => unsupported("phone_device"),
+        NodeRpc::PhoneNotifications { .. } => unsupported("phone_notifications"),
+        NodeRpc::PhoneUi { .. } => unsupported("phone_ui"),
     }
 }
 

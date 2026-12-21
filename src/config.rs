@@ -97,6 +97,10 @@ impl NodeCapabilitiesConfig {
             exec: self.exec && allow_exec,
             tts: self.tts,
             coding: self.coding,
+            phone_clock: false,
+            phone_device: false,
+            phone_notifications: false,
+            phone_ui: false,
         }
     }
 }

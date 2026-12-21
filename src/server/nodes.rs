@@ -15,10 +15,11 @@ use uuid::Uuid;
 use crate::policy::Policy;
 use crate::protocol::{
     Actor, DIRECT_HUMAN_CODING_TURN_ID, HostSummary, NodeCapabilities, NodeCodingEvent,
-    NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc, NodeRpcResult, PushEvent, WsServerFrame,
+    NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc, NodeRpcResult, PhoneClockAction,
+    PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction, PushEvent, WsServerFrame,
 };
 use crate::server::auth::AuthenticatedDevice;
-use crate::store::{self, AuditOutcome, Lane, NewAuditEvent, Store};
+use crate::store::{self, AuditOutcome, DeviceRole, Lane, NewAuditEvent, Store};
 
 /// Async callback receiving authenticated `(device_id, session_id, event)`
 /// updates emitted by connected Host Nodes over `/v1/ws`.
@@ -43,6 +44,7 @@ struct LiveNode {
     conn_id: u64,
     device_id: String,
     name: String,
+    role: DeviceRole,
     platform: String,
     allowed_capabilities: Option<NodeCapabilities>,
     presence: NodePresence,
@@ -56,6 +58,7 @@ impl LiveNode {
         HostSummary {
             device_id: self.device_id.clone(),
             name: self.name.clone(),
+            role: self.role,
             platform: self.platform.clone(),
             location_tag: self.presence.location_tag.clone(),
             online: true,
@@ -236,6 +239,7 @@ impl NodeRegistry {
                     conn_id,
                     device_id: dev.id.clone(),
                     name: dev.name.clone(),
+                    role: dev.role,
                     platform: dev.platform.clone(),
                     allowed_capabilities,
                     presence: NodePresence::default(),
@@ -312,9 +316,10 @@ impl NodeRegistry {
             if node.conn_id != conn_id {
                 return;
             }
+            let role_cap = NodeCapabilities::allowed_for_role(node.role);
             let effective_caps = match node.allowed_capabilities {
-                Some(allowed) => presence.capabilities.intersect(allowed),
-                None => presence.capabilities,
+                Some(allowed) => presence.capabilities.intersect(role_cap).intersect(allowed),
+                None => presence.capabilities.intersect(role_cap),
             };
             node.presence = NodePresence {
                 locked: presence.locked,
@@ -337,26 +342,95 @@ impl NodeRegistry {
         }
     }
 
-    /// List all currently connected host nodes in deterministic order.
+    /// List all currently connected desktop host nodes (`DeviceRole::HostNode`) in deterministic order.
     pub fn list_hosts(&self) -> Vec<HostSummary> {
         let guard = self.inner.lock().expect("node registry mutex poisoned");
-        let mut hosts: Vec<HostSummary> = guard.by_id.values().map(LiveNode::summary).collect();
-        hosts.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
+        let mut hosts: Vec<HostSummary> = guard
+            .by_id
+            .values()
+            .filter(|n| n.role == DeviceRole::HostNode)
+            .map(LiveNode::summary)
+            .collect();
+        sort_summaries(&mut hosts);
         hosts
     }
 
-    /// Resolve a live host by exact `device_id` or case-insensitive `name`.
+    /// List all currently connected mobile nodes (`DeviceRole::Mobile`) in deterministic order.
+    pub fn list_mobile(&self) -> Vec<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        let mut mobiles: Vec<HostSummary> = guard
+            .by_id
+            .values()
+            .filter(|n| n.role == DeviceRole::Mobile)
+            .map(LiveNode::summary)
+            .collect();
+        sort_summaries(&mut mobiles);
+        mobiles
+    }
+
+    /// List all currently connected devices (`HostNode` and `Mobile`) in deterministic order.
+    pub fn list_all_devices(&self) -> Vec<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        let mut devices: Vec<HostSummary> = guard.by_id.values().map(LiveNode::summary).collect();
+        sort_summaries(&mut devices);
+        devices
+    }
+
+    /// Resolve a live desktop host node (`DeviceRole::HostNode`) by exact `device_id`
+    /// or case-insensitive `name`.
     pub fn resolve_host(&self, target: &str) -> Result<HostSummary, NodeErrorCode> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard
+            .resolve_id(target)
+            .filter(|n| n.role == DeviceRole::HostNode)
+            .map(LiveNode::summary)
+            .ok_or(NodeErrorCode::Offline)
+    }
+
+    /// Resolve any live connected device (`HostNode` or `Mobile`) by exact `device_id`
+    /// or case-insensitive `name`.
+    pub fn resolve_device(&self, target: &str) -> Result<HostSummary, NodeErrorCode> {
         let guard = self.inner.lock().expect("node registry mutex poisoned");
         guard
             .resolve_id(target)
             .map(LiveNode::summary)
             .ok_or(NodeErrorCode::Offline)
+    }
+
+    /// Resolve a live mobile device (`DeviceRole::Mobile`):
+    /// 1. Explicit non-empty `target` (by `device_id` or case-insensitive `name`).
+    /// 2. Originating `origin_device_id` if it matches a connected `Mobile`.
+    /// 3. Sole connected `Mobile` device (`InvalidArgument` if multiple, `Offline` if none).
+    pub fn resolve_mobile(
+        &self,
+        target: Option<&str>,
+        origin_device_id: Option<&str>,
+    ) -> Result<HostSummary, NodeErrorCode> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            return guard
+                .resolve_id(t)
+                .filter(|n| n.role == DeviceRole::Mobile)
+                .map(LiveNode::summary)
+                .ok_or(NodeErrorCode::Offline);
+        }
+        if let Some(origin_id) = origin_device_id
+            && let Some(node) = guard.by_id.get(origin_id)
+            && node.role == DeviceRole::Mobile
+        {
+            return Ok(node.summary());
+        }
+        let mobiles: Vec<HostSummary> = guard
+            .by_id
+            .values()
+            .filter(|n| n.role == DeviceRole::Mobile)
+            .map(LiveNode::summary)
+            .collect();
+        match mobiles.len() {
+            1 => Ok(mobiles.into_iter().next().expect("checked len == 1")),
+            0 => Err(NodeErrorCode::Offline),
+            _ => Err(NodeErrorCode::InvalidArgument),
+        }
     }
 
     /// Invoke a typed capability RPC on `target`, enforcing `SEC-4` (lane/actor),
@@ -391,7 +465,7 @@ impl NodeRegistry {
                 None => true,
             };
             if !ctx_ok || !embedded_ok {
-                let target_device_id = self.resolve_host(target).ok().map(|h| h.device_id);
+                let target_device_id = self.resolve_device(target).ok().map(|h| h.device_id);
                 let mut meta = rpc_metadata(&rpc);
                 meta["reason"] = serde_json::json!("unauthorized_lane");
                 if let Some(ctx) = auth_context {
@@ -523,6 +597,24 @@ impl NodeRegistry {
                 meta["exists"] = serde_json::json!(exists);
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
+            Ok(NodeRpcResult::PhoneJson { data }) => {
+                meta["payload_bytes"] =
+                    serde_json::json!(serde_json::to_string(data).map_or(0, |s| s.len()));
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::PhoneScreenshot {
+                mime_type,
+                data_base64,
+                width,
+                height,
+                ..
+            }) => {
+                meta["mime_type"] = serde_json::json!(mime_type);
+                meta["width"] = serde_json::json!(width);
+                meta["height"] = serde_json::json!(height);
+                meta["b64_bytes"] = serde_json::json!(data_base64.len());
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
             Ok(NodeRpcResult::Error { code, .. }) => {
                 meta["error_code"] = serde_json::json!(code);
                 let out = match code {
@@ -591,11 +683,15 @@ impl NodeRegistry {
         }
     }
 
-    /// Push a [`PushEvent`] to a specific connected host node without blocking.
+    /// Push a [`PushEvent`] to a specific connected desktop host node (`DeviceRole::HostNode`) without blocking.
     pub fn push_event(&self, device_id: &str, event: PushEvent) -> bool {
         let tx = {
             let guard = self.inner.lock().expect("node registry mutex poisoned");
-            guard.by_id.get(device_id).map(|n| n.tx.clone())
+            guard
+                .by_id
+                .get(device_id)
+                .filter(|n| n.role == DeviceRole::HostNode)
+                .map(|n| n.tx.clone())
         };
         let Some(tx) = tx else {
             return false;
@@ -606,8 +702,8 @@ impl NodeRegistry {
         .is_ok()
     }
 
-    /// Broadcast a dismissal event to all connected host nodes (optionally
-    /// excluding the node that originated the dismissal).
+    /// Broadcast a dismissal event to all connected desktop host nodes (`DeviceRole::HostNode`)
+    /// (optionally excluding the node that originated the dismissal).
     pub fn broadcast_dismiss(
         &self,
         conversation_id: u64,
@@ -621,7 +717,10 @@ impl NodeRegistry {
             guard
                 .by_id
                 .values()
-                .filter(|n| exclude_device_id.is_none_or(|ex| n.device_id != ex))
+                .filter(|n| {
+                    n.role == DeviceRole::HostNode
+                        && exclude_device_id.is_none_or(|ex| n.device_id != ex)
+                })
                 .map(|n| n.tx.clone())
                 .collect()
         };
@@ -637,7 +736,7 @@ impl NodeRegistry {
         }
     }
 
-    /// Select the most active unlocked connected desktop capable of `present`
+    /// Select the most active unlocked connected desktop (`DeviceRole::HostNode`) capable of `present`
     /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
     pub fn active_unlocked_desktop(&self, exclude_device_id: Option<&str>) -> Option<HostSummary> {
         let guard = self.inner.lock().expect("node registry mutex poisoned");
@@ -645,7 +744,8 @@ impl NodeRegistry {
             .by_id
             .values()
             .filter(|n| {
-                !n.presence.locked
+                n.role == DeviceRole::HostNode
+                    && !n.presence.locked
                     && n.presence.capabilities.present
                     && exclude_device_id.is_none_or(|ex| n.device_id != ex)
             })
@@ -659,7 +759,7 @@ impl NodeRegistry {
             .map(LiveNode::summary)
     }
 
-    /// Select the most active unlocked connected desktop capable of `coding`
+    /// Select the most active unlocked connected desktop (`DeviceRole::HostNode`) capable of `coding`
     /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
     pub fn active_unlocked_coding_desktop(
         &self,
@@ -670,7 +770,8 @@ impl NodeRegistry {
             .by_id
             .values()
             .filter(|n| {
-                !n.presence.locked
+                n.role == DeviceRole::HostNode
+                    && !n.presence.locked
                     && n.presence.capabilities.coding
                     && exclude_device_id.is_none_or(|ex| n.device_id != ex)
             })
@@ -787,6 +888,15 @@ fn audit_turn_id(auth: Option<&NodeExecAuth>) -> Option<u64> {
         .filter(|&t| t > 0 && t != DIRECT_HUMAN_CODING_TURN_ID)
 }
 
+fn sort_summaries(list: &mut [HostSummary]) {
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+}
+
 fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
     match rpc {
         NodeRpc::Exec { auth, .. }
@@ -796,7 +906,11 @@ fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
         | NodeRpc::CodingTakeover { auth, .. }
         | NodeRpc::CodingHandback { auth, .. }
         | NodeRpc::CodingStop { auth, .. }
-        | NodeRpc::CodingOutput { auth, .. } => Some(auth),
+        | NodeRpc::CodingOutput { auth, .. }
+        | NodeRpc::PhoneClock { auth, .. }
+        | NodeRpc::PhoneDevice { auth, .. }
+        | NodeRpc::PhoneNotifications { auth, .. }
+        | NodeRpc::PhoneUi { auth, .. } => Some(auth),
         _ => None,
     }
 }
@@ -822,6 +936,10 @@ fn rpc_requires_human_thread(rpc: &NodeRpc) -> bool {
             | NodeRpc::CodingHandback { .. }
             | NodeRpc::CodingStop { .. }
             | NodeRpc::CodingOutput { .. }
+            | NodeRpc::PhoneClock { .. }
+            | NodeRpc::PhoneDevice { .. }
+            | NodeRpc::PhoneNotifications { .. }
+            | NodeRpc::PhoneUi { .. }
     )
 }
 
@@ -843,6 +961,10 @@ fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
         NodeRpc::CodingOutput { .. } => "node.coding_output",
         NodeRpc::CodingDiscover { .. } => "node.coding_discover",
         NodeRpc::CodingCheckRepo { .. } => "node.coding_check_repo",
+        NodeRpc::PhoneClock { .. } => "node.phone_clock",
+        NodeRpc::PhoneDevice { .. } => "node.phone_device",
+        NodeRpc::PhoneNotifications { .. } => "node.phone_notifications",
+        NodeRpc::PhoneUi { .. } => "node.phone_ui",
     }
 }
 
@@ -864,6 +986,13 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
         | NodeRpc::CodingOutput { .. }
         | NodeRpc::CodingDiscover { .. }
         | NodeRpc::CodingCheckRepo { .. } => caps.coding,
+        NodeRpc::PhoneClock { action, .. } => {
+            caps.phone_clock
+                && (!matches!(action, PhoneClockAction::Stopwatch { .. }) || caps.phone_ui)
+        }
+        NodeRpc::PhoneDevice { .. } => caps.phone_device,
+        NodeRpc::PhoneNotifications { .. } => caps.phone_notifications,
+        NodeRpc::PhoneUi { .. } => caps.phone_ui,
     }
 }
 
@@ -960,6 +1089,174 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
             "has_path": path.is_some(),
             "has_repo_slug": repo_slug.is_some(),
         }),
+        NodeRpc::PhoneClock { action, .. } => match action {
+            PhoneClockAction::SetAlarm { .. } => serde_json::json!({ "op": "set_alarm" }),
+            PhoneClockAction::DismissAlarm { .. } => serde_json::json!({ "op": "dismiss_alarm" }),
+            PhoneClockAction::SnoozeAlarm => serde_json::json!({ "op": "snooze_alarm" }),
+            PhoneClockAction::ShowAlarms => serde_json::json!({ "op": "show_alarms" }),
+            PhoneClockAction::SetTimer { length_seconds, .. } => serde_json::json!({
+                "op": "set_timer",
+                "length_seconds": length_seconds,
+            }),
+            PhoneClockAction::DismissTimer => serde_json::json!({ "op": "dismiss_timer" }),
+            PhoneClockAction::ShowTimers => serde_json::json!({ "op": "show_timers" }),
+            PhoneClockAction::Stopwatch { command } => serde_json::json!({
+                "op": "stopwatch",
+                "command": command,
+            }),
+        },
+        NodeRpc::PhoneDevice { action, .. } => match action {
+            PhoneDeviceAction::GetState => serde_json::json!({ "op": "get_state" }),
+            PhoneDeviceAction::SetVolume {
+                stream,
+                level_percent,
+                delta_steps,
+                mute,
+            } => serde_json::json!({
+                "op": "set_volume",
+                "stream": stream,
+                "has_level": level_percent.is_some(),
+                "has_delta": delta_steps.is_some(),
+                "mute": mute,
+            }),
+            PhoneDeviceAction::SetRingerMode { mode } => serde_json::json!({
+                "op": "set_ringer_mode",
+                "mode": mode,
+            }),
+            PhoneDeviceAction::MediaControl { command } => serde_json::json!({
+                "op": "media_control",
+                "command": command,
+            }),
+            PhoneDeviceAction::SetDnd { mode } => serde_json::json!({
+                "op": "set_dnd",
+                "mode": mode,
+            }),
+            PhoneDeviceAction::SetFlashlight { enabled } => serde_json::json!({
+                "op": "set_flashlight",
+                "enabled": enabled,
+            }),
+            PhoneDeviceAction::SetBrightness {
+                level_percent,
+                auto,
+            } => serde_json::json!({
+                "op": "set_brightness",
+                "has_level": level_percent.is_some(),
+                "auto": auto,
+            }),
+            PhoneDeviceAction::SetScreenTimeout { seconds } => serde_json::json!({
+                "op": "set_screen_timeout",
+                "seconds": seconds,
+            }),
+            PhoneDeviceAction::ListApps { query, limit } => serde_json::json!({
+                "op": "list_apps",
+                "has_query": query.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "limit": limit,
+            }),
+            PhoneDeviceAction::LaunchApp {
+                package_name,
+                app_name,
+            } => serde_json::json!({
+                "op": "launch_app",
+                "has_package": package_name.is_some(),
+                "has_app_name": app_name.is_some(),
+            }),
+            PhoneDeviceAction::OpenIntent {
+                action,
+                uri,
+                package_name,
+                mime_type,
+                extras,
+            } => serde_json::json!({
+                "op": "open_intent",
+                "action": sanitize_single_line(action, 128),
+                "has_uri": uri.is_some(),
+                "has_package": package_name.is_some(),
+                "has_mime_type": mime_type.is_some(),
+                "extras_count": extras.as_ref().map_or(0, |m| m.len()),
+            }),
+        },
+        NodeRpc::PhoneNotifications { action, .. } => match action {
+            PhoneNotificationAction::List {
+                package_name,
+                limit,
+            } => serde_json::json!({
+                "op": "list",
+                "has_package": package_name.is_some(),
+                "limit": limit,
+            }),
+            PhoneNotificationAction::Dismiss { key } => serde_json::json!({
+                "op": "dismiss",
+                "key_bytes": key.len(),
+            }),
+            PhoneNotificationAction::DismissAll => serde_json::json!({ "op": "dismiss_all" }),
+            PhoneNotificationAction::Reply { key, text } => serde_json::json!({
+                "op": "reply",
+                "key_bytes": key.len(),
+                "text_bytes": text.len(),
+            }),
+            PhoneNotificationAction::InvokeAction { key, action_index } => serde_json::json!({
+                "op": "invoke_action",
+                "key_bytes": key.len(),
+                "action_index": action_index,
+            }),
+        },
+        NodeRpc::PhoneUi { action, .. } => match action {
+            PhoneUiAction::CaptureTree {
+                max_nodes,
+                include_non_interactive,
+            } => serde_json::json!({
+                "op": "capture_tree",
+                "max_nodes": max_nodes,
+                "include_non_interactive": include_non_interactive,
+            }),
+            PhoneUiAction::ClickNode { index, long_click } => serde_json::json!({
+                "op": "click_node",
+                "index": index,
+                "long_click": long_click,
+            }),
+            PhoneUiAction::SetText {
+                index,
+                text,
+                submit,
+            } => serde_json::json!({
+                "op": "set_text",
+                "index": index,
+                "text_bytes": text.len(),
+                "submit": submit,
+            }),
+            PhoneUiAction::ScrollNode { index, direction } => serde_json::json!({
+                "op": "scroll_node",
+                "index": index,
+                "direction": direction,
+            }),
+            PhoneUiAction::Tap { duration_ms, .. } => serde_json::json!({
+                "op": "tap",
+                "duration_ms": duration_ms,
+            }),
+            PhoneUiAction::Swipe { duration_ms, .. } => serde_json::json!({
+                "op": "swipe",
+                "duration_ms": duration_ms,
+            }),
+            PhoneUiAction::GlobalAction { action } => serde_json::json!({
+                "op": "global_action",
+                "action": action,
+            }),
+            PhoneUiAction::Screenshot { max_width, quality } => serde_json::json!({
+                "op": "screenshot",
+                "max_width": max_width,
+                "quality": quality,
+            }),
+            PhoneUiAction::WaitForUi {
+                text_contains,
+                package_name,
+                timeout_ms,
+            } => serde_json::json!({
+                "op": "wait_for_ui",
+                "has_text_filter": text_contains.is_some(),
+                "has_package": package_name.is_some(),
+                "timeout_ms": timeout_ms,
+            }),
+        },
     }
 }
 
@@ -1020,6 +1317,10 @@ mod tests {
             exec: true,
             tts: true,
             coding: true,
+            phone_clock: false,
+            phone_device: false,
+            phone_notifications: false,
+            phone_ui: false,
         }
     }
 
@@ -1361,6 +1662,285 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(reg.inner.lock().unwrap().pending_rpcs.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mobile_role_isolation_capability_capping_and_metadata_only_audit() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::default());
+        let mobile_a = AuthenticatedDevice {
+            id: "mob-a".to_string(),
+            name: "Pixel".to_string(),
+            role: DeviceRole::Mobile,
+            platform: "android".to_string(),
+            capabilities: Vec::new(), // zero re-enrollment: empty enrollment caps
+            cert_serial: "serial-mob-a".to_string(),
+            cert_fingerprint: "fp-mob-a".to_string(),
+        };
+        let mobile_b = AuthenticatedDevice {
+            id: "mob-b".to_string(),
+            name: "Tablet".to_string(),
+            role: DeviceRole::Mobile,
+            platform: "android".to_string(),
+            capabilities: Vec::new(),
+            cert_serial: "serial-mob-b".to_string(),
+            cert_fingerprint: "fp-mob-b".to_string(),
+        };
+        let host = test_device("host-1", "Desk", Vec::new());
+        seed_device(&store, &mobile_a).await;
+        seed_device(&store, &mobile_b).await;
+        seed_device(&store, &host).await;
+
+        let (tx_ma, mut rx_ma) = mpsc::channel(16);
+        let (c_ma, _) = reg.register(&mobile_a, tx_ma).await;
+
+        // Claim every desktop AND phone capability; desktop caps must be stripped.
+        let everything = NodeCapabilities {
+            gather_context: true,
+            present: true,
+            dismiss: true,
+            clipboard_copy: true,
+            open_url: true,
+            open_viewer: true,
+            exec: true,
+            tts: true,
+            coding: true,
+            phone_clock: true,
+            phone_device: true,
+            phone_notifications: true,
+            phone_ui: true,
+        };
+        reg.update_presence(
+            "mob-a",
+            c_ma,
+            NodePresence {
+                locked: false,
+                location_tag: "pocket".to_string(),
+                idle_secs: 0,
+                active_window_hint: None,
+                capabilities: everything,
+            },
+        )
+        .await;
+
+        // Desktop isolation when only mobile is connected.
+        assert!(reg.list_hosts().is_empty());
+        assert_eq!(reg.list_mobile().len(), 1);
+        assert_eq!(reg.list_all_devices().len(), 1);
+        assert_eq!(reg.resolve_host("Pixel"), Err(NodeErrorCode::Offline));
+        assert_eq!(reg.resolve_host("mob-a"), Err(NodeErrorCode::Offline));
+        assert!(reg.active_unlocked_desktop(None).is_none());
+        assert!(reg.active_unlocked_coding_desktop(None).is_none());
+        assert!(!reg.push_event(
+            "mob-a",
+            PushEvent::Dismiss {
+                conversation_id: 1,
+                turn_id: None,
+                reason: "nope".to_string(),
+            },
+        ));
+        reg.broadcast_dismiss(1, None, "nope", None);
+        assert!(rx_ma.try_recv().is_err());
+
+        let summary = reg.resolve_device("pixel").unwrap();
+        assert_eq!(summary.role, DeviceRole::Mobile);
+        assert_eq!(
+            summary.capabilities,
+            NodeCapabilities::allowed_for_role(DeviceRole::Mobile)
+        );
+        assert!(!summary.capabilities.exec);
+        assert!(!summary.capabilities.coding);
+        assert!(!summary.capabilities.present);
+
+        // Single mobile resolves implicitly.
+        assert_eq!(reg.resolve_mobile(None, None).unwrap().device_id, "mob-a");
+
+        // Second mobile makes implicit resolution ambiguous unless origin matches.
+        let (tx_mb, _rx_mb) = mpsc::channel(8);
+        let (c_mb, _) = reg.register(&mobile_b, tx_mb).await;
+        reg.update_presence(
+            "mob-b",
+            c_mb,
+            NodePresence {
+                capabilities: NodeCapabilities {
+                    phone_clock: true,
+                    phone_ui: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            reg.resolve_mobile(None, None),
+            Err(NodeErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            reg.resolve_mobile(None, Some("mob-a")).unwrap().device_id,
+            "mob-a"
+        );
+        assert_eq!(
+            reg.resolve_mobile(Some("tablet"), None).unwrap().device_id,
+            "mob-b"
+        );
+
+        // HostNode never matches resolve_mobile.
+        let (tx_h, _rx_h) = mpsc::channel(8);
+        let (_c_h, _) = reg.register(&host, tx_h).await;
+        assert_eq!(
+            reg.resolve_mobile(Some("Desk"), None),
+            Err(NodeErrorCode::Offline)
+        );
+        assert_eq!(reg.list_hosts().len(), 1);
+        assert_eq!(reg.list_mobile().len(), 2);
+        assert_eq!(reg.list_all_devices().len(), 3);
+
+        // Stopwatch requires both phone_clock AND phone_ui.
+        let auth = human_auth(101);
+        let err = reg
+            .call_rpc(
+                "mob-b",
+                NodeRpc::PhoneClock {
+                    action: PhoneClockAction::Stopwatch {
+                        command: crate::protocol::StopwatchCommand::Start,
+                    },
+                    auth: auth.clone(),
+                },
+                Some(&auth),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, NodeErrorCode::UnsupportedCapability);
+
+        // SEC-4 denies automated/restricted turns on Phone* RPCs.
+        let bad_auth = NodeExecAuth {
+            turn_id: 102,
+            conversation_id: 2,
+            actor: Actor::Automated,
+            lane: Lane::Thread,
+        };
+        let err = reg
+            .call_rpc(
+                "mob-a",
+                NodeRpc::PhoneNotifications {
+                    action: PhoneNotificationAction::Reply {
+                        key: "k1".to_string(),
+                        text: "SECRET_REPLY_CANARY".to_string(),
+                    },
+                    auth: bad_auth.clone(),
+                },
+                Some(&bad_auth),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, NodeErrorCode::UnauthorizedLane);
+
+        // Successful phone RPCs with sensitive content must log metadata only.
+        let sensitive_rpcs: Vec<(NodeRpc, NodeRpcResult)> = vec![
+            (
+                NodeRpc::PhoneClock {
+                    action: PhoneClockAction::SetAlarm {
+                        hour: 6,
+                        minute: 45,
+                        message: Some("SECRET_ALARM_TEXT".to_string()),
+                        days: None,
+                        vibrate: None,
+                        skip_ui: None,
+                    },
+                    auth: auth.clone(),
+                },
+                NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "detail": "SECRET_ALARM_RESP" }),
+                },
+            ),
+            (
+                NodeRpc::PhoneDevice {
+                    action: PhoneDeviceAction::OpenIntent {
+                        action: "android.intent.action.VIEW".to_string(),
+                        uri: Some("https://example.com/?token=SECRET_URI_TOKEN".to_string()),
+                        package_name: None,
+                        mime_type: None,
+                        extras: Some(std::collections::BTreeMap::from([(
+                            "auth".to_string(),
+                            "SECRET_EXTRA_VALUE".to_string(),
+                        )])),
+                    },
+                    auth: auth.clone(),
+                },
+                NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "launched": true }),
+                },
+            ),
+            (
+                NodeRpc::PhoneNotifications {
+                    action: PhoneNotificationAction::Reply {
+                        key: "SECRET_NOTIF_KEY".to_string(),
+                        text: "SECRET_REPLY_BODY".to_string(),
+                    },
+                    auth: auth.clone(),
+                },
+                NodeRpcResult::PhoneJson {
+                    data: serde_json::json!({ "body": "SECRET_NOTIF_BODY" }),
+                },
+            ),
+            (
+                NodeRpc::PhoneUi {
+                    action: PhoneUiAction::SetText {
+                        index: 1,
+                        text: "SECRET_TYPED_PASSWORD".to_string(),
+                        submit: Some(true),
+                    },
+                    auth: auth.clone(),
+                },
+                NodeRpcResult::PhoneScreenshot {
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: "SECRET_SCREENSHOT_BYTES_BASE64".to_string(),
+                    width: 1080,
+                    height: 2400,
+                    package_name: Some("com.secret.app".to_string()),
+                },
+            ),
+        ];
+
+        for (rpc, reply) in sensitive_rpcs {
+            let reg_c = reg.clone();
+            let auth_c = auth.clone();
+            let task = tokio::spawn(async move {
+                reg_c
+                    .call_rpc("mob-a", rpc, Some(&auth_c), Duration::from_secs(5))
+                    .await
+            });
+            let rpc_id = match rx_ma.recv().await.unwrap() {
+                WsServerFrame::NodeRpcRequest { rpc_id, .. } => rpc_id,
+                other => panic!("expected NodeRpcRequest, got {other:?}"),
+            };
+            assert!(reg.resolve_rpc("mob-a", c_ma, &rpc_id, reply));
+            assert!(task.await.unwrap().is_ok());
+        }
+
+        let audits = store::list_audit_events(&dir, 50).unwrap();
+        let dumped = serde_json::to_string(&audits).unwrap();
+        for canary in [
+            "SECRET_REPLY_CANARY",
+            "SECRET_ALARM_TEXT",
+            "SECRET_ALARM_RESP",
+            "SECRET_URI_TOKEN",
+            "SECRET_EXTRA_VALUE",
+            "SECRET_NOTIF_KEY",
+            "SECRET_REPLY_BODY",
+            "SECRET_NOTIF_BODY",
+            "SECRET_TYPED_PASSWORD",
+            "SECRET_SCREENSHOT_BYTES_BASE64",
+        ] {
+            assert!(
+                !dumped.contains(canary),
+                "audit log leaked sensitive canary `{canary}`: {dumped}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

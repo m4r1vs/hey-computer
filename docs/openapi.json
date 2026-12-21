@@ -203,6 +203,17 @@
         ],
         "type": "object"
       },
+      "AudioStream": {
+        "description": "Android audio stream target for volume control.",
+        "enum": [
+          "media",
+          "ring",
+          "alarm",
+          "notification",
+          "call"
+        ],
+        "type": "string"
+      },
       "AuditEvent": {
         "description": "Metadata-only security and execution audit entry from `audit_log`.",
         "properties": {
@@ -732,6 +743,16 @@
         ],
         "type": "string"
       },
+      "DndMode": {
+        "description": "Android Do Not Disturb interruption filter mode.",
+        "enum": [
+          "off",
+          "priority",
+          "alarms_only",
+          "total_silence"
+        ],
+        "type": "string"
+      },
       "DraftAction": {
         "description": "Action applied when resuming a persisted notification draft checkpoint.",
         "enum": [
@@ -1161,7 +1182,7 @@
       },
       "HostSummary": {
         "additionalProperties": false,
-        "description": "Read-only view of a connected host node's presence and capabilities.",
+        "description": "Read-only view of a connected host or mobile node's presence and capabilities.",
         "properties": {
           "active_window_hint": {
             "type": [
@@ -1200,11 +1221,16 @@
           "platform": {
             "default": "",
             "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/DeviceRole",
+            "default": "host_node"
           }
         },
         "required": [
           "device_id",
           "name",
+          "role",
           "platform",
           "location_tag",
           "online",
@@ -1425,6 +1451,18 @@
         ],
         "type": "string"
       },
+      "MediaCommand": {
+        "description": "Media playback control command.",
+        "enum": [
+          "play",
+          "pause",
+          "toggle",
+          "next",
+          "previous",
+          "stop"
+        ],
+        "type": "string"
+      },
       "MemorySnapshot": {
         "description": "Resolved read-only sources, mutable target file, and exact character budget.",
         "properties": {
@@ -1474,7 +1512,7 @@
       },
       "NodeCapabilities": {
         "additionalProperties": false,
-        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`].\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
+        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
         "properties": {
           "clipboard_copy": {
             "default": false,
@@ -1501,6 +1539,22 @@
             "type": "boolean"
           },
           "open_viewer": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_clock": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_device": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_notifications": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_ui": {
             "default": false,
             "type": "boolean"
           },
@@ -1517,7 +1571,7 @@
       },
       "NodeCapabilitiesOut": {
         "additionalProperties": false,
-        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`].\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
+        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
         "properties": {
           "clipboard_copy": {
             "default": false,
@@ -1544,6 +1598,22 @@
             "type": "boolean"
           },
           "open_viewer": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_clock": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_device": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_notifications": {
+            "default": false,
+            "type": "boolean"
+          },
+          "phone_ui": {
             "default": false,
             "type": "boolean"
           },
@@ -1565,7 +1635,11 @@
           "open_viewer",
           "exec",
           "tts",
-          "coding"
+          "coding",
+          "phone_clock",
+          "phone_device",
+          "phone_notifications",
+          "phone_ui"
         ],
         "type": "object"
       },
@@ -1797,6 +1871,10 @@
               "gather_context": false,
               "open_url": false,
               "open_viewer": false,
+              "phone_clock": false,
+              "phone_device": false,
+              "phone_notifications": false,
+              "phone_ui": false,
               "present": false,
               "tts": false
             }
@@ -1879,7 +1957,7 @@
         "type": "string"
       },
       "NodeRpc": {
-        "description": "Typed capability RPC issued by the server to a connected host node.",
+        "description": "Typed capability RPC issued by the server to a connected host or mobile node.",
         "discriminator": {
           "mapping": {
             "clipboard_copy": "#/components/schemas/NodeRpcClipboardCopy",
@@ -1897,6 +1975,10 @@
             "gather_context": "#/components/schemas/NodeRpcGatherContext",
             "open_url": "#/components/schemas/NodeRpcOpenUrl",
             "open_viewer": "#/components/schemas/NodeRpcOpenViewer",
+            "phone_clock": "#/components/schemas/NodeRpcPhoneClock",
+            "phone_device": "#/components/schemas/NodeRpcPhoneDevice",
+            "phone_notifications": "#/components/schemas/NodeRpcPhoneNotifications",
+            "phone_ui": "#/components/schemas/NodeRpcPhoneUi",
             "present": "#/components/schemas/NodeRpcPresent"
           },
           "propertyName": "kind"
@@ -1949,6 +2031,18 @@
           },
           {
             "$ref": "#/components/schemas/NodeRpcCodingCheckRepo"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcPhoneClock"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcPhoneDevice"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcPhoneNotifications"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcPhoneUi"
           }
         ]
       },
@@ -2408,6 +2502,90 @@
         ],
         "type": "object"
       },
+      "NodeRpcPhoneClock": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneClockAction"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "phone_clock",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "auth"
+        ],
+        "type": "object"
+      },
+      "NodeRpcPhoneDevice": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneDeviceAction"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "phone_device",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "auth"
+        ],
+        "type": "object"
+      },
+      "NodeRpcPhoneNotifications": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneNotificationAction"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "phone_notifications",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "auth"
+        ],
+        "type": "object"
+      },
+      "NodeRpcPhoneUi": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneUiAction"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "phone_ui",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "auth"
+        ],
+        "type": "object"
+      },
       "NodeRpcPresent": {
         "additionalProperties": false,
         "properties": {
@@ -2438,7 +2616,9 @@
             "context": "#/components/schemas/NodeRpcResultContext",
             "error": "#/components/schemas/NodeRpcResultError",
             "exec_output": "#/components/schemas/NodeRpcResultExecOutput",
-            "ok": "#/components/schemas/NodeRpcResultOk"
+            "ok": "#/components/schemas/NodeRpcResultOk",
+            "phone_json": "#/components/schemas/NodeRpcResultPhoneJson",
+            "phone_screenshot": "#/components/schemas/NodeRpcResultPhoneScreenshot"
           },
           "propertyName": "kind"
         },
@@ -2469,6 +2649,12 @@
           },
           {
             "$ref": "#/components/schemas/NodeRpcResultCodingRepoCheck"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcResultPhoneJson"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcResultPhoneScreenshot"
           },
           {
             "$ref": "#/components/schemas/NodeRpcResultError"
@@ -2719,6 +2905,60 @@
         ],
         "type": "object"
       },
+      "NodeRpcResultPhoneJson": {
+        "additionalProperties": false,
+        "properties": {
+          "data": true,
+          "kind": {
+            "const": "phone_json",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "data"
+        ],
+        "type": "object"
+      },
+      "NodeRpcResultPhoneScreenshot": {
+        "additionalProperties": false,
+        "properties": {
+          "data_base64": {
+            "type": "string"
+          },
+          "height": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "phone_screenshot",
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "width": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "mime_type",
+          "data_base64",
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
       "NodeUrgency": {
         "description": "Notification urgency level for remote [`NodePresentation`] payloads.",
         "enum": [
@@ -2798,6 +3038,1018 @@
           "question",
           "kind",
           "asked_at_ms"
+        ],
+        "type": "object"
+      },
+      "PhoneClockAction": {
+        "description": "Typed clock, alarm, timer, and stopwatch actions dispatched to a mobile node.",
+        "discriminator": {
+          "mapping": {
+            "dismiss_alarm": "#/components/schemas/PhoneClockActionDismissAlarm",
+            "dismiss_timer": "#/components/schemas/PhoneClockActionDismissTimer",
+            "set_alarm": "#/components/schemas/PhoneClockActionSetAlarm",
+            "set_timer": "#/components/schemas/PhoneClockActionSetTimer",
+            "show_alarms": "#/components/schemas/PhoneClockActionShowAlarms",
+            "show_timers": "#/components/schemas/PhoneClockActionShowTimers",
+            "snooze_alarm": "#/components/schemas/PhoneClockActionSnoozeAlarm",
+            "stopwatch": "#/components/schemas/PhoneClockActionStopwatch"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PhoneClockActionSetAlarm"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionDismissAlarm"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionSnoozeAlarm"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionShowAlarms"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionSetTimer"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionDismissTimer"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionShowTimers"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneClockActionStopwatch"
+          }
+        ]
+      },
+      "PhoneClockActionDismissAlarm": {
+        "additionalProperties": false,
+        "properties": {
+          "hour": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minute": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "dismiss_alarm",
+            "type": "string"
+          },
+          "search_mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionDismissTimer": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "dismiss_timer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionSetAlarm": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/Weekday"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "hour": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "minute": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "const": "set_alarm",
+            "type": "string"
+          },
+          "skip_ui": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "vibrate": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "hour",
+          "minute"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionSetTimer": {
+        "additionalProperties": false,
+        "properties": {
+          "length_seconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "set_timer",
+            "type": "string"
+          },
+          "skip_ui": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "length_seconds"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionShowAlarms": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "show_alarms",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionShowTimers": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "show_timers",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionSnoozeAlarm": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "snooze_alarm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneClockActionStopwatch": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "$ref": "#/components/schemas/StopwatchCommand"
+          },
+          "op": {
+            "const": "stopwatch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "command"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceAction": {
+        "description": "Typed device control actions dispatched to a mobile node.",
+        "discriminator": {
+          "mapping": {
+            "get_state": "#/components/schemas/PhoneDeviceActionGetState",
+            "launch_app": "#/components/schemas/PhoneDeviceActionLaunchApp",
+            "list_apps": "#/components/schemas/PhoneDeviceActionListApps",
+            "media_control": "#/components/schemas/PhoneDeviceActionMediaControl",
+            "open_intent": "#/components/schemas/PhoneDeviceActionOpenIntent",
+            "set_brightness": "#/components/schemas/PhoneDeviceActionSetBrightness",
+            "set_dnd": "#/components/schemas/PhoneDeviceActionSetDnd",
+            "set_flashlight": "#/components/schemas/PhoneDeviceActionSetFlashlight",
+            "set_ringer_mode": "#/components/schemas/PhoneDeviceActionSetRingerMode",
+            "set_screen_timeout": "#/components/schemas/PhoneDeviceActionSetScreenTimeout",
+            "set_volume": "#/components/schemas/PhoneDeviceActionSetVolume"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionGetState"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetVolume"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetRingerMode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionMediaControl"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetDnd"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetFlashlight"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetBrightness"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionSetScreenTimeout"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionListApps"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionLaunchApp"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneDeviceActionOpenIntent"
+          }
+        ]
+      },
+      "PhoneDeviceActionGetState": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "get_state",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionLaunchApp": {
+        "additionalProperties": false,
+        "properties": {
+          "app_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "launch_app",
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionListApps": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "list_apps",
+            "type": "string"
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionMediaControl": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "$ref": "#/components/schemas/MediaCommand"
+          },
+          "op": {
+            "const": "media_control",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "command"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionOpenIntent": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "extras": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "mime_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "open_intent",
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "action"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetBrightness": {
+        "additionalProperties": false,
+        "properties": {
+          "auto": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "level_percent": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "set_brightness",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetDnd": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/DndMode"
+          },
+          "op": {
+            "const": "set_dnd",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetFlashlight": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "op": {
+            "const": "set_flashlight",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetRingerMode": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/RingerMode"
+          },
+          "op": {
+            "const": "set_ringer_mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetScreenTimeout": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "set_screen_timeout",
+            "type": "string"
+          },
+          "seconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "op",
+          "seconds"
+        ],
+        "type": "object"
+      },
+      "PhoneDeviceActionSetVolume": {
+        "additionalProperties": false,
+        "properties": {
+          "delta_steps": {
+            "format": "int32",
+            "maximum": 127,
+            "minimum": -128,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "level_percent": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mute": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "set_volume",
+            "type": "string"
+          },
+          "stream": {
+            "$ref": "#/components/schemas/AudioStream"
+          }
+        },
+        "required": [
+          "op",
+          "stream"
+        ],
+        "type": "object"
+      },
+      "PhoneGlobalAction": {
+        "description": "Android global accessibility action for [`PhoneUiAction::GlobalAction`].",
+        "enum": [
+          "back",
+          "home",
+          "recents",
+          "notifications",
+          "quick_settings",
+          "lock_screen",
+          "dismiss_notification_shade",
+          "media_play_pause"
+        ],
+        "type": "string"
+      },
+      "PhoneNotificationAction": {
+        "description": "Typed notification actions dispatched to a mobile node.",
+        "discriminator": {
+          "mapping": {
+            "dismiss": "#/components/schemas/PhoneNotificationActionDismiss",
+            "dismiss_all": "#/components/schemas/PhoneNotificationActionDismissAll",
+            "invoke_action": "#/components/schemas/PhoneNotificationActionInvokeAction",
+            "list": "#/components/schemas/PhoneNotificationActionList",
+            "reply": "#/components/schemas/PhoneNotificationActionReply"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PhoneNotificationActionList"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneNotificationActionDismiss"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneNotificationActionDismissAll"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneNotificationActionReply"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneNotificationActionInvokeAction"
+          }
+        ]
+      },
+      "PhoneNotificationActionDismiss": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "op": {
+            "const": "dismiss",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "key"
+        ],
+        "type": "object"
+      },
+      "PhoneNotificationActionDismissAll": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "dismiss_all",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneNotificationActionInvokeAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action_index": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "op": {
+            "const": "invoke_action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "key",
+          "action_index"
+        ],
+        "type": "object"
+      },
+      "PhoneNotificationActionList": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "list",
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneNotificationActionReply": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "op": {
+            "const": "reply",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "key",
+          "text"
+        ],
+        "type": "object"
+      },
+      "PhoneUiAction": {
+        "description": "Typed UI accessibility, gesture, and screenshot actions dispatched to a mobile node.",
+        "discriminator": {
+          "mapping": {
+            "capture_tree": "#/components/schemas/PhoneUiActionCaptureTree",
+            "click_node": "#/components/schemas/PhoneUiActionClickNode",
+            "global_action": "#/components/schemas/PhoneUiActionGlobalAction",
+            "screenshot": "#/components/schemas/PhoneUiActionScreenshot",
+            "scroll_node": "#/components/schemas/PhoneUiActionScrollNode",
+            "set_text": "#/components/schemas/PhoneUiActionSetText",
+            "swipe": "#/components/schemas/PhoneUiActionSwipe",
+            "tap": "#/components/schemas/PhoneUiActionTap",
+            "wait_for_ui": "#/components/schemas/PhoneUiActionWaitForUi"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PhoneUiActionCaptureTree"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionClickNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionSetText"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionScrollNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionTap"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionSwipe"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionGlobalAction"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionScreenshot"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionWaitForUi"
+          }
+        ]
+      },
+      "PhoneUiActionCaptureTree": {
+        "additionalProperties": false,
+        "properties": {
+          "include_non_interactive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_nodes": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "capture_tree",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionClickNode": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "long_click": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "click_node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "index"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionGlobalAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneGlobalAction"
+          },
+          "op": {
+            "const": "global_action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "action"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionScreenshot": {
+        "additionalProperties": false,
+        "properties": {
+          "max_width": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "screenshot",
+            "type": "string"
+          },
+          "quality": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionScrollNode": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/ScrollDirection"
+          },
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "scroll_node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionSetText": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "const": "set_text",
+            "type": "string"
+          },
+          "submit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "index",
+          "text"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionSwipe": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "end_x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "end_y": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "op": {
+            "const": "swipe",
+            "type": "string"
+          },
+          "start_x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "start_y": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "op",
+          "start_x",
+          "start_y",
+          "end_x",
+          "end_y"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionTap": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "tap",
+            "type": "string"
+          },
+          "x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "y": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "op",
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionWaitForUi": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "wait_for_ui",
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text_contains": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
         ],
         "type": "object"
       },
@@ -3448,6 +4700,8 @@
             "notify_release": "#/components/schemas/ReplyNotifyRelease",
             "ok": "#/components/schemas/ReplyOk",
             "passkey_bootstrap": "#/components/schemas/ReplyPasskeyBootstrap",
+            "phone_result": "#/components/schemas/ReplyPhoneResult",
+            "phone_screenshot": "#/components/schemas/ReplyPhoneScreenshot",
             "progress": "#/components/schemas/ReplyProgress",
             "project_detail": "#/components/schemas/ReplyProjectDetail",
             "projects_list": "#/components/schemas/ReplyProjectsList",
@@ -3631,6 +4885,12 @@
           },
           {
             "$ref": "#/components/schemas/ReplyHostExecResult"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyPhoneResult"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyPhoneScreenshot"
           },
           {
             "$ref": "#/components/schemas/ReplyError"
@@ -4406,6 +5666,74 @@
         ],
         "type": "object"
       },
+      "ReplyPhoneResult": {
+        "properties": {
+          "data": true,
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "type": {
+            "const": "phone_result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "device_id",
+          "device_name",
+          "data"
+        ],
+        "type": "object"
+      },
+      "ReplyPhoneScreenshot": {
+        "properties": {
+          "data_base64": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "height": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_screenshot",
+            "type": "string"
+          },
+          "width": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "type",
+          "device_id",
+          "device_name",
+          "mime_type",
+          "data_base64",
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
       "ReplyProgress": {
         "description": "Streamed tool/progress summary (`stream: true` connections only).",
         "properties": {
@@ -5029,6 +6357,11 @@
             "memory_write": "#/components/schemas/RequestMemoryWrite",
             "notify_hold": "#/components/schemas/RequestNotifyHold",
             "passkey_bootstrap_create": "#/components/schemas/RequestPasskeyBootstrapCreate",
+            "phone_clock": "#/components/schemas/RequestPhoneClock",
+            "phone_device": "#/components/schemas/RequestPhoneDevice",
+            "phone_notifications": "#/components/schemas/RequestPhoneNotifications",
+            "phone_screenshot": "#/components/schemas/RequestPhoneScreenshot",
+            "phone_ui": "#/components/schemas/RequestPhoneUi",
             "project_get": "#/components/schemas/RequestProjectGet",
             "project_memory_write": "#/components/schemas/RequestProjectMemoryWrite",
             "projects_list": "#/components/schemas/RequestProjectsList",
@@ -5244,6 +6577,21 @@
           },
           {
             "$ref": "#/components/schemas/RequestHostOpenUrl"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneClock"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneDevice"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneNotifications"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneUi"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneScreenshot"
           }
         ]
       },
@@ -6396,6 +7744,180 @@
         ],
         "type": "object"
       },
+      "RequestPhoneClock": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: invoke a typed clock/alarm/timer/stopwatch action on a connected phone.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneClockAction"
+          },
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_clock",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "action"
+        ],
+        "type": "object"
+      },
+      "RequestPhoneDevice": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: invoke a typed device-control action on a connected phone.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneDeviceAction"
+          },
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_device",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "action"
+        ],
+        "type": "object"
+      },
+      "RequestPhoneNotifications": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: invoke a typed notification action on a connected phone.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneNotificationAction"
+          },
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_notifications",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "action"
+        ],
+        "type": "object"
+      },
+      "RequestPhoneScreenshot": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: capture a screenshot from a connected phone.",
+        "properties": {
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_width": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quality": {
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_screenshot",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "RequestPhoneUi": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: invoke a typed UI accessibility/gesture action on a connected phone.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneUiAction"
+          },
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "phone_ui",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "action"
+        ],
+        "type": "object"
+      },
       "RequestProjectGet": {
         "additionalProperties": false,
         "description": "Load full dual-store details for one project slug.",
@@ -7102,6 +8624,15 @@
         ],
         "type": "object"
       },
+      "RingerMode": {
+        "description": "Android ringer mode.",
+        "enum": [
+          "normal",
+          "vibrate",
+          "silent"
+        ],
+        "type": "string"
+      },
       "ScheduleRecord": {
         "description": "One row from the `schedules` table (schema v3).",
         "properties": {
@@ -7218,6 +8749,16 @@
           "updated_at"
         ],
         "type": "object"
+      },
+      "ScrollDirection": {
+        "description": "Scroll direction for [`PhoneUiAction::ScrollNode`].",
+        "enum": [
+          "up",
+          "down",
+          "left",
+          "right"
+        ],
+        "type": "string"
       },
       "SpeakAction": {
         "description": "Control action for runtime spoken-answer (`present.speak`) state.",
@@ -7349,6 +8890,18 @@
           "status",
           "narration",
           "question"
+        ],
+        "type": "string"
+      },
+      "StopwatchCommand": {
+        "description": "Stopwatch control sub-command for [`PhoneClockAction::Stopwatch`].",
+        "enum": [
+          "start",
+          "pause",
+          "resume",
+          "lap",
+          "reset",
+          "status"
         ],
         "type": "string"
       },
@@ -7562,6 +9115,19 @@
           "suppressed",
           "failed",
           "cancelled"
+        ],
+        "type": "string"
+      },
+      "Weekday": {
+        "description": "Day of the week for repeating phone alarms.",
+        "enum": [
+          "sun",
+          "mon",
+          "tue",
+          "wed",
+          "thu",
+          "fri",
+          "sat"
         ],
         "type": "string"
       },
@@ -8539,7 +10105,7 @@
     },
     "/v1/ws": {
       "get": {
-        "description": "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` 2 and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`.\n- `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); the server sends host nodes `node_rpc_request` and `push_event` frames.\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code 4403. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over 24 MiB are refused by the WebSocket layer, which ends the connection.",
+        "description": "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` 2 and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`.\n- `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); `node_presence` and `node_rpc_response` are accepted from host nodes and mobile devices (device role `mobile`). The server sends host nodes `node_rpc_request` and `push_event` frames, and sends mobile devices typed phone/device `node_rpc_request` frames (never desktop `push_event`, `exec`, `present`, `gather_context`, or `coding` frames).\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code 4403. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over 24 MiB are refused by the WebSocket layer, which ends the connection.",
         "operationId": "websocket",
         "responses": {
           "101": {

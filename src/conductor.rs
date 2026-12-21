@@ -4847,7 +4847,7 @@ impl Conductor {
                     .lock()
                     .ok()
                     .and_then(|s| s.node_registry.clone())
-                    .and_then(|reg| context::format_connected_hosts(&reg.list_hosts()))
+                    .and_then(|reg| context::format_connected_hosts(&reg.list_all_devices()))
             } else {
                 None
             };

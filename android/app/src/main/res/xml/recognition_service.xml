@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<recognition-service
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:selectableAsDefault="false"
+    android:settingsActivity="io.github.m4r1vs.heycomputer.MainActivity" />

@@ -74,14 +74,22 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
 
     let mut node_session: Option<(
         String,
+        crate::store::DeviceRole,
         u64,
         tokio::sync::oneshot::Receiver<crate::server::nodes::DisconnectReason>,
     )> = match &trust {
-        CallerTrust::MtlsDevice(dev) if dev.role == crate::store::DeviceRole::HostNode => {
+        CallerTrust::MtlsDevice(dev)
+            if matches!(
+                dev.role,
+                crate::store::DeviceRole::HostNode | crate::store::DeviceRole::Mobile
+            ) =>
+        {
             let (conn_id, replace_rx) = svc.nodes.register(dev, out_tx.clone()).await;
-            Some((dev.id.clone(), conn_id, replace_rx))
+            Some((dev.id.clone(), dev.role, conn_id, replace_rx))
         }
-        _ => None,
+        CallerTrust::MtlsDevice(_) | CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => {
+            None
+        }
     };
     let mut inflight: HashMap<String, (mpsc::Sender<()>, JoinHandle<()>)> = HashMap::new();
     let mut close_reason = WsCloseReason::Normal;
@@ -92,7 +100,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
 
         tokio::select! {
             reason = async {
-                if let Some((_, _, rx)) = node_session.as_mut() {
+                if let Some((_, _, _, rx)) = node_session.as_mut() {
                     rx.await.ok()
                 } else {
                     std::future::pending().await
@@ -238,11 +246,11 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                 inflight.insert(req_id, (cancel_tx, jh));
                             }
                             WsClientFrame::NodePresence { presence } => {
-                                let Some((ref dev_id, conn_id, _)) = node_session else {
+                                let Some((ref dev_id, _, conn_id, _)) = node_session else {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
-                                            message: "node_presence requires host_node role"
+                                            message: "node_presence requires host_node or mobile role"
                                                 .to_string(),
                                         })
                                         .await;
@@ -253,11 +261,11 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                     .await;
                             }
                             WsClientFrame::NodeRpcResponse { rpc_id, result } => {
-                                let Some((ref dev_id, conn_id, _)) = node_session else {
+                                let Some((ref dev_id, _, conn_id, _)) = node_session else {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
-                                            message: "node_rpc_response requires host_node role"
+                                            message: "node_rpc_response requires host_node or mobile role"
                                                 .to_string(),
                                         })
                                         .await;
@@ -271,7 +279,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                 turn_id,
                                 reason,
                             } => {
-                                let Some((ref dev_id, _, _)) = node_session else {
+                                let Some((ref dev_id, session_role, _, _)) = node_session else {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
@@ -281,6 +289,16 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                     continue;
                                 };
+                                if session_role != crate::store::DeviceRole::HostNode {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "dismiss_event requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 svc.nodes.broadcast_dismiss(
                                     conversation_id,
                                     turn_id,
@@ -289,7 +307,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                 );
                             }
                             WsClientFrame::CodingEvent { session_id, event } => {
-                                let Some((ref dev_id, _, _)) = node_session else {
+                                let Some((ref dev_id, session_role, _, _)) = node_session else {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
@@ -299,6 +317,16 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                     continue;
                                 };
+                                if session_role != crate::store::DeviceRole::HostNode {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "coding_event requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 svc.nodes
                                     .dispatch_coding_event(dev_id, session_id, *event)
                                     .await;
@@ -320,7 +348,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         }
     }
 
-    if let Some((dev_id, conn_id, _)) = node_session.take() {
+    if let Some((dev_id, _, conn_id, _)) = node_session.take() {
         svc.nodes.unregister(&dev_id, conn_id).await;
     }
     for (_, (cancel_tx, _jh)) in inflight.drain() {

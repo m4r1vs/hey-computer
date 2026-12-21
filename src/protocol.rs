@@ -1021,6 +1021,49 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
+    /// Internal `mcp-hosts`: invoke a typed clock/alarm/timer/stopwatch action on a connected phone.
+    PhoneClock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        action: PhoneClockAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: invoke a typed device-control action on a connected phone.
+    PhoneDevice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        action: PhoneDeviceAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: invoke a typed notification action on a connected phone.
+    PhoneNotifications {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        action: PhoneNotificationAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: invoke a typed UI accessibility/gesture action on a connected phone.
+    PhoneUi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        action: PhoneUiAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: capture a screenshot from a connected phone.
+    PhoneScreenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
 }
 
 impl Request {
@@ -1089,6 +1132,11 @@ impl Request {
             Self::HostPresent { .. } => "host_present",
             Self::HostClipboardCopy { .. } => "host_clipboard_copy",
             Self::HostOpenUrl { .. } => "host_open_url",
+            Self::PhoneClock { .. } => "phone_clock",
+            Self::PhoneDevice { .. } => "phone_device",
+            Self::PhoneNotifications { .. } => "phone_notifications",
+            Self::PhoneUi { .. } => "phone_ui",
+            Self::PhoneScreenshot { .. } => "phone_screenshot",
         }
     }
 }
@@ -1384,12 +1432,28 @@ pub enum Reply {
         truncated: bool,
         duration_ms: u64,
     },
+    PhoneResult {
+        device_id: String,
+        device_name: String,
+        data: serde_json::Value,
+    },
+    PhoneScreenshot {
+        device_id: String,
+        device_name: String,
+        mime_type: String,
+        data_base64: String,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+    },
     Error {
         message: String,
     },
 }
 
-/// Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`].
+/// Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]
+/// or [`crate::store::DeviceRole::Mobile`] device.
 ///
 /// Missing fields deserialize as `false` (fail-closed on the wire).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1405,6 +1469,14 @@ pub struct NodeCapabilities {
     pub tts: bool,
     #[serde(default)]
     pub coding: bool,
+    #[serde(default)]
+    pub phone_clock: bool,
+    #[serde(default)]
+    pub phone_device: bool,
+    #[serde(default)]
+    pub phone_notifications: bool,
+    #[serde(default)]
+    pub phone_ui: bool,
 }
 
 impl NodeCapabilities {
@@ -1421,6 +1493,10 @@ impl NodeCapabilities {
             (self.exec, "exec"),
             (self.tts, "tts"),
             (self.coding, "coding"),
+            (self.phone_clock, "phone_clock"),
+            (self.phone_device, "phone_device"),
+            (self.phone_notifications, "phone_notifications"),
+            (self.phone_ui, "phone_ui"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1448,6 +1524,10 @@ impl NodeCapabilities {
                 "exec" => caps.exec = true,
                 "tts" => caps.tts = true,
                 "coding" => caps.coding = true,
+                "phone_clock" => caps.phone_clock = true,
+                "phone_device" => caps.phone_device = true,
+                "phone_notifications" => caps.phone_notifications = true,
+                "phone_ui" => caps.phone_ui = true,
                 _ => {}
             }
         }
@@ -1466,6 +1546,41 @@ impl NodeCapabilities {
             exec: self.exec && other.exec,
             tts: self.tts && other.tts,
             coding: self.coding && other.coding,
+            phone_clock: self.phone_clock && other.phone_clock,
+            phone_device: self.phone_device && other.phone_device,
+            phone_notifications: self.phone_notifications && other.phone_notifications,
+            phone_ui: self.phone_ui && other.phone_ui,
+        }
+    }
+
+    /// Hard upper bound of capabilities permitted for each enrolled device role.
+    pub fn allowed_for_role(role: crate::store::DeviceRole) -> Self {
+        match role {
+            crate::store::DeviceRole::HostNode => Self {
+                gather_context: true,
+                present: true,
+                dismiss: true,
+                clipboard_copy: true,
+                open_url: true,
+                open_viewer: true,
+                exec: true,
+                tts: true,
+                coding: true,
+                phone_clock: false,
+                phone_device: false,
+                phone_notifications: false,
+                phone_ui: false,
+            },
+            crate::store::DeviceRole::Mobile => Self {
+                clipboard_copy: true,
+                open_url: true,
+                phone_clock: true,
+                phone_device: true,
+                phone_notifications: true,
+                phone_ui: true,
+                ..Self::default()
+            },
+            crate::store::DeviceRole::Cli | crate::store::DeviceRole::Web => Self::default(),
         }
     }
 }
@@ -1556,7 +1671,283 @@ pub enum NodeErrorCode {
     Failed,
 }
 
-/// Typed capability RPC issued by the server to a connected host node.
+/// Day of the week for repeating phone alarms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    Sun,
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+}
+
+/// Stopwatch control sub-command for [`PhoneClockAction::Stopwatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopwatchCommand {
+    Start,
+    Pause,
+    Resume,
+    Lap,
+    Reset,
+    Status,
+}
+
+/// Typed clock, alarm, timer, and stopwatch actions dispatched to a mobile node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneClockAction {
+    SetAlarm {
+        hour: u8,
+        minute: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<Vec<Weekday>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vibrate: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_ui: Option<bool>,
+    },
+    DismissAlarm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hour: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minute: Option<u8>,
+    },
+    SnoozeAlarm,
+    ShowAlarms,
+    SetTimer {
+        length_seconds: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_ui: Option<bool>,
+    },
+    DismissTimer,
+    ShowTimers,
+    Stopwatch {
+        command: StopwatchCommand,
+    },
+}
+
+/// Android audio stream target for volume control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioStream {
+    Media,
+    Ring,
+    Alarm,
+    Notification,
+    Call,
+}
+
+/// Android ringer mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RingerMode {
+    Normal,
+    Vibrate,
+    Silent,
+}
+
+/// Media playback control command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaCommand {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    Stop,
+}
+
+/// Android Do Not Disturb interruption filter mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DndMode {
+    Off,
+    Priority,
+    AlarmsOnly,
+    TotalSilence,
+}
+
+/// Typed device control actions dispatched to a mobile node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneDeviceAction {
+    GetState,
+    SetVolume {
+        stream: AudioStream,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level_percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_steps: Option<i8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mute: Option<bool>,
+    },
+    SetRingerMode {
+        mode: RingerMode,
+    },
+    MediaControl {
+        command: MediaCommand,
+    },
+    SetDnd {
+        mode: DndMode,
+    },
+    SetFlashlight {
+        enabled: bool,
+    },
+    SetBrightness {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level_percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto: Option<bool>,
+    },
+    SetScreenTimeout {
+        seconds: u32,
+    },
+    ListApps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+    },
+    LaunchApp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_name: Option<String>,
+    },
+    OpenIntent {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extras: Option<std::collections::BTreeMap<String, String>>,
+    },
+}
+
+/// Typed notification actions dispatched to a mobile node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneNotificationAction {
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u16>,
+    },
+    Dismiss {
+        key: String,
+    },
+    DismissAll,
+    Reply {
+        key: String,
+        text: String,
+    },
+    InvokeAction {
+        key: String,
+        action_index: u8,
+    },
+}
+
+/// Scroll direction for [`PhoneUiAction::ScrollNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Android global accessibility action for [`PhoneUiAction::GlobalAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneGlobalAction {
+    Back,
+    Home,
+    Recents,
+    Notifications,
+    QuickSettings,
+    LockScreen,
+    DismissNotificationShade,
+    MediaPlayPause,
+}
+
+/// Typed UI accessibility, gesture, and screenshot actions dispatched to a mobile node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneUiAction {
+    CaptureTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_nodes: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_non_interactive: Option<bool>,
+    },
+    ClickNode {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        long_click: Option<bool>,
+    },
+    SetText {
+        index: u32,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+    },
+    ScrollNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        direction: ScrollDirection,
+    },
+    Tap {
+        x: i32,
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+    },
+    Swipe {
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+    },
+    GlobalAction {
+        action: PhoneGlobalAction,
+    },
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+    },
+    WaitForUi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+    },
+}
+
+/// Typed capability RPC issued by the server to a connected host or mobile node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NodeRpc {
@@ -1669,6 +2060,22 @@ pub enum NodeRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_slug: Option<String>,
     },
+    PhoneClock {
+        action: PhoneClockAction,
+        auth: NodeExecAuth,
+    },
+    PhoneDevice {
+        action: PhoneDeviceAction,
+        auth: NodeExecAuth,
+    },
+    PhoneNotifications {
+        action: PhoneNotificationAction,
+        auth: NodeExecAuth,
+    },
+    PhoneUi {
+        action: PhoneUiAction,
+        auth: NodeExecAuth,
+    },
 }
 
 /// Typed result returned by a host node for a [`NodeRpc`].
@@ -1721,6 +2128,17 @@ pub enum NodeRpcResult {
         exists: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_cwd: Option<String>,
+    },
+    PhoneJson {
+        data: serde_json::Value,
+    },
+    PhoneScreenshot {
+        mime_type: String,
+        data_base64: String,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
     },
     Error {
         code: NodeErrorCode,
@@ -1793,12 +2211,18 @@ pub enum PushEvent {
     },
 }
 
-/// Read-only view of a connected host node's presence and capabilities.
+fn default_host_role() -> crate::store::DeviceRole {
+    crate::store::DeviceRole::HostNode
+}
+
+/// Read-only view of a connected host or mobile node's presence and capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostSummary {
     pub device_id: String,
     pub name: String,
+    #[serde(default = "default_host_role")]
+    pub role: crate::store::DeviceRole,
     #[serde(default)]
     pub platform: String,
     #[serde(default)]
@@ -3073,6 +3497,7 @@ mod tests {
         let summary = HostSummary {
             device_id: "dev-1".to_string(),
             name: "laptop".to_string(),
+            role: crate::store::DeviceRole::HostNode,
             platform: "linux".to_string(),
             location_tag: "home".to_string(),
             online: true,
@@ -3414,5 +3839,302 @@ mod tests {
                 frame
             );
         }
+    }
+
+    #[test]
+    fn phone_capabilities_and_role_allowlists() {
+        let mobile = NodeCapabilities::allowed_for_role(crate::store::DeviceRole::Mobile);
+        assert!(mobile.phone_clock);
+        assert!(mobile.phone_device);
+        assert!(mobile.phone_notifications);
+        assert!(mobile.phone_ui);
+        assert!(mobile.clipboard_copy);
+        assert!(mobile.open_url);
+        assert!(!mobile.gather_context);
+        assert!(!mobile.present);
+        assert!(!mobile.dismiss);
+        assert!(!mobile.open_viewer);
+        assert!(!mobile.exec);
+        assert!(!mobile.tts);
+        assert!(!mobile.coding);
+
+        let host = NodeCapabilities::allowed_for_role(crate::store::DeviceRole::HostNode);
+        assert!(host.exec);
+        assert!(host.coding);
+        assert!(host.present);
+        assert!(!host.phone_clock);
+        assert!(!host.phone_device);
+        assert!(!host.phone_notifications);
+        assert!(!host.phone_ui);
+
+        assert_eq!(
+            NodeCapabilities::allowed_for_role(crate::store::DeviceRole::Cli),
+            NodeCapabilities::default()
+        );
+        assert_eq!(
+            NodeCapabilities::allowed_for_role(crate::store::DeviceRole::Web),
+            NodeCapabilities::default()
+        );
+
+        let names = mobile.to_names();
+        let parsed = NodeCapabilities::from_names(&names);
+        assert_eq!(parsed, mobile);
+        assert!(names.contains(&"phone_clock".to_string()));
+        assert!(names.contains(&"phone_device".to_string()));
+        assert!(names.contains(&"phone_notifications".to_string()));
+        assert!(names.contains(&"phone_ui".to_string()));
+
+        assert_eq!(
+            host.intersect(mobile).to_names(),
+            vec!["clipboard_copy", "open_url"]
+        );
+
+        // HostSummary defaults role to host_node when omitted on the wire.
+        let summary: HostSummary = serde_json::from_str(
+            r#"{"device_id":"d1","name":"desk","online":true,"locked":false,"idle_secs":0,"capabilities":{},"last_seen_at_ms":1}"#,
+        )
+        .unwrap();
+        assert_eq!(summary.role, crate::store::DeviceRole::HostNode);
+    }
+
+    #[test]
+    fn phone_actions_and_rpcs_round_trip() {
+        let auth = NodeExecAuth {
+            turn_id: 42,
+            conversation_id: 7,
+            actor: Actor::Human,
+            lane: crate::store::Lane::Thread,
+        };
+
+        let clock_actions = [
+            PhoneClockAction::SetAlarm {
+                hour: 7,
+                minute: 30,
+                message: Some("Wake".to_string()),
+                days: Some(vec![Weekday::Mon, Weekday::Fri]),
+                vibrate: Some(true),
+                skip_ui: Some(false),
+            },
+            PhoneClockAction::DismissAlarm {
+                search_mode: Some("all".to_string()),
+                message: None,
+                hour: Some(7),
+                minute: Some(30),
+            },
+            PhoneClockAction::SnoozeAlarm,
+            PhoneClockAction::ShowAlarms,
+            PhoneClockAction::SetTimer {
+                length_seconds: 120,
+                message: Some("Tea".to_string()),
+                skip_ui: None,
+            },
+            PhoneClockAction::DismissTimer,
+            PhoneClockAction::ShowTimers,
+            PhoneClockAction::Stopwatch {
+                command: StopwatchCommand::Lap,
+            },
+        ];
+        for action in clock_actions {
+            let rpc = NodeRpc::PhoneClock {
+                action: action.clone(),
+                auth: auth.clone(),
+            };
+            let json = serde_json::to_string(&rpc).unwrap();
+            assert_eq!(serde_json::from_str::<NodeRpc>(&json).unwrap(), rpc);
+            let req = Request::PhoneClock {
+                device: Some("pixel".to_string()),
+                action,
+                caller_turn_id: Some(42),
+            };
+            let json = encode(&req);
+            assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req);
+        }
+
+        let mut extras = std::collections::BTreeMap::new();
+        extras.insert("k".to_string(), "v".to_string());
+        let device_actions = [
+            PhoneDeviceAction::GetState,
+            PhoneDeviceAction::SetVolume {
+                stream: AudioStream::Media,
+                level_percent: Some(50),
+                delta_steps: None,
+                mute: Some(false),
+            },
+            PhoneDeviceAction::SetRingerMode {
+                mode: RingerMode::Vibrate,
+            },
+            PhoneDeviceAction::MediaControl {
+                command: MediaCommand::Toggle,
+            },
+            PhoneDeviceAction::SetDnd {
+                mode: DndMode::AlarmsOnly,
+            },
+            PhoneDeviceAction::SetFlashlight { enabled: true },
+            PhoneDeviceAction::SetBrightness {
+                level_percent: Some(70),
+                auto: Some(false),
+            },
+            PhoneDeviceAction::SetScreenTimeout { seconds: 60 },
+            PhoneDeviceAction::ListApps {
+                query: Some("cal".to_string()),
+                limit: Some(10),
+            },
+            PhoneDeviceAction::LaunchApp {
+                package_name: Some("com.example.app".to_string()),
+                app_name: None,
+            },
+            PhoneDeviceAction::OpenIntent {
+                action: "android.intent.action.VIEW".to_string(),
+                uri: Some("https://example.com".to_string()),
+                package_name: None,
+                mime_type: None,
+                extras: Some(extras),
+            },
+        ];
+        for action in device_actions {
+            let rpc = NodeRpc::PhoneDevice {
+                action,
+                auth: auth.clone(),
+            };
+            let json = serde_json::to_string(&rpc).unwrap();
+            assert_eq!(serde_json::from_str::<NodeRpc>(&json).unwrap(), rpc);
+        }
+
+        let notif_actions = [
+            PhoneNotificationAction::List {
+                package_name: Some("com.chat".to_string()),
+                limit: Some(5),
+            },
+            PhoneNotificationAction::Dismiss {
+                key: "k1".to_string(),
+            },
+            PhoneNotificationAction::DismissAll,
+            PhoneNotificationAction::Reply {
+                key: "k1".to_string(),
+                text: "ok".to_string(),
+            },
+            PhoneNotificationAction::InvokeAction {
+                key: "k1".to_string(),
+                action_index: 0,
+            },
+        ];
+        for action in notif_actions {
+            let rpc = NodeRpc::PhoneNotifications {
+                action,
+                auth: auth.clone(),
+            };
+            let json = serde_json::to_string(&rpc).unwrap();
+            assert_eq!(serde_json::from_str::<NodeRpc>(&json).unwrap(), rpc);
+        }
+
+        let ui_actions = [
+            PhoneUiAction::CaptureTree {
+                max_nodes: Some(100),
+                include_non_interactive: Some(false),
+            },
+            PhoneUiAction::ClickNode {
+                index: 3,
+                long_click: Some(true),
+            },
+            PhoneUiAction::SetText {
+                index: 4,
+                text: "hello".to_string(),
+                submit: Some(true),
+            },
+            PhoneUiAction::ScrollNode {
+                index: Some(1),
+                direction: ScrollDirection::Down,
+            },
+            PhoneUiAction::Tap {
+                x: 100,
+                y: 200,
+                duration_ms: Some(50),
+            },
+            PhoneUiAction::Swipe {
+                start_x: 10,
+                start_y: 500,
+                end_x: 10,
+                end_y: 100,
+                duration_ms: Some(300),
+            },
+            PhoneUiAction::GlobalAction {
+                action: PhoneGlobalAction::Home,
+            },
+            PhoneUiAction::Screenshot {
+                max_width: Some(720),
+                quality: Some(75),
+            },
+            PhoneUiAction::WaitForUi {
+                text_contains: Some("Done".to_string()),
+                package_name: None,
+                timeout_ms: Some(3000),
+            },
+        ];
+        for action in ui_actions {
+            let rpc = NodeRpc::PhoneUi {
+                action,
+                auth: auth.clone(),
+            };
+            let json = serde_json::to_string(&rpc).unwrap();
+            assert_eq!(serde_json::from_str::<NodeRpc>(&json).unwrap(), rpc);
+        }
+
+        // Unknown fields are rejected on tagged phone action struct variants.
+        // (Serde itself skips `deny_unknown_fields` for unit variants on internally tagged enums.)
+        assert!(
+            serde_json::from_str::<PhoneClockAction>(
+                r#"{"op":"set_timer","length_seconds":60,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PhoneDeviceAction>(
+                r#"{"op":"set_flashlight","enabled":true,"extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PhoneNotificationAction>(
+                r#"{"op":"dismiss","key":"k1","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PhoneUiAction>(r#"{"op":"tap","x":1,"y":2,"extra":1}"#).is_err()
+        );
+
+        let res_json = NodeRpcResult::PhoneJson {
+            data: serde_json::json!({"ok": true}),
+        };
+        let encoded = serde_json::to_string(&res_json).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
+            res_json
+        );
+
+        let res_shot = NodeRpcResult::PhoneScreenshot {
+            mime_type: "image/jpeg".to_string(),
+            data_base64: "AQID".to_string(),
+            width: 320,
+            height: 640,
+            package_name: Some("com.example".to_string()),
+        };
+        let encoded = serde_json::to_string(&res_shot).unwrap();
+        assert_eq!(
+            serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
+            res_shot
+        );
+
+        let reply_shot = Reply::PhoneScreenshot {
+            device_id: "m1".to_string(),
+            device_name: "pixel".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            data_base64: "AQID".to_string(),
+            width: 320,
+            height: 640,
+            package_name: None,
+        };
+        let encoded = encode(&reply_shot);
+        assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply_shot);
     }
 }

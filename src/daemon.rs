@@ -2717,7 +2717,7 @@ async fn dispatch_request_inner(
                 .await;
                 return send_reply(&reply_tx, Reply::Error { message: reason }).await;
             }
-            let mut hosts = svc.nodes.list_hosts();
+            let mut hosts = svc.nodes.list_all_devices();
             if matches!(trust, CallerTrust::LocalUnix) && !from_mcp && caller_turn_id.is_none() {
                 for host in &mut hosts {
                     host.active_window_hint = None;
@@ -3029,7 +3029,7 @@ async fn dispatch_request_inner(
                     return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
-            let target_info = match svc.nodes.resolve_host(&host) {
+            let target_info = match svc.nodes.resolve_device(&host) {
                 Ok(info) => info,
                 Err(code) => {
                     return send_reply(
@@ -3107,7 +3107,7 @@ async fn dispatch_request_inner(
                     return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
-            let target_info = match svc.nodes.resolve_host(&host) {
+            let target_info = match svc.nodes.resolve_device(&host) {
                 Ok(info) => info,
                 Err(code) => {
                     return send_reply(
@@ -3144,6 +3144,330 @@ async fn dispatch_request_inner(
             };
             send_reply(&reply_tx, reply).await
         }
+        Request::PhoneClock {
+            device,
+            action,
+            caller_turn_id,
+        } => {
+            match trust {
+                CallerTrust::LocalUnix => {}
+                CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_clock",
+                        "non_local_caller",
+                    )
+                    .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: "phone_clock is only permitted via local daemon socket"
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            let reply = dispatch_phone_json_rpc(
+                svc,
+                &trust,
+                "phone_clock",
+                "node.phone_clock",
+                device.as_deref(),
+                caller_turn_id,
+                Duration::from_secs(20),
+                |auth| crate::protocol::NodeRpc::PhoneClock { action, auth },
+            )
+            .await;
+            send_reply(&reply_tx, reply).await
+        }
+        Request::PhoneDevice {
+            device,
+            action,
+            caller_turn_id,
+        } => {
+            match trust {
+                CallerTrust::LocalUnix => {}
+                CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_device",
+                        "non_local_caller",
+                    )
+                    .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: "phone_device is only permitted via local daemon socket"
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            let reply = dispatch_phone_json_rpc(
+                svc,
+                &trust,
+                "phone_device",
+                "node.phone_device",
+                device.as_deref(),
+                caller_turn_id,
+                Duration::from_secs(20),
+                |auth| crate::protocol::NodeRpc::PhoneDevice { action, auth },
+            )
+            .await;
+            send_reply(&reply_tx, reply).await
+        }
+        Request::PhoneNotifications {
+            device,
+            action,
+            caller_turn_id,
+        } => {
+            match trust {
+                CallerTrust::LocalUnix => {}
+                CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_notifications",
+                        "non_local_caller",
+                    )
+                    .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message:
+                                "phone_notifications is only permitted via local daemon socket"
+                                    .to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            let reply = dispatch_phone_json_rpc(
+                svc,
+                &trust,
+                "phone_notifications",
+                "node.phone_notifications",
+                device.as_deref(),
+                caller_turn_id,
+                Duration::from_secs(20),
+                |auth| crate::protocol::NodeRpc::PhoneNotifications { action, auth },
+            )
+            .await;
+            send_reply(&reply_tx, reply).await
+        }
+        Request::PhoneUi {
+            device,
+            action,
+            caller_turn_id,
+        } => {
+            match trust {
+                CallerTrust::LocalUnix => {}
+                CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_ui",
+                        "non_local_caller",
+                    )
+                    .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: "phone_ui is only permitted via local daemon socket"
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            let reply = dispatch_phone_json_rpc(
+                svc,
+                &trust,
+                "phone_ui",
+                "node.phone_ui",
+                device.as_deref(),
+                caller_turn_id,
+                Duration::from_secs(25),
+                |auth| crate::protocol::NodeRpc::PhoneUi { action, auth },
+            )
+            .await;
+            send_reply(&reply_tx, reply).await
+        }
+        Request::PhoneScreenshot {
+            device,
+            max_width,
+            quality,
+            caller_turn_id,
+        } => {
+            match trust {
+                CallerTrust::LocalUnix => {}
+                CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_ui",
+                        "non_local_caller",
+                    )
+                    .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: "phone_screenshot is only permitted via local daemon socket"
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            let auth = match svc
+                .handle
+                .authorize_host_rpc("phone_screenshot", caller_turn_id, true)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(reason) => {
+                    audit_host_denied(
+                        svc,
+                        &trust,
+                        caller_turn_id,
+                        "node.phone_ui",
+                        "unauthorized_lane",
+                    )
+                    .await;
+                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                }
+            };
+            let origin_dev = svc.handle.turn_origin_device_id(auth.turn_id);
+            let target_info = match svc
+                .nodes
+                .resolve_mobile(device.as_deref(), origin_dev.as_deref())
+            {
+                Ok(info) => info,
+                Err(code) => {
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: format!("mobile device unavailable: {code:?}"),
+                        },
+                    )
+                    .await;
+                }
+            };
+            let reply = match svc
+                .nodes
+                .call_rpc(
+                    &target_info.device_id,
+                    crate::protocol::NodeRpc::PhoneUi {
+                        action: crate::protocol::PhoneUiAction::Screenshot { max_width, quality },
+                        auth: auth.clone(),
+                    },
+                    Some(&auth),
+                    Duration::from_secs(20),
+                )
+                .await
+            {
+                Ok(crate::protocol::NodeRpcResult::PhoneScreenshot {
+                    mime_type,
+                    data_base64,
+                    width,
+                    height,
+                    package_name,
+                }) => Reply::PhoneScreenshot {
+                    device_id: target_info.device_id,
+                    device_name: target_info.name,
+                    mime_type,
+                    data_base64,
+                    width,
+                    height,
+                    package_name,
+                },
+                Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+                    message: format!("{code:?}: {message}"),
+                },
+                Ok(other) => Reply::Error {
+                    message: format!("unexpected mobile reply for phone_screenshot: {other:?}"),
+                },
+                Err(code) => Reply::Error {
+                    message: format!("mobile `{}` screenshot failed: {code:?}", target_info.name),
+                },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_phone_json_rpc<F>(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    tool_name: &str,
+    event_type: &str,
+    device: Option<&str>,
+    caller_turn_id: Option<u64>,
+    timeout: Duration,
+    build_rpc: F,
+) -> Reply
+where
+    F: FnOnce(crate::protocol::NodeExecAuth) -> crate::protocol::NodeRpc,
+{
+    let auth = match svc
+        .handle
+        .authorize_host_rpc(tool_name, caller_turn_id, true)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(reason) => {
+            audit_host_denied(svc, trust, caller_turn_id, event_type, "unauthorized_lane").await;
+            return Reply::Error { message: reason };
+        }
+    };
+    let origin_dev = svc.handle.turn_origin_device_id(auth.turn_id);
+    let target_info = match svc.nodes.resolve_mobile(device, origin_dev.as_deref()) {
+        Ok(info) => info,
+        Err(code) => {
+            return Reply::Error {
+                message: format!("mobile device unavailable: {code:?}"),
+            };
+        }
+    };
+    match svc
+        .nodes
+        .call_rpc(
+            &target_info.device_id,
+            build_rpc(auth.clone()),
+            Some(&auth),
+            timeout,
+        )
+        .await
+    {
+        Ok(crate::protocol::NodeRpcResult::PhoneJson { data }) => Reply::PhoneResult {
+            device_id: target_info.device_id,
+            device_name: target_info.name,
+            data,
+        },
+        Ok(crate::protocol::NodeRpcResult::Ok) => Reply::PhoneResult {
+            device_id: target_info.device_id,
+            device_name: target_info.name,
+            data: serde_json::json!({ "ok": true }),
+        },
+        Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
+            message: format!("{code:?}: {message}"),
+        },
+        Ok(other) => Reply::Error {
+            message: format!("unexpected mobile reply for {tool_name}: {other:?}"),
+        },
+        Err(code) => Reply::Error {
+            message: format!("mobile `{}` {tool_name} failed: {code:?}", target_info.name),
+        },
     }
 }
 

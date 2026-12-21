@@ -1,0 +1,284 @@
+package io.github.m4r1vs.heycomputer.control
+
+import io.github.m4r1vs.heycomputer.data.EnrollmentState
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.wire.Actor
+import io.github.m4r1vs.heycomputer.wire.DeviceRole
+import io.github.m4r1vs.heycomputer.wire.Lane
+import io.github.m4r1vs.heycomputer.wire.NodeCapabilities
+import io.github.m4r1vs.heycomputer.wire.NodeErrorCode
+import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
+import io.github.m4r1vs.heycomputer.wire.NodePresence
+import io.github.m4r1vs.heycomputer.wire.NodeRpc
+import io.github.m4r1vs.heycomputer.wire.NodeRpcResult
+import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
+import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
+import io.github.m4r1vs.heycomputer.wire.PhoneNotificationAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.StopwatchCommand
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PhoneRpcDispatcherTest {
+    private val humanAuth = NodeExecAuth(
+        turnId = 10L,
+        conversationId = 2L,
+        actor = Actor.HUMAN,
+        lane = Lane.THREAD,
+    )
+
+    @Test
+    fun killSwitchClearsPresenceCapabilitiesAndRejectsRpcs() = runTest {
+        val connection = MutableStateFlow<WsConnectionState>(
+            WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+        )
+        val enrollment = MutableStateFlow(EnrollmentState(remoteControlEnabled = true))
+        val a11y = MutableStateFlow(true)
+        val notif = MutableStateFlow(true)
+        val sentPresence = mutableListOf<NodePresence>()
+        val sentResponses = mutableListOf<Pair<String, NodeRpcResult>>()
+        val handler = RecordingPhoneActionHandler()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = connection,
+                enrollmentState = enrollment,
+                isAccessibilityConnected = a11y,
+                isNotificationListenerConnected = notif,
+                isKeyguardLocked = { false },
+                sendPresence = { sentPresence += it; true },
+                sendRpcResponse = { id, res -> sentResponses += id to res; true },
+                actionHandler = handler,
+            )
+            advanceUntilIdle()
+            val enabledCaps = sentPresence.last().capabilities
+            assertTrue(enabledCaps.phoneClock)
+            assertTrue(enabledCaps.phoneDevice)
+            assertTrue(enabledCaps.phoneNotifications)
+            assertTrue(enabledCaps.phoneUi)
+            assertTrue(enabledCaps.clipboardCopy)
+            assertTrue(enabledCaps.openUrl)
+
+            enrollment.value = enrollment.value.copy(remoteControlEnabled = false)
+            advanceUntilIdle()
+            assertEquals(NodeCapabilities(), sentPresence.last().capabilities)
+
+            dispatcher.handleRpc(
+                "rpc-kill",
+                NodeRpc.PhoneClock(
+                    action = PhoneClockAction.ShowAlarms,
+                    auth = humanAuth,
+                ),
+            )
+            dispatcher.handleRpc(
+                "rpc-clip-kill",
+                NodeRpc.ClipboardCopy(text = "secret"),
+            )
+            advanceUntilIdle()
+
+            assertEquals(0, handler.calls.size)
+            assertEquals(2, sentResponses.size)
+            sentResponses.forEach { (_, result) ->
+                val err = result as NodeRpcResult.Error
+                assertEquals(NodeErrorCode.UNSUPPORTED_CAPABILITY, err.code)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sec4RejectsAutomatedActorNonThreadLanesAndZeroTurnId() = runTest {
+        val connection = MutableStateFlow<WsConnectionState>(
+            WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+        )
+        val enrollment = MutableStateFlow(EnrollmentState(remoteControlEnabled = true))
+        val a11y = MutableStateFlow(true)
+        val notif = MutableStateFlow(true)
+        val sentResponses = mutableListOf<Pair<String, NodeRpcResult>>()
+        val handler = RecordingPhoneActionHandler()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = connection,
+                enrollmentState = enrollment,
+                isAccessibilityConnected = a11y,
+                isNotificationListenerConnected = notif,
+                isKeyguardLocked = { false },
+                sendPresence = { true },
+                sendRpcResponse = { id, res -> sentResponses += id to res; true },
+                actionHandler = handler,
+            )
+
+            val badAuths = listOf(
+                NodeExecAuth(turnId = 1L, conversationId = 1L, actor = Actor.AUTOMATED, lane = Lane.THREAD),
+                NodeExecAuth(turnId = 1L, conversationId = 1L, actor = Actor.HUMAN, lane = Lane.AUTOMATED),
+                NodeExecAuth(turnId = 1L, conversationId = 1L, actor = Actor.HUMAN, lane = Lane.CALLER),
+                NodeExecAuth(turnId = 1L, conversationId = 1L, actor = Actor.HUMAN, lane = Lane.RESTRICTED),
+                NodeExecAuth(turnId = 0L, conversationId = 1L, actor = Actor.HUMAN, lane = Lane.THREAD),
+            )
+            badAuths.forEachIndexed { idx, auth ->
+                dispatcher.handleRpc(
+                    "bad-$idx",
+                    NodeRpc.PhoneDevice(action = PhoneDeviceAction.GetState, auth = auth),
+                )
+            }
+            advanceUntilIdle()
+
+            assertTrue(handler.calls.isEmpty())
+            assertEquals(badAuths.size, sentResponses.size)
+            sentResponses.forEach { (_, result) ->
+                val err = result as NodeRpcResult.Error
+                assertEquals(NodeErrorCode.UNAUTHORIZED_LANE, err.code)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun routesValidRpcsAndChecksServiceReadiness() = runTest {
+        val connection = MutableStateFlow<WsConnectionState>(
+            WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+        )
+        val enrollment = MutableStateFlow(EnrollmentState(remoteControlEnabled = true))
+        val a11y = MutableStateFlow(false)
+        val notif = MutableStateFlow(false)
+        val sentResponses = mutableListOf<Pair<String, NodeRpcResult>>()
+        val handler = RecordingPhoneActionHandler()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = connection,
+                enrollmentState = enrollment,
+                isAccessibilityConnected = a11y,
+                isNotificationListenerConnected = notif,
+                isKeyguardLocked = { true },
+                sendPresence = { true },
+                sendRpcResponse = { id, res -> sentResponses += id to res; true },
+                actionHandler = handler,
+            )
+
+            val presence = dispatcher.buildPresence()
+            assertTrue(presence.locked)
+            assertFalse(presence.capabilities.phoneUi)
+            assertFalse(presence.capabilities.phoneNotifications)
+
+            // Services disabled -> UNSUPPORTED_CAPABILITY
+            dispatcher.handleRpc(
+                "stopwatch-off",
+                NodeRpc.PhoneClock(
+                    action = PhoneClockAction.Stopwatch(StopwatchCommand.STATUS),
+                    auth = humanAuth,
+                ),
+            )
+            dispatcher.handleRpc(
+                "notif-off",
+                NodeRpc.PhoneNotifications(
+                    action = PhoneNotificationAction.DismissAll,
+                    auth = humanAuth,
+                ),
+            )
+            dispatcher.handleRpc(
+                "ui-off",
+                NodeRpc.PhoneUi(
+                    action = PhoneUiAction.CaptureTree(),
+                    auth = humanAuth,
+                ),
+            )
+            advanceUntilIdle()
+            assertTrue(handler.calls.isEmpty())
+            assertEquals(
+                listOf(
+                    NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                    NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                    NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                ),
+                sentResponses.map { (it.second as NodeRpcResult.Error).code },
+            )
+
+            // Enable services and verify all 6 RPC types route cleanly
+            sentResponses.clear()
+            a11y.value = true
+            notif.value = true
+            dispatcher.handleRpc(
+                "r-clock",
+                NodeRpc.PhoneClock(action = PhoneClockAction.ShowTimers, auth = humanAuth),
+            )
+            dispatcher.handleRpc(
+                "r-dev",
+                NodeRpc.PhoneDevice(action = PhoneDeviceAction.GetState, auth = humanAuth),
+            )
+            dispatcher.handleRpc(
+                "r-notif",
+                NodeRpc.PhoneNotifications(action = PhoneNotificationAction.DismissAll, auth = humanAuth),
+            )
+            dispatcher.handleRpc(
+                "r-ui",
+                NodeRpc.PhoneUi(action = PhoneUiAction.CaptureTree(), auth = humanAuth),
+            )
+            dispatcher.handleRpc("r-clip", NodeRpc.ClipboardCopy(text = "hi"))
+            dispatcher.handleRpc("r-url", NodeRpc.OpenUrl(url = "https://example.com"))
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf("clock", "device", "notification", "ui", "clipboard", "open_url"),
+                handler.calls,
+            )
+            assertEquals(6, sentResponses.size)
+            assertTrue(sentResponses.all { it.second !is NodeRpcResult.Error })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private class RecordingPhoneActionHandler : PhoneActionHandler {
+        val calls = mutableListOf<String>()
+
+        override suspend fun handleClock(action: PhoneClockAction): NodeRpcResult {
+            calls += "clock"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
+        }
+
+        override suspend fun handleDevice(action: PhoneDeviceAction): NodeRpcResult {
+            calls += "device"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
+        }
+
+        override suspend fun handleNotification(action: PhoneNotificationAction): NodeRpcResult {
+            calls += "notification"
+            return NodeRpcResult.Ok
+        }
+
+        override suspend fun handleUi(action: PhoneUiAction): NodeRpcResult {
+            calls += "ui"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
+        }
+
+        override suspend fun handleClipboardCopy(text: String): NodeRpcResult {
+            calls += "clipboard"
+            return NodeRpcResult.Ok
+        }
+
+        override suspend fun handleOpenUrl(url: String): NodeRpcResult {
+            calls += "open_url"
+            return NodeRpcResult.Ok
+        }
+    }
+}

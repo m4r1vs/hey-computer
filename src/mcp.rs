@@ -28,8 +28,9 @@ use crate::config::{Config, McpServer};
 pub use crate::config::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER};
 use crate::ipc;
 use crate::protocol::{
-    ACTOR_ENV, Actor, McpOAuthWarning, McpOAuthWarningKind, NotifyKind, QuestionKind, Reply,
-    Request, WidgetSpec, actor_env_value,
+    ACTOR_ENV, Actor, McpOAuthWarning, McpOAuthWarningKind, NotifyKind, PhoneClockAction,
+    PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction, QuestionKind, Reply, Request,
+    WidgetSpec, actor_env_value,
 };
 
 /// Name of the internal stdio MCP server exposing `show_widget` and
@@ -702,6 +703,32 @@ pub enum HostsToolCall {
         url: String,
         caller_turn_id: Option<u64>,
     },
+    PhoneClock {
+        device: Option<String>,
+        action: PhoneClockAction,
+        caller_turn_id: Option<u64>,
+    },
+    PhoneDevice {
+        device: Option<String>,
+        action: PhoneDeviceAction,
+        caller_turn_id: Option<u64>,
+    },
+    PhoneNotifications {
+        device: Option<String>,
+        action: PhoneNotificationAction,
+        caller_turn_id: Option<u64>,
+    },
+    PhoneUi {
+        device: Option<String>,
+        action: PhoneUiAction,
+        caller_turn_id: Option<u64>,
+    },
+    PhoneScreenshot {
+        device: Option<String>,
+        max_width: Option<u16>,
+        quality: Option<u8>,
+        caller_turn_id: Option<u64>,
+    },
 }
 
 const MAX_HOST_CLIPBOARD_BYTES: usize = 256 * 1024;
@@ -734,6 +761,86 @@ fn parse_required_non_empty(
         return Err(format!("`{field}` exceeds {max_bytes} bytes"));
     }
     Ok(trimmed.to_string())
+}
+
+fn parse_optional_device(args: &Value) -> std::result::Result<Option<String>, String> {
+    match args.get("device") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "`device` must be a string".to_string())?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.len() > 128 {
+                Err("`device` exceeds 128 bytes".to_string())
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+fn parse_action<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    tool_name: &str,
+) -> std::result::Result<T, String> {
+    let raw = args
+        .get("action")
+        .ok_or_else(|| format!("missing object field `action` for `{tool_name}`"))?;
+    if !raw.is_object() {
+        return Err(format!("`action` for `{tool_name}` must be a JSON object"));
+    }
+    serde_json::from_value(raw.clone())
+        .map_err(|e| format!("invalid `action` for `{tool_name}`: {e}"))
+}
+
+fn validate_clock_action(action: &PhoneClockAction) -> std::result::Result<(), String> {
+    if let PhoneClockAction::SetAlarm { hour, minute, .. } = action {
+        if *hour > 23 {
+            return Err("`hour` must be between 0 and 23".to_string());
+        }
+        if *minute > 59 {
+            return Err("`minute` must be between 0 and 59".to_string());
+        }
+    }
+    if let PhoneClockAction::DismissAlarm {
+        hour: Some(hour), ..
+    } = action
+        && *hour > 23
+    {
+        return Err("`hour` must be between 0 and 23".to_string());
+    }
+    if let PhoneClockAction::DismissAlarm {
+        minute: Some(minute),
+        ..
+    } = action
+        && *minute > 59
+    {
+        return Err("`minute` must be between 0 and 59".to_string());
+    }
+    Ok(())
+}
+
+fn validate_device_action(action: &PhoneDeviceAction) -> std::result::Result<(), String> {
+    if let PhoneDeviceAction::SetVolume {
+        level_percent: Some(pct),
+        ..
+    } = action
+        && *pct > 100
+    {
+        return Err("`level_percent` must be between 0 and 100".to_string());
+    }
+    if let PhoneDeviceAction::SetBrightness {
+        level_percent: Some(pct),
+        ..
+    } = action
+        && *pct > 100
+    {
+        return Err("`level_percent` must be between 0 and 100".to_string());
+    }
+    Ok(())
 }
 
 /// Validate and parse a `tools/call` invocation for the internal `hosts` MCP server.
@@ -842,6 +949,73 @@ pub fn parse_hosts_tool_args(
                 caller_turn_id,
             })
         }
+        "phone_clock" => {
+            let device = parse_optional_device(args)?;
+            let action: PhoneClockAction = parse_action(args, "phone_clock")?;
+            validate_clock_action(&action)?;
+            Ok(HostsToolCall::PhoneClock {
+                device,
+                action,
+                caller_turn_id,
+            })
+        }
+        "phone_device" => {
+            let device = parse_optional_device(args)?;
+            let action: PhoneDeviceAction = parse_action(args, "phone_device")?;
+            validate_device_action(&action)?;
+            Ok(HostsToolCall::PhoneDevice {
+                device,
+                action,
+                caller_turn_id,
+            })
+        }
+        "phone_notifications" => {
+            let device = parse_optional_device(args)?;
+            let action: PhoneNotificationAction = parse_action(args, "phone_notifications")?;
+            Ok(HostsToolCall::PhoneNotifications {
+                device,
+                action,
+                caller_turn_id,
+            })
+        }
+        "phone_ui" => {
+            let device = parse_optional_device(args)?;
+            let action: PhoneUiAction = parse_action(args, "phone_ui")?;
+            Ok(HostsToolCall::PhoneUi {
+                device,
+                action,
+                caller_turn_id,
+            })
+        }
+        "phone_screenshot" => {
+            let device = parse_optional_device(args)?;
+            let max_width = match args.get("max_width") {
+                None | Some(Value::Null) => None,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| (1..=u16::MAX as u64).contains(&n))
+                    .map(|n| n as u16)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        "`max_width` must be an integer between 1 and 65535".to_string()
+                    })?,
+            };
+            let quality = match args.get("quality") {
+                None | Some(Value::Null) => None,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| (1..=100).contains(&n))
+                    .map(|n| n as u8)
+                    .map(Some)
+                    .ok_or_else(|| "`quality` must be an integer between 1 and 100".to_string())?,
+            };
+            Ok(HostsToolCall::PhoneScreenshot {
+                device,
+                max_width,
+                quality,
+                caller_turn_id,
+            })
+        }
         other => Err(format!("unknown hosts tool `{other}`")),
     }
 }
@@ -909,6 +1083,53 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             url: url.clone(),
             caller_turn_id: *caller_turn_id,
         },
+        HostsToolCall::PhoneClock {
+            device,
+            action,
+            caller_turn_id,
+        } => Request::PhoneClock {
+            device: device.clone(),
+            action: action.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::PhoneDevice {
+            device,
+            action,
+            caller_turn_id,
+        } => Request::PhoneDevice {
+            device: device.clone(),
+            action: action.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::PhoneNotifications {
+            device,
+            action,
+            caller_turn_id,
+        } => Request::PhoneNotifications {
+            device: device.clone(),
+            action: action.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::PhoneUi {
+            device,
+            action,
+            caller_turn_id,
+        } => Request::PhoneUi {
+            device: device.clone(),
+            action: action.clone(),
+            caller_turn_id: *caller_turn_id,
+        },
+        HostsToolCall::PhoneScreenshot {
+            device,
+            max_width,
+            quality,
+            caller_turn_id,
+        } => Request::PhoneScreenshot {
+            device: device.clone(),
+            max_width: *max_width,
+            quality: *quality,
+            caller_turn_id: *caller_turn_id,
+        },
     };
 
     let mut client = match ipc::Client::send(&sock_path, &req).await {
@@ -970,6 +1191,51 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
                 "content": [{ "type": "text", "text": payload.to_string() }],
             })
         }
+        Reply::PhoneResult {
+            device_id,
+            device_name,
+            data,
+        } => {
+            let payload = json!({
+                "device_id": device_id,
+                "device_name": device_name,
+                "data": data,
+            });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::PhoneScreenshot {
+            device_id,
+            device_name,
+            mime_type,
+            data_base64,
+            width,
+            height,
+            package_name,
+        } => {
+            let metadata = json!({
+                "device_id": device_id,
+                "device_name": device_name,
+                "mime_type": mime_type,
+                "width": width,
+                "height": height,
+                "package_name": package_name,
+            });
+            json!({
+                "content": [
+                    {
+                        "type": "image",
+                        "data": data_base64,
+                        "mimeType": mime_type,
+                    },
+                    {
+                        "type": "text",
+                        "text": metadata.to_string(),
+                    }
+                ],
+            })
+        }
         other => mcp_error_result(format!("unexpected daemon reply: {other:?}")),
     }
 }
@@ -979,10 +1245,17 @@ fn hosts_tool_schemas() -> Value {
         "type": "integer",
         "description": "Optional turn_id from [Turn metadata: ...]"
     });
+    let device_prop = json!({
+        "type": "string",
+        "description": "Optional target mobile device name or device_id. When omitted, auto-selects the originating phone or sole connected mobile device."
+    });
+    let inline_schema = |t: schemars::Schema| -> Value {
+        serde_json::to_value(t).expect("schemars Schema always serializes")
+    };
     json!([
         {
             "name": "list_hosts",
-            "description": "List live connected host nodes with platform, lock/idle state, location tag, active window hint, and advertised capabilities.",
+            "description": "List all live connected desktop host nodes and mobile devices with role, platform, lock/idle state, location tag, active window hint, and advertised capabilities.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1048,15 +1321,80 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "host_open_url",
-            "description": "Open an http:// or https:// URL in the default browser on a connected host node (interactive human threads only).",
+            "description": "Open an http:// or https:// URL in the default browser on a connected host or mobile device (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": { "type": "string", "description": "Target host name or device_id." },
                     "url": { "type": "string", "description": "Absolute http:// or https:// URL to open." },
-                    "caller_turn_id": caller_turn_id_prop
+                    "caller_turn_id": caller_turn_id_prop.clone()
                 },
                 "required": ["host", "url"]
+            }
+        },
+        {
+            "name": "phone_clock",
+            "description": "Control alarms, timers, and the stopwatch on a connected mobile device (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_prop.clone(),
+                    "action": inline_schema(schemars::schema_for!(PhoneClockAction)),
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "phone_device",
+            "description": "Inspect or control phone hardware, audio, media, DND, flashlight, brightness, screen timeout, apps, or intents on a connected mobile device (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_prop.clone(),
+                    "action": inline_schema(schemars::schema_for!(PhoneDeviceAction)),
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "phone_notifications",
+            "description": "List, dismiss, reply to, or invoke actions on notifications of a connected mobile device (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_prop.clone(),
+                    "action": inline_schema(schemars::schema_for!(PhoneNotificationAction)),
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "phone_ui",
+            "description": "Inspect the accessibility UI tree, tap/click/scroll/swipe/type, trigger global actions, or wait for UI state on a connected mobile device (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_prop.clone(),
+                    "action": inline_schema(schemars::schema_for!(PhoneUiAction)),
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "phone_screenshot",
+            "description": "Capture a screenshot from a connected mobile device and return both an image content block and metadata JSON (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device": device_prop,
+                    "max_width": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional maximum width in pixels." },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Optional JPEG/WebP compression quality (1..=100)." },
+                    "caller_turn_id": caller_turn_id_prop
+                }
             }
         }
     ])
@@ -4111,7 +4449,12 @@ mod tests {
                 "host_exec",
                 "host_present",
                 "host_clipboard_copy",
-                "host_open_url"
+                "host_open_url",
+                "phone_clock",
+                "phone_device",
+                "phone_notifications",
+                "phone_ui",
+                "phone_screenshot",
             ]
         );
         for tool in arr {
@@ -4161,5 +4504,118 @@ mod tests {
             .is_err()
         );
         assert!(parse_hosts_tool_args("unknown_tool", &json!({})).is_err());
+
+        assert_eq!(
+            parse_hosts_tool_args(
+                "phone_clock",
+                &json!({
+                    "device": "pixel",
+                    "action": { "op": "set_alarm", "hour": 7, "minute": 30, "days": ["mon", "wed"] },
+                    "caller_turn_id": 9
+                })
+            )
+            .unwrap(),
+            HostsToolCall::PhoneClock {
+                device: Some("pixel".to_string()),
+                action: PhoneClockAction::SetAlarm {
+                    hour: 7,
+                    minute: 30,
+                    message: None,
+                    days: Some(vec![
+                        crate::protocol::Weekday::Mon,
+                        crate::protocol::Weekday::Wed
+                    ]),
+                    vibrate: None,
+                    skip_ui: None,
+                },
+                caller_turn_id: Some(9),
+            }
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_clock",
+                &json!({ "action": { "op": "set_alarm", "hour": 25, "minute": 0 } })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_hosts_tool_args(
+                "phone_device",
+                &json!({
+                    "action": { "op": "set_volume", "stream": "media", "level_percent": 40 }
+                })
+            )
+            .unwrap(),
+            HostsToolCall::PhoneDevice {
+                device: None,
+                action: PhoneDeviceAction::SetVolume {
+                    stream: crate::protocol::AudioStream::Media,
+                    level_percent: Some(40),
+                    delta_steps: None,
+                    mute: None,
+                },
+                caller_turn_id: None,
+            }
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_device",
+                &json!({ "action": { "op": "set_brightness", "level_percent": 150 } })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_hosts_tool_args(
+                "phone_notifications",
+                &json!({ "action": { "op": "reply", "key": "k1", "text": "on my way" } })
+            )
+            .unwrap(),
+            HostsToolCall::PhoneNotifications {
+                device: None,
+                action: PhoneNotificationAction::Reply {
+                    key: "k1".to_string(),
+                    text: "on my way".to_string(),
+                },
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "tap", "x": 100, "y": 250, "duration_ms": 60 } })
+            )
+            .unwrap(),
+            HostsToolCall::PhoneUi {
+                device: None,
+                action: PhoneUiAction::Tap {
+                    x: 100,
+                    y: 250,
+                    duration_ms: Some(60),
+                },
+                caller_turn_id: None,
+            }
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "tap", "x": 1, "y": 2, "unknown": true } })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_hosts_tool_args(
+                "phone_screenshot",
+                &json!({ "device": "pixel", "max_width": 1080, "quality": 80 })
+            )
+            .unwrap(),
+            HostsToolCall::PhoneScreenshot {
+                device: Some("pixel".to_string()),
+                max_width: Some(1080),
+                quality: Some(80),
+                caller_turn_id: None,
+            }
+        );
+        assert!(parse_hosts_tool_args("phone_screenshot", &json!({ "quality": 0 })).is_err());
+        assert!(parse_hosts_tool_args("phone_screenshot", &json!({ "max_width": 0 })).is_err());
     }
 }

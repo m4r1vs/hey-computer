@@ -1,0 +1,1235 @@
+package io.github.m4r1vs.heycomputer.ui.main
+
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SettingsVoice
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularWavyProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ShapeDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import io.github.m4r1vs.heycomputer.control.PhonePermissionsStatus
+import io.github.m4r1vs.heycomputer.data.EnrollmentState
+import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.UrlNormalizer
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.stt.SpeechController
+import io.github.m4r1vs.heycomputer.stt.SpeechEvent
+import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
+import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
+import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.launch
+
+@OptIn(
+    ExperimentalMaterial3Api::class,
+    ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalLayoutApi::class,
+)
+@Composable
+fun SetupScreen(
+    repository: HeyComputerBackend,
+    speechController: SpeechController,
+    enrollmentState: EnrollmentState,
+    connectionState: WsConnectionState,
+    hasMicPermission: Boolean,
+    isDefaultAssistant: Boolean,
+    permissionsStatus: PhonePermissionsStatus,
+    speechSupport: SpeechSupportStatus?,
+    isCheckingSpeech: Boolean,
+    canNavigateBack: Boolean,
+    onNavigateBack: () -> Unit,
+    onOpenConversations: () -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onRefreshReadiness: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    var dashboardUrl by remember { mutableStateOf(enrollmentState.dashboardBaseUrl) }
+    var apiUrl by remember { mutableStateOf(enrollmentState.apiBaseUrl) }
+    var apiUrlManuallyEdited by remember { mutableStateOf(enrollmentState.apiBaseUrl.isNotBlank()) }
+    var token by remember { mutableStateOf("") }
+    var showToken by remember { mutableStateOf(false) }
+
+    var isEnrolling by remember { mutableStateOf(false) }
+    var enrollError by remember { mutableStateOf<String?>(null) }
+
+    var isTestingConnection by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testIsError by remember { mutableStateOf(false) }
+
+    var isRenewingCert by remember { mutableStateOf(false) }
+    var renewResult by remember { mutableStateOf<String?>(null) }
+    var renewIsError by remember { mutableStateOf(false) }
+
+    var showUnenrollDialog by remember { mutableStateOf(false) }
+
+    var preferredLocaleInput by remember { mutableStateOf(enrollmentState.preferredLanguageTag) }
+    LaunchedEffect(enrollmentState.preferredLanguageTag) {
+        preferredLocaleInput = enrollmentState.preferredLanguageTag
+    }
+    LaunchedEffect(enrollmentState.dashboardBaseUrl, enrollmentState.apiBaseUrl) {
+        if (dashboardUrl.isBlank() && enrollmentState.dashboardBaseUrl.isNotBlank()) {
+            dashboardUrl = enrollmentState.dashboardBaseUrl
+        }
+        if (apiUrl.isBlank() && enrollmentState.apiBaseUrl.isNotBlank()) {
+            apiUrl = enrollmentState.apiBaseUrl
+            apiUrlManuallyEdited = true
+        }
+    }
+
+    var isDownloadingModel by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Int?>(null) }
+    var downloadStatusText by remember { mutableStateOf<String?>(null) }
+    var downloadIsError by remember { mutableStateOf(false) }
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        topBar = {
+            LargeTopAppBar(
+                title = { Text("Setup") },
+                navigationIcon = {
+                    if (canNavigateBack) {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    WsStatusBadge(connectionState = connectionState)
+                    Spacer(modifier = Modifier.width(8.dp))
+                },
+                scrollBehavior = scrollBehavior,
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Card 1: Server Enrollment
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeDefaults.ExtraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Security,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "Server Enrollment",
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                    }
+
+                    if (!enrollmentState.isEnrolled) {
+                        if (enrollmentState.revoked) {
+                            StatusBanner(
+                                text = "This device's client certificate was revoked. Mint a new mobile enrollment token on the server and re-enroll.",
+                                isError = true,
+                            )
+                        } else {
+                            Text(
+                                text = "Mint a single-use mobile token on your server with:\nhey-computer server enroll-token --name \"S24 Ultra\" --role mobile",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = dashboardUrl,
+                            onValueChange = { newValue ->
+                                dashboardUrl = newValue
+                                if (!apiUrlManuallyEdited) {
+                                    apiUrl = UrlNormalizer.suggestApiUrl(newValue)
+                                }
+                                enrollError = null
+                            },
+                            label = { Text("Dashboard URL") },
+                            placeholder = { Text("https://hc.example.com") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = apiUrl,
+                            onValueChange = { newValue ->
+                                apiUrl = newValue
+                                apiUrlManuallyEdited = newValue.isNotBlank()
+                                enrollError = null
+                            },
+                            label = { Text("API URL") },
+                            placeholder = { Text("https://api.hc.example.com") },
+                            supportingText = {
+                                Text("Auto-suggested from Dashboard URL unless edited.")
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = token,
+                            onValueChange = {
+                                token = it
+                                enrollError = null
+                            },
+                            label = { Text("Enrollment Token (single-use)") },
+                            singleLine = true,
+                            visualTransformation = if (showToken) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { showToken = !showToken }) {
+                                    Icon(
+                                        imageVector = if (showToken) {
+                                            Icons.Rounded.VisibilityOff
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = if (showToken) "Hide token" else "Show token",
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        if (enrollError != null) {
+                            StatusBanner(text = enrollError!!, isError = true)
+                        }
+
+                        Button(
+                            onClick = {
+                                isEnrolling = true
+                                enrollError = null
+                                testResult = null
+                                renewResult = null
+                                scope.launch {
+                                    val result = repository.enroll(
+                                        dashboardUrl = dashboardUrl,
+                                        apiUrl = apiUrl,
+                                        token = token,
+                                    )
+                                    isEnrolling = false
+                                    result.onSuccess {
+                                        token = ""
+                                        testResult = "Enrolled as ${it.name} (${it.role.name.lowercase(Locale.ROOT)})."
+                                        testIsError = false
+                                        onRefreshReadiness()
+                                    }.onFailure { error ->
+                                        enrollError = error.message ?: "Enrollment failed"
+                                    }
+                                }
+                            },
+                            enabled = !isEnrolling &&
+                                dashboardUrl.isNotBlank() &&
+                                apiUrl.isNotBlank() &&
+                                token.isNotBlank(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isEnrolling) {
+                                CircularWavyProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text("Enrolling…")
+                            } else {
+                                Text("Enroll Device")
+                            }
+                        }
+                    } else {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = ShapeDefaults.Large,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                KeyValueRow(label = "Device Name", value = enrollmentState.deviceName.ifBlank { "—" })
+                                KeyValueRow(
+                                    label = "Device ID",
+                                    value = enrollmentState.deviceId,
+                                    monospace = true,
+                                    selectable = true,
+                                )
+                                KeyValueRow(label = "Dashboard", value = enrollmentState.dashboardBaseUrl)
+                                KeyValueRow(label = "API", value = enrollmentState.apiBaseUrl)
+                                KeyValueRow(
+                                    label = "Cert Expires",
+                                    value = formatExpiry(enrollmentState.expiresAtMs),
+                                    valueColor = if (isExpiringSoon(enrollmentState.expiresAtMs)) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "WebSocket",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    WsStatusBadge(connectionState = connectionState)
+                                }
+                            }
+                        }
+
+                        if (testResult != null) {
+                            StatusBanner(text = testResult!!, isError = testIsError)
+                        }
+                        if (renewResult != null) {
+                            StatusBanner(text = renewResult!!, isError = renewIsError)
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    isTestingConnection = true
+                                    testResult = null
+                                    scope.launch {
+                                        val whoami = repository.verifyConnection()
+                                        val status = if (whoami.isSuccess) repository.fetchStatus() else null
+                                        isTestingConnection = false
+                                        whoami.onSuccess { device ->
+                                            val statusSummary = status?.getOrNull()?.let { s ->
+                                                " | agent=${s.agent.name.lowercase(Locale.ROOT)}, " +
+                                                    "active=${s.activeThreads.size}, " +
+                                                    "queued=${s.queuedThreads}, " +
+                                                    "attention=${s.needsAttentionCount}, " +
+                                                    "handled=${s.handled}"
+                                            } ?: status?.exceptionOrNull()?.let { err ->
+                                                " | status error: ${err.message}"
+                                            }.orEmpty()
+                                            testResult = "/v1/whoami ok: ${device.name} " +
+                                                "(${device.role.name.lowercase(Locale.ROOT)}, online=${device.online})$statusSummary"
+                                            testIsError = false
+                                        }.onFailure { err ->
+                                            testResult = err.message ?: "Connection check failed"
+                                            testIsError = true
+                                        }
+                                    }
+                                },
+                                enabled = !isTestingConnection && !isRenewingCert,
+                            ) {
+                                if (isTestingConnection) {
+                                    CircularWavyProgressIndicator(modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text("Test Connection")
+                            }
+
+                            FilledTonalButton(
+                                onClick = {
+                                    isRenewingCert = true
+                                    renewResult = null
+                                    scope.launch {
+                                        val result = repository.renewCertificateIfNeeded(force = true)
+                                        isRenewingCert = false
+                                        result.onSuccess {
+                                            renewResult = "Client certificate renewed."
+                                            renewIsError = false
+                                        }.onFailure { err ->
+                                            renewResult = err.message ?: "Renewal failed"
+                                            renewIsError = true
+                                        }
+                                    }
+                                },
+                                enabled = !isRenewingCert && !isTestingConnection,
+                            ) {
+                                if (isRenewingCert) {
+                                    CircularWavyProgressIndicator(modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text("Renew Cert Now")
+                            }
+
+                            OutlinedButton(
+                                onClick = { showUnenrollDialog = true },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error,
+                                ),
+                            ) {
+                                Text("Unenroll")
+                            }
+                        }
+
+                        Button(
+                            onClick = onOpenConversations,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open Conversations")
+                        }
+                    }
+                }
+            }
+
+            // Card 2: Galaxy S24 Ultra Readiness Checklist
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeDefaults.ExtraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Galaxy S24 Ultra Readiness",
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        IconButton(onClick = onRefreshReadiness) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh readiness checks",
+                            )
+                        }
+                    }
+
+                    // 1. Enrolled & mTLS Connected
+                    val mTlsReady = enrollmentState.isEnrolled && connectionState is WsConnectionState.Connected
+                    val mTlsWarning = enrollmentState.isEnrolled && !mTlsReady
+                    ReadinessItem(
+                        icon = Icons.Rounded.Security,
+                        title = "Enrolled & mTLS Connected",
+                        status = when {
+                            mTlsReady -> "Connected"
+                            enrollmentState.revoked -> "Revoked"
+                            mTlsWarning -> connectionStatusLabel(connectionState)
+                            else -> "Not enrolled"
+                        },
+                        state = when {
+                            mTlsReady -> CheckState.OK
+                            mTlsWarning -> CheckState.WARN
+                            else -> CheckState.PENDING
+                        },
+                    )
+
+                    // 2. Microphone Permission
+                    ReadinessItem(
+                        icon = Icons.Rounded.Mic,
+                        title = "Microphone Permission",
+                        status = if (hasMicPermission) "Granted (RECORD_AUDIO)" else "Needed for voice input",
+                        state = if (hasMicPermission) CheckState.OK else CheckState.PENDING,
+                        action = if (!hasMicPermission) {
+                            {
+                                FilledTonalButton(onClick = onRequestMicPermission) {
+                                    Text("Grant")
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                    )
+
+                    // 3. Default Digital Assistant
+                    ReadinessItem(
+                        icon = Icons.Rounded.SettingsVoice,
+                        title = "Default Digital Assistant",
+                        status = if (isDefaultAssistant) "Hey Computer is active" else "Not set as default",
+                        state = if (isDefaultAssistant) CheckState.OK else CheckState.PENDING,
+                        detail = "Samsung Galaxy: Settings → Advanced features → Side button → Long press → Digital assistant",
+                        action = {
+                            FilledTonalButton(onClick = { openVoiceInputSettings(context) }) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+
+                    // 4. On-Device Speech Model
+                    val defaultLanguages = remember { defaultSpeechLanguages() }
+                    val configuredLanguages = remember(speechSupport, preferredLocaleInput, defaultLanguages) {
+                        speechSupport?.configuredLanguages?.takeIf { it.isNotEmpty() }
+                            ?: parseConfiguredLanguages(preferredLocaleInput.ifBlank { null })
+                    }
+                    val readyLanguages = speechSupport?.readyLanguages.orEmpty()
+                    val missingLanguages = speechSupport?.missingLanguages.orEmpty()
+                    val speechState = when {
+                        speechSupport == null -> CheckState.PENDING
+                        !speechSupport.available -> CheckState.WARN
+                        readyLanguages.isNotEmpty() && missingLanguages.isEmpty() -> CheckState.OK
+                        speechSupport.resolvedLanguageTag != null && !speechSupport.needsDownload && missingLanguages.isEmpty() -> CheckState.OK
+                        else -> CheckState.WARN
+                    }
+                    val downloadTargets = remember(missingLanguages, configuredLanguages, speechSupport) {
+                        when {
+                            missingLanguages.isNotEmpty() -> missingLanguages
+                            configuredLanguages.isNotEmpty() -> configuredLanguages
+                            !speechSupport?.resolvedLanguageTag.isNullOrBlank() ->
+                                listOf(speechSupport.resolvedLanguageTag)
+                            else -> defaultLanguages
+                        }
+                    }
+
+                    val speechStatusLine = when {
+                        isCheckingSpeech -> "Checking on-device support…"
+                        speechSupport == null -> "Not checked yet"
+                        !speechSupport.available -> "Unavailable on this device"
+                        readyLanguages.isNotEmpty() && missingLanguages.isEmpty() ->
+                            "Ready (${readyLanguages.joinToString(", ")})"
+                        readyLanguages.isNotEmpty() && missingLanguages.isNotEmpty() ->
+                            "Partial: ${readyLanguages.joinToString(", ")} ready — download ${missingLanguages.joinToString(", ")}"
+                        missingLanguages.isNotEmpty() ->
+                            "Download needed (${missingLanguages.joinToString(", ")})"
+                        speechSupport.resolvedLanguageTag != null && !speechSupport.needsDownload ->
+                            "Ready (${speechSupport.resolvedLanguageTag})"
+                        !speechSupport.canCheckSupport ->
+                            "Support list unavailable (will try ${configuredLanguages.joinToString(", ")})"
+                        else -> "Download needed (${configuredLanguages.joinToString(", ")})"
+                    }
+
+                    ReadinessItem(
+                        icon = Icons.Rounded.Download,
+                        title = "On-Device Speech Model",
+                        status = speechStatusLine,
+                        state = speechState,
+                        detail = buildString {
+                            if (speechSupport != null) {
+                                if (speechSupport.installedLanguages.isNotEmpty()) {
+                                    append("Installed: ")
+                                    append(speechSupport.installedLanguages.joinToString(", "))
+                                } else if (speechSupport.canCheckSupport) {
+                                    append("Installed: none reported")
+                                }
+                                if (speechSupport.pendingLanguages.isNotEmpty()) {
+                                    if (isNotEmpty()) append('\n')
+                                    append("Pending: ")
+                                    append(speechSupport.pendingLanguages.joinToString(", "))
+                                }
+                                if (speechSupport.errorMessage != null) {
+                                    if (isNotEmpty()) append('\n')
+                                    append(speechSupport.errorMessage)
+                                }
+                            }
+                        }.ifBlank { null },
+                        extraContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedTextField(
+                                        value = preferredLocaleInput,
+                                        onValueChange = { preferredLocaleInput = it },
+                                        label = { Text("Speech languages (comma-separated)") },
+                                        placeholder = { Text(defaultLanguages.joinToString(", ")) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val tag = parseConfiguredLanguages(preferredLocaleInput)
+                                                .joinToString(", ")
+                                            preferredLocaleInput = tag
+                                            scope.launch {
+                                                repository.setPreferredLanguageTag(tag)
+                                                onRefreshReadiness()
+                                            }
+                                        },
+                                    ) {
+                                        Text("Save")
+                                    }
+                                }
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    listOf(
+                                        "EN-US + DE-DE" to "en-US, de-DE",
+                                        "EN-GB + DE-DE" to "en-GB, de-DE",
+                                    ).forEach { (label, preset) ->
+                                        OutlinedButton(
+                                            onClick = {
+                                                preferredLocaleInput = preset
+                                                scope.launch {
+                                                    repository.setPreferredLanguageTag(preset)
+                                                    onRefreshReadiness()
+                                                }
+                                            },
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+
+                                Text(
+                                    text = "Regional units (Celsius/metric) stay preserved; Android speech tags strip -u-* extensions automatically.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+
+                                if (isDownloadingModel) {
+                                    val progress = downloadProgress
+                                    if (progress != null) {
+                                        LinearWavyProgressIndicator(
+                                            progress = { progress / 100f },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    } else {
+                                        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+
+                                if (downloadStatusText != null) {
+                                    Text(
+                                        text = downloadStatusText!!,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (downloadIsError) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                }
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val queue = downloadTargets.toList()
+                                            isDownloadingModel = true
+                                            downloadProgress = null
+                                            downloadIsError = false
+                                            downloadStatusText = "Requesting download for ${queue.joinToString(", ")}…"
+
+                                            fun downloadNext(index: Int) {
+                                                if (index >= queue.size) {
+                                                    isDownloadingModel = false
+                                                    downloadProgress = 100
+                                                    downloadIsError = false
+                                                    downloadStatusText = "Downloaded ${queue.joinToString(", ")}."
+                                                    onRefreshReadiness()
+                                                    return
+                                                }
+                                                val tag = queue[index]
+                                                val stepPrefix = "(${index + 1}/${queue.size})"
+                                                downloadProgress = null
+                                                downloadStatusText = "Requesting $tag $stepPrefix…"
+                                                speechController.downloadModel(tag) { event ->
+                                                    when (event) {
+                                                        is SpeechEvent.ModelDownloading -> {
+                                                            isDownloadingModel = true
+                                                            downloadIsError = false
+                                                            downloadProgress = event.progressPercent
+                                                            downloadStatusText = when {
+                                                                event.progressPercent != null ->
+                                                                    "Downloading ${event.languageTag} $stepPrefix: ${event.progressPercent}%"
+                                                                event.isScheduled ->
+                                                                    "Download scheduled for ${event.languageTag} $stepPrefix"
+                                                                else ->
+                                                                    "Downloading ${event.languageTag} $stepPrefix…"
+                                                            }
+                                                        }
+
+                                                        is SpeechEvent.ModelDownloadComplete -> {
+                                                            downloadStatusText = "Downloaded ${event.languageTag} $stepPrefix."
+                                                            downloadNext(index + 1)
+                                                        }
+
+                                                        is SpeechEvent.ModelDownloadFailed -> {
+                                                            isDownloadingModel = false
+                                                            downloadProgress = null
+                                                            downloadIsError = true
+                                                            downloadStatusText = "${event.languageTag}: ${event.message}"
+                                                        }
+
+                                                        is SpeechEvent.Unavailable -> {
+                                                            isDownloadingModel = false
+                                                            downloadProgress = null
+                                                            downloadIsError = true
+                                                            downloadStatusText = event.reason
+                                                        }
+
+                                                        else -> Unit
+                                                    }
+                                                }
+                                            }
+                                            downloadNext(0)
+                                        },
+                                        enabled = !isDownloadingModel && (speechSupport?.available != false),
+                                    ) {
+                                        Text(if (missingLanguages.isNotEmpty()) "Download Missing Models" else "Download Models")
+                                    }
+
+                                    OutlinedButton(onClick = onRefreshReadiness) {
+                                        Text("Recheck")
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+
+            // Card 3: Phone Control & Permissions
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeDefaults.ExtraLarge,
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "Phone Control & Permissions",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = ShapeDefaults.Large,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Allow remote phone control",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (enrollmentState.remoteControlEnabled) {
+                                        "Server may invoke enabled phone capabilities during human turns"
+                                    } else {
+                                        "Kill-switch active — all remote phone capabilities disabled"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = enrollmentState.remoteControlEnabled,
+                                onCheckedChange = { enabled ->
+                                    scope.launch {
+                                        repository.setRemoteControlEnabled(enabled)
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    // 1. Clock & Alarms
+                    ReadinessItem(
+                        icon = Icons.Rounded.Alarm,
+                        title = "Clock & Alarms",
+                        status = if (permissionsStatus.clockReady) {
+                            "Ready (SET_ALARM)"
+                        } else {
+                            "No clock app resolved"
+                        },
+                        state = if (permissionsStatus.clockReady) CheckState.OK else CheckState.WARN,
+                    )
+
+                    // 2. Accessibility Service
+                    ReadinessItem(
+                        icon = Icons.Rounded.AccessibilityNew,
+                        title = "Accessibility Service",
+                        status = if (permissionsStatus.accessibilityEnabled) {
+                            "Active (UI, Stopwatch & Screenshots)"
+                        } else {
+                            "Off — needed for Stopwatch & UI automation"
+                        },
+                        state = if (permissionsStatus.accessibilityEnabled) CheckState.OK else CheckState.PENDING,
+                        detail = "Tip: installing with nix run .#android-install avoids Android Restricted Settings.",
+                        action = {
+                            FilledTonalButton(
+                                onClick = { openSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
+                            ) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+
+                    // 3. Notification Access
+                    ReadinessItem(
+                        icon = Icons.Rounded.Notifications,
+                        title = "Notification Access",
+                        status = if (permissionsStatus.notificationListenerEnabled) {
+                            "Active"
+                        } else {
+                            "Off — needed for notifications & media control"
+                        },
+                        state = if (permissionsStatus.notificationListenerEnabled) CheckState.OK else CheckState.PENDING,
+                        action = {
+                            FilledTonalButton(
+                                onClick = {
+                                    openSettingsAction(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                },
+                            ) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+
+                    // 4. Do Not Disturb Access
+                    ReadinessItem(
+                        icon = Icons.Rounded.DoNotDisturbOn,
+                        title = "Do Not Disturb Access",
+                        status = if (permissionsStatus.dndAccessGranted) {
+                            "Granted"
+                        } else {
+                            "Needed for DND & silent ringer"
+                        },
+                        state = if (permissionsStatus.dndAccessGranted) CheckState.OK else CheckState.PENDING,
+                        action = {
+                            FilledTonalButton(
+                                onClick = {
+                                    openSettingsAction(
+                                        context,
+                                        Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS,
+                                    )
+                                },
+                            ) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+
+                    // 5. Modify System Settings
+                    ReadinessItem(
+                        icon = Icons.Rounded.Tune,
+                        title = "Modify System Settings",
+                        status = if (permissionsStatus.writeSettingsGranted) {
+                            "Granted"
+                        } else {
+                            "Needed for brightness & screen timeout"
+                        },
+                        state = if (permissionsStatus.writeSettingsGranted) CheckState.OK else CheckState.PENDING,
+                        action = {
+                            FilledTonalButton(
+                                onClick = { openWriteSettings(context) },
+                            ) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    if (showUnenrollDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnenrollDialog = false },
+            title = { Text("Unenroll this device?") },
+            text = {
+                Text("This deletes the client certificate and key from AndroidKeyStore and disconnects from the server. You will need a new enrollment token to reconnect.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnenrollDialog = false
+                        scope.launch {
+                            repository.unenroll()
+                            testResult = null
+                            renewResult = null
+                            apiUrlManuallyEdited = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("Unenroll")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnenrollDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+private enum class CheckState { OK, WARN, PENDING }
+
+@Composable
+private fun ReadinessItem(
+    icon: ImageVector,
+    title: String,
+    status: String,
+    state: CheckState,
+    detail: String? = null,
+    action: (@Composable () -> Unit)? = null,
+    extraContent: (@Composable () -> Unit)? = null,
+) {
+    val (badgeIcon, badgeColor) = when (state) {
+        CheckState.OK -> Icons.Rounded.CheckCircle to Color(0xFF2E7D32)
+        CheckState.WARN -> Icons.Rounded.WarningAmber to MaterialTheme.colorScheme.tertiary
+        CheckState.PENDING -> Icons.Rounded.ErrorOutline to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeDefaults.Large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = badgeIcon,
+                    contentDescription = status,
+                    tint = badgeColor,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+
+            if (detail != null) {
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (action != null) {
+                Box(modifier = Modifier.align(Alignment.End)) {
+                    action()
+                }
+            }
+
+            if (extraContent != null) {
+                extraContent()
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyValueRow(
+    label: String,
+    value: String,
+    monospace: Boolean = false,
+    selectable: Boolean = false,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(end = 12.dp),
+        )
+        val content: @Composable () -> Unit = {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = if (monospace) FontFamily.Monospace else null,
+                color = valueColor,
+            )
+        }
+        if (selectable) {
+            SelectionContainer { content() }
+        } else {
+            content()
+        }
+    }
+}
+
+@Composable
+internal fun StatusBanner(
+    text: String,
+    isError: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val container = if (isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val onContainer = if (isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = ShapeDefaults.Medium,
+        color = container,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = onContainer,
+            modifier = Modifier.padding(12.dp),
+        )
+    }
+}
+
+@Composable
+internal fun WsStatusBadge(
+    connectionState: WsConnectionState,
+    modifier: Modifier = Modifier,
+) {
+    val (label, dotColor, containerColor) = when (connectionState) {
+        is WsConnectionState.Connected -> Triple(
+            "Connected",
+            Color(0xFF2E7D32),
+            MaterialTheme.colorScheme.secondaryContainer,
+        )
+        WsConnectionState.Connecting -> Triple(
+            "Connecting",
+            MaterialTheme.colorScheme.tertiary,
+            MaterialTheme.colorScheme.tertiaryContainer,
+        )
+        WsConnectionState.Revoked -> Triple(
+            "Revoked",
+            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+        )
+        is WsConnectionState.Error -> Triple(
+            "Error",
+            MaterialTheme.colorScheme.error,
+            MaterialTheme.colorScheme.errorContainer,
+        )
+        WsConnectionState.Disconnected -> Triple(
+            "Offline",
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+        )
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = containerColor,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
+private fun connectionStatusLabel(connectionState: WsConnectionState): String =
+    when (connectionState) {
+        is WsConnectionState.Connected -> "Connected"
+        WsConnectionState.Connecting -> "Connecting…"
+        WsConnectionState.Revoked -> "Revoked"
+        is WsConnectionState.Error -> "Error: ${connectionState.message}"
+        WsConnectionState.Disconnected -> "Disconnected"
+    }
+
+private fun formatExpiry(expiresAtMs: Long): String {
+    if (expiresAtMs <= 0L) return "Unknown"
+    val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+        .withZone(ZoneId.systemDefault())
+    return formatter.format(Instant.ofEpochMilli(expiresAtMs))
+}
+
+private fun isExpiringSoon(expiresAtMs: Long): Boolean {
+    if (expiresAtMs <= 0L) return false
+    val fourteenDaysMs = 14L * 86_400_000L
+    return (expiresAtMs - System.currentTimeMillis()) <= fourteenDaysMs
+}
+
+private fun openVoiceInputSettings(context: Context) {
+    openSettingsAction(context, Settings.ACTION_VOICE_INPUT_SETTINGS)
+}
+
+private fun openSettingsAction(context: Context, action: String) {
+    val intent = Intent(action).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        context.startActivity(
+            Intent(Settings.ACTION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+    }
+}
+
+private fun openWriteSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_MANAGE_WRITE_SETTINGS,
+        Uri.parse("package:${context.packageName}"),
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        openSettingsAction(context, Settings.ACTION_SETTINGS)
+    }
+}

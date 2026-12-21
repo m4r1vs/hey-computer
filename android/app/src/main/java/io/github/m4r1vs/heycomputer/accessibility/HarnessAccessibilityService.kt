@@ -1,0 +1,606 @@
+package io.github.m4r1vs.heycomputer.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.media.AudioManager
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Base64
+import android.view.Display
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import io.github.m4r1vs.heycomputer.HeyComputerApp
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+
+data class UiNodeSnapshot(
+    val index: Int,
+    val viewId: String?,
+    val className: String?,
+    val text: String?,
+    val contentDesc: String?,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val editable: Boolean,
+    val scrollable: Boolean,
+    val checked: Boolean?,
+    val checkable: Boolean,
+    val enabled: Boolean,
+)
+
+data class ScreenTreeResult(
+    val packageName: String?,
+    val screenWidth: Int,
+    val screenHeight: Int,
+    val nodes: List<UiNodeSnapshot>,
+    val truncated: Boolean,
+)
+
+data class ScreenshotCapture(
+    val mimeType: String,
+    val dataBase64: String,
+    val width: Int,
+    val height: Int,
+    val packageName: String?,
+)
+
+class HarnessAccessibilityService : AccessibilityService() {
+    companion object {
+        @Volatile
+        var instance: HarnessAccessibilityService? = null
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        private val _currentPackageName = MutableStateFlow<String?>(null)
+        val currentPackageName: StateFlow<String?> = _currentPackageName.asStateFlow()
+
+        var onConnectionChanged: (() -> Unit)? = null
+
+        private const val MAX_PARENT_CLIMB = 20
+        private const val MAX_TREE_NODES = 300
+        private const val SCREENSHOT_TIMEOUT_MS = 5_000L
+        private const val MIN_WAIT_MS = 200L
+        private const val MAX_WAIT_MS = 10_000L
+        private const val EVENT_POLL_INTERVAL_MS = 250L
+    }
+
+    private val activeNodes = ConcurrentHashMap<Int, AccessibilityNodeInfo>()
+    private val treeLock = Any()
+    private val eventFlow = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        _isConnected.value = true
+        // Touching container warms the WebSocket connection when the service binds.
+        (applicationContext as? HeyComputerApp)?.container
+        onConnectionChanged?.invoke()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        disconnect()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        disconnect()
+        super.onDestroy()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName != null) {
+            _currentPackageName.value = event.packageName.toString()
+        }
+        eventFlow.tryEmit(Unit)
+    }
+
+    override fun onInterrupt() = Unit
+
+    private fun disconnect() {
+        val wasConnected = instance === this || _isConnected.value
+        if (instance === this) {
+            instance = null
+        }
+        _isConnected.value = false
+        _currentPackageName.value = null
+        synchronized(treeLock) {
+            activeNodes.clear()
+        }
+        if (wasConnected) {
+            onConnectionChanged?.invoke()
+        }
+    }
+
+    fun captureScreenTree(
+        maxNodes: Int = 120,
+        includeNonInteractive: Boolean = false,
+    ): ScreenTreeResult = synchronized(treeLock) {
+        val (screenWidth, screenHeight) = readScreenDimensions()
+        val limit = maxNodes.coerceIn(1, MAX_TREE_NODES)
+        activeNodes.clear()
+
+        val root = rootInActiveWindow
+            ?: return@synchronized ScreenTreeResult(
+                packageName = _currentPackageName.value,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                nodes = emptyList(),
+                truncated = false,
+            )
+
+        val pkg = root.packageName?.toString() ?: _currentPackageName.value
+        val results = mutableListOf<UiNodeSnapshot>()
+        val rect = Rect()
+        var truncated = false
+
+        fun traverse(node: AccessibilityNodeInfo) {
+            if (results.size >= limit) {
+                truncated = true
+                return
+            }
+            if (!node.isVisibleToUser) return
+
+            val text = node.text?.toString()?.takeIf { it.isNotEmpty() }
+            val contentDesc = node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+            val interactive = node.isClickable ||
+                node.isLongClickable ||
+                node.isEditable ||
+                node.isScrollable ||
+                node.isCheckable
+            val keep = includeNonInteractive || interactive || !text.isNullOrBlank() || !contentDesc.isNullOrBlank()
+
+            if (keep) {
+                val index = results.size
+                node.getBoundsInScreen(rect)
+                @Suppress("DEPRECATION")
+                val checkedState = if (node.isCheckable) node.isChecked else null
+                activeNodes[index] = node
+                results.add(
+                    UiNodeSnapshot(
+                        index = index,
+                        viewId = node.viewIdResourceName,
+                        className = node.className?.toString(),
+                        text = text,
+                        contentDesc = contentDesc,
+                        left = rect.left,
+                        top = rect.top,
+                        right = rect.right,
+                        bottom = rect.bottom,
+                        clickable = node.isClickable,
+                        longClickable = node.isLongClickable,
+                        editable = node.isEditable,
+                        scrollable = node.isScrollable,
+                        checked = checkedState,
+                        checkable = node.isCheckable,
+                        enabled = node.isEnabled,
+                    ),
+                )
+            }
+
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                if (results.size >= limit) {
+                    truncated = true
+                    return
+                }
+                val child = node.getChild(i) ?: continue
+                traverse(child)
+            }
+        }
+
+        traverse(root)
+
+        ScreenTreeResult(
+            packageName = pkg,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            nodes = results,
+            truncated = truncated,
+        )
+    }
+
+    suspend fun clickNode(index: Int, longClick: Boolean = false): Boolean {
+        val node = activeNodes[index] ?: return false
+        val action = if (longClick) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
+        }
+
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < MAX_PARENT_CLIMB) {
+            val matches = if (longClick) current.isLongClickable else current.isClickable
+            if (matches && current.performAction(action)) {
+                return true
+            }
+            current = current.parent
+            depth++
+        }
+
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty) return false
+        return tapCoordinates(
+            x = rect.exactCenterX(),
+            y = rect.exactCenterY(),
+            durationMs = if (longClick) 600L else 50L,
+        )
+    }
+
+    fun setTextOnNode(index: Int, text: String, submit: Boolean = false): Boolean {
+        val node = activeNodes[index] ?: return false
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (setOk && submit) {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return setOk
+    }
+
+    suspend fun scrollNode(index: Int?, direction: String): Boolean {
+        val dir = direction.trim().lowercase(Locale.ROOT)
+        if (dir !in setOf("up", "down", "left", "right")) return false
+
+        val semanticActionId = when (dir) {
+            "down" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+            "up" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+            "right" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+            "left" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
+            else -> return false
+        }
+        val fallbackActionId = when (dir) {
+            "down", "right" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+
+        val target = if (index != null) {
+            activeNodes[index]
+        } else {
+            rootInActiveWindow?.let(::findFirstScrollableNode)
+        }
+
+        var current = target
+        var depth = 0
+        while (current != null && depth < MAX_PARENT_CLIMB) {
+            if (current.isScrollable) {
+                val hasDirectional = current.actionList.any { it.id == semanticActionId }
+                if (hasDirectional && current.performAction(semanticActionId)) {
+                    return true
+                }
+                if (current.performAction(fallbackActionId)) {
+                    return true
+                }
+            }
+            current = current.parent
+            depth++
+        }
+
+        val bounds = Rect()
+        if (target != null) {
+            target.getBoundsInScreen(bounds)
+        }
+        if (bounds.isEmpty) {
+            val (screenWidth, screenHeight) = readScreenDimensions()
+            bounds.set(0, 0, screenWidth, screenHeight)
+        }
+        if (bounds.isEmpty) return false
+
+        val insetX = bounds.width() * 0.2f
+        val insetY = bounds.height() * 0.2f
+        val centerX = bounds.exactCenterX()
+        val centerY = bounds.exactCenterY()
+
+        val (startX, startY, endX, endY) = when (dir) {
+            // Swipe finger up to scroll content down.
+            "down" -> floatArrayOf(centerX, bounds.bottom - insetY, centerX, bounds.top + insetY)
+            // Swipe finger down to scroll content up.
+            "up" -> floatArrayOf(centerX, bounds.top + insetY, centerX, bounds.bottom - insetY)
+            // Swipe finger left to scroll content right.
+            "right" -> floatArrayOf(bounds.right - insetX, centerY, bounds.left + insetX, centerY)
+            // Swipe finger right to scroll content left.
+            "left" -> floatArrayOf(bounds.left + insetX, centerY, bounds.right - insetX, centerY)
+            else -> return false
+        }
+        return swipe(startX, startY, endX, endY, durationMs = 300L)
+    }
+
+    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 50L): Boolean {
+        if (!x.isFinite() || !y.isFinite() || x < 0f || y < 0f) return false
+        val safeDuration = durationMs.coerceIn(1L, 5_000L)
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGestureAwait(gesture, safeDuration + 2_000L)
+    }
+
+    suspend fun swipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 300L,
+    ): Boolean {
+        if (!startX.isFinite() || !startY.isFinite() || !endX.isFinite() || !endY.isFinite()) {
+            return false
+        }
+        if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) {
+            return false
+        }
+        val safeDuration = durationMs.coerceIn(1L, 5_000L)
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGestureAwait(gesture, safeDuration + 2_000L)
+    }
+
+    fun performGlobalActionByName(name: String): Boolean {
+        return when (name.trim().lowercase(Locale.ROOT)) {
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+            "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            "quick_settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+            "lock_screen" -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            "dismiss_notification_shade" -> performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            "media_play_pause" -> dispatchMediaPlayPause()
+            else -> false
+        }
+    }
+
+    suspend fun takeScreenshotBase64(
+        maxWidth: Int = 1080,
+        quality: Int = 75,
+    ): Result<ScreenshotCapture> {
+        val packageAtCapture = _currentPackageName.value
+        val captureResult = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Result<ScreenshotResult>> { continuation ->
+                try {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        mainExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                if (continuation.isActive) {
+                                    continuation.resume(Result.success(screenshot))
+                                } else {
+                                    screenshot.hardwareBuffer.close()
+                                }
+                            }
+
+                            override fun onFailure(errorCode: Int) {
+                                if (continuation.isActive) {
+                                    continuation.resume(
+                                        Result.failure(
+                                            IllegalStateException("takeScreenshot failed with error code $errorCode"),
+                                        ),
+                                    )
+                                }
+                            }
+                        },
+                    )
+                } catch (e: RuntimeException) {
+                    if (continuation.isActive) {
+                        continuation.resume(Result.failure(e))
+                    }
+                }
+            }
+        } ?: return Result.failure(IllegalStateException("takeScreenshot timed out"))
+
+        val screenshot = captureResult.getOrElse { return Result.failure(it) }
+        val safeMaxWidth = maxWidth.coerceAtLeast(1)
+        val safeQuality = quality.coerceIn(1, 100)
+
+        return withContext(Dispatchers.Default) {
+            runCatching {
+                val hardwareBuffer = screenshot.hardwareBuffer
+                val hwBitmap = try {
+                    Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
+                        ?: throw IllegalStateException("Failed to wrap screenshot HardwareBuffer")
+                } finally {
+                    hardwareBuffer.close()
+                }
+
+                val swBitmap = try {
+                    hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        ?: throw IllegalStateException("Failed to copy screenshot to software bitmap")
+                } finally {
+                    hwBitmap.recycle()
+                }
+
+                val scaledBitmap = if (swBitmap.width > safeMaxWidth) {
+                    val ratio = safeMaxWidth.toFloat() / swBitmap.width.toFloat()
+                    val targetHeight = (swBitmap.height * ratio).roundToInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(swBitmap, safeMaxWidth, targetHeight, true)
+                } else {
+                    swBitmap
+                }
+
+                try {
+                    val output = ByteArrayOutputStream()
+                    if (!scaledBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, output)) {
+                        throw IllegalStateException("Failed to compress screenshot to JPEG")
+                    }
+                    ScreenshotCapture(
+                        mimeType = "image/jpeg",
+                        dataBase64 = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP),
+                        width = scaledBitmap.width,
+                        height = scaledBitmap.height,
+                        packageName = packageAtCapture,
+                    )
+                } finally {
+                    if (scaledBitmap !== swBitmap) {
+                        scaledBitmap.recycle()
+                    }
+                    swBitmap.recycle()
+                }
+            }
+        }
+    }
+
+    suspend fun waitForUi(
+        textContains: String?,
+        packageName: String?,
+        timeoutMs: Long = 3_000L,
+    ): ScreenTreeResult {
+        val safeTimeout = timeoutMs.coerceIn(MIN_WAIT_MS, MAX_WAIT_MS)
+        val deadline = SystemClock.elapsedRealtime() + safeTimeout
+        val expectedText = textContains?.takeIf { it.isNotEmpty() }
+        val expectedPackage = packageName?.takeIf { it.isNotEmpty() }
+
+        while (true) {
+            val tree = captureScreenTree()
+            val packageMatches = expectedPackage == null || tree.packageName == expectedPackage
+            val textMatches = expectedText == null || tree.nodes.any { node ->
+                node.text?.contains(expectedText, ignoreCase = true) == true ||
+                    node.contentDesc?.contains(expectedText, ignoreCase = true) == true
+            }
+            if (packageMatches && textMatches) {
+                return tree
+            }
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                return tree
+            }
+            withTimeoutOrNull(minOf(remaining, EVENT_POLL_INTERVAL_MS)) {
+                eventFlow.first()
+            }
+        }
+    }
+
+    fun toJson(tree: ScreenTreeResult): JsonObject = buildJsonObject {
+        put("package_name", tree.packageName)
+        put("screen_width", tree.screenWidth)
+        put("screen_height", tree.screenHeight)
+        put("truncated", tree.truncated)
+        put(
+            "nodes",
+            buildJsonArray {
+                for (node in tree.nodes) {
+                    add(
+                        buildJsonObject {
+                            put("index", node.index)
+                            put("view_id", node.viewId)
+                            put("class_name", node.className)
+                            put("text", node.text)
+                            put("content_desc", node.contentDesc)
+                            putJsonObject("bounds") {
+                                put("left", node.left)
+                                put("top", node.top)
+                                put("right", node.right)
+                                put("bottom", node.bottom)
+                            }
+                            put("clickable", node.clickable)
+                            put("long_clickable", node.longClickable)
+                            put("editable", node.editable)
+                            put("scrollable", node.scrollable)
+                            put("checked", node.checked)
+                            put("checkable", node.checkable)
+                            put("enabled", node.enabled)
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun readScreenDimensions(): Pair<Int, Int> {
+        val windowManager = getSystemService(WindowManager::class.java)
+        val bounds = windowManager?.currentWindowMetrics?.bounds
+        return if (bounds != null) {
+            bounds.width() to bounds.height()
+        } else {
+            0 to 0
+        }
+    }
+
+    private fun findFirstScrollableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            if (current.isVisibleToUser && current.isScrollable) {
+                return current
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                queue.add(child)
+            }
+        }
+        return null
+    }
+
+    private suspend fun dispatchGestureAwait(
+        gesture: GestureDescription,
+        timeoutMs: Long,
+    ): Boolean = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { continuation ->
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) {
+                            continuation.resume(true)
+                        }
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) {
+                            continuation.resume(false)
+                        }
+                    }
+                },
+                null,
+            )
+            if (!dispatched && continuation.isActive) {
+                continuation.resume(false)
+            }
+        }
+    } ?: false
+
+    private fun dispatchMediaPlayPause(): Boolean {
+        val audioManager = getSystemService(AudioManager::class.java) ?: return false
+        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        return true
+    }
+}
