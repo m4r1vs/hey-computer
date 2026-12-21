@@ -397,6 +397,7 @@ pub async fn serve_with_full_deps_ready_and_backends(
         multi_presenter = multi_presenter.with_push_sink(Arc::clone(sink));
     }
     let presenter: Arc<dyn Presenter> = Arc::new(multi_presenter);
+    let health_cache = Arc::new(crate::server::health::HealthCache::new());
     let (handle, mut conductor) = conductor::spawn_with_full_deps(
         Arc::clone(&config),
         Arc::clone(&presenter),
@@ -406,6 +407,14 @@ pub async fn serve_with_full_deps_ready_and_backends(
         Some(socket.to_path_buf()),
         connectivity,
     );
+    {
+        let health_cache = Arc::clone(&health_cache);
+        let dashboard_events_tx = dashboard_events_tx.clone();
+        handle.set_agent_state_callback(Arc::new(move |_| {
+            health_cache.invalidate();
+            let _ = dashboard_events_tx.send(DashboardEvent::HealthChanged);
+        }));
+    }
     let (sched_handle, sched_task) = scheduler::spawn(
         Arc::clone(&config),
         paths.state_dir.clone(),
@@ -485,7 +494,7 @@ pub async fn serve_with_full_deps_ready_and_backends(
         dashboard_events_tx,
         push_sink,
         vapid_keys,
-        health_cache: Arc::new(crate::server::health::HealthCache::new()),
+        health_cache,
         pairing: Arc::clone(&pairing),
         oauth: Arc::new(crate::server::oauth::PendingOAuthStore::new()),
         ca: Arc::new(tokio::sync::OnceCell::new()),

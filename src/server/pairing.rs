@@ -867,6 +867,9 @@ impl PairingManager {
                     cleanup_done_rx.wait_for(|&done| done),
                 )
                 .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), svc.handle.warm_oauth_agent())
+                        .await;
                 svc.health_cache.invalidate();
                 let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
                 let _ = svc

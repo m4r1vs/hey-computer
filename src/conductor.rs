@@ -756,6 +756,7 @@ enum Message {
         auth_required: bool,
     },
     ReloadMemory(oneshot::Sender<()>),
+    WarmStart(Option<oneshot::Sender<()>>),
     TagConversationProject {
         conversation_id: Option<u64>,
         project_slug: Option<String>,
@@ -959,6 +960,8 @@ struct Shared {
     /// `<socket_parent>/active-work.lock`) holding the daemon PID while work is active.
     active_work_lock: Option<PathBuf>,
     active_work_lock_held: bool,
+    /// Optional callback invoked when the OAuth agent's [`AgentState`] changes.
+    on_agent_state_change: Option<Arc<dyn Fn(AgentState) + Send + Sync>>,
 }
 
 static ACTIVE_WORK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1203,6 +1206,24 @@ impl Handle {
         }
         for rx in waiters {
             let _ = rx.await;
+        }
+    }
+
+    /// Warm-start the OAuth agent immediately (for example, right after a
+    /// headless `agy login` finishes). Strictly targets the OAuth conductor
+    /// and never wakes the automated API-key conductor.
+    pub async fn warm_oauth_agent(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.messages.send(Message::WarmStart(Some(tx))).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    /// Register a callback invoked whenever the OAuth agent's [`AgentState`]
+    /// transitions to a different value (never invoked for the automated agent).
+    pub fn set_agent_state_callback(&self, callback: Arc<dyn Fn(AgentState) + Send + Sync>) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.on_agent_state_change = Some(callback);
         }
     }
 
@@ -2654,6 +2675,7 @@ pub fn spawn_with_full_deps(
         automated_waiting_coding: 0,
         active_work_lock,
         active_work_lock_held: false,
+        on_agent_state_change: None,
     }));
     let stop = Arc::new(CancelToken::default());
     let route = config.automation_route();
@@ -3322,6 +3344,28 @@ impl Conductor {
                         }
                         let _ = reply.send(());
                     }
+                    Some(Message::WarmStart(reply)) => {
+                        if self.credential == Credential::OAuth {
+                            self.failures = 0;
+                            self.restart_at = None;
+                            if self.live.is_none() {
+                                let ready = tokio::select! {
+                                    ready = self.ensure_keyring_ready() => ready,
+                                    _ = stop.cancelled() => false,
+                                };
+                                if ready && stop.reason().is_none() {
+                                    tokio::select! {
+                                        () = self.start_warm() => {}
+                                        _ = stop.cancelled() => {}
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(tx) = reply {
+                            let _ = tx.send(());
+                        }
+                        self.dispatch_ready().await;
+                    }
                     Some(Message::TagConversationProject {
                         conversation_id,
                         project_slug,
@@ -3720,6 +3764,7 @@ impl Conductor {
                 | Message::CodingWaitNetworkRecovered { .. }
                 | Message::CodingWaitNetworkTimeout { .. }
                 | Message::ReloadMemory(_)
+                | Message::WarmStart(_)
                 | Message::Wake
                 | Message::Shutdown => {}
             }
@@ -6632,11 +6677,25 @@ impl Conductor {
     }
 
     fn set_agent(&self, state: AgentState) {
-        if let Ok(mut shared) = self.shared.lock() {
-            match self.credential {
-                Credential::OAuth => shared.agent = state,
-                Credential::ApiKey => shared.automated_agent = state,
-            }
+        let on_change = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut shared| match self.credential {
+                Credential::OAuth => {
+                    if shared.agent == state {
+                        return None;
+                    }
+                    shared.agent = state;
+                    shared.on_agent_state_change.clone()
+                }
+                Credential::ApiKey => {
+                    shared.automated_agent = state;
+                    None
+                }
+            });
+        if let Some(callback) = on_change {
+            callback(state);
         }
     }
 
@@ -8560,6 +8619,7 @@ impl Conductor {
             self.schedule_restart();
             return;
         }
+        self.last_used = Instant::now();
         let default_profile = self
             .config
             .resolve_profile(None)
@@ -12283,6 +12343,7 @@ mod tests {
             automated_waiting_coding: 0,
             active_work_lock: None,
             active_work_lock_held: false,
+            on_agent_state_change: None,
         }));
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -14290,6 +14351,144 @@ done
         std::os::unix::fs::symlink(&target, &lock_path).unwrap();
         assert!(write_active_work_lock(&lock_path).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn warm_oauth_agent_wakes_stopped_conductor_and_fires_state_callback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-warm-oauth-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let agent_script = dir.join("fake-agent.sh");
+
+        std::fs::write(
+            &agent_script,
+            r#"#!/bin/sh
+seq=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"sh-mock","version":"1"},"agentCapabilities":{}}}\n' "$mid"
+      ;;
+    *'"method":"session/new"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      seq=$((seq + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s%s","configOptions":[{"id":"model","currentValue":"fast-model"},{"id":"thought_level","currentValue":"low"},{"id":"mode","currentValue":"default"}]}}\n' "$mid" "$seq"
+      ;;
+    *'"method":"session/set_config_option"'*|*'"method":"session/close"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.instructions.skills = Vec::new();
+        cfg.agent.command = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+        ];
+        cfg.agent.warm_start = false;
+        cfg.agent.wait_for_keyring = false;
+        cfg.agent.idle_stop_secs = 300.0;
+        // Also configure an isolated API-key automated conductor to verify
+        // warm_oauth_agent strictly targets the OAuth conductor only.
+        cfg.automation.base_url = "http://127.0.0.1:9".to_string();
+        cfg.automation.warm_start = false;
+
+        struct UnlockedKeyring;
+        impl KeyringWatcher for UnlockedKeyring {
+            fn check_locked(&self) -> Pin<Box<dyn Future<Output = KeyringStatus> + Send>> {
+                Box::pin(async { KeyringStatus::Unlocked })
+            }
+            fn wait_unlocked(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+        }
+
+        let (handle, task) = spawn_with_deps(
+            Arc::new(cfg),
+            crate::present::Recorder::new(),
+            Arc::new(SystemContext),
+            None,
+            Arc::new(UnlockedKeyring),
+        );
+
+        let transitions = Arc::new(Mutex::new(Vec::<AgentState>::new()));
+        let (health_tx, mut health_rx) =
+            tokio::sync::broadcast::channel::<crate::protocol::DashboardEvent>(16);
+        {
+            let transitions = Arc::clone(&transitions);
+            let health_tx = health_tx.clone();
+            handle.set_agent_state_callback(Arc::new(move |state| {
+                transitions.lock().unwrap().push(state);
+                let _ = health_tx.send(crate::protocol::DashboardEvent::HealthChanged);
+            }));
+        }
+
+        let initial = handle.status();
+        assert_eq!(initial.agent, AgentState::Down);
+        assert_eq!(initial.automated_agent, Some(AgentState::Down));
+
+        handle.warm_oauth_agent().await;
+
+        let after = handle.status();
+        assert_eq!(after.agent, AgentState::Ready);
+        assert_eq!(
+            after.automated_agent,
+            Some(AgentState::Down),
+            "warm_oauth_agent must never wake the automated API-key conductor"
+        );
+        assert_eq!(
+            *transitions.lock().unwrap(),
+            vec![AgentState::Starting, AgentState::Ready]
+        );
+        assert_eq!(
+            health_rx.try_recv().ok(),
+            Some(crate::protocol::DashboardEvent::HealthChanged)
+        );
+        assert_eq!(
+            health_rx.try_recv().ok(),
+            Some(crate::protocol::DashboardEvent::HealthChanged)
+        );
+        assert!(health_rx.try_recv().is_err());
+
+        // Calling warm_oauth_agent again when already Ready is a no-op with no
+        // duplicate state transitions.
+        handle.warm_oauth_agent().await;
+        assert_eq!(handle.status().agent, AgentState::Ready);
+        assert_eq!(
+            *transitions.lock().unwrap(),
+            vec![AgentState::Starting, AgentState::Ready]
+        );
+        assert!(health_rx.try_recv().is_err());
+
+        handle.shutdown();
+        let _ = task.await;
+        assert_eq!(
+            *transitions.lock().unwrap(),
+            vec![AgentState::Starting, AgentState::Ready, AgentState::Down]
+        );
+        assert_eq!(
+            health_rx.try_recv().ok(),
+            Some(crate::protocol::DashboardEvent::HealthChanged)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

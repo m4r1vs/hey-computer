@@ -72,7 +72,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const MOCK_SCRIPT: &str = r#"{
     "turns": [],
-    "default": ["ok"]
+    "default": [{"chunk": "ok"}]
 }"#;
 
 struct NoopPresenter;
@@ -2509,5 +2509,127 @@ exit 0
     assert!(!h.dir.join("spotify-token.json").exists());
 
     big_task.abort();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_broadcasts_health() {
+    let h = DashboardHarness::start(|cfg, dir| {
+        cfg.agent.warm_start = false;
+        let mock_agy = dir.join("mock-agy-login.sh");
+        write_executable_script(
+            &mock_agy,
+            "#!/bin/sh\necho 'Open https://auth.example.com/device?flow=warm'\nread code\nexit 0\n",
+        );
+        cfg.server.integrations.agy_login_cmd = vec![mock_agy.display().to_string()];
+    })
+    .await;
+
+    let client = h.client();
+    let (_authn, cookie, csrf) = h.register_and_login(&client).await;
+
+    // 1. Before login, warm_start=false leaves the OAuth agent stopped (Offline).
+    let health_before: serde_json::Value = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_before = health_before["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "agy")
+        .expect("agy row present");
+    assert_eq!(agy_before["state"], "offline");
+
+    // 2. Subscribe to /api/v1/ws to observe live DashboardEvent::HealthChanged.
+    let ws_url = format!(
+        "wss://127.0.0.1:{}/api/v1/ws",
+        h.handles.dashboard_addr.unwrap().port()
+    );
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    req.headers_mut()
+        .insert("Origin", h.origin.parse().unwrap());
+    let connector = Connector::Rustls(build_tls_client_config(&h.server_cert_pem));
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+            .await
+            .unwrap();
+    let _hello = ws.next().await.unwrap().unwrap();
+
+    // 3. Complete headless agy login start + finish.
+    let start_resp = client
+        .post(format!(
+            "{}/api/v1/integrations/agy/login/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+
+    let finish_resp = client
+        .post(format!(
+            "{}/api/v1/integrations/agy/login/finish",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "code": "test-auth-code-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finish_resp.status(), StatusCode::OK);
+
+    // 4. Verify HealthChanged was broadcast over /api/v1/ws and agy is now Ok.
+    let mut saw_health_changed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_health_changed {
+        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(txt)))) => {
+                if let Ok(WsServerFrame::DashboardEvent {
+                    event: DashboardEvent::HealthChanged,
+                }) = serde_json::from_str::<WsServerFrame>(&txt)
+                {
+                    saw_health_changed = true;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_health_changed,
+        "expected DashboardEvent::HealthChanged after headless agy login"
+    );
+
+    let health_after: serde_json::Value = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_after = health_after["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "agy")
+        .expect("agy row present");
+    assert_eq!(
+        agy_after["state"], "ok",
+        "agy integration should be ok immediately after login finish: {agy_after:?}"
+    );
+
     h.stop().await;
 }
