@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import { ApiError, rpc } from '../lib/api';
   import { formatRelativeTime, formatTimestamp, truncateText } from '../lib/format';
   import type { FailureDeliver, ScheduleRecord, TurnRecord } from '../lib/types';
@@ -169,11 +170,13 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
       <h1 class="page-title">Schedules</h1>
-      <p class="page-subtitle">Manage recurring assistant jobs, run tests on demand, and inspect history.</p>
+      <p class="page-subtitle">
+        Manage recurring assistant jobs, run checks on demand, and inspect recent execution output.
+      </p>
     </div>
     <div class="row">
       <button
@@ -181,15 +184,22 @@
         class="btn btn-primary btn-sm"
         onclick={() => (showAddForm = !showAddForm)}
       >
-        {showAddForm ? 'Hide Form' : '+ Add Schedule'}
+        <Icon name={showAddForm ? 'x' : 'plus'} size={14} />
+        <span>{showAddForm ? 'Close Form' : 'Add Schedule'}</span>
       </button>
-      <button type="button" class="btn btn-sm" onclick={loadSchedules}>Refresh</button>
+      <button type="button" class="btn btn-sm" onclick={loadSchedules}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
+      </button>
     </div>
   </div>
 
   {#if notice}
     <div class="alert alert-ok">
-      <span>{notice}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{notice}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (notice = null)}>
         Dismiss
       </button>
@@ -198,7 +208,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -207,11 +220,18 @@
 
   {#if showAddForm}
     <form class="card stack" onsubmit={handleAdd}>
-      <strong class="small">New Scheduled Job</strong>
+      <span class="section-kicker">New Scheduled Job</span>
       <div class="sched-grid">
         <div class="field">
           <label for="sched-name">Name</label>
-          <input id="sched-name" class="input" type="text" placeholder="morning-brief" bind:value={newName} required />
+          <input
+            id="sched-name"
+            class="input"
+            type="text"
+            placeholder="morning-brief"
+            bind:value={newName}
+            required
+          />
         </div>
         <div class="field">
           <label for="sched-spec">Schedule Spec</label>
@@ -226,7 +246,13 @@
         </div>
         <div class="field">
           <label for="sched-profile">Profile (optional)</label>
-          <input id="sched-profile" class="input" type="text" placeholder="fast" bind:value={newProfile} />
+          <input
+            id="sched-profile"
+            class="input"
+            type="text"
+            placeholder="fast"
+            bind:value={newProfile}
+          />
         </div>
         <div class="field">
           <label for="sched-failure">Failure Delivery</label>
@@ -252,96 +278,140 @@
       <div class="sched-grid">
         <div class="field">
           <label for="sched-script">Collector Script (optional)</label>
-          <input id="sched-script" class="input mono" type="text" placeholder="/path/to/collector.sh" bind:value={newScript} />
+          <input
+            id="sched-script"
+            class="input mono"
+            type="text"
+            placeholder="/path/to/collector.sh"
+            bind:value={newScript}
+          />
         </div>
         <div class="field">
           <label for="sched-suppress">Suppress Token (optional)</label>
-          <input id="sched-suppress" class="input mono" type="text" placeholder="HEARTBEAT_OK" bind:value={newSuppress} />
+          <input
+            id="sched-suppress"
+            class="input mono"
+            type="text"
+            placeholder="HEARTBEAT_OK"
+            bind:value={newSuppress}
+          />
         </div>
       </div>
 
-      <label class="row small" style="cursor: pointer">
+      <label class="checkbox-row small secondary">
         <input type="checkbox" bind:checked={newNoAgent} />
         <span>Run collector script only (<code>no_agent</code>)</span>
       </label>
 
-      <div class="row" style="justify-content: flex-end">
-        <button type="button" class="btn btn-sm" onclick={() => (showAddForm = false)}>Cancel</button>
+      <div class="modal-footer" style="padding-top: 0.65rem">
+        <button type="button" class="btn btn-sm" onclick={() => (showAddForm = false)}>
+          Cancel
+        </button>
         <button type="submit" class="btn btn-primary btn-sm" disabled={adding}>
-          {adding ? 'Creating…' : 'Create Schedule'}
+          <Icon name="plus" size={14} />
+          <span>{adding ? 'Creating…' : 'Create Schedule'}</span>
         </button>
       </div>
     </form>
   {/if}
 
   {#if loading}
-    <div class="card muted">Loading schedules…</div>
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Loading schedules…</p>
+    </div>
   {:else if schedules.length === 0}
-    <div class="card muted">No schedules configured.</div>
+    <div class="empty-card">
+      <span class="empty-card-icon"><Icon name="schedules" size={18} /></span>
+      <p class="empty-card-title">No schedules configured</p>
+      <p class="empty-card-desc">
+        Create a recurring job to run morning briefings, collectors, or periodic checks automatically.
+      </p>
+    </div>
   {:else}
     <div class="stack">
       {#each schedules as sched (sched.id)}
-        <article class="card stack">
+        <article
+          class="card sched-card {!sched.enabled ? 'is-disabled' : ''} {sched.consecutive_failures > 0 ? 'has-error' : ''}"
+        >
           <div class="row-between">
-            <div class="row">
-              <strong>{sched.name}</strong>
-              <span class="badge mono badge-muted">{sched.schedule_spec}</span>
+            <div class="row" style="gap: 0.5rem">
+              <strong class="sched-name">{sched.name}</strong>
+              <span class="chip mono">{sched.schedule_spec}</span>
               <span class="badge {sched.enabled ? 'badge-ok' : 'badge-muted'}">
-                {sched.enabled ? 'Enabled' : 'Disabled'}
+                <span class="dot"></span>
+                {sched.enabled ? 'Enabled' : 'Paused'}
               </span>
               {#if sched.managed}
-                <span class="badge badge-info">Config-Managed</span>
+                <span class="chip">Config-Managed</span>
               {/if}
               {#if sched.consecutive_failures > 0}
-                <span class="badge badge-err">{sched.consecutive_failures} failure(s)</span>
+                <span class="badge badge-err tabular">
+                  {sched.consecutive_failures} failure(s)
+                </span>
               {/if}
             </div>
-            <span class="xs dim mono">#{sched.id}</span>
+            <span class="xs muted mono tabular">#{sched.id}</span>
           </div>
 
           {#if sched.prompt}
-            <p class="small muted" style="margin: 0">{truncateText(sched.prompt, 180)}</p>
+            <p class="small secondary" style="margin: 0">{truncateText(sched.prompt, 190)}</p>
           {/if}
 
-          <div class="row-between xs dim">
+          <div class="sched-metrics xs tabular">
+            <span><span class="muted">Runs</span> <strong class="mono">{sched.run_count}</strong></span>
+            <span><span class="muted">Next</span> <strong class="mono">{formatRelativeTime(sched.next_run_at)}</strong></span>
             <span>
-              Runs: {sched.run_count} · Next: {formatRelativeTime(sched.next_run_at)} · Last: {formatRelativeTime(sched.last_run_at)}
-              {#if sched.last_status}({sched.last_status}){/if}
+              <span class="muted">Last</span>
+              <strong class="mono">{formatRelativeTime(sched.last_run_at)}</strong>
+              {#if sched.last_status}
+                <span class="muted">({sched.last_status})</span>
+              {/if}
             </span>
             {#if sched.profile}
-              <span class="mono">profile: {sched.profile}</span>
+              <span><span class="muted">Profile</span> <strong class="mono">{sched.profile}</strong></span>
             {/if}
           </div>
 
           {#if sched.last_error}
-            <div class="alert alert-err xs">{sched.last_error}</div>
+            <div class="alert alert-err xs">
+              <span class="alert-body">
+                <Icon name="alert" size={14} />
+                <span>{sched.last_error}</span>
+              </span>
+            </div>
           {/if}
 
-          <div class="row">
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyId === sched.id}
-              onclick={() => toggleEnabled(sched)}
-            >
-              {sched.enabled ? 'Disable' : 'Enable'}
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              disabled={busyId === sched.id}
-              onclick={() => runNow(sched)}
-            >
-              Run Now
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyId === sched.id}
-              onclick={() => inspectSchedule(sched)}
-            >
-              Details
-            </button>
+          <div class="sched-actions">
+            <div class="row">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={busyId === sched.id}
+                onclick={() => runNow(sched)}
+              >
+                <Icon name="play" size={13} />
+                <span>Run Now</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={busyId === sched.id}
+                onclick={() => toggleEnabled(sched)}
+              >
+                <Icon name={sched.enabled ? 'pause' : 'play'} size={13} />
+                <span>{sched.enabled ? 'Pause' : 'Enable'}</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={busyId === sched.id}
+                onclick={() => inspectSchedule(sched)}
+              >
+                Details
+              </button>
+            </div>
+
             {#if !sched.managed}
               <button
                 type="button"
@@ -349,7 +419,8 @@
                 disabled={busyId === sched.id}
                 onclick={() => removeSchedule(sched)}
               >
-                Remove
+                <Icon name="trash" size={13} />
+                <span>Remove</span>
               </button>
             {/if}
           </div>
@@ -360,40 +431,59 @@
 </div>
 
 {#if detailModal}
-  <div class="modal-backdrop" role="presentation">
-    <div class="modal modal-wide stack" role="dialog" aria-modal="true" aria-labelledby="sched-detail-title">
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) detailModal = null;
+    }}
+  >
+    <div
+      class="modal modal-wide stack"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="sched-detail-title"
+    >
       <div class="modal-header">
-        <h2 id="sched-detail-title">Schedule: {detailModal.schedule.name}</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (detailModal = null)}>
-          Close
+        <div class="row">
+          <h2 id="sched-detail-title">{detailModal.schedule.name}</h2>
+          <span class="chip mono">{detailModal.schedule.schedule_spec}</span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={() => (detailModal = null)}
+        >
+          <Icon name="x" size={16} />
         </button>
       </div>
 
-      <div class="row xs muted">
-        <span class="badge badge-muted mono">{detailModal.schedule.schedule_spec}</span>
-        <span>Failure policy: {detailModal.schedule.failure_deliver}</span>
-        <span>Runs: {detailModal.schedule.run_count}</span>
+      <div class="row xs secondary tabular">
+        <span>Failure policy: <strong class="mono">{detailModal.schedule.failure_deliver}</strong></span>
+        <span>·</span>
+        <span>Total runs: <strong class="mono">{detailModal.schedule.run_count}</strong></span>
       </div>
 
       {#if detailModal.schedule.prompt}
         <div class="field">
-          <span class="xs muted">Prompt</span>
+          <span class="field-label">Prompt</span>
           <pre class="code-box">{detailModal.schedule.prompt}</pre>
         </div>
       {/if}
 
       <div class="stack">
-        <strong class="small">Recent Runs ({detailModal.recentTurns.length})</strong>
+        <span class="section-kicker">Recent Runs ({detailModal.recentTurns.length})</span>
         {#if detailModal.recentTurns.length === 0}
-          <div class="muted small">No runs recorded yet.</div>
+          <div class="small muted">No runs recorded yet.</div>
         {:else}
           {#each detailModal.recentTurns as turn (turn.id)}
-            <div class="card stack">
+            <div class="run-card stack-sm">
               <div class="row-between xs">
-                <span class="mono">Turn #{turn.id} · {turn.status}</span>
-                <span class="dim">{formatTimestamp(turn.created_at_ms)}</span>
+                <span class="mono secondary tabular">Turn #{turn.id} · {turn.status}</span>
+                <span class="muted tabular">{formatTimestamp(turn.created_at_ms)}</span>
               </div>
-              <pre class="small">{turn.answer || turn.error_message || '(no output)'}</pre>
+              <pre class="small run-output">{turn.answer || turn.error_message || '(no output)'}</pre>
             </div>
           {/each}
         {/if}
@@ -405,7 +495,74 @@
 <style>
   .sched-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+    gap: 0.8rem;
+  }
+
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+  }
+
+  .sched-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.72rem;
+    border-left: 3px solid var(--border);
+  }
+
+  .sched-card.has-error {
+    border-left-color: var(--err);
+  }
+
+  .sched-card.is-disabled {
+    border-left-color: var(--border-subtle);
+  }
+
+  .sched-name {
+    font-size: 0.96rem;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .sched-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.55rem 1.25rem;
+    padding: 0.45rem 0.7rem;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .sched-metrics strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .sched-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .run-card {
+    padding: 0.75rem 0.9rem;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+  }
+
+  .run-output {
+    font-family: var(--font-sans);
+    line-height: 1.55;
+    color: var(--text-primary);
   }
 </style>

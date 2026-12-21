@@ -5,8 +5,8 @@
   "start_url": "/#/threads",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#100f0f",
-  "theme_color": "#100f0f",
+  "background_color": "#0d0c0b",
+  "theme_color": "#0d0c0b",
   "icons": [
     {
       "src": "/icons/icon-192.png",

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import QrCode from '../components/QrCode.svelte';
   import {
     ApiError,
@@ -233,8 +234,8 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
       <h1 class="page-title">Devices &amp; Audit</h1>
       <p class="page-subtitle">
@@ -251,15 +252,22 @@
           enrollModalOpen = true;
         }}
       >
-        + Enroll Device
+        <Icon name="plus" size={14} />
+        <span>Enroll Device</span>
       </button>
-      <button type="button" class="btn btn-sm" onclick={loadAll}>Refresh</button>
+      <button type="button" class="btn btn-sm" onclick={loadAll}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
+      </button>
     </div>
   </div>
 
   {#if notice}
     <div class="alert alert-ok">
-      <span>{notice}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{notice}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (notice = null)}>
         Dismiss
       </button>
@@ -268,7 +276,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -276,43 +287,52 @@
   {/if}
 
   {#if loading}
-    <div class="card muted">Loading devices and audit log…</div>
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Loading devices and audit log…</p>
+    </div>
   {:else}
     <!-- Live Host Presence -->
     <section class="stack">
-      <strong class="small">Live Host Nodes ({hosts.length})</strong>
+      <div class="section-heading">
+        <h2 class="section-kicker">Live Host Nodes</h2>
+        <span class="xs muted mono tabular">{hosts.length}</span>
+      </div>
+
       {#if hosts.length === 0}
-        <div class="card muted small">No host nodes currently connected.</div>
+        <div class="empty-card">
+          <span class="empty-card-icon"><Icon name="devices" size={18} /></span>
+          <p class="empty-card-title">No host nodes online</p>
+          <p class="empty-card-desc">Connected desktop and laptop host nodes will report live status here.</p>
+        </div>
       {:else}
         <div class="card-grid">
           {#each hosts as host (host.device_id)}
-            <article class="card stack">
+            <article class="card stack-sm host-card">
               <div class="row-between">
                 <div class="row">
-                  <strong>{host.name}</strong>
+                  <strong class="host-name">{host.name}</strong>
                   {#if host.location_tag}
-                    <span class="badge badge-info">{host.location_tag}</span>
+                    <span class="chip">{host.location_tag}</span>
                   {/if}
                 </div>
-                <span class="badge {host.online ? 'badge-ok' : 'badge-muted'}">
-                  <span class="dot"></span>
+                <span class="badge {host.online ? (host.locked ? 'badge-warn' : 'badge-ok') : 'badge-muted'}">
+                  <span class="dot {host.online && !host.locked ? 'dot-pulse' : ''}"></span>
                   {host.online ? (host.locked ? 'Locked' : 'Online') : 'Offline'}
                 </span>
               </div>
 
-              <div class="row-between xs muted">
-                <span>{host.platform || 'linux'} · idle {formatDurationSeconds(host.idle_secs)}</span>
-                <span>seen {formatRelativeTime(host.last_seen_at_ms)}</span>
+              <div class="row-between xs secondary tabular">
+                <span class="mono">{host.platform || 'linux'} · idle {formatDurationSeconds(host.idle_secs)}</span>
+                <span class="muted">seen {formatRelativeTime(host.last_seen_at_ms)}</span>
               </div>
 
               {#if host.active_window_hint}
-                <div class="xs dim">Window: {host.active_window_hint}</div>
+                <div class="xs muted host-window">Window: {host.active_window_hint}</div>
               {/if}
 
-              <div class="row">
-                {#each capabilityNames(host.capabilities) as cap (cap)}
-                  <span class="badge badge-muted">{cap}</span>
-                {/each}
+              <div class="caps-line xs mono muted">
+                {capabilityNames(host.capabilities).join(' · ') || 'no capabilities'}
               </div>
             </article>
           {/each}
@@ -322,9 +342,17 @@
 
     <!-- Enrolled Devices Table -->
     <section class="stack">
-      <strong class="small">Enrolled Devices ({devices.length})</strong>
+      <div class="section-heading">
+        <h2 class="section-kicker">Enrolled Devices</h2>
+        <span class="xs muted mono tabular">{devices.length}</span>
+      </div>
+
       {#if devices.length === 0}
-        <div class="card muted small">No devices enrolled yet.</div>
+        <div class="empty-card">
+          <span class="empty-card-icon"><Icon name="shield" size={18} /></span>
+          <p class="empty-card-title">No devices enrolled yet</p>
+          <p class="empty-card-desc">Generate an enrollment token to issue an mTLS client certificate.</p>
+        </div>
       {:else}
         <div class="table-wrap">
           <table>
@@ -342,26 +370,28 @@
               {#each devices as dev (dev.id)}
                 <tr>
                   <td>
-                    <div><strong>{dev.name}</strong></div>
-                    <div class="xs dim mono">{dev.id}</div>
+                    <div class="dev-name">{dev.name}</div>
+                    <div class="xs muted mono">{dev.id}</div>
                   </td>
                   <td>
-                    <span class="badge badge-muted">{dev.role}</span>
+                    <span class="chip mono">{dev.role}</span>
                     {#if dev.platform}
-                      <div class="xs dim">{dev.platform}</div>
+                      <div class="xs muted" style="margin-top: 0.18rem">{dev.platform}</div>
                     {/if}
                   </td>
                   <td>
                     {#if dev.revoked_at}
                       <span class="badge badge-err">Revoked</span>
                     {:else if dev.online}
-                      <span class="badge badge-ok"><span class="dot"></span>Online</span>
+                      <span class="badge badge-ok"><span class="dot dot-pulse"></span>Online</span>
                     {:else}
                       <span class="badge badge-muted">Enrolled</span>
                     {/if}
                   </td>
-                  <td class="mono xs">{shortFingerprint(dev.cert_fingerprint)}</td>
-                  <td class="xs muted">{formatRelativeTime(dev.last_seen_at ?? dev.created_at)}</td>
+                  <td class="mono xs secondary tabular">{shortFingerprint(dev.cert_fingerprint)}</td>
+                  <td class="xs secondary tabular">
+                    {formatRelativeTime(dev.last_seen_at ?? dev.created_at)}
+                  </td>
                   <td>
                     {#if !dev.revoked_at}
                       <button
@@ -373,7 +403,7 @@
                         {revokingId === dev.id ? 'Revoking…' : 'Revoke'}
                       </button>
                     {:else}
-                      <span class="xs dim">{formatTimestamp(dev.revoked_at)}</span>
+                      <span class="xs muted tabular">{formatTimestamp(dev.revoked_at)}</span>
                     {/if}
                   </td>
                 </tr>
@@ -386,25 +416,57 @@
 
     <!-- Metadata-Only Audit Log -->
     <section class="stack">
-      <div class="row-between">
-        <strong class="small">Security Audit Log ({filteredAudit.length})</strong>
+      <div class="audit-toolbar">
         <div class="row">
-          <select class="select filter-select" bind:value={auditOutcomeFilter} aria-label="Filter outcome">
-            <option value="all">All outcomes</option>
-            <option value="ok">ok</option>
-            <option value="denied">denied</option>
-            <option value="error">error</option>
-          </select>
-          <input
-            class="input filter-input"
-            type="search"
-            placeholder="Search event, actor, device…"
-            bind:value={auditQuery}
-          />
+          <h2 class="section-kicker">Security Audit Log</h2>
+          <span class="xs muted mono tabular">({filteredAudit.length})</span>
+        </div>
+
+        <div class="audit-controls">
+          <div class="segmented" role="group" aria-label="Filter audit outcome">
+            <button
+              type="button"
+              class="segmented-btn {auditOutcomeFilter === 'all' ? 'active' : ''}"
+              onclick={() => (auditOutcomeFilter = 'all')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              class="segmented-btn {auditOutcomeFilter === 'ok' ? 'active' : ''}"
+              onclick={() => (auditOutcomeFilter = 'ok')}
+            >
+              ok
+            </button>
+            <button
+              type="button"
+              class="segmented-btn {auditOutcomeFilter === 'denied' ? 'active' : ''}"
+              onclick={() => (auditOutcomeFilter = 'denied')}
+            >
+              denied
+            </button>
+            <button
+              type="button"
+              class="segmented-btn {auditOutcomeFilter === 'error' ? 'active' : ''}"
+              onclick={() => (auditOutcomeFilter = 'error')}
+            >
+              error
+            </button>
+          </div>
+
+          <div class="search-wrap audit-search">
+            <span class="search-icon"><Icon name="search" size={14} /></span>
+            <input
+              class="input"
+              type="search"
+              placeholder="Search event, actor, device…"
+              bind:value={auditQuery}
+            />
+          </div>
         </div>
       </div>
 
-      <div class="table-wrap">
+      <div class="table-wrap audit-table-scroll">
         <table>
           <thead>
             <tr>
@@ -418,24 +480,26 @@
           <tbody>
             {#if filteredAudit.length === 0}
               <tr>
-                <td colspan="5" class="muted small">No matching audit entries.</td>
+                <td colspan="5" class="muted small" style="text-align: center; padding: 1.5rem">
+                  No matching audit entries.
+                </td>
               </tr>
             {:else}
               {#each filteredAudit as ev (ev.id)}
                 <tr>
-                  <td class="xs dim mono" style="white-space: nowrap">
+                  <td class="xs muted mono tabular" style="white-space: nowrap">
                     {formatTimestamp(ev.created_at)}
                   </td>
                   <td>
                     <span class="badge {outcomeBadge(ev.outcome)}">{ev.outcome}</span>
                   </td>
                   <td class="mono xs">
-                    {ev.actor}
+                    <div>{ev.actor}</div>
                     {#if ev.device_id}
-                      <div class="dim">{ev.device_id}</div>
+                      <div class="muted">{ev.device_id}</div>
                     {/if}
                   </td>
-                  <td class="mono xs">{ev.event_type}</td>
+                  <td class="mono xs secondary">{ev.event_type}</td>
                   <td class="small">{ev.summary}</td>
                 </tr>
               {/each}
@@ -453,11 +517,23 @@
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="enroll-title">
       <div class="modal-header">
         <h2 id="enroll-title">Enroll New Device</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={closeEnrollModal}>Close</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeEnrollModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
       </div>
 
       {#if enrollError}
-        <div class="alert alert-err">{enrollError}</div>
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{enrollError}</span>
+          </span>
+        </div>
       {/if}
 
       {#if !enrollResult}
@@ -476,8 +552,8 @@
             />
           </div>
 
-          <div class="row">
-            <div class="field" style="flex: 1">
+          <div class="enroll-row">
+            <div class="field">
               <label for="enroll-role">Role</label>
               <select id="enroll-role" class="select" bind:value={enrollRole} disabled={enrollBusy}>
                 <option value="host_node">host_node</option>
@@ -485,11 +561,11 @@
                 <option value="cli">cli</option>
               </select>
             </div>
-            <div class="field" style="width: 130px">
+            <div class="field">
               <label for="enroll-ttl">TTL (seconds)</label>
               <input
                 id="enroll-ttl"
-                class="input mono"
+                class="input mono tabular"
                 type="number"
                 min="60"
                 max="3600"
@@ -501,10 +577,10 @@
 
           {#if enrollRole === 'host_node'}
             <div class="field">
-              <span class="xs muted">Host Node Capabilities</span>
-              <div class="row">
+              <span class="field-label">Host Node Capabilities</span>
+              <div class="row" style="gap: 0.4rem">
                 {#each ALL_CAPABILITIES as cap (cap)}
-                  <label class="cap-chip">
+                  <label class="cap-chip {enrollCaps.includes(cap) ? 'selected' : ''}">
                     <input
                       type="checkbox"
                       checked={enrollCaps.includes(cap)}
@@ -517,7 +593,7 @@
             </div>
           {/if}
 
-          <div class="row" style="justify-content: flex-end">
+          <div class="modal-footer">
             <button type="button" class="btn" disabled={enrollBusy} onclick={closeEnrollModal}>
               Cancel
             </button>
@@ -530,7 +606,7 @@
         <div class="stack">
           <div class="row-between">
             <span class="badge badge-ok">Single-Use Token Ready</span>
-            <span class="xs dim mono">{formatExpiryCountdown(enrollResult.expires_at_ms)}</span>
+            <span class="xs muted mono tabular">{formatExpiryCountdown(enrollResult.expires_at_ms)}</span>
           </div>
 
           <div class="qr-center">
@@ -538,33 +614,30 @@
           </div>
 
           <div class="field">
-            <span class="xs muted">Token</span>
+            <span class="field-label">Token</span>
             <div class="code-box">{enrollResult.token}</div>
           </div>
 
           <div class="field">
-            <span class="xs muted">Private CA SHA-256 Fingerprint</span>
+            <span class="field-label">Private CA SHA-256 Fingerprint</span>
             <div class="code-box">{enrollResult.ca_fingerprint}</div>
           </div>
 
           <div class="field">
-            <span class="xs muted">CLI Enroll Command</span>
+            <span class="field-label">CLI Enroll Command</span>
             <div class="code-box">{enrollCliCommand}</div>
           </div>
 
-          <div class="row" style="justify-content: flex-end">
+          <div class="modal-footer">
             <button
               type="button"
               class="btn btn-sm"
               onclick={() => copyText(enrollCliCommand, 'enroll command')}
             >
-              Copy Command
+              <Icon name="copy" size={13} />
+              <span>Copy Command</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              onclick={closeEnrollModal}
-            >
+            <button type="button" class="btn btn-primary btn-sm" onclick={closeEnrollModal}>
               Done
             </button>
           </div>
@@ -575,32 +648,88 @@
 {/if}
 
 <style>
-  .filter-select {
-    width: auto;
-    min-width: 120px;
-    padding: 0.35rem 0.55rem;
-    font-size: 0.8rem;
+  .host-name,
+  .dev-name {
+    font-weight: 650;
+    color: var(--text-primary);
   }
 
-  .filter-input {
-    width: 210px;
-    padding: 0.35rem 0.55rem;
-    font-size: 0.8rem;
+  .host-window {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .caps-line {
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--border-subtle);
+    line-height: 1.5;
+  }
+
+  .audit-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .audit-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+  }
+
+  .audit-search {
+    min-width: 220px;
+  }
+
+  .audit-search :global(.input) {
+    padding-top: 0.36rem;
+    padding-bottom: 0.36rem;
+    font-size: 0.82rem;
+  }
+
+  .audit-table-scroll {
+    max-height: 540px;
+    overflow-y: auto;
+  }
+
+  .audit-table-scroll thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+
+  .enroll-row {
+    display: grid;
+    grid-template-columns: 1fr 140px;
+    gap: 0.75rem;
   }
 
   .cap-chip {
     display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
-    padding: 0.2rem 0.5rem;
-    border-radius: 6px;
-    border: 1px solid var(--border-strong);
-    background: var(--bg);
+    gap: 0.35rem;
+    padding: 0.28rem 0.56rem;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-secondary);
     cursor: pointer;
+    transition: border-color 120ms var(--ease), background 120ms var(--ease), color 120ms var(--ease);
+  }
+
+  .cap-chip.selected {
+    border-color: var(--accent-border);
+    background: var(--accent-bg);
+    color: var(--accent-text);
   }
 
   .qr-center {
     display: flex;
     justify-content: center;
+    padding: 0.25rem 0;
   }
 </style>

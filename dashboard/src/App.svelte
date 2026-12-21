@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import AuthGate from './components/AuthGate.svelte';
+  import Icon, { type IconName } from './components/Icon.svelte';
   import StepUpModal from './components/StepUpModal.svelte';
   import {
     getAuthStatus,
@@ -29,15 +30,35 @@
   import Schedules from './routes/Schedules.svelte';
   import Threads from './routes/Threads.svelte';
 
-  const NAV_ITEMS: ReadonlyArray<{ key: RouteKey; label: string; shortLabel: string }> = [
-    { key: 'threads', label: 'Threads', shortLabel: 'Threads' },
-    { key: 'connections', label: 'Connections', shortLabel: 'Connect' },
-    { key: 'coding', label: 'Coding', shortLabel: 'Coding' },
-    { key: 'memory', label: 'Memory', shortLabel: 'Memory' },
-    { key: 'schedules', label: 'Schedules', shortLabel: 'Sched' },
-    { key: 'drafts', label: 'Drafts', shortLabel: 'Drafts' },
-    { key: 'devices', label: 'Devices', shortLabel: 'Devices' },
+  interface NavItem {
+    key: RouteKey;
+    label: string;
+    mobileLabel: string;
+    icon: IconName;
+    group: 'workspace' | 'system';
+  }
+
+  const NAV_ITEMS: ReadonlyArray<NavItem> = [
+    { key: 'threads', label: 'Threads', mobileLabel: 'Threads', icon: 'threads', group: 'workspace' },
+    { key: 'coding', label: 'Coding', mobileLabel: 'Coding', icon: 'coding', group: 'workspace' },
+    { key: 'drafts', label: 'Drafts', mobileLabel: 'Drafts', icon: 'drafts', group: 'workspace' },
+    { key: 'connections', label: 'Connections', mobileLabel: 'Connect', icon: 'connections', group: 'system' },
+    { key: 'schedules', label: 'Schedules', mobileLabel: 'Schedules', icon: 'schedules', group: 'system' },
+    { key: 'memory', label: 'Memory', mobileLabel: 'Memory', icon: 'memory', group: 'system' },
+    { key: 'devices', label: 'Devices', mobileLabel: 'Devices', icon: 'devices', group: 'system' },
   ];
+
+  const WORKSPACE_NAV = NAV_ITEMS.filter((i) => i.group === 'workspace');
+  const SYSTEM_NAV = NAV_ITEMS.filter((i) => i.group === 'system');
+
+  const MOBILE_PRIMARY_KEYS: ReadonlyArray<RouteKey> = ['threads', 'connections', 'coding', 'drafts'];
+  const MOBILE_PRIMARY_NAV = MOBILE_PRIMARY_KEYS.map(
+    (k) => NAV_ITEMS.find((i) => i.key === k) as NavItem
+  );
+  const MOBILE_MORE_KEYS: ReadonlyArray<RouteKey> = ['memory', 'schedules', 'devices'];
+  const MOBILE_MORE_NAV = MOBILE_MORE_KEYS.map(
+    (k) => NAV_ITEMS.find((i) => i.key === k) as NavItem
+  );
 
   let authStatus = $state<AuthStatusResponse | null>(null);
   let bootError = $state<string | null>(null);
@@ -45,8 +66,23 @@
   let initialBootstrapToken = $state<string | null>(null);
   let stepUpUntilMs = $state<number | null>(null);
   let stepUpExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  let moreSheetOpen = $state(false);
+
+  // In-memory theme override (zero persistence; defaults to OS prefers-color-scheme)
+  let themeOverride = $state<'dark' | 'light' | null>(null);
+  let systemPrefersLight = $state(false);
+
+  let effectiveTheme = $derived<'dark' | 'light'>(
+    themeOverride ?? (systemPrefersLight ? 'light' : 'dark')
+  );
 
   let parsedRoute = $state(parseHashRoute(typeof window !== 'undefined' ? window.location.hash : ''));
+
+  let activeNavItem = $derived(
+    NAV_ITEMS.find((i) => i.key === parsedRoute.route) ?? NAV_ITEMS[0]
+  );
+
+  let isMoreRouteActive = $derived(MOBILE_MORE_KEYS.includes(parsedRoute.route));
 
   let effectiveStepUpActive = $derived(
     Boolean(authStatus?.step_up_active) &&
@@ -70,10 +106,27 @@
 
   let unsubWsState: (() => void) | null = null;
   let unsubWsUnauthorized: (() => void) | null = null;
+  let colorSchemeMedia: MediaQueryList | null = null;
+
+  function applyThemeAttribute(mode: 'dark' | 'light' | null) {
+    if (typeof document === 'undefined') return;
+    if (mode === null) {
+      delete document.documentElement.dataset.theme;
+    } else {
+      document.documentElement.dataset.theme = mode;
+    }
+  }
+
+  function toggleTheme() {
+    const next: 'dark' | 'light' = effectiveTheme === 'dark' ? 'light' : 'dark';
+    themeOverride = next;
+    applyThemeAttribute(next);
+  }
 
   function clearAuthState() {
     dashboardWs.disconnect();
     scheduleStepUpExpiry(null);
+    moreSheetOpen = false;
     if (authStatus) {
       authStatus = {
         ...authStatus,
@@ -139,7 +192,6 @@
       authStatus = st;
       scheduleStepUpExpiry(st.step_up_active ? (st.step_up_until_ms ?? null) : null);
       if (st.authenticated) {
-        // Clear any bootstrap token immediately once authenticated.
         initialBootstrapToken = null;
         dashboardWs.connect();
         pushStatus = await getPushStatus();
@@ -152,6 +204,7 @@
   }
 
   async function handleLogout() {
+    moreSheetOpen = false;
     dashboardWs.disconnect();
     await logout().catch(() => {});
     await refreshAuthStatus();
@@ -193,9 +246,26 @@
 
   function onHashChange() {
     parsedRoute = parseHashRoute(window.location.hash);
+    moreSheetOpen = false;
+  }
+
+  function onMediaChange(e: MediaQueryListEvent) {
+    systemPrefersLight = e.matches;
+  }
+
+  function onWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && moreSheetOpen) {
+      moreSheetOpen = false;
+    }
   }
 
   onMount(() => {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      colorSchemeMedia = window.matchMedia('(prefers-color-scheme: light)');
+      systemPrefersLight = colorSchemeMedia.matches;
+      colorSchemeMedia.addEventListener('change', onMediaChange);
+    }
+
     // Capture `?bootstrap=` into component memory and strip query params BEFORE
     // touching the hash or calling getAuthStatus(), so the single-use token
     // NEVER lands in browser history via a hash-assignment push.
@@ -214,6 +284,7 @@
     }
     parsedRoute = parseHashRoute(targetHash);
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('keydown', onWindowKeydown);
 
     setStepUpHandler(() => requestStepUpModal());
     setStepUpActiveListener((active) => {
@@ -240,6 +311,8 @@
 
   onDestroy(() => {
     window.removeEventListener('hashchange', onHashChange);
+    window.removeEventListener('keydown', onWindowKeydown);
+    colorSchemeMedia?.removeEventListener('change', onMediaChange);
     if (stepUpExpiryTimer !== null) {
       clearTimeout(stepUpExpiryTimer);
       stepUpExpiryTimer = null;
@@ -257,14 +330,31 @@
 {#if bootError}
   <div class="auth-wrap">
     <div class="auth-card stack">
-      <h1 style="margin: 0; font-size: 1.15rem">Dashboard Unavailable</h1>
-      <div class="alert alert-err">{bootError}</div>
-      <button type="button" class="btn btn-primary" onclick={refreshAuthStatus}>Retry</button>
+      <div class="row">
+        <span class="brand-mark">&gt;_</span>
+        <h1 class="boot-heading">Dashboard Unavailable</h1>
+      </div>
+      <div class="alert alert-err">
+        <span class="alert-body">
+          <Icon name="alert" size={16} />
+          <span>{bootError}</span>
+        </span>
+      </div>
+      <button type="button" class="btn btn-primary btn-lg" onclick={refreshAuthStatus}>
+        <Icon name="refresh" size={15} />
+        <span>Retry Connection</span>
+      </button>
     </div>
   </div>
 {:else if !authStatus}
   <div class="auth-wrap">
-    <div class="auth-card muted">Checking Passkey session…</div>
+    <div class="auth-card boot-loading">
+      <span class="brand-mark">&gt;_</span>
+      <div class="row">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="secondary small">Checking Passkey session…</span>
+      </div>
+    </div>
   </div>
 {:else if !authStatus.authenticated}
   <AuthGate
@@ -275,42 +365,60 @@
   />
 {:else}
   <div class="shell">
-    <header class="topbar">
-      <div class="topbar-left">
+    <!-- Desktop Left Sidebar -->
+    <aside class="sidebar" aria-label="Dashboard navigation">
+      <div class="sidebar-brand">
         <a class="brand" href="#/threads">
           <span class="brand-mark">&gt;_</span>
-          <span class="hide-mobile">Hey Computer</span>
+          <span>Hey Computer</span>
         </a>
+        <span
+          class="badge {wsState === 'connected'
+            ? 'badge-ok'
+            : wsState === 'connecting'
+              ? 'badge-warn'
+              : 'badge-err'}"
+          title="Live WebSocket stream"
+        >
+          <span class="dot {wsState === 'connected' ? 'dot-pulse' : ''}"></span>
+          {wsState === 'connected' ? 'Live' : wsState === 'connecting' ? 'Sync' : 'Offline'}
+        </span>
+      </div>
 
-        <nav class="desktop-nav" aria-label="Primary navigation">
-          {#each NAV_ITEMS as item (item.key)}
+      <nav class="sidebar-nav" aria-label="Primary navigation">
+        <div class="nav-group">
+          <div class="nav-group-label">Workspace</div>
+          {#each WORKSPACE_NAV as item (item.key)}
             <a
               class="nav-link {parsedRoute.route === item.key ? 'active' : ''}"
               href="#/{item.key}"
+              aria-current={parsedRoute.route === item.key ? 'page' : undefined}
             >
-              {item.label}
+              <Icon name={item.icon} size={16} />
+              <span>{item.label}</span>
             </a>
           {/each}
-        </nav>
-      </div>
+        </div>
 
-      <div class="topbar-right">
-        <span class="pill" title="Live WebSocket status">
-          <span
-            class="dot {wsState === 'connected'
-              ? 'dot-ok'
-              : wsState === 'connecting'
-                ? 'dot-warn'
-                : 'dot-err'}"
-          ></span>
-          <span class="hide-mobile">
-            {wsState === 'connected' ? 'Live' : wsState === 'connecting' ? 'Syncing' : 'Offline'}
-          </span>
-        </span>
+        <div class="nav-group">
+          <div class="nav-group-label">System</div>
+          {#each SYSTEM_NAV as item (item.key)}
+            <a
+              class="nav-link {parsedRoute.route === item.key ? 'active' : ''}"
+              href="#/{item.key}"
+              aria-current={parsedRoute.route === item.key ? 'page' : undefined}
+            >
+              <Icon name={item.icon} size={16} />
+              <span>{item.label}</span>
+            </a>
+          {/each}
+        </div>
+      </nav>
 
+      <div class="sidebar-footer">
         <button
           type="button"
-          class="pill pill-btn"
+          class="sidebar-action {effectiveStepUpActive ? 'is-active' : ''}"
           title="Passkey step-up verification status"
           onclick={() => {
             if (!effectiveStepUpActive) {
@@ -318,77 +426,238 @@
             }
           }}
         >
+          <span class="sidebar-action-left">
+            <Icon name={effectiveStepUpActive ? 'shield-check' : 'shield'} size={15} />
+            <span>{effectiveStepUpActive ? 'Session Verified' : 'Step-Up Passkey'}</span>
+          </span>
           <span class="dot {effectiveStepUpActive ? 'dot-ok' : 'dot-warn'}"></span>
-          <span>{effectiveStepUpActive ? 'Verified' : 'Step-Up'}</span>
         </button>
 
         {#if pushStatus.supported && pushStatus.serverEnabled}
-          <button
-            type="button"
-            class="pill pill-btn"
-            disabled={pushBusy}
-            title={pushStatus.subscribed ? 'Disable Web Push notifications' : 'Enable Web Push notifications'}
-            onclick={togglePush}
-          >
-            <span class="dot {pushStatus.subscribed ? 'dot-ok' : ''}"></span>
-            <span>{pushStatus.subscribed ? 'Push On' : 'Push Off'}</span>
-          </button>
-
-          {#if pushStatus.subscribed}
+          <div class="push-control-row">
             <button
               type="button"
-              class="btn btn-ghost btn-sm hide-mobile"
+              class="sidebar-action {pushStatus.subscribed ? 'is-active' : ''}"
               disabled={pushBusy}
-              onclick={handleTestPush}
+              title={pushStatus.subscribed ? 'Disable Web Push notifications' : 'Enable Web Push notifications'}
+              onclick={togglePush}
             >
-              Test Push
+              <span class="sidebar-action-left">
+                <Icon name={pushStatus.subscribed ? 'bell' : 'bell-off'} size={15} />
+                <span>{pushStatus.subscribed ? 'Push Active' : 'Enable Push'}</span>
+              </span>
+              <span class="dot {pushStatus.subscribed ? 'dot-ok' : ''}"></span>
             </button>
-          {/if}
+            {#if pushStatus.subscribed}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={pushBusy}
+                title="Send test push notification"
+                onclick={handleTestPush}
+              >
+                Test
+              </button>
+            {/if}
+          </div>
         {/if}
 
-        <button type="button" class="btn btn-ghost btn-sm" onclick={handleLogout}>
-          Logout
-        </button>
-      </div>
-    </header>
+        <div class="sidebar-utility-row">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm util-btn"
+            title={effectiveTheme === 'dark' ? 'Switch to Warm Paper light theme' : 'Switch to Warm Ink dark theme'}
+            onclick={toggleTheme}
+          >
+            <Icon name={effectiveTheme === 'dark' ? 'sun' : 'moon'} size={15} />
+            <span>{effectiveTheme === 'dark' ? 'Light' : 'Dark'}</span>
+          </button>
 
-    <main class="main-content">
-      {#if pushToast}
-        <div class="alert alert-ok" style="margin-bottom: 0.85rem">
-          <span>{pushToast}</span>
-          <button type="button" class="btn btn-ghost btn-sm" onclick={() => (pushToast = null)}>
-            Dismiss
+          <button type="button" class="btn btn-ghost btn-sm util-btn" onclick={handleLogout}>
+            <Icon name="log-out" size={15} />
+            <span>Sign Out</span>
           </button>
         </div>
-      {/if}
+      </div>
+    </aside>
 
-      {#if parsedRoute.route === 'connections'}
-        <Connections routeParams={parsedRoute.params} />
-      {:else if parsedRoute.route === 'threads'}
-        <Threads initialThreadId={parsedRoute.threadId} />
-      {:else if parsedRoute.route === 'coding'}
-        <Coding stepUpActive={effectiveStepUpActive} {stepUpUntilMs} />
-      {:else if parsedRoute.route === 'memory'}
-        <Memory />
-      {:else if parsedRoute.route === 'schedules'}
-        <Schedules />
-      {:else if parsedRoute.route === 'drafts'}
-        <Drafts />
-      {:else if parsedRoute.route === 'devices'}
-        <Devices />
-      {/if}
-    </main>
+    <!-- Main Workspace Column -->
+    <div class="workspace">
+      <!-- Compact Mobile Top Header (<= 860px) -->
+      <header class="mobile-topbar">
+        <div class="mobile-topbar-left">
+          <a class="brand" href="#/threads" aria-label="Hey Computer Home">
+            <span class="brand-mark">&gt;_</span>
+          </a>
+          <span class="mobile-route-name">{activeNavItem.label}</span>
+        </div>
 
+        <div class="mobile-topbar-right">
+          <span
+            class="badge {wsState === 'connected'
+              ? 'badge-ok'
+              : wsState === 'connecting'
+                ? 'badge-warn'
+                : 'badge-err'}"
+            title="Live WebSocket status"
+          >
+            <span class="dot {wsState === 'connected' ? 'dot-pulse' : ''}"></span>
+            {wsState === 'connected' ? 'Live' : wsState === 'connecting' ? 'Sync' : 'Offline'}
+          </span>
+
+          <button
+            type="button"
+            class="btn btn-sm {effectiveStepUpActive ? 'mobile-verified-btn' : ''}"
+            title="Passkey step-up verification status"
+            onclick={() => {
+              if (!effectiveStepUpActive) {
+                void requestStepUpModal('Verify your Passkey to elevate this session for 5 minutes.');
+              }
+            }}
+          >
+            <Icon name={effectiveStepUpActive ? 'shield-check' : 'shield'} size={14} />
+            <span>{effectiveStepUpActive ? 'Verified' : 'Step-Up'}</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="main-content {parsedRoute.route === 'threads' ? 'is-wide' : ''}">
+        {#if pushToast}
+          <div class="alert alert-ok" style="margin-bottom: 1rem">
+            <span class="alert-body">
+              <Icon name="bell" size={15} />
+              <span>{pushToast}</span>
+            </span>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (pushToast = null)}>
+              Dismiss
+            </button>
+          </div>
+        {/if}
+
+        {#if parsedRoute.route === 'connections'}
+          <Connections routeParams={parsedRoute.params} />
+        {:else if parsedRoute.route === 'threads'}
+          <Threads initialThreadId={parsedRoute.threadId} />
+        {:else if parsedRoute.route === 'coding'}
+          <Coding stepUpActive={effectiveStepUpActive} {stepUpUntilMs} />
+        {:else if parsedRoute.route === 'memory'}
+          <Memory />
+        {:else if parsedRoute.route === 'schedules'}
+          <Schedules />
+        {:else if parsedRoute.route === 'drafts'}
+          <Drafts />
+        {:else if parsedRoute.route === 'devices'}
+          <Devices />
+        {/if}
+      </main>
+    </div>
+
+    <!-- Mobile 5-Slot Ergonomic Bottom Nav Bar -->
     <nav class="mobile-nav" aria-label="Mobile navigation">
-      {#each NAV_ITEMS as item (item.key)}
+      {#each MOBILE_PRIMARY_NAV as item (item.key)}
         <a
           class="mobile-nav-link {parsedRoute.route === item.key ? 'active' : ''}"
           href="#/{item.key}"
+          aria-current={parsedRoute.route === item.key ? 'page' : undefined}
         >
-          {item.shortLabel}
+          <Icon name={item.icon} size={19} />
+          <span>{item.mobileLabel}</span>
         </a>
       {/each}
+
+      <button
+        type="button"
+        class="mobile-nav-link {isMoreRouteActive || moreSheetOpen ? 'active' : ''}"
+        aria-expanded={moreSheetOpen}
+        aria-controls="mobile-more-sheet"
+        onclick={() => (moreSheetOpen = !moreSheetOpen)}
+      >
+        <Icon name="more" size={19} />
+        <span>More</span>
+      </button>
     </nav>
+
+    <!-- Mobile "More" Navigation & Controls Sheet -->
+    {#if moreSheetOpen}
+      <div
+        class="mobile-sheet-backdrop"
+        role="presentation"
+        onclick={(e) => {
+          if (e.target === e.currentTarget) moreSheetOpen = false;
+        }}
+      >
+        <div
+          id="mobile-more-sheet"
+          class="mobile-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label="More navigation and session controls"
+        >
+          <div class="row-between">
+            <span class="section-kicker">System &amp; Session</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-icon"
+              aria-label="Close menu"
+              onclick={() => (moreSheetOpen = false)}
+            >
+              <Icon name="x" size={16} />
+            </button>
+          </div>
+
+          <div class="sheet-nav-grid">
+            {#each MOBILE_MORE_NAV as item (item.key)}
+              <a
+                class="sheet-nav-tile {parsedRoute.route === item.key ? 'active' : ''}"
+                href="#/{item.key}"
+                onclick={() => (moreSheetOpen = false)}
+              >
+                <Icon name={item.icon} size={18} />
+                <span>{item.label}</span>
+              </a>
+            {/each}
+          </div>
+
+          <div class="sheet-controls">
+            {#if pushStatus.supported && pushStatus.serverEnabled}
+              <div class="row">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  style="flex: 1"
+                  disabled={pushBusy}
+                  onclick={togglePush}
+                >
+                  <Icon name={pushStatus.subscribed ? 'bell' : 'bell-off'} size={15} />
+                  <span>{pushStatus.subscribed ? 'Disable Push' : 'Enable Push'}</span>
+                </button>
+                {#if pushStatus.subscribed}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={pushBusy}
+                    onclick={handleTestPush}
+                  >
+                    Test Push
+                  </button>
+                {/if}
+              </div>
+            {/if}
+
+            <div class="row">
+              <button type="button" class="btn btn-sm" style="flex: 1" onclick={toggleTheme}>
+                <Icon name={effectiveTheme === 'dark' ? 'sun' : 'moon'} size={15} />
+                <span>{effectiveTheme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
+              </button>
+              <button type="button" class="btn btn-danger btn-sm" style="flex: 1" onclick={handleLogout}>
+                <Icon name="log-out" size={15} />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    {/if}
   </div>
 
   <StepUpModal
@@ -397,3 +666,83 @@
     onComplete={handleStepUpComplete}
   />
 {/if}
+
+<style>
+  .boot-heading {
+    margin: 0;
+    font-size: 1.15rem;
+    font-weight: 650;
+  }
+
+  .boot-loading {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 2rem;
+    text-align: center;
+  }
+
+  .push-control-row {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .push-control-row .sidebar-action {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .util-btn {
+    flex: 1;
+    justify-content: center;
+  }
+
+  .mobile-verified-btn {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+
+  .sheet-nav-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.55rem;
+  }
+
+  .sheet-nav-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    padding: 0.85rem 0.5rem;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  .sheet-nav-tile:hover {
+    text-decoration: none;
+    background: var(--bg-hover);
+  }
+
+  .sheet-nav-tile.active {
+    background: var(--accent-bg);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .sheet-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+</style>

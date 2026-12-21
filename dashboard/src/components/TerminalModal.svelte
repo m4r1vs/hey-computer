@@ -3,6 +3,7 @@
   import { Terminal } from '@xterm/xterm';
   import { FitAddon } from '@xterm/addon-fit';
   import '@xterm/xterm/css/xterm.css';
+  import Icon from './Icon.svelte';
   import { ApiError, ensureStepUp, getStepUpUntilMs, rpc } from '../lib/api';
   import { buildWsUrl } from '../lib/ws';
   import type { PtyServerControl } from '../lib/types';
@@ -192,24 +193,36 @@
   }
 
   onMount(() => {
+    // Full 16-color Flexoki Dark ANSI palette (all colors >= 5.74:1 on #0d0c0b)
     const t = new Terminal({
       cursorBlink: true,
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
       fontSize: 13,
+      lineHeight: 1.28,
       scrollback: 5000,
       theme: {
-        background: '#100f0f',
-        foreground: '#cecdc3',
-        cursor: '#879a39',
-        selectionBackground: '#343331',
-        black: '#100f0f',
-        red: '#d14d41',
-        green: '#879a39',
-        yellow: '#d0a215',
-        blue: '#4385be',
-        magenta: '#ce5d97',
-        cyan: '#3aa99f',
-        white: '#cecdc3',
+        background: '#0d0c0b',
+        foreground: '#f0eee6',
+        cursor: '#a5ba52',
+        cursorAccent: '#0d0c0b',
+        selectionBackground: '#383531',
+        selectionForeground: '#f0eee6',
+        black: '#191816',
+        red: '#e66b60',
+        green: '#a5ba52',
+        yellow: '#e0b32b',
+        blue: '#6da8e0',
+        magenta: '#dc77ac',
+        cyan: '#4cc4b8',
+        white: '#d5d2c7',
+        brightBlack: '#8e8b82',
+        brightRed: '#f59087',
+        brightGreen: '#c4d973',
+        brightYellow: '#f2cc59',
+        brightBlue: '#8dc4f5',
+        brightMagenta: '#eb9ac4',
+        brightCyan: '#6ed8ce',
+        brightWhite: '#f5f3ec',
       },
     });
     const fit = new FitAddon();
@@ -267,21 +280,29 @@
     aria-modal="true"
     aria-labelledby="term-modal-title"
   >
-    <div class="modal-header">
-      <div class="row">
-        <h2 id="term-modal-title">Terminal Takeover</h2>
-        <span class="badge badge-muted mono">{sessionId}</span>
-        {#if connState === 'connected'}
-          <span class="badge badge-ok"><span class="dot"></span>Attached</span>
-        {:else if connState === 'connecting'}
-          <span class="badge badge-warn"><span class="dot"></span>Connecting…</span>
-        {:else if connState === 'exited'}
-          <span class="badge badge-info">Exited ({exitCode ?? '?'})</span>
-        {:else if connState === 'error'}
-          <span class="badge badge-err">Error</span>
-        {:else}
-          <span class="badge badge-muted">Disconnected</span>
-        {/if}
+    <div class="modal-header term-header">
+      <div class="term-title-group">
+        <span class="term-icon" aria-hidden="true">
+          <Icon name="terminal" size={16} />
+        </span>
+        <div class="term-title-text">
+          <div class="row">
+            <h2 id="term-modal-title">Terminal Takeover</h2>
+            <span class="chip mono tabular">{sessionId}</span>
+            {#if connState === 'connected'}
+              <span class="badge badge-ok"><span class="dot dot-pulse"></span>Attached</span>
+            {:else if connState === 'connecting'}
+              <span class="badge badge-warn"><span class="dot"></span>Connecting…</span>
+            {:else if connState === 'exited'}
+              <span class="badge badge-info">Exited ({exitCode ?? '?'})</span>
+            {:else if connState === 'error'}
+              <span class="badge badge-err">Error</span>
+            {:else}
+              <span class="badge badge-muted">Disconnected</span>
+            {/if}
+          </div>
+          <div class="xs muted term-subtitle">{title}</div>
+        </div>
       </div>
 
       <div class="row">
@@ -291,19 +312,26 @@
           disabled={connState === 'connecting'}
           onclick={() => connectPty(false)}
         >
-          Reconnect
+          <Icon name="refresh" size={14} />
+          <span>Reconnect</span>
         </button>
-        <button type="button" class="btn btn-sm btn-ghost" onclick={onClose}>
-          Close
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close terminal"
+          onclick={onClose}
+        >
+          <Icon name="x" size={16} />
         </button>
       </div>
     </div>
 
-    <div class="xs muted">{title}</div>
-
     {#if errorMsg}
       <div class="alert alert-err">
-        <span>{errorMsg}</span>
+        <span class="alert-body">
+          <Icon name="alert" size={15} />
+          <span>{errorMsg}</span>
+        </span>
         <button
           type="button"
           class="btn btn-sm"
@@ -316,10 +344,9 @@
 
     <div class="xterm-stage" bind:this={containerEl}></div>
 
-    <div class="row-between handback-bar">
+    <div class="handback-bar">
       <input
-        class="input"
-        style="flex: 1; min-width: 200px"
+        class="input handback-input"
         type="text"
         placeholder="Optional handback instruction for the assistant…"
         bind:value={handbackPrompt}
@@ -327,11 +354,12 @@
       />
       <button
         type="button"
-        class="btn btn-primary btn-sm"
+        class="btn btn-primary"
         disabled={handbackBusy}
         onclick={handleHandback}
       >
-        {handbackBusy ? 'Handing back…' : 'Handback to Assistant'}
+        <Icon name="send" size={14} />
+        <span>{handbackBusy ? 'Handing back…' : 'Handback to Assistant'}</span>
       </button>
     </div>
   </div>
@@ -339,22 +367,67 @@
 
 <style>
   .term-modal {
-    max-width: 1040px;
-    padding: 1rem;
+    max-width: 1080px;
+    padding: 1.1rem 1.2rem;
+  }
+
+  .term-header {
+    align-items: flex-start;
+  }
+
+  .term-title-group {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+
+  .term-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--accent-text);
+    flex-shrink: 0;
+  }
+
+  .term-title-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  .term-subtitle {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .xterm-stage {
     width: 100%;
     height: min(62dvh, 560px);
     min-height: 280px;
-    background: #100f0f;
+    background: #0d0c0b;
     border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
-    padding: 6px;
+    border-radius: var(--radius-md);
+    padding: 8px;
     overflow: hidden;
   }
 
   .handback-bar {
-    gap: 0.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    padding-top: 0.25rem;
+  }
+
+  .handback-input {
+    flex: 1 1 240px;
   }
 </style>

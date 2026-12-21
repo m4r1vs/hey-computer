@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import TerminalModal from '../components/TerminalModal.svelte';
   import { ApiError, rpc } from '../lib/api';
   import { formatRelativeTime } from '../lib/format';
@@ -51,6 +52,9 @@
   let unsubWs: (() => void) | null = null;
 
   let codingHosts = $derived(hosts.filter((h) => h.online && h.capabilities.coding));
+  let runningCount = $derived(
+    sessions.filter((s) => s.status === 'running' || s.status === 'handed_off').length
+  );
 
   async function loadData() {
     error = null;
@@ -199,10 +203,6 @@
     return 'local';
   }
 
-  function targetBadgeClass(s: DiscoveredCodingSession): string {
-    return s.target_host === 'sandbox' || s.sandbox_id ? 'badge-purple' : 'badge-cyan';
-  }
-
   function statusBadgeClass(status: string): string {
     switch (status) {
       case 'running':
@@ -234,12 +234,12 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
       <h1 class="page-title">Coding Sessions</h1>
       <p class="page-subtitle">
-        Manage local host-node and server sandbox coding sessions with live xterm.js PTY takeover.
+        Orchestrated local host-node and server sandbox sessions with live PTY takeover.
       </p>
     </div>
     <div class="row">
@@ -248,15 +248,22 @@
         class="btn btn-primary btn-sm"
         onclick={() => (showStartForm = !showStartForm)}
       >
-        {showStartForm ? 'Hide Form' : '+ Start Coding Session'}
+        <Icon name={showStartForm ? 'x' : 'plus'} size={14} />
+        <span>{showStartForm ? 'Close Form' : 'Start Session'}</span>
       </button>
-      <button type="button" class="btn btn-sm" onclick={loadData}>Refresh</button>
+      <button type="button" class="btn btn-sm" onclick={loadData}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
+      </button>
     </div>
   </div>
 
   {#if notice}
     <div class="alert alert-ok">
-      <span>{notice}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{notice}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (notice = null)}>
         Dismiss
       </button>
@@ -265,7 +272,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -274,13 +284,20 @@
 
   {#each warnings as warn, idx (idx)}
     <div class="alert alert-warn">
-      <span>{warn}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{warn}</span>
+      </span>
     </div>
   {/each}
 
   {#if showStartForm}
     <form class="card stack" onsubmit={handleStart}>
-      <strong class="small">Start Orchestrated Coding Session</strong>
+      <div class="row-between">
+        <span class="section-kicker">Launch Orchestrated Coding Session</span>
+        <span class="xs muted tabular">{codingHosts.length} online host(s)</span>
+      </div>
+
       <div class="form-grid">
         <div class="field">
           <label for="coding-target">Target</label>
@@ -289,7 +306,9 @@
             <option value="sandbox">sandbox</option>
             <option value="local">local</option>
             {#each codingHosts as host (host.device_id)}
-              <option value="local:{host.name}">local:{host.name} ({host.location_tag || host.platform})</option>
+              <option value="local:{host.name}">
+                local:{host.name} ({host.location_tag || host.platform})
+              </option>
             {/each}
           </select>
         </div>
@@ -303,7 +322,7 @@
         </div>
 
         <div class="field">
-          <label for="coding-repo">Repo Slug (for sandbox or repo lookup)</label>
+          <label for="coding-repo">Repo Slug (optional)</label>
           <input
             id="coding-repo"
             class="input mono"
@@ -314,7 +333,7 @@
         </div>
 
         <div class="field">
-          <label for="coding-cwd">Working Directory (optional for local)</label>
+          <label for="coding-cwd">Working Directory (optional)</label>
           <input
             id="coding-cwd"
             class="input mono"
@@ -348,117 +367,152 @@
         ></textarea>
       </div>
 
-      <div class="row" style="justify-content: flex-end">
+      <div class="modal-footer" style="padding-top: 0.65rem">
         <button type="button" class="btn btn-sm" onclick={() => (showStartForm = false)}>
           Cancel
         </button>
-        <button type="submit" class="btn btn-primary btn-sm" disabled={startBusy || !startPrompt.trim()}>
-          {startBusy ? 'Starting…' : 'Launch Session'}
+        <button
+          type="submit"
+          class="btn btn-primary btn-sm"
+          disabled={startBusy || !startPrompt.trim()}
+        >
+          <Icon name="play" size={13} />
+          <span>{startBusy ? 'Starting…' : 'Launch Session'}</span>
         </button>
       </div>
     </form>
   {/if}
 
   {#if loading}
-    <div class="card muted">Discovering coding sessions…</div>
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Discovering coding sessions…</p>
+    </div>
   {:else if sessions.length === 0}
-    <div class="card muted">No coding sessions found.</div>
+    <div class="empty-card">
+      <span class="empty-card-icon"><Icon name="terminal" size={18} /></span>
+      <p class="empty-card-title">No coding sessions found</p>
+      <p class="empty-card-desc">
+        Launch a local host-node or sandbox session above to stream live output and attach via PTY.
+      </p>
+    </div>
   {:else}
+    <div class="summary-strip">
+      <span class="chip mono tabular">{sessions.length} session(s)</span>
+      {#if runningCount > 0}
+        <span class="badge badge-info tabular">
+          <span class="dot dot-pulse"></span>
+          {runningCount} active
+        </span>
+      {/if}
+      <span class="chip mono tabular">{codingHosts.length} coding host(s) online</span>
+    </div>
+
     <div class="stack">
       {#each sessions as s (s.managed?.id ?? `${s.target_host}:${s.session_id}`)}
-        <article class="card stack">
+        <article class="card session-card">
           <div class="row-between">
-            <div class="row">
-              <strong>{s.title || s.managed?.id || s.session_id}</strong>
-              <span class="badge {targetBadgeClass(s)}">{targetLabel(s)}</span>
-              <span class="badge badge-muted mono">{s.cli}</span>
-              <span class="badge {statusBadgeClass(s.status)}">{s.status.replace('_', ' ')}</span>
+            <div class="row" style="gap: 0.45rem">
+              <strong class="session-title">{s.title || s.managed?.id || s.session_id}</strong>
+              <span class="badge {statusBadgeClass(s.status)}">
+                <span class="dot {s.status === 'running' ? 'dot-pulse' : ''}"></span>
+                {s.status.replace('_', ' ')}
+              </span>
+              <span class="chip mono">{targetLabel(s)}</span>
+              <span class="chip mono">{s.cli}</span>
               {#if s.project_slug}
-                <span class="badge badge-info">{s.project_slug}</span>
+                <span class="chip mono">{s.project_slug}</span>
               {/if}
             </div>
-            <span class="xs dim">{formatRelativeTime(s.updated_at_ms)}</span>
+            <span class="xs muted tabular">{formatRelativeTime(s.updated_at_ms)}</span>
           </div>
 
-          <div class="row-between xs muted">
-            <span class="mono">{s.cwd}</span>
-            <span class="mono">{s.managed?.id ?? s.session_id}</span>
+          <div class="session-path-bar xs mono">
+            <span class="session-cwd">
+              <Icon name="folder" size={13} />
+              <span>{s.cwd}</span>
+            </span>
+            <span class="muted tabular">{s.managed?.id ?? s.session_id}</span>
           </div>
 
           {#if s.managed?.last_summary}
-            <p class="small muted" style="margin: 0">{s.managed.last_summary}</p>
+            <p class="small secondary" style="margin: 0">{s.managed.last_summary}</p>
           {/if}
 
-          <div class="row">
-            {#if s.managed}
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                onclick={() =>
-                  s.managed &&
-                  (terminalSession = {
-                    id: s.managed.id,
-                    title: s.title || s.managed.id,
-                  })}
-              >
-                Open Terminal (PTY)
-              </button>
+          <div class="session-actions">
+            <div class="row">
+              {#if s.managed}
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onclick={() =>
+                    s.managed &&
+                    (terminalSession = {
+                      id: s.managed.id,
+                      title: s.title || s.managed.id,
+                    })}
+                >
+                  <Icon name="terminal" size={14} />
+                  <span>Open Terminal (PTY)</span>
+                </button>
 
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={outputLoadingId === s.managed.id}
-                onclick={() => viewOutput(s)}
-              >
-                {outputLoadingId === s.managed.id ? 'Loading…' : 'Output'}
-              </button>
-
-              <button
-                type="button"
-                class="btn btn-sm"
-                onclick={() =>
-                  s.managed &&
-                  (sendSessionId = sendSessionId === s.managed.id ? null : s.managed.id)}
-              >
-                Follow-up
-              </button>
-
-              {#if s.status === 'handed_off'}
                 <button
                   type="button"
                   class="btn btn-sm"
-                  disabled={actionBusyId === s.managed.id}
-                  onclick={() => s.managed && handleHandback(s.managed.id)}
+                  disabled={outputLoadingId === s.managed.id}
+                  onclick={() => viewOutput(s)}
                 >
-                  Handback
+                  {outputLoadingId === s.managed.id ? 'Loading…' : 'Output'}
                 </button>
-              {/if}
 
-              {#if s.status !== 'stopped' && s.status !== 'failed'}
                 <button
                   type="button"
-                  class="btn btn-danger btn-sm"
-                  disabled={actionBusyId === s.managed.id}
-                  onclick={() => s.managed && handleStop(s.managed.id)}
+                  class="btn btn-sm"
+                  onclick={() =>
+                    s.managed &&
+                    (sendSessionId = sendSessionId === s.managed.id ? null : s.managed.id)}
                 >
-                  Stop
+                  Follow-up
+                </button>
+
+                {#if s.status === 'handed_off'}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={actionBusyId === s.managed.id}
+                    onclick={() => s.managed && handleHandback(s.managed.id)}
+                  >
+                    Handback
+                  </button>
+                {/if}
+              {:else}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={outputLoadingId === s.session_id}
+                  onclick={() => viewOutput(s)}
+                >
+                  Output
                 </button>
               {/if}
-            {:else}
+            </div>
+
+            {#if s.managed && s.status !== 'stopped' && s.status !== 'failed'}
               <button
                 type="button"
-                class="btn btn-sm"
-                disabled={outputLoadingId === s.session_id}
-                onclick={() => viewOutput(s)}
+                class="btn btn-danger btn-sm"
+                disabled={actionBusyId === s.managed.id}
+                onclick={() => s.managed && handleStop(s.managed.id)}
               >
-                Output
+                <Icon name="stop" size={13} />
+                <span>Stop</span>
               </button>
             {/if}
           </div>
 
           {#if s.managed && sendSessionId === s.managed.id}
             <form
-              class="row"
+              class="followup-bar"
               onsubmit={(e) => {
                 e.preventDefault();
                 if (s.managed) void sendFollowup(s.managed.id);
@@ -466,7 +520,7 @@
             >
               <input
                 class="input"
-                style="flex: 1"
+                style="flex: 1 1 220px"
                 type="text"
                 placeholder="Send follow-up prompt to session…"
                 bind:value={sendPrompt}
@@ -477,7 +531,8 @@
                 class="btn btn-primary btn-sm"
                 disabled={actionBusyId === s.managed.id || !sendPrompt.trim()}
               >
-                Send
+                <Icon name="send" size={13} />
+                <span>Send</span>
               </button>
             </form>
           {/if}
@@ -489,7 +544,13 @@
 
 <!-- Output Viewer Modal -->
 {#if outputModal}
-  <div class="modal-backdrop" role="presentation">
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) outputModal = null;
+    }}
+  >
     <div class="modal modal-wide stack" role="dialog" aria-modal="true" aria-labelledby="output-title">
       <div class="modal-header">
         <div class="row">
@@ -498,13 +559,18 @@
             <span class="badge badge-warn">Truncated</span>
           {/if}
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (outputModal = null)}>
-          Close
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={() => (outputModal = null)}
+        >
+          <Icon name="x" size={16} />
         </button>
       </div>
 
       {#if outputModal.lastOutputPath}
-        <div class="xs dim mono">{outputModal.lastOutputPath}</div>
+        <div class="xs muted mono">{outputModal.lastOutputPath}</div>
       {/if}
 
       <pre class="code-box output-pre">{outputModal.text || '(No output recorded yet.)'}</pre>
@@ -528,10 +594,69 @@
 {/if}
 
 <style>
+  .summary-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
   .form-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 0.8rem;
+  }
+
+  .session-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.72rem;
+  }
+
+  .session-title {
+    font-size: 0.96rem;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .session-path-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.68rem;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .session-cwd {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    word-break: break-all;
+  }
+
+  .session-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .followup-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .output-pre {

@@ -9,7 +9,7 @@
 
   let { value, label = 'QR Code', sizePx = 220 }: Props = $props();
 
-  const QUIET_ZONE = 2;
+  const QUIET_ZONE = 3;
 
   let result = $derived.by((): { matrix: QrMatrix | null; error: string | null } => {
     try {
@@ -65,10 +65,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 8px;
+    padding: 10px;
     background: #ffffff;
-    border-radius: 10px;
+    border-radius: 12px;
     border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-md);
     box-sizing: content-box;
   }
 

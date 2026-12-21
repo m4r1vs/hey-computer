@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import QrCode from '../components/QrCode.svelte';
   import {
     ApiError,
@@ -18,12 +19,25 @@
     formatRelativeTime,
     isSafeHttpUrl,
   } from '../lib/format';
-  import type { IntegrationState, IntegrationStatus, PairEvent } from '../lib/types';
+  import type { IntegrationId, IntegrationState, IntegrationStatus, PairEvent } from '../lib/types';
   import { dashboardWs } from '../lib/ws';
 
   interface Props {
     routeParams: URLSearchParams;
   }
+
+  interface IntegrationGroup {
+    id: string;
+    label: string;
+    items: IntegrationStatus[];
+  }
+
+  const GROUP_DEFS: ReadonlyArray<{ id: string; label: string; ids: ReadonlyArray<IntegrationId> }> = [
+    { id: 'ai', label: 'AI Agents & Models', ids: ['agy', 'claude'] },
+    { id: 'services', label: 'Connected Services', ids: ['google_workspace', 'linear', 'spotify', 'mcp_slack'] },
+    { id: 'bridges', label: 'Read-Only Messengers', ids: ['whatsapp', 'signal'] },
+    { id: 'infra', label: 'Vault, Devices & Network', ids: ['obsidian', 'tablet', 'vpn_gitlab'] },
+  ];
 
   let { routeParams }: Props = $props();
 
@@ -33,6 +47,7 @@
   let error = $state<string | null>(null);
   let toast = $state<string | null>(null);
   let nowMs = $state(Date.now());
+  let filterMode = $state<'all' | 'attention' | 'ok'>('all');
 
   // Agy 2-step modal state
   let agyModalOpen = $state(false);
@@ -69,6 +84,54 @@
 
   let clockTimer: ReturnType<typeof setInterval> | null = null;
   let unsubWs: (() => void) | null = null;
+
+  let counts = $derived.by(() => {
+    let ok = 0;
+    let attention = 0;
+    let warn = 0;
+    let offline = 0;
+    for (const item of integrations) {
+      if (item.state === 'ok') ok += 1;
+      else if (item.state === 'auth_required') attention += 1;
+      else if (item.state === 'warn') warn += 1;
+      else if (item.state === 'offline') offline += 1;
+    }
+    return {
+      total: integrations.length,
+      ok,
+      attention,
+      warn,
+      offline,
+      needsCare: attention + warn + offline,
+    };
+  });
+
+  let groupedIntegrations = $derived.by((): IntegrationGroup[] => {
+    const filtered = integrations.filter((item) => {
+      if (filterMode === 'ok') return item.state === 'ok';
+      if (filterMode === 'attention') return item.state !== 'ok' && item.state !== 'unconfigured';
+      return true;
+    });
+
+    const assigned = new Set<string>();
+    const groups: IntegrationGroup[] = [];
+
+    for (const def of GROUP_DEFS) {
+      const matched = def.ids
+        .map((id) => filtered.find((it) => it.id === id))
+        .filter((it): it is IntegrationStatus => Boolean(it));
+      for (const it of matched) assigned.add(it.id);
+      if (matched.length > 0) {
+        groups.push({ id: def.id, label: def.label, items: matched });
+      }
+    }
+
+    const leftovers = filtered.filter((it) => !assigned.has(it.id));
+    if (leftovers.length > 0) {
+      groups.push({ id: 'other', label: 'Other Integrations', items: leftovers });
+    }
+    return groups;
+  });
 
   $effect(() => {
     const oauthState = routeParams.get('oauth');
@@ -119,6 +182,19 @@
       case 'unconfigured':
       default:
         return 'badge-muted';
+    }
+  }
+
+  function cardAccentClass(state: IntegrationState): string {
+    switch (state) {
+      case 'auth_required':
+        return 'accent-auth';
+      case 'offline':
+        return 'accent-err';
+      case 'warn':
+        return 'accent-warn';
+      default:
+        return '';
     }
   }
 
@@ -480,27 +556,31 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
-      <h1 class="page-title">Connections Hub</h1>
+      <h1 class="page-title">Connections</h1>
       <p class="page-subtitle">
-        Live credential health, OAuth PKCE setup, read-only messenger pairing, and vault status.
+        Live credential health, OAuth PKCE flows, read-only messenger bridges, and vault status.
       </p>
     </div>
     <button
       type="button"
-      class="btn"
+      class="btn btn-sm"
       disabled={refreshing}
       onclick={() => loadHealth(true)}
     >
-      {refreshing ? 'Refreshing…' : 'Refresh Health'}
+      <Icon name="refresh" size={14} />
+      <span>{refreshing ? 'Refreshing…' : 'Refresh Health'}</span>
     </button>
   </div>
 
   {#if toast}
     <div class="alert alert-ok">
-      <span>{toast}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{toast}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (toast = null)}>
         Dismiss
       </button>
@@ -509,7 +589,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -517,57 +600,135 @@
   {/if}
 
   {#if loading}
-    <div class="card muted">Probing all 11 integrations…</div>
-  {:else}
-    <div class="card-grid">
-      {#each integrations as item (item.id)}
-        <article class="card stack integration-card">
-          <div class="row-between">
-            <div class="row">
-              <strong class="card-title">{item.name}</strong>
-              {#if item.id === 'whatsapp' || item.id === 'signal'}
-                <span class="badge badge-cyan">Read-Only (SEC-9)</span>
-              {/if}
-            </div>
-            <span class="badge {stateBadgeClass(item.state)}">
-              <span class="dot"></span>
-              {stateLabel(item.state)}
-            </span>
-          </div>
-
-          <p class="small muted" style="margin: 0">{item.summary}</p>
-
-          <div class="row-between xs dim">
-            <span>Checked {formatRelativeTime(item.last_checked_ms, nowMs)}</span>
-            {#if formatExpiryCountdown(item.expires_at_ms, nowMs)}
-              <span class="mono">{formatExpiryCountdown(item.expires_at_ms, nowMs)}</span>
-            {/if}
-          </div>
-
-          <div class="card-actions row">
-            {#if item.action_kind === 'external_link' && isSafeHttpUrl(item.action_url)}
-              <a
-                class="btn btn-sm"
-                href={item.action_url}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                {actionButtonLabel(item)} ↗
-              </a>
-            {:else if item.action_kind !== 'none'}
-              <button
-                type="button"
-                class="btn btn-sm {item.state === 'auth_required' ? 'btn-primary' : ''}"
-                disabled={oauthBusyId === item.id}
-                onclick={() => triggerAction(item)}
-              >
-                {oauthBusyId === item.id ? 'Redirecting…' : actionButtonLabel(item)}
-              </button>
-            {/if}
-          </div>
-        </article>
-      {/each}
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Probing integrations…</p>
     </div>
+  {:else}
+    <!-- Health Summary & Filter Toolbar -->
+    <div class="health-bar">
+      <div class="health-metrics">
+        <span class="badge badge-ok tabular">
+          <span class="dot"></span>
+          {counts.ok} Healthy
+        </span>
+        {#if counts.attention > 0}
+          <span class="badge badge-auth tabular">
+            <span class="dot"></span>
+            {counts.attention} Auth Required
+          </span>
+        {/if}
+        {#if counts.warn > 0}
+          <span class="badge badge-warn tabular">
+            <span class="dot"></span>
+            {counts.warn} Warning
+          </span>
+        {/if}
+        {#if counts.offline > 0}
+          <span class="badge badge-err tabular">
+            <span class="dot"></span>
+            {counts.offline} Offline
+          </span>
+        {/if}
+      </div>
+
+      <div class="segmented" role="tablist" aria-label="Filter integrations by health">
+        <button
+          type="button"
+          class="segmented-btn {filterMode === 'all' ? 'active' : ''}"
+          onclick={() => (filterMode = 'all')}
+        >
+          All ({counts.total})
+        </button>
+        <button
+          type="button"
+          class="segmented-btn {filterMode === 'attention' ? 'active' : ''}"
+          onclick={() => (filterMode = 'attention')}
+        >
+          Attention ({counts.needsCare})
+        </button>
+        <button
+          type="button"
+          class="segmented-btn {filterMode === 'ok' ? 'active' : ''}"
+          onclick={() => (filterMode = 'ok')}
+        >
+          Healthy ({counts.ok})
+        </button>
+      </div>
+    </div>
+
+    {#if groupedIntegrations.length === 0}
+      <div class="empty-card">
+        <span class="empty-card-icon"><Icon name="check" size={18} /></span>
+        <p class="empty-card-title">All clear</p>
+        <p class="empty-card-desc">No integrations match the selected health filter.</p>
+      </div>
+    {:else}
+      {#each groupedIntegrations as group (group.id)}
+        <section class="stack">
+          <div class="section-heading">
+            <h2 class="section-kicker">{group.label}</h2>
+            <span class="xs muted mono tabular">{group.items.length}</span>
+          </div>
+
+          <div class="card-grid">
+            {#each group.items as item (item.id)}
+              <article class="card integration-card {cardAccentClass(item.state)}">
+                <div class="integration-top">
+                  <div class="integration-title-col">
+                    <strong class="card-title">{item.name}</strong>
+                    {#if item.id === 'whatsapp' || item.id === 'signal'}
+                      <span class="badge badge-cyan">Read-Only · SEC-9</span>
+                    {/if}
+                  </div>
+                  <span class="badge {stateBadgeClass(item.state)}">
+                    <span class="dot"></span>
+                    {stateLabel(item.state)}
+                  </span>
+                </div>
+
+                <p class="small secondary integration-summary">{item.summary}</p>
+
+                <div class="integration-footer">
+                  <div class="integration-meta xs muted tabular">
+                    <span>Checked {formatRelativeTime(item.last_checked_ms, nowMs)}</span>
+                    {#if formatExpiryCountdown(item.expires_at_ms, nowMs)}
+                      <span class="mono">{formatExpiryCountdown(item.expires_at_ms, nowMs)}</span>
+                    {/if}
+                  </div>
+
+                  <div class="row">
+                    {#if item.action_kind === 'external_link' && isSafeHttpUrl(item.action_url)}
+                      <a
+                        class="btn btn-sm"
+                        href={item.action_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <span>{actionButtonLabel(item)}</span>
+                        <Icon name="external" size={13} />
+                      </a>
+                    {:else if item.action_kind !== 'none'}
+                      <button
+                        type="button"
+                        class="btn btn-sm {item.state === 'auth_required' ? 'btn-primary' : ''}"
+                        disabled={oauthBusyId === item.id}
+                        onclick={() => triggerAction(item)}
+                      >
+                        {#if item.action_kind === 'qr_pair' || item.action_kind === 'tablet_code'}
+                          <Icon name="qr" size={13} />
+                        {/if}
+                        <span>{oauthBusyId === item.id ? 'Redirecting…' : actionButtonLabel(item)}</span>
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              </article>
+            {/each}
+          </div>
+        </section>
+      {/each}
+    {/if}
   {/if}
 </div>
 
@@ -577,15 +738,30 @@
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="agy-modal-title">
       <div class="modal-header">
         <h2 id="agy-modal-title">Antigravity (agy) Headless Login</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={closeAgyModal}>Close</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeAgyModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
       </div>
 
       {#if agyError}
-        <div class="alert alert-err">{agyError}</div>
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{agyError}</span>
+          </span>
+        </div>
       {/if}
 
       {#if agyBusy && !agyAuthorizeUrl}
-        <p class="muted small">Starting <code>agy login --no-browser</code> and waiting for URL…</p>
+        <div class="row secondary small" style="padding: 0.75rem 0">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Starting <code>agy login --no-browser</code> and waiting for URL…</span>
+        </div>
       {:else if agyAuthorizeUrl}
         <div class="stack">
           <div class="field">
@@ -599,7 +775,8 @@
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  Open Sign-In Page ↗
+                  <span>Open Sign-In Page</span>
+                  <Icon name="external" size={13} />
                 </a>
               {/if}
               <button
@@ -607,7 +784,8 @@
                 class="btn btn-sm"
                 onclick={() => agyAuthorizeUrl && copyText(agyAuthorizeUrl, 'authorization URL')}
               >
-                Copy URL
+                <Icon name="copy" size={13} />
+                <span>Copy URL</span>
               </button>
             </div>
           </div>
@@ -627,7 +805,7 @@
                 required
               />
             </div>
-            <div class="row" style="justify-content: flex-end">
+            <div class="modal-footer">
               <button type="button" class="btn" disabled={agyBusy} onclick={closeAgyModal}>
                 Cancel
               </button>
@@ -648,15 +826,27 @@
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="claude-modal-title">
       <div class="modal-header">
         <h2 id="claude-modal-title">Update Claude Code OAuth Token</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={closeClaudeModal}>Close</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeClaudeModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
       </div>
 
-      <p class="small muted" style="margin: 0">
+      <p class="small secondary" style="margin: 0">
         The token is written atomically with mode <code>0600</code> and never logged or echoed back.
       </p>
 
       {#if claudeError}
-        <div class="alert alert-err">{claudeError}</div>
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{claudeError}</span>
+          </span>
+        </div>
       {/if}
 
       <form class="stack" onsubmit={submitClaudeToken}>
@@ -674,7 +864,7 @@
             required
           />
         </div>
-        <div class="row" style="justify-content: flex-end">
+        <div class="modal-footer">
           <button type="button" class="btn" disabled={claudeBusy} onclick={closeClaudeModal}>
             Cancel
           </button>
@@ -696,21 +886,27 @@
           <h2 id="qr-modal-title">
             Pair {qrModalPlatform === 'whatsapp' ? 'WhatsApp' : 'Signal'}
           </h2>
-          <span class="badge badge-cyan">Read-Only (SEC-9)</span>
+          <span class="badge badge-cyan">Read-Only · SEC-9</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={cancelAndCloseQrModal}>
-          Close
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={cancelAndCloseQrModal}
+        >
+          <Icon name="x" size={16} />
         </button>
       </div>
 
       <p class="xs muted" style="margin: 0">
-        This linked-device bridge is strictly read-only (`SEC-9`) and never sends outgoing messages.
+        This linked-device bridge is strictly read-only (<code>SEC-9</code>) and never sends
+        outgoing messages.
       </p>
 
       <div class="row-between small">
-        <span>{qrMessage}</span>
+        <span class="secondary">{qrMessage}</span>
         {#if qrStatus === 'starting' || qrStatus === 'qr'}
-          <span class="badge badge-warn mono">{qrSecondsLeft}s</span>
+          <span class="badge badge-warn mono tabular">{qrSecondsLeft}s</span>
         {/if}
       </div>
 
@@ -724,7 +920,7 @@
         <div class="alert alert-err">{qrMessage}</div>
       {/if}
 
-      <div class="row" style="justify-content: flex-end">
+      <div class="modal-footer">
         {#if qrStatus === 'starting' || qrStatus === 'qr'}
           <button
             type="button"
@@ -757,24 +953,35 @@
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="tablet-modal-title">
       <div class="modal-header">
         <h2 id="tablet-modal-title">Tablet Pairing Code</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={closeTabletModal}>Close</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeTabletModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
       </div>
 
       {#if tabletBusy}
-        <p class="muted small">Generating single-use tablet pairing code…</p>
+        <div class="row secondary small" style="padding: 0.75rem 0">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Generating single-use tablet pairing code…</span>
+        </div>
       {:else if tabletError}
         <div class="alert alert-err">{tabletError}</div>
       {:else if tabletCode}
         <div class="stack" style="align-items: center">
           <div class="code-box tablet-code">{tabletCode}</div>
           <QrCode value={tabletCode} label="Tablet pairing code QR" sizePx={200} />
-          <div class="row">
+          <div class="modal-footer" style="width: 100%">
             <button
               type="button"
               class="btn btn-sm"
               onclick={() => tabletCode && copyText(tabletCode, 'pairing code')}
             >
-              Copy Code
+              <Icon name="copy" size={13} />
+              <span>Copy Code</span>
             </button>
             <button type="button" class="btn btn-primary btn-sm" onclick={closeTabletModal}>
               Done
@@ -787,16 +994,88 @@
 {/if}
 
 <style>
-  .integration-card {
+  .health-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 1rem;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .health-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .integration-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 0.75rem;
+    border-left: 3px solid var(--border);
+    transition: border-color 140ms var(--ease);
+  }
+
+  .integration-card.accent-auth {
+    border-left-color: var(--auth);
+  }
+
+  .integration-card.accent-err {
+    border-left-color: var(--err);
+  }
+
+  .integration-card.accent-warn {
+    border-left-color: var(--warn);
+  }
+
+  .integration-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.6rem;
+  }
+
+  .integration-title-col {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
   }
 
   .card-title {
     font-size: 0.96rem;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
   }
 
-  .card-actions {
-    margin-top: 0.2rem;
+  .integration-summary {
+    margin: 0;
+    line-height: 1.5;
+    flex: 1;
+  }
+
+  .integration-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .integration-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
   }
 
   .qr-center {
@@ -806,9 +1085,9 @@
   }
 
   .tablet-code {
-    font-size: 1.25rem;
+    font-size: 1.35rem;
     font-weight: 700;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.1em;
     text-align: center;
     width: 100%;
   }

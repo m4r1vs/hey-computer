@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import { ApiError, rpc } from '../lib/api';
   import { formatExpiryCountdown, formatTimestamp } from '../lib/format';
   import type { DraftCheckpoint, DraftStatus } from '../lib/types';
@@ -14,6 +15,8 @@
   let notice = $state<string | null>(null);
 
   let unsubWs: (() => void) | null = null;
+
+  let pendingCount = $derived(drafts.filter((d) => d.status === 'pending').length);
 
   let visibleDrafts = $derived(
     showAll ? drafts : drafts.filter((d) => d.status === 'pending')
@@ -119,8 +122,8 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
       <h1 class="page-title">Drafts</h1>
       <p class="page-subtitle">
@@ -128,20 +131,35 @@
       </p>
     </div>
     <div class="row">
-      <button
-        type="button"
-        class="btn btn-sm"
-        onclick={() => (showAll = !showAll)}
-      >
-        {showAll ? 'Show Pending Only' : 'Show All History'}
+      <div class="segmented" role="tablist" aria-label="Filter drafts">
+        <button
+          type="button"
+          class="segmented-btn {!showAll ? 'active' : ''}"
+          onclick={() => (showAll = false)}
+        >
+          Pending ({pendingCount})
+        </button>
+        <button
+          type="button"
+          class="segmented-btn {showAll ? 'active' : ''}"
+          onclick={() => (showAll = true)}
+        >
+          All History ({drafts.length})
+        </button>
+      </div>
+      <button type="button" class="btn btn-sm" onclick={loadDrafts}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
       </button>
-      <button type="button" class="btn btn-sm" onclick={loadDrafts}>Refresh</button>
     </div>
   </div>
 
   {#if notice}
     <div class="alert alert-ok">
-      <span>{notice}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{notice}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (notice = null)}>
         Dismiss
       </button>
@@ -150,7 +168,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -158,67 +179,90 @@
   {/if}
 
   {#if loading}
-    <div class="card muted">Loading draft checkpoints…</div>
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Loading draft checkpoints…</p>
+    </div>
   {:else if visibleDrafts.length === 0}
-    <div class="card muted">
-      {showAll ? 'No draft checkpoints found.' : 'No pending drafts right now.'}
+    <div class="empty-card">
+      <span class="empty-card-icon"><Icon name="drafts" size={18} /></span>
+      <p class="empty-card-title">
+        {showAll ? 'No draft checkpoints found' : 'Inbox clear'}
+      </p>
+      <p class="empty-card-desc">
+        {showAll
+          ? 'Draft reply suggestions from incoming notifications will appear here.'
+          : 'No pending reply drafts need your review right now.'}
+      </p>
     </div>
   {:else}
     <div class="stack">
       {#each visibleDrafts as draft (draft.id)}
-        <article class="card stack">
+        <article class="card draft-card {draft.status === 'pending' ? 'is-pending' : ''}">
           <div class="row-between">
-            <div class="row">
-              <strong>{draft.sender || draft.app_name}</strong>
-              <span class="badge badge-info">{draft.app_name}</span>
+            <div class="row" style="gap: 0.45rem">
+              <strong class="draft-sender">{draft.sender || draft.app_name}</strong>
+              <span class="chip">{draft.app_name}</span>
               {#if draft.channel}
-                <span class="badge badge-muted">{draft.channel}</span>
+                <span class="chip">{draft.channel}</span>
               {/if}
-              <span class="badge {statusBadgeClass(draft.status)}">{draft.status}</span>
+              <span class="badge {statusBadgeClass(draft.status)}">
+                <span class="dot"></span>
+                {draft.status}
+              </span>
               {#if draft.consumed_action}
-                <span class="badge badge-muted">{draft.consumed_action}</span>
+                <span class="chip mono">{draft.consumed_action}</span>
               {/if}
             </div>
-            <span class="xs dim">
+            <span class="xs muted tabular">
               {formatTimestamp(draft.created_at_ms)}
-              {#if draft.status === 'pending' && formatExpiryCountdown(draft.expires_at_ms)}· {formatExpiryCountdown(draft.expires_at_ms)}{/if}
+              {#if draft.status === 'pending' && formatExpiryCountdown(draft.expires_at_ms)}
+                · {formatExpiryCountdown(draft.expires_at_ms)}
+              {/if}
             </span>
           </div>
 
           {#if draft.context_note}
-            <p class="small muted" style="margin: 0">{draft.context_note}</p>
+            <p class="small secondary" style="margin: 0">{draft.context_note}</p>
           {/if}
 
           {#if draft.draft_text}
-            <pre class="code-box">{draft.draft_text}</pre>
+            <div class="draft-quote">{draft.draft_text}</div>
           {/if}
 
-          <div class="row">
-            {#if draft.status === 'pending'}
+          <div class="draft-actions">
+            <div class="row">
+              {#if draft.status === 'pending'}
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  disabled={busyToken === draft.token}
+                  onclick={() => handleCopy(draft)}
+                >
+                  <Icon name="copy" size={13} />
+                  <span>Copy &amp; Claim</span>
+                </button>
+              {/if}
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
-                disabled={busyToken === draft.token}
-                onclick={() => handleCopy(draft)}
+                class="btn btn-sm"
+                onclick={() => inspectDraft(draft.token)}
               >
-                Copy &amp; Claim
+                Inspect
               </button>
+            </div>
+
+            {#if draft.status === 'pending'}
               <button
                 type="button"
                 class="btn btn-danger btn-sm"
                 disabled={busyToken === draft.token}
                 onclick={() => handleDismiss(draft)}
               >
-                Dismiss
+                <Icon name="x" size={13} />
+                <span>Dismiss</span>
               </button>
             {/if}
-            <button
-              type="button"
-              class="btn btn-sm"
-              onclick={() => inspectDraft(draft.token)}
-            >
-              Inspect
-            </button>
           </div>
         </article>
       {/each}
@@ -227,28 +271,105 @@
 </div>
 
 {#if inspectedDraft}
-  <div class="modal-backdrop" role="presentation">
+  <div
+    class="modal-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) inspectedDraft = null;
+    }}
+  >
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="draft-detail-title">
       <div class="modal-header">
         <h2 id="draft-detail-title">Draft #{inspectedDraft.id}</h2>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (inspectedDraft = null)}>
-          Close
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={() => (inspectedDraft = null)}
+        >
+          <Icon name="x" size={16} />
         </button>
       </div>
-      <div class="stack small">
-        <div><strong>Sender:</strong> {inspectedDraft.sender}</div>
-        <div><strong>App / Channel:</strong> {inspectedDraft.app_name} / {inspectedDraft.channel}</div>
+
+      <dl class="meta-grid small">
+        <dt class="muted">Sender</dt>
+        <dd>{inspectedDraft.sender}</dd>
+        <dt class="muted">App / Channel</dt>
+        <dd>{inspectedDraft.app_name} / {inspectedDraft.channel}</dd>
         {#if inspectedDraft.chat_target}
-          <div><strong>Target:</strong> {inspectedDraft.chat_target}</div>
+          <dt class="muted">Target</dt>
+          <dd class="mono xs">{inspectedDraft.chat_target}</dd>
         {/if}
-        <div><strong>Status:</strong> {inspectedDraft.status}</div>
+        <dt class="muted">Status</dt>
+        <dd><span class="badge {statusBadgeClass(inspectedDraft.status)}">{inspectedDraft.status}</span></dd>
         {#if inspectedDraft.context_note}
-          <div><strong>Context:</strong> {inspectedDraft.context_note}</div>
+          <dt class="muted">Context</dt>
+          <dd class="secondary">{inspectedDraft.context_note}</dd>
         {/if}
-        {#if inspectedDraft.draft_text}
-          <pre class="code-box">{inspectedDraft.draft_text}</pre>
-        {/if}
-      </div>
+      </dl>
+
+      {#if inspectedDraft.draft_text}
+        <div class="draft-quote">{inspectedDraft.draft_text}</div>
+      {/if}
     </div>
   </div>
 {/if}
+
+<style>
+  .draft-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.72rem;
+    border-left: 3px solid var(--border);
+  }
+
+  .draft-card.is-pending {
+    border-left-color: var(--warn);
+  }
+
+  .draft-sender {
+    font-size: 0.96rem;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .draft-quote {
+    padding: 0.8rem 1rem;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    font-family: var(--font-sans);
+    font-size: 0.92rem;
+    line-height: 1.6;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .draft-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: 115px minmax(0, 1fr);
+    gap: 0.45rem 0.75rem;
+    margin: 0;
+  }
+
+  .meta-grid dt {
+    font-weight: 600;
+  }
+
+  .meta-grid dd {
+    margin: 0;
+    color: var(--text-primary);
+  }
+</style>

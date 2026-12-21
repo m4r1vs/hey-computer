@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import { ApiError, rpc } from '../lib/api';
   import type { MemorySnapshot } from '../lib/types';
   import { dashboardWs } from '../lib/ws';
@@ -125,20 +126,26 @@
   });
 </script>
 
-<div class="stack">
-  <div class="page-header">
+<div class="stack-lg">
+  <div class="page-header" style="margin-bottom: 0">
     <div>
       <h1 class="page-title">Memory</h1>
       <p class="page-subtitle">
         Two-tier durable user memory: inspect read-only sources and edit mutable memory within budget.
       </p>
     </div>
-    <button type="button" class="btn btn-sm" onclick={() => loadMemory(false)}>Reload</button>
+    <button type="button" class="btn btn-sm" onclick={() => loadMemory(false)}>
+      <Icon name="refresh" size={14} />
+      <span>Reload</span>
+    </button>
   </div>
 
   {#if notice}
     <div class="alert alert-ok">
-      <span>{notice}</span>
+      <span class="alert-body">
+        <Icon name="check" size={15} />
+        <span>{notice}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (notice = null)}>
         Dismiss
       </button>
@@ -147,7 +154,10 @@
 
   {#if error}
     <div class="alert alert-err">
-      <span>{error}</span>
+      <span class="alert-body">
+        <Icon name="alert" size={15} />
+        <span>{error}</span>
+      </span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={() => (error = null)}>
         Dismiss
       </button>
@@ -155,32 +165,48 @@
   {/if}
 
   {#if loading}
-    <div class="card muted">Loading memory snapshot…</div>
+    <div class="empty-card">
+      <span class="spinner" aria-hidden="true"></span>
+      <p class="empty-card-title">Loading memory snapshot…</p>
+    </div>
   {:else if snapshot}
     <!-- Character Budget Card -->
     <section class="card stack">
       <div class="row-between">
-        <strong class="small">Character Budget</strong>
-        <span class="mono small">
-          {projectedCombined} / {snapshot.max_chars} chars ({budgetPct}%)
+        <div>
+          <span class="section-kicker">Character Budget</span>
+          <div class="budget-readout mono tabular">
+            <strong>{projectedCombined.toLocaleString()}</strong>
+            <span class="muted">/ {snapshot.max_chars.toLocaleString()} chars</span>
+          </div>
+        </div>
+        <span
+          class="badge tabular {meterClass === 'over'
+            ? 'badge-err'
+            : meterClass === 'warn'
+              ? 'badge-warn'
+              : 'badge-ok'}"
+        >
+          {budgetPct}% used
         </span>
       </div>
+
       <div class="meter-track">
         <div class="meter-fill {meterClass}" style:width="{budgetPct}%"></div>
       </div>
+
       <div class="row-between xs muted">
-        <span>Writable target: {draftChars} / {snapshot.target_max_chars} chars</span>
+        <span class="tabular">Writable target: {draftChars.toLocaleString()} / {snapshot.target_max_chars.toLocaleString()} chars</span>
         <span class="mono">{snapshot.target_file}</span>
       </div>
     </section>
 
     <!-- Quick Append -->
     <form class="card stack" onsubmit={handleAppend}>
-      <strong class="small">Quick Append Bullet</strong>
-      <div class="row">
+      <span class="section-kicker">Quick Append Bullet</span>
+      <div class="append-grid">
         <input
           class="input"
-          style="max-width: 220px"
           type="text"
           placeholder="Section (optional)"
           bind:value={appendSection}
@@ -188,7 +214,6 @@
         />
         <input
           class="input"
-          style="flex: 1; min-width: 200px"
           type="text"
           placeholder="Fact or preference to remember…"
           bind:value={appendText}
@@ -197,10 +222,11 @@
         />
         <button
           type="submit"
-          class="btn btn-primary btn-sm"
+          class="btn btn-primary"
           disabled={appending || !appendText.trim()}
         >
-          {appending ? 'Appending…' : 'Append'}
+          <Icon name="plus" size={14} />
+          <span>{appending ? 'Appending…' : 'Append'}</span>
         </button>
       </div>
     </form>
@@ -209,7 +235,7 @@
     <section class="card stack">
       <div class="row-between">
         <div class="row">
-          <strong class="small">Mutable Memory</strong>
+          <span class="section-kicker">Mutable Memory</span>
           <span class="badge badge-ok">Writable</span>
           {#if isDirty}
             <span class="badge badge-warn">Unsaved changes</span>
@@ -224,7 +250,8 @@
               if (snapshot) draftContent = snapshot.target_content;
             }}
           >
-            Revert
+            <Icon name="undo" size={13} />
+            <span>Revert</span>
           </button>
           <button
             type="button"
@@ -232,14 +259,15 @@
             disabled={!isDirty || saving}
             onclick={handleSave}
           >
-            {saving ? 'Saving…' : 'Save Memory'}
+            <Icon name="check" size={14} />
+            <span>{saving ? 'Saving…' : 'Save Memory'}</span>
           </button>
         </div>
       </div>
 
       <textarea
         class="textarea mono memory-editor"
-        rows="14"
+        rows="15"
         bind:value={draftContent}
         disabled={saving}
       ></textarea>
@@ -248,14 +276,21 @@
     <!-- Read-Only Sources -->
     {#if snapshot.read_only.length > 0}
       <section class="stack">
-        <strong class="small muted">Read-Only Memory Tiers ({snapshot.read_only.length})</strong>
+        <div class="section-heading">
+          <h2 class="section-kicker">Read-Only Memory Tiers</h2>
+          <span class="xs muted mono tabular">{snapshot.read_only.length}</span>
+        </div>
+
         {#each snapshot.read_only as ro (ro.path)}
-          <details class="card">
+          <details class="card ro-details">
             <summary class="row-between ro-summary">
-              <span class="mono small">{ro.path}</span>
-              <span class="badge badge-muted">{ro.chars} chars · Read-Only</span>
+              <span class="row" style="gap: 0.45rem">
+                <Icon name="chevron-right" size={14} class="ro-chevron" />
+                <span class="mono small">{ro.path}</span>
+              </span>
+              <span class="chip mono tabular">{ro.chars.toLocaleString()} chars · Read-Only</span>
             </summary>
-            <pre class="code-box" style="margin-top: 0.75rem">{ro.content || '(empty)'}</pre>
+            <pre class="code-box ro-preview">{ro.content || '(empty)'}</pre>
           </details>
         {/each}
       </section>
@@ -264,14 +299,52 @@
 </div>
 
 <style>
+  .budget-readout {
+    margin-top: 0.2rem;
+    font-size: 1.15rem;
+    color: var(--text-primary);
+  }
+
+  .append-grid {
+    display: grid;
+    grid-template-columns: minmax(150px, 210px) minmax(0, 1fr) auto;
+    gap: 0.6rem;
+    align-items: center;
+  }
+
   .memory-editor {
-    min-height: 260px;
+    min-height: 280px;
     font-size: 0.85rem;
-    line-height: 1.5;
+    line-height: 1.6;
   }
 
   .ro-summary {
     cursor: pointer;
     list-style: none;
+    user-select: none;
+  }
+
+  .ro-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .ro-details :global(.ro-chevron) {
+    color: var(--text-muted);
+    transition: transform 140ms var(--ease);
+  }
+
+  .ro-details[open] :global(.ro-chevron) {
+    transform: rotate(90deg);
+    color: var(--accent-text);
+  }
+
+  .ro-preview {
+    margin-top: 0.8rem;
+  }
+
+  @media (max-width: 720px) {
+    .append-grid {
+      grid-template-columns: 1fr;
+    }
   }
 </style>
