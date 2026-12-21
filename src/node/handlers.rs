@@ -2,6 +2,8 @@
 //! metadata-only local audit logging.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_os = "macos"))]
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 #[cfg(not(target_os = "macos"))]
 use std::path::{Path, PathBuf};
@@ -11,7 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
+#[cfg(not(target_os = "macos"))]
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+#[cfg(not(target_os = "macos"))]
+use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::coding::{CodingCli, DiscoveredCodingSession, TakeoverWindowTarget, discovery, jump};
@@ -34,6 +40,10 @@ const MAX_URL_BYTES: usize = 4096;
 const PLATFORM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(target_os = "macos"))]
 const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
+const MAX_NOTIFICATION_SLOTS: usize = 64;
+#[cfg(not(target_os = "macos"))]
+const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Validate that a URL passed to `NodeRpc::OpenUrl` uses strictly `http://` or
 /// `https://`, contains no control characters, and includes a host.
@@ -578,22 +588,36 @@ fn ok_or_failed(res: Result<(), String>) -> NodeRpcResult {
 
 /// Build `/usr/bin/osascript` argv for a macOS notification passing `title`
 /// and `body` strictly via AppleScript `on run argv` arguments (zero
-/// AppleScript string interpolation).
+/// AppleScript string interpolation). When `title` is empty/whitespace, omits
+/// `with title ...` so the notification renders titleless.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn build_macos_osascript_notification_args(title: &str, body: &str) -> Vec<String> {
     let clean_title: String = title.chars().filter(|&c| c != '\0').collect();
     let clean_body: String = body.chars().filter(|&c| c != '\0').collect();
-    vec![
-        "-e".to_string(),
-        "on run argv".to_string(),
-        "-e".to_string(),
-        "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
-        "-e".to_string(),
-        "end run".to_string(),
-        "--".to_string(),
-        clean_title,
-        clean_body,
-    ]
+    if clean_title.trim().is_empty() {
+        vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            "display notification (item 1 of argv)".to_string(),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            clean_body,
+        ]
+    } else {
+        vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            clean_title,
+            clean_body,
+        ]
+    }
 }
 
 /// Build the validated dashboard thread URL used by macOS `open_viewer`.
@@ -932,6 +956,274 @@ fn find_systemd_run() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NotificationKey {
+    Conversation(u64),
+    Turn(u64),
+}
+
+#[cfg(not(target_os = "macos"))]
+fn kill_active_pgid(slot: &std::sync::Mutex<Option<i32>>) {
+    if let Ok(mut guard) = slot.lock()
+        && let Some(pgid) = guard.take()
+        && pgid > 1
+        && pgid != unsafe { libc::getpgrp() }
+    {
+        // SAFETY: `process_group(0)` placed the child in its own process group
+        // equal to its PID. Holding `guard` blocks `finish_cleanly` from
+        // reaping the child until `kill` returns, preventing PID-reuse races.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+struct NotifyWaiterChild {
+    active_pgid: Arc<std::sync::Mutex<Option<i32>>>,
+    child: Option<tokio::process::Child>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NotifyWaiterChild {
+    fn new(child: tokio::process::Child) -> Self {
+        let pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&p| p > 1);
+        Self {
+            active_pgid: Arc::new(std::sync::Mutex::new(pgid)),
+            child: Some(child),
+        }
+    }
+
+    async fn finish_cleanly(mut self) -> Option<std::process::ExitStatus> {
+        if let Ok(mut guard) = self.active_pgid.lock() {
+            guard.take();
+        }
+        if let Some(mut child) = self.child.take() {
+            child.wait().await.ok()
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for NotifyWaiterChild {
+    fn drop(&mut self) {
+        kill_active_pgid(&self.active_pgid);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+struct NotifyWaiterHandle {
+    abort_handle: AbortHandle,
+    active_pgid: Arc<std::sync::Mutex<Option<i32>>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NotifyWaiterHandle {
+    fn cancel(self) {
+        kill_active_pgid(&self.active_pgid);
+        self.abort_handle.abort();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+struct NotificationSlot {
+    notif_id: Option<u32>,
+    waiter: Option<NotifyWaiterHandle>,
+    generation: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Default)]
+struct NotificationSlotMap {
+    slots: HashMap<NotificationKey, NotificationSlot>,
+    order: VecDeque<NotificationKey>,
+    next_generation: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NotificationSlotMap {
+    fn take_for_replacement(&mut self, key: NotificationKey) -> Option<u32> {
+        self.remove_and_cancel(key)
+    }
+
+    fn insert(
+        &mut self,
+        key: NotificationKey,
+        notif_id: Option<u32>,
+        waiter: Option<NotifyWaiterHandle>,
+    ) -> u64 {
+        if let Some(old) = self.slots.remove(&key) {
+            if let Some(w) = old.waiter {
+                w.cancel();
+            }
+            self.order.retain(|k| *k != key);
+        }
+        while self.slots.len() >= MAX_NOTIFICATION_SLOTS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.slots.remove(&oldest)
+                && let Some(w) = evicted.waiter
+            {
+                w.cancel();
+            }
+        }
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let generation = self.next_generation;
+        self.slots.insert(
+            key,
+            NotificationSlot {
+                notif_id,
+                waiter,
+                generation,
+            },
+        );
+        self.order.push_back(key);
+        generation
+    }
+
+    /// Attach a waiter handle strictly if `key` is still occupied by `expected_gen`.
+    /// If another notification already replaced `key` with a newer generation,
+    /// cancels the superseded waiter immediately; if the waiter already exited
+    /// naturally and removed its own slot, leaves the map untouched.
+    fn set_waiter_if_generation(
+        &mut self,
+        key: NotificationKey,
+        expected_gen: u64,
+        waiter: NotifyWaiterHandle,
+    ) {
+        match self.slots.get_mut(&key) {
+            Some(slot) if slot.generation == expected_gen => {
+                if let Some(old) = slot.waiter.replace(waiter) {
+                    old.cancel();
+                }
+            }
+            Some(_) => {
+                waiter.cancel();
+            }
+            None => {}
+        }
+    }
+
+    /// Remove a slot on natural waiter exit strictly if its generation still
+    /// matches `expected_gen`, so a later notification does not send a stale
+    /// `--replace-id` while never clobbering a newer replacement notification.
+    fn remove_if_generation(&mut self, key: NotificationKey, expected_gen: u64) {
+        if self
+            .slots
+            .get(&key)
+            .is_some_and(|slot| slot.generation == expected_gen)
+        {
+            self.slots.remove(&key);
+            self.order.retain(|k| *k != key);
+        }
+    }
+
+    fn remove_and_cancel(&mut self, key: NotificationKey) -> Option<u32> {
+        self.order.retain(|k| *k != key);
+        let slot = self.slots.remove(&key)?;
+        if let Some(w) = slot.waiter {
+            w.cancel();
+        }
+        slot.notif_id.filter(|&id| id > 0)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct NotificationSlotExitGuard {
+    notifications: Arc<std::sync::Mutex<NotificationSlotMap>>,
+    key: NotificationKey,
+    generation: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for NotificationSlotExitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.notifications.lock() {
+            map.remove_if_generation(self.key, self.generation);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for NotificationSlotMap {
+    fn drop(&mut self) {
+        for (_, slot) in self.slots.drain() {
+            if let Some(w) = slot.waiter {
+                w.cancel();
+            }
+        }
+        self.order.clear();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn build_linux_notify_args(
+    item: &NodePresentation,
+    replaces: Option<u32>,
+    with_open_action: bool,
+) -> Vec<String> {
+    let urgency = match item.urgency {
+        crate::protocol::NodeUrgency::Low => "--urgency=low",
+        crate::protocol::NodeUrgency::Normal => "--urgency=normal",
+    };
+    let summary = if item.title.trim().is_empty() {
+        String::new()
+    } else {
+        item.title.clone()
+    };
+    let escaped_body = present::escape_markup(&item.body);
+
+    let mut args = vec![
+        "--app-name=Hey Computer".to_string(),
+        urgency.to_string(),
+        "--hint=boolean:x-hey-computer:true".to_string(),
+        "--print-id".to_string(),
+    ];
+    if let Some(id) = replaces.filter(|&id| id > 0) {
+        args.push(format!("--replace-id={id}"));
+    }
+    if with_open_action {
+        args.push("--action=default=Open".to_string());
+    }
+    args.push("--".to_string());
+    args.push(summary);
+    args.push(escaped_body);
+    args
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn build_linux_dismiss_args(notif_id: u32) -> Vec<String> {
+    vec![
+        "--app-name=Hey Computer".to_string(),
+        format!("--replace-id={notif_id}"),
+        "--urgency=low".to_string(),
+        "--expire-time=1".to_string(),
+        "--hint=boolean:x-hey-computer:true".to_string(),
+        "--hint=boolean:transient:true".to_string(),
+        "--".to_string(),
+        String::new(),
+        String::new(),
+    ]
+}
+
 /// Default workstation platform implementation using standard desktop tools.
 #[derive(Debug, Clone)]
 pub struct SystemNodePlatform {
@@ -944,6 +1236,16 @@ pub struct SystemNodePlatform {
     allow_present: bool,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     allow_tts: bool,
+    #[cfg(not(target_os = "macos"))]
+    allow_open_viewer: bool,
+    #[cfg(not(target_os = "macos"))]
+    notify_bin: PathBuf,
+    #[cfg(not(target_os = "macos"))]
+    viewer_bin_override: Option<PathBuf>,
+    #[cfg(not(target_os = "macos"))]
+    use_systemd_run: bool,
+    #[cfg(not(target_os = "macos"))]
+    notifications: Arc<std::sync::Mutex<NotificationSlotMap>>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     tts_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -967,13 +1269,23 @@ impl SystemNodePlatform {
             dashboard_url,
             allow_present: true,
             allow_tts: true,
+            #[cfg(not(target_os = "macos"))]
+            allow_open_viewer: true,
+            #[cfg(not(target_os = "macos"))]
+            notify_bin: PathBuf::from("notify-send"),
+            #[cfg(not(target_os = "macos"))]
+            viewer_bin_override: None,
+            #[cfg(not(target_os = "macos"))]
+            use_systemd_run: true,
+            #[cfg(not(target_os = "macos"))]
+            notifications: Arc::new(std::sync::Mutex::new(NotificationSlotMap::default())),
             tts_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     /// Create a system node platform from full [`Config`], preserving EN/DE
     /// TTS command selection, pronunciations from `[present.speak]`, and
-    /// `node.capabilities.{present,tts}` defense-in-depth guards.
+    /// `node.capabilities.{present,tts,open_viewer}` defense-in-depth guards.
     pub fn from_config(config: &Config) -> Self {
         let speak_cmd = if !config.present.speak.command.is_empty() {
             config.present.speak.command.clone()
@@ -988,7 +1300,31 @@ impl SystemNodePlatform {
         plat.speak_config = Some(config.present.speak.clone());
         plat.allow_present = config.node.capabilities.present;
         plat.allow_tts = config.node.capabilities.tts;
+        #[cfg(not(target_os = "macos"))]
+        {
+            plat.allow_open_viewer = config.node.capabilities.open_viewer;
+        }
         plat
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    fn with_test_bins(mut self, notify_bin: PathBuf, viewer_bin: PathBuf) -> Self {
+        self.notify_bin = notify_bin;
+        self.viewer_bin_override = Some(viewer_bin);
+        self.use_systemd_run = false;
+        self
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn resolve_linux_viewer_bin(&self) -> PathBuf {
+        if let Some(ref custom) = self.viewer_bin_override {
+            return custom.clone();
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("hey-computer-viewer")))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("hey-computer-viewer"))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1070,32 +1406,201 @@ impl NodePlatform for SystemNodePlatform {
             } else {
                 None
             };
+            let open_turn_id = item.turn_id.filter(|_| self.allow_open_viewer);
+            let slot_key = item
+                .conversation_id
+                .map(NotificationKey::Conversation)
+                .or_else(|| open_turn_id.map(NotificationKey::Turn));
+            let notify_bin = self.notify_bin.clone();
+            let viewer_bin = self.resolve_linux_viewer_bin();
+            let use_systemd_run = self.use_systemd_run;
+            let notifications = Arc::clone(&self.notifications);
             let tts_lock = Arc::clone(&self.tts_lock);
+
             Box::pin(async move {
-                let urgency = match item.urgency {
-                    crate::protocol::NodeUrgency::Low => "low",
-                    crate::protocol::NodeUrgency::Normal => "normal",
-                };
-                let escaped_body = present::escape_markup(&item.body);
-                let mut child = Command::new("notify-send")
-                    .arg("-u")
-                    .arg(urgency)
-                    .arg("--")
-                    .arg(&item.title)
-                    .arg(&escaped_body)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
-                let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
+                let replaces = slot_key.and_then(|key| {
+                    let prev = notifications
+                        .lock()
+                        .ok()
+                        .and_then(|mut map| map.take_for_replacement(key));
+                    matches!(key, NotificationKey::Conversation(_))
+                        .then_some(prev)
+                        .flatten()
+                });
+                let args = build_linux_notify_args(&item, replaces, open_turn_id.is_some());
+
+                if let Some(tid) = open_turn_id {
+                    let mut child = Command::new(&notify_bin)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| "notify-send stdout unavailable".to_string())?;
+                    let waiter_child = NotifyWaiterChild::new(child);
+                    let mut lines = BufReader::new(stdout).lines();
+
+                    let first_line =
+                        match tokio::time::timeout(PLATFORM_CMD_TIMEOUT, lines.next_line()).await {
+                            Ok(Ok(line)) => line,
+                            Ok(Err(e)) => {
+                                return Err(format!("reading notify-send output failed: {e}"));
+                            }
+                            Err(_) => {
+                                return Err("notify-send timed out after 5s".to_string());
+                            }
+                        };
+
+                    match first_line {
+                        None => {
+                            let status = tokio::time::timeout(
+                                PLATFORM_CMD_TIMEOUT,
+                                waiter_child.finish_cleanly(),
+                            )
+                            .await
+                            .map_err(|_| "notify-send timed out after 5s".to_string())?;
+                            if let Some(st) = status
+                                && !st.success()
+                            {
+                                return Err(format!("notify-send exited with {st}"));
+                            }
+                        }
+                        Some(first) => {
+                            let first_trimmed = first.trim();
+                            let notif_id = first_trimmed.parse::<u32>().ok().filter(|&id| id > 0);
+                            let preselected =
+                                notif_id.is_none() && matches!(first_trimmed, "default" | "open");
+                            let active_pgid = Arc::clone(&waiter_child.active_pgid);
+                            let registered_slot = slot_key.and_then(|key| {
+                                notifications
+                                    .lock()
+                                    .ok()
+                                    .map(|mut map| (key, map.insert(key, notif_id, None)))
+                            });
+                            let exit_guard = registered_slot.map(|(key, generation)| {
+                                NotificationSlotExitGuard {
+                                    notifications: Arc::clone(&notifications),
+                                    key,
+                                    generation,
+                                }
+                            });
+
+                            let handle = tokio::spawn(async move {
+                                let _slot_exit_guard = exit_guard;
+                                let clicked = if preselected {
+                                    let _ = waiter_child.finish_cleanly().await;
+                                    true
+                                } else {
+                                    let deadline =
+                                        tokio::time::Instant::now() + ACTION_WAIT_TIMEOUT;
+                                    let mut matched = false;
+                                    loop {
+                                        let next = tokio::select! {
+                                            res = lines.next_line() => match res {
+                                                Ok(Some(line)) => line,
+                                                Ok(None) | Err(_) => break,
+                                            },
+                                            () = tokio::time::sleep_until(deadline) => {
+                                                // Dropping waiter_child kills the hanging notify-send process group.
+                                                return;
+                                            }
+                                        };
+                                        let trimmed = next.trim();
+                                        if trimmed == "default" || trimmed == "open" {
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                    let _ = waiter_child.finish_cleanly().await;
+                                    matched
+                                };
+
+                                if clicked {
+                                    let sd_run = if use_systemd_run {
+                                        find_systemd_run()
+                                    } else {
+                                        None
+                                    };
+                                    if let Err(e) = spawn_linux_viewer(
+                                        &viewer_bin,
+                                        Some(tid),
+                                        "",
+                                        false,
+                                        None,
+                                        sd_run.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        tracing::debug!(
+                                            turn_id = tid,
+                                            "opening viewer from notification click failed: {e}"
+                                        );
+                                    }
+                                }
+                            });
+
+                            if let Some((key, generation)) = registered_slot
+                                && let Ok(mut map) = notifications.lock()
+                            {
+                                map.set_waiter_if_generation(
+                                    key,
+                                    generation,
+                                    NotifyWaiterHandle {
+                                        abort_handle: handle.abort_handle(),
+                                        active_pgid,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let mut child = Command::new(&notify_bin)
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
+                    let stdout = child.stdout.take();
+                    let waiter_child = NotifyWaiterChild::new(child);
+
+                    let (first_line, status) = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, async {
+                        let line = match stdout {
+                            Some(out) => {
+                                BufReader::new(out).lines().next_line().await.ok().flatten()
+                            }
+                            None => None,
+                        };
+                        let st = waiter_child.finish_cleanly().await;
+                        (line, st)
+                    })
                     .await
-                    .map_err(|_| "notify-send timed out after 5s".to_string())?
-                    .map_err(|e| format!("notify-send failed: {e}"))?;
-                if !status.success() {
-                    return Err(format!("notify-send exited with {status}"));
+                    .map_err(|_| "notify-send timed out after 5s".to_string())?;
+
+                    match status {
+                        Some(st) if st.success() => {}
+                        Some(st) => return Err(format!("notify-send exited with {st}")),
+                        None => return Err("notify-send wait failed".to_string()),
+                    }
+                    let notif_id = first_line
+                        .as_deref()
+                        .and_then(|l| l.trim().parse::<u32>().ok())
+                        .filter(|&id| id > 0);
+                    if let (Some(key), Some(id)) = (slot_key, notif_id)
+                        && let Ok(mut map) = notifications.lock()
+                    {
+                        map.insert(key, Some(id), None);
+                    }
                 }
+
                 if let Some((argv, pronunciations, spoken_body)) = speak_task {
                     tokio::spawn(async move {
                         let _guard = tts_lock.lock().await;
@@ -1118,11 +1623,53 @@ impl NodePlatform for SystemNodePlatform {
 
     fn dismiss_notification<'a>(
         &'a self,
-        _conversation_id: u64,
-        _turn_id: Option<u64>,
+        conversation_id: u64,
+        turn_id: Option<u64>,
         _reason: String,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (conversation_id, turn_id);
+            Box::pin(async { Ok(()) })
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let notify_bin = self.notify_bin.clone();
+            let notifications = Arc::clone(&self.notifications);
+            Box::pin(async move {
+                let notif_id = notifications.lock().ok().and_then(|mut map| {
+                    let conv_id =
+                        map.remove_and_cancel(NotificationKey::Conversation(conversation_id));
+                    let turn_nid =
+                        turn_id.and_then(|tid| map.remove_and_cancel(NotificationKey::Turn(tid)));
+                    conv_id.or(turn_nid)
+                });
+                let Some(id) = notif_id else {
+                    return Ok(());
+                };
+                let args = build_linux_dismiss_args(id);
+                let child = Command::new(&notify_bin)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| format!("notify-send dismiss failed to spawn: {e}"))?;
+                let waiter_child = NotifyWaiterChild::new(child);
+                let status =
+                    tokio::time::timeout(PLATFORM_CMD_TIMEOUT, waiter_child.finish_cleanly())
+                        .await
+                        .map_err(|_| "notify-send dismiss timed out after 5s".to_string())?;
+                match status {
+                    Some(st) if st.success() => Ok(()),
+                    Some(st) => Err(format!("notify-send dismiss exited with {st}")),
+                    None => Err("notify-send dismiss wait failed".to_string()),
+                }
+            })
+        }
     }
 
     fn clipboard_copy<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), String>> {
@@ -1253,12 +1800,12 @@ impl NodePlatform for SystemNodePlatform {
         #[cfg(not(target_os = "macos"))]
         {
             Box::pin(async move {
-                let viewer_bin = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|dir| dir.join("hey-computer-viewer")))
-                    .filter(|p| p.exists())
-                    .unwrap_or_else(|| PathBuf::from("hey-computer-viewer"));
-                let sd_run = find_systemd_run();
+                let viewer_bin = self.resolve_linux_viewer_bin();
+                let sd_run = if self.use_systemd_run {
+                    find_systemd_run()
+                } else {
+                    None
+                };
                 spawn_linux_viewer(
                     &viewer_bin,
                     turn_id,
@@ -1346,6 +1893,24 @@ mod tests {
         );
         assert_eq!(args[7], evil_title);
         assert_eq!(args[8], "Line1Line2 \"quoted\" \\backslash\\");
+
+        // Empty or whitespace-only title omits `with title` and passes 1 argv item.
+        for empty_title in ["", "   \t "] {
+            let titleless = build_macos_osascript_notification_args(empty_title, evil_body);
+            assert_eq!(
+                titleless,
+                vec![
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    "Line1Line2 \"quoted\" \\backslash\\",
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1736,5 +2301,309 @@ mod tests {
         assert!(write_viewer_markdown_file(&link_dir, "hello").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn linux_present_empty_title_passes_empty_summary_and_click_opens_viewer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-node-notify-click-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let notify_args_log = dir.join("notify-args.txt");
+        let viewer_args_log = dir.join("viewer-args.txt");
+        let mock_notify = dir.join("mock-notify-send");
+        let mock_viewer = dir.join("mock-viewer");
+
+        // Record each argv entry as `ARG:<value>` so an empty `""` summary is unambiguous.
+        // Emit notification ID `42` immediately, pause briefly, then emit click action `default`.
+        std::fs::write(
+            &mock_notify,
+            format!(
+                r#"#!/bin/sh
+: > "{}"
+for a in "$@"; do
+    printf 'ARG:%s\n' "$a" >> "{}"
+done
+printf '42\n'
+sleep 0.15
+printf 'default\n'
+"#,
+                notify_args_log.display(),
+                notify_args_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_notify, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::write(
+            &mock_viewer,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                viewer_args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let platform = SystemNodePlatform::default().with_test_bins(mock_notify, mock_viewer);
+        let item = NodePresentation {
+            title: String::new(),
+            body: "Check <b> & done".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(9),
+            turn_id: Some(77),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: false,
+        };
+
+        let started = std::time::Instant::now();
+        platform.present(item).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "present() must return promptly after reading notif_id without blocking on click"
+        );
+
+        let recorded_notify = std::fs::read_to_string(&notify_args_log).unwrap();
+        let argv_lines: Vec<&str> = recorded_notify.lines().collect();
+        assert_eq!(
+            argv_lines,
+            vec![
+                "ARG:--app-name=Hey Computer",
+                "ARG:--urgency=normal",
+                "ARG:--hint=boolean:x-hey-computer:true",
+                "ARG:--print-id",
+                "ARG:--action=default=Open",
+                "ARG:--",
+                "ARG:",
+                "ARG:Check &lt;b&gt; &amp; done",
+            ]
+        );
+        assert!(
+            !recorded_notify.contains("Answer ready"),
+            "titleless completion must never include Answer ready"
+        );
+
+        // Clicking (`default`) asynchronously launches viewer with `--turn-id 77`.
+        let mut recorded_viewer = String::new();
+        for _ in 0..80 {
+            if let Ok(s) = std::fs::read_to_string(&viewer_args_log)
+                && !s.is_empty()
+            {
+                recorded_viewer = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let viewer_lines: Vec<&str> = recorded_viewer.lines().collect();
+        assert_eq!(viewer_lines, vec!["--turn-id", "77"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn linux_present_replaces_id_and_dismiss_aborts_hanging_waiter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-node-notify-dismiss-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let waiter_pid_file = dir.join("waiter.pid");
+        let grandchild_pid_file = dir.join("grandchild.pid");
+        let calls_log = dir.join("calls.log");
+        let dismiss_args_log = dir.join("dismiss-args.txt");
+        let mock_notify = dir.join("mock-notify-send");
+        let mock_viewer = dir.join("mock-viewer");
+
+        // Distinguish dismissal calls (`--expire-time=1`) from normal action waiters.
+        std::fs::write(
+            &mock_notify,
+            format!(
+                r#"#!/bin/sh
+is_dismiss=0
+for a in "$@"; do
+    if [ "$a" = "--expire-time=1" ]; then
+        is_dismiss=1
+    fi
+done
+if [ "$is_dismiss" = "1" ]; then
+    : > "{dismiss_log}"
+    for a in "$@"; do
+        printf 'ARG:%s\n' "$a" >> "{dismiss_log}"
+    done
+    exit 0
+fi
+printf 'CALL:%s\n' "$*" >> "{calls_log}"
+echo "$$" > "{waiter_pid}"
+sleep 30 &
+echo "$!" > "{grandchild_pid}"
+printf '108\n'
+wait
+"#,
+                dismiss_log = dismiss_args_log.display(),
+                calls_log = calls_log.display(),
+                waiter_pid = waiter_pid_file.display(),
+                grandchild_pid = grandchild_pid_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_notify, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::fs::write(&mock_viewer, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let platform = SystemNodePlatform::default().with_test_bins(mock_notify, mock_viewer);
+        let item1 = NodePresentation {
+            title: "Working…".to_string(),
+            body: "Step 1".to_string(),
+            urgency: crate::protocol::NodeUrgency::Low,
+            conversation_id: Some(55),
+            turn_id: Some(901),
+            kind: crate::protocol::NodePresentationKind::Notification,
+            speak: false,
+        };
+
+        // 1. First present returns promptly while waiter stays alive.
+        let t0 = std::time::Instant::now();
+        platform.present(item1).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        let first_grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(first_grandchild_pid > 1);
+
+        // 2. Second present on the same conversation_id replaces ID 108 and kills first waiter.
+        let item2 = NodePresentation {
+            title: String::new(),
+            body: "Final answer".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
+            conversation_id: Some(55),
+            turn_id: Some(901),
+            kind: crate::protocol::NodePresentationKind::Completion,
+            speak: false,
+        };
+        platform.present(item2).await.unwrap();
+
+        let mut first_dead = false;
+        for _ in 0..50 {
+            let rc = unsafe { libc::kill(first_grandchild_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                first_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            first_dead,
+            "replacement present() must kill previous conversation waiter process group"
+        );
+
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        let call_lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(call_lines.len(), 2);
+        assert!(!call_lines[0].contains("--replace-id="));
+        assert!(call_lines[1].contains("--replace-id=108"));
+
+        let second_waiter_pid: i32 = std::fs::read_to_string(&waiter_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let second_grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // 3. dismiss_notification aborts/kills the hanging waiter and dismisses ID 108.
+        platform
+            .dismiss_notification(55, Some(901), "answered".to_string())
+            .await
+            .unwrap();
+
+        for (label, pid) in [
+            ("waiter", second_waiter_pid),
+            ("grandchild", second_grandchild_pid),
+        ] {
+            let mut dead = false;
+            for _ in 0..50 {
+                let rc = unsafe { libc::kill(pid, 0) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !dead {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            assert!(
+                dead,
+                "dismiss_notification must kill hanging {label} pid {pid}"
+            );
+        }
+
+        let dismiss_args = std::fs::read_to_string(&dismiss_args_log).unwrap();
+        let dismiss_lines: Vec<&str> = dismiss_args.lines().collect();
+        assert_eq!(
+            dismiss_lines,
+            vec![
+                "ARG:--app-name=Hey Computer",
+                "ARG:--replace-id=108",
+                "ARG:--urgency=low",
+                "ARG:--expire-time=1",
+                "ARG:--hint=boolean:x-hey-computer:true",
+                "ARG:--hint=boolean:transient:true",
+                "ARG:--",
+                "ARG:",
+                "ARG:",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn notification_slot_map_caps_entries_at_max_slots() {
+        let mut map = NotificationSlotMap::default();
+        for i in 1..=(MAX_NOTIFICATION_SLOTS as u64 + 10) {
+            map.insert(NotificationKey::Conversation(i), Some(i as u32), None);
+        }
+        assert_eq!(map.slots.len(), MAX_NOTIFICATION_SLOTS);
+        assert_eq!(map.order.len(), MAX_NOTIFICATION_SLOTS);
+        // Oldest 10 evicted; newest entry retained.
+        assert!(!map.slots.contains_key(&NotificationKey::Conversation(1)));
+        assert!(!map.slots.contains_key(&NotificationKey::Conversation(10)));
+        assert!(map.slots.contains_key(&NotificationKey::Conversation(11)));
+        assert!(map.slots.contains_key(&NotificationKey::Conversation(
+            MAX_NOTIFICATION_SLOTS as u64 + 10
+        )));
+
+        // Generation-guarded natural waiter exit removes matching generation
+        // without clobbering a newer replacement notification.
+        let key = NotificationKey::Conversation(999);
+        let gen1 = map.insert(key, Some(42), None);
+        let gen2 = map.insert(key, Some(43), None);
+        assert_ne!(gen1, gen2);
+        map.remove_if_generation(key, gen1);
+        assert_eq!(map.slots.get(&key).and_then(|s| s.notif_id), Some(43));
+        map.remove_if_generation(key, gen2);
+        assert!(!map.slots.contains_key(&key));
     }
 }

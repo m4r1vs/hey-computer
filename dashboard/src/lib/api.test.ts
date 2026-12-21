@@ -4,12 +4,18 @@ import {
   apiFetch,
   base64urlToBytes,
   bytesToBase64url,
+  finishGoogleWorkspaceOAuth,
   getCsrfToken,
+  getIntegrationsHealth,
+  registerTabletDevice,
   rpc,
+  saveSpotifyCredentials,
   setCsrfToken,
   setStepUpActiveListener,
   setStepUpHandler,
   setUnauthenticatedHandler,
+  startGoogleWorkspaceOAuth,
+  startVpnGitlabLogin,
 } from './api';
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -162,5 +168,70 @@ describe('api.ts', () => {
     expect(encoded).not.toContain('=');
     const decoded = base64urlToBytes(encoded);
     expect(Array.from(decoded)).toEqual(Array.from(original));
+  });
+
+  it('calls self-service integration endpoints with CSRF and ?refresh=1 support', async () => {
+    const calls: Array<{ url: string; method: string; csrf: string | null; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        csrf: headers.get('X-HC-CSRF'),
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      return jsonResponse(200, { ok: true, integrations: [], status: 'already_connected' });
+    }) as typeof fetch;
+
+    await getIntegrationsHealth();
+    await getIntegrationsHealth(true);
+    await startGoogleWorkspaceOAuth('user@example.com');
+    await finishGoogleWorkspaceOAuth({
+      callbackUrl: 'http://127.0.0.1:18766/oauth2callback?code=c1&state=s1',
+      state: 's1',
+    });
+    await saveSpotifyCredentials('{"username":"u","auth_type":1,"auth_data":"abc"}');
+    await registerTabletDevice('ABCDEFGH');
+    await startVpnGitlabLogin();
+
+    expect(calls).toEqual([
+      { url: '/api/v1/integrations/health', method: 'GET', csrf: null, body: undefined },
+      { url: '/api/v1/integrations/health?refresh=1', method: 'GET', csrf: null, body: undefined },
+      {
+        url: '/api/v1/integrations/google-workspace/oauth/start',
+        method: 'POST',
+        csrf: 'csrf-test-token-123',
+        body: JSON.stringify({ login_hint: 'user@example.com' }),
+      },
+      {
+        url: '/api/v1/integrations/google-workspace/oauth/finish',
+        method: 'POST',
+        csrf: 'csrf-test-token-123',
+        body: JSON.stringify({
+          callback_url: 'http://127.0.0.1:18766/oauth2callback?code=c1&state=s1',
+          state: 's1',
+        }),
+      },
+      {
+        url: '/api/v1/integrations/spotify/credentials',
+        method: 'POST',
+        csrf: 'csrf-test-token-123',
+        body: JSON.stringify({
+          credentials_json: '{"username":"u","auth_type":1,"auth_data":"abc"}',
+        }),
+      },
+      {
+        url: '/api/v1/integrations/tablet/register',
+        method: 'POST',
+        csrf: 'csrf-test-token-123',
+        body: JSON.stringify({ code: 'ABCDEFGH' }),
+      },
+      {
+        url: '/api/v1/integrations/vpn-gitlab/login/start',
+        method: 'POST',
+        csrf: 'csrf-test-token-123',
+        body: undefined,
+      },
+    ]);
   });
 });

@@ -459,7 +459,14 @@ pub fn prepare_for(
     private_dir(&settings_dir)?;
     let settings = serde_json::to_string_pretty(&settings_for(config, credential)?)?;
     write_file(&settings_dir.join("settings.json"), &settings)?;
-    link_mcp_oauth_tokens(&settings_dir, &config.agent.mcp_oauth_tokens_file)?;
+    let preserve_target = (credential == Credential::ApiKey
+        && config.agent.mcp_oauth_tokens_file.as_os_str().is_empty())
+    .then(|| resolve_mcp_oauth_tokens_path(config, &paths.state_dir));
+    link_mcp_oauth_tokens(
+        &settings_dir,
+        &config.agent.mcp_oauth_tokens_file,
+        preserve_target.as_deref(),
+    )?;
 
     let config_dir = paths.agent_dir.join("config");
     private_dir(&config_dir)?;
@@ -616,10 +623,24 @@ fn clear_keyring_unavailable(agent_dir: &Path) {
 ///
 /// Used when `agent.mcp_oauth_tokens_file` is unset so the daemon switches
 /// cleanly to its own private `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json`.
-fn remove_stale_mcp_oauth_symlink(settings_dir: &Path) -> Result<()> {
+/// When `preserve_target` is `Some(expected)` (for the automated `ApiKey` agent
+/// sharing the daemon's own `agy/antigravity-cli/mcp_oauth_tokens.json`), a
+/// symlink pointing directly at that existing regular non-symlink file is
+/// preserved across restarts while stale external symlinks are still removed.
+fn remove_stale_mcp_oauth_symlink(
+    settings_dir: &Path,
+    preserve_target: Option<&Path>,
+) -> Result<()> {
     let dest = settings_dir.join("mcp_oauth_tokens.json");
     match std::fs::symlink_metadata(&dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            if let Some(expected) = preserve_target
+                && std::fs::read_link(&dest).ok().as_deref() == Some(expected)
+                && std::fs::symlink_metadata(expected)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            {
+                return Ok(());
+            }
             std::fs::remove_file(&dest)
                 .with_context(|| format!("removing stale symlink {}", dest.display()))?;
             tracing::info!("removed stale mcp_oauth_tokens.json symlink");
@@ -631,14 +652,62 @@ fn remove_stale_mcp_oauth_symlink(settings_dir: &Path) -> Result<()> {
     }
 }
 
+/// Resolve the canonical `mcp_oauth_tokens.json` path: configured
+/// `agent.mcp_oauth_tokens_file` when non-empty, otherwise the daemon's private
+/// `<state_dir>/agy/antigravity-cli/mcp_oauth_tokens.json`.
+pub fn resolve_mcp_oauth_tokens_path(config: &Config, state_dir: &Path) -> PathBuf {
+    if !config.agent.mcp_oauth_tokens_file.as_os_str().is_empty() {
+        config.agent.mcp_oauth_tokens_file.clone()
+    } else {
+        state_dir
+            .join("agy")
+            .join("antigravity-cli")
+            .join("mcp_oauth_tokens.json")
+    }
+}
+
+/// Link `mcp_oauth_tokens.json` into both `agy/antigravity-cli/` and
+/// `automated/agy/antigravity-cli/` so newly saved MCP OAuth tokens (such as
+/// Linear) become immediately visible to both agent processes without a restart.
+pub fn ensure_mcp_oauth_tokens_linked(config: &Config, state_dir: &Path) -> Result<()> {
+    let source = resolve_mcp_oauth_tokens_path(config, state_dir);
+    let meta = match std::fs::symlink_metadata(&source) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", source.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!(
+            "refusing to link symlink or non-regular mcp_oauth_tokens.json at {}",
+            source.display()
+        );
+    }
+    let source_canon = std::fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
+    for cred in [Credential::OAuth, Credential::ApiKey] {
+        let paths = Paths::for_credential(state_dir.to_path_buf(), cred);
+        let settings_dir = paths.agent_dir.join("antigravity-cli");
+        private_dir(&settings_dir)?;
+        let dest = settings_dir.join("mcp_oauth_tokens.json");
+        if dest == source || std::fs::canonicalize(&dest).ok().as_ref() == Some(&source_canon) {
+            continue;
+        }
+        link_mcp_oauth_tokens(&settings_dir, &source, None)?;
+    }
+    Ok(())
+}
+
 /// Share an existing `mcp_oauth_tokens.json` (for example from an interactive
 /// `agy` installation) into `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json`
 /// via symlink for both interactive (`OAuth`) and automated (`ApiKey`) agents.
 /// When `source` is empty, any stale symlink is removed while preserving a
-/// regular private token file.
-fn link_mcp_oauth_tokens(settings_dir: &Path, source: &Path) -> Result<()> {
+/// regular private token file (and an authorized `preserve_target` symlink).
+fn link_mcp_oauth_tokens(
+    settings_dir: &Path,
+    source: &Path,
+    preserve_target: Option<&Path>,
+) -> Result<()> {
     if source.as_os_str().is_empty() {
-        return remove_stale_mcp_oauth_symlink(settings_dir);
+        return remove_stale_mcp_oauth_symlink(settings_dir, preserve_target);
     }
     if !source.exists() {
         tracing::debug!(
@@ -2286,6 +2355,89 @@ mod tests {
                 r#"{"private":true}"#
             );
         }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ensure_mcp_oauth_tokens_linked_creates_symlinks_for_both_agents() {
+        let root = scratch("mcp-oauth-ensure-linked");
+        let state_dir = root.join("state");
+        let external = root.join("shared-mcp-tokens.json");
+
+        // 1. Configured external file: links into both agy/ and automated/agy/.
+        let mut cfg = Config {
+            state_dir: state_dir.clone(),
+            ..Config::default()
+        };
+        cfg.agent.mcp_oauth_tokens_file = external.clone();
+        // Missing file -> quiet no-op.
+        ensure_mcp_oauth_tokens_linked(&cfg, &state_dir).unwrap();
+        assert!(
+            !state_dir
+                .join("agy/antigravity-cli/mcp_oauth_tokens.json")
+                .exists()
+        );
+
+        std::fs::write(&external, r#"{"https://mcp.linear.app/mcp":{}}"#).unwrap();
+        ensure_mcp_oauth_tokens_linked(&cfg, &state_dir).unwrap();
+        assert_eq!(
+            std::fs::read_link(state_dir.join("agy/antigravity-cli/mcp_oauth_tokens.json"))
+                .unwrap(),
+            external
+        );
+        assert_eq!(
+            std::fs::read_link(
+                state_dir.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
+            )
+            .unwrap(),
+            external
+        );
+
+        // 2. Unset mcp_oauth_tokens_file: agy/ holds the regular file and automated/agy/ symlinks to it.
+        let state_dir_2 = root.join("state2");
+        let cfg2 = Config {
+            state_dir: state_dir_2.clone(),
+            ..Config::default()
+        };
+        let default_path = resolve_mcp_oauth_tokens_path(&cfg2, &state_dir_2);
+        std::fs::create_dir_all(default_path.parent().unwrap()).unwrap();
+        std::fs::write(&default_path, r#"{"https://mcp.linear.app/mcp":{}}"#).unwrap();
+        ensure_mcp_oauth_tokens_linked(&cfg2, &state_dir_2).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&default_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(
+                state_dir_2.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
+            )
+            .unwrap(),
+            default_path
+        );
+
+        // Restarting the automated ApiKey agent via prepare_for MUST preserve the
+        // symlink to the daemon's own agy/antigravity-cli/mcp_oauth_tokens.json.
+        prepare_for(&cfg2, Credential::ApiKey, None).unwrap();
+        assert_eq!(
+            std::fs::read_link(
+                state_dir_2.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
+            )
+            .unwrap(),
+            default_path
+        );
+
+        // Symlinked source file MUST be refused by ensure_mcp_oauth_tokens_linked.
+        let sym_src = root.join("sym-tokens.json");
+        std::os::unix::fs::symlink(&external, &sym_src).unwrap();
+        let mut sym_cfg = Config {
+            state_dir: root.join("state3"),
+            ..Config::default()
+        };
+        sym_cfg.agent.mcp_oauth_tokens_file = sym_src;
+        assert!(ensure_mcp_oauth_tokens_linked(&sym_cfg, &root.join("state3")).is_err());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -45,6 +45,7 @@ pub struct ServerHandles {
     caller_tokens: Arc<caller_auth::CallerTokenRegistry>,
     oauth: Arc<oauth::PendingOAuthStore>,
     pairing: Arc<pairing::PairingManager>,
+    health_cache: Arc<health::HealthCache>,
     dashboard_events_tx: tokio::sync::broadcast::Sender<crate::protocol::DashboardEvent>,
 }
 
@@ -80,6 +81,12 @@ impl ServerHandles {
     #[doc(hidden)]
     pub fn pairing_manager(&self) -> Arc<pairing::PairingManager> {
         Arc::clone(&self.pairing)
+    }
+
+    /// Access the integration health cache for deterministic integration tests.
+    #[doc(hidden)]
+    pub fn health_cache(&self) -> Arc<health::HealthCache> {
+        Arc::clone(&self.health_cache)
     }
 
     /// Access the live dashboard invalidation broadcast sender for integration tests.
@@ -191,6 +198,7 @@ pub(crate) async fn spawn(
             caller_tokens: Arc::clone(&svc.caller_tokens),
             oauth: Arc::clone(&svc.oauth),
             pairing: Arc::clone(&svc.pairing),
+            health_cache: Arc::clone(&svc.health_cache),
             dashboard_events_tx: svc.dashboard_events_tx.clone(),
         },
         supervisor,

@@ -296,6 +296,54 @@ pub struct OAuthProviderConfig {
     pub token_url: String,
 }
 
+/// Default Google Workspace OAuth scopes requested when
+/// `server.integrations.google_workspace_scopes` is empty.
+pub const DEFAULT_GOOGLE_WORKSPACE_SCOPES: &[&str] = &[
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/contacts.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/tasks",
+];
+
+/// Default loopback redirect URI used when the Google Workspace client secret
+/// JSON is a Desktop (`"installed"`) client.
+pub const DEFAULT_GOOGLE_WORKSPACE_REDIRECT_URI: &str = "http://127.0.0.1:18766/oauth2callback";
+
+const MAX_INTEGRATION_GUIDES: usize = 32;
+const MAX_INTEGRATION_GUIDE_STEPS: usize = 10;
+const MAX_GUIDE_TITLE_CHARS: usize = 120;
+const MAX_GUIDE_SUMMARY_CHARS: usize = 512;
+const MAX_GUIDE_STEP_DETAIL_CHARS: usize = 1024;
+const MAX_GUIDE_STEP_COMMAND_CHARS: usize = 1024;
+const MAX_GOOGLE_ACCOUNTS: usize = 32;
+const MAX_GOOGLE_SCOPES: usize = 32;
+
+/// One structured step inside a dashboard integration setup/recovery guide.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrationGuideStepConfig {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Guided instructions shown in a Connections modal (`[server.integrations.guides.<id>]`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrationGuideConfig {
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<IntegrationGuideStepConfig>,
+}
+
 /// Server-side integration probes, pairing binaries, and dashboard override (`[server.integrations]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -304,6 +352,14 @@ pub struct ServerIntegrationsConfig {
     pub claude_oauth_token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spotify_credentials_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_workspace_client_secret_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub google_workspace_accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub google_workspace_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_workspace_redirect_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_dbus_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -318,10 +374,16 @@ pub struct ServerIntegrationsConfig {
     pub vpn_gitlab_health_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_gitlab_login_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_gitlab_auth_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tablet_pairing_status_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tablet_pairing_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablet_register_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tablet_register_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whatsapp_session_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +391,9 @@ pub struct ServerIntegrationsConfig {
     pub signal_device_name: String,
     pub baileys_reader_bin: String,
     pub signal_cli_bin: String,
+    pub slack_probe_auth_test: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guides: BTreeMap<String, IntegrationGuideConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dashboard_dir: Option<PathBuf>,
 }
@@ -338,6 +403,10 @@ impl Default for ServerIntegrationsConfig {
         Self {
             claude_oauth_token_file: None,
             spotify_credentials_file: None,
+            google_workspace_client_secret_file: None,
+            google_workspace_accounts: Vec::new(),
+            google_workspace_scopes: Vec::new(),
+            google_workspace_redirect_uri: None,
             agy_dbus_addr: None,
             agy_login_cmd: Vec::new(),
             bridge_socket: None,
@@ -345,15 +414,46 @@ impl Default for ServerIntegrationsConfig {
             obsidian_vault_dir: None,
             vpn_gitlab_health_url: None,
             vpn_gitlab_login_url: None,
+            vpn_gitlab_auth_socket: None,
             tablet_pairing_status_cmd: Vec::new(),
             tablet_pairing_cmd: Vec::new(),
+            tablet_register_url: None,
+            tablet_register_cmd: Vec::new(),
             whatsapp_session_dir: None,
             signal_config_dir: None,
             signal_device_name: "hey-computer".to_string(),
             baileys_reader_bin: "hey-computer-baileys-reader".to_string(),
             signal_cli_bin: "signal-cli".to_string(),
+            slack_probe_auth_test: false,
+            guides: BTreeMap::new(),
             dashboard_dir: None,
         }
+    }
+}
+
+impl Config {
+    /// Resolve the Google Workspace OAuth client secret file from
+    /// `server.integrations.google_workspace_client_secret_file`, falling back to
+    /// `mcp["google-workspace"].env["GOOGLE_CLIENT_SECRET_PATH"]` (or `google_workspace`).
+    pub fn resolve_google_workspace_client_secret_file(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.server.integrations.google_workspace_client_secret_file {
+            return Some(p.clone());
+        }
+        for key in ["google-workspace", "google_workspace"] {
+            if let Some(server) = self.mcp.get(key)
+                && server.enabled
+                && let Some(raw) = server.env.get("GOOGLE_CLIENT_SECRET_PATH")
+            {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if validate_absolute_clean_path("GOOGLE_CLIENT_SECRET_PATH", &path).is_ok() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -460,6 +560,45 @@ impl Default for ServerConfig {
     }
 }
 
+fn validate_https_only_url(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("{field} must be a non-empty https URL without control characters");
+    }
+    let parsed = url::Url::parse(trimmed).with_context(|| format!("invalid {field} URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{field} must not embed credentials in URL");
+    }
+    if parsed.scheme() != "https" || parsed.host().is_none() {
+        bail!("{field} must use https with a valid host");
+    }
+    Ok(())
+}
+
+fn validate_loopback_http_url(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("{field} must be a non-empty loopback http URL without control characters");
+    }
+    let parsed = url::Url::parse(trimmed).with_context(|| format!("invalid {field} URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("{field} must not embed credentials in URL");
+    }
+    if parsed.scheme() != "http" {
+        bail!("{field} must use loopback http://");
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    };
+    if !is_loopback {
+        bail!("{field} must target a loopback host (127.0.0.1, ::1, or localhost)");
+    }
+    Ok(())
+}
+
 fn validate_https_or_loopback_url(field: &str, raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -560,12 +699,20 @@ impl ServerConfig {
                 &self.integrations.spotify_credentials_file,
             ),
             (
+                "server.integrations.google_workspace_client_secret_file",
+                &self.integrations.google_workspace_client_secret_file,
+            ),
+            (
                 "server.integrations.bridge_socket",
                 &self.integrations.bridge_socket,
             ),
             (
                 "server.integrations.obsidian_vault_dir",
                 &self.integrations.obsidian_vault_dir,
+            ),
+            (
+                "server.integrations.vpn_gitlab_auth_socket",
+                &self.integrations.vpn_gitlab_auth_socket,
             ),
             (
                 "server.integrations.whatsapp_session_dir",
@@ -584,6 +731,46 @@ impl ServerConfig {
             if let Some(path) = maybe_path {
                 validate_absolute_clean_path(key, path)?;
             }
+        }
+        if self.integrations.google_workspace_accounts.len() > MAX_GOOGLE_ACCOUNTS {
+            bail!(
+                "server.integrations.google_workspace_accounts exceeds maximum of {MAX_GOOGLE_ACCOUNTS} entries"
+            );
+        }
+        for account in &self.integrations.google_workspace_accounts {
+            let trimmed = account.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 254
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!(
+                    "server.integrations.google_workspace_accounts contains an invalid account identifier"
+                );
+            }
+        }
+        if self.integrations.google_workspace_scopes.len() > MAX_GOOGLE_SCOPES {
+            bail!(
+                "server.integrations.google_workspace_scopes exceeds maximum of {MAX_GOOGLE_SCOPES} entries"
+            );
+        }
+        for scope in &self.integrations.google_workspace_scopes {
+            let trimmed = scope.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 256
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                bail!("server.integrations.google_workspace_scopes contains an invalid scope");
+            }
+        }
+        if let Some(ref uri) = self.integrations.google_workspace_redirect_uri
+            && !uri.trim().is_empty()
+        {
+            validate_loopback_http_url("server.integrations.google_workspace_redirect_uri", uri)?;
+        }
+        if let Some(ref url) = self.integrations.tablet_register_url
+            && !url.trim().is_empty()
+        {
+            validate_https_only_url("server.integrations.tablet_register_url", url)?;
         }
         if let Some(ref url) = self.integrations.vpn_gitlab_health_url
             && !url.trim().is_empty()
@@ -635,6 +822,10 @@ impl ServerConfig {
                 "server.integrations.tablet_pairing_cmd",
                 &self.integrations.tablet_pairing_cmd,
             ),
+            (
+                "server.integrations.tablet_register_cmd",
+                &self.integrations.tablet_register_cmd,
+            ),
         ] {
             if let Some(first) = cmd.first()
                 && first.trim().is_empty()
@@ -643,6 +834,74 @@ impl ServerConfig {
             }
             if cmd.iter().any(|arg| arg.chars().any(char::is_control)) {
                 bail!("{key} must not contain control characters");
+            }
+        }
+
+        if self.integrations.guides.len() > MAX_INTEGRATION_GUIDES {
+            bail!("server.integrations.guides exceeds maximum of {MAX_INTEGRATION_GUIDES} entries");
+        }
+        for (guide_id, guide) in &self.integrations.guides {
+            if guide_id.is_empty()
+                || guide_id.len() > 64
+                || !guide_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                bail!("server.integrations.guides key `{guide_id}` is invalid");
+            }
+            let title = guide.title.trim();
+            if title.is_empty()
+                || title.chars().count() > MAX_GUIDE_TITLE_CHARS
+                || guide.title.chars().any(char::is_control)
+            {
+                bail!(
+                    "server.integrations.guides.{guide_id}.title must be 1..={MAX_GUIDE_TITLE_CHARS} printable characters"
+                );
+            }
+            if guide.summary.chars().count() > MAX_GUIDE_SUMMARY_CHARS
+                || guide.summary.chars().any(char::is_control)
+            {
+                bail!(
+                    "server.integrations.guides.{guide_id}.summary must be <= {MAX_GUIDE_SUMMARY_CHARS} printable characters"
+                );
+            }
+            if guide.steps.len() > MAX_INTEGRATION_GUIDE_STEPS {
+                bail!(
+                    "server.integrations.guides.{guide_id}.steps exceeds maximum of {MAX_INTEGRATION_GUIDE_STEPS} steps"
+                );
+            }
+            for (idx, step) in guide.steps.iter().enumerate() {
+                let st = step.title.trim();
+                if st.is_empty()
+                    || st.chars().count() > MAX_GUIDE_TITLE_CHARS
+                    || step.title.chars().any(char::is_control)
+                {
+                    bail!(
+                        "server.integrations.guides.{guide_id}.steps[{idx}].title must be 1..={MAX_GUIDE_TITLE_CHARS} printable characters"
+                    );
+                }
+                if let Some(ref detail) = step.detail
+                    && (detail.chars().count() > MAX_GUIDE_STEP_DETAIL_CHARS
+                        || detail.chars().any(char::is_control))
+                {
+                    bail!(
+                        "server.integrations.guides.{guide_id}.steps[{idx}].detail must be <= {MAX_GUIDE_STEP_DETAIL_CHARS} printable characters"
+                    );
+                }
+                if let Some(ref command) = step.command
+                    && (command.chars().count() > MAX_GUIDE_STEP_COMMAND_CHARS
+                        || command.chars().any(char::is_control))
+                {
+                    bail!(
+                        "server.integrations.guides.{guide_id}.steps[{idx}].command must be <= {MAX_GUIDE_STEP_COMMAND_CHARS} printable characters"
+                    );
+                }
+                if let Some(ref url) = step.url {
+                    validate_https_or_loopback_url(
+                        &format!("server.integrations.guides.{guide_id}.steps[{idx}].url"),
+                        url,
+                    )?;
+                }
             }
         }
 
@@ -4206,5 +4465,138 @@ mod tests {
         assert!(resolve_state_dir_with(Path::new(""), None, None, None, None).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_integrations_self_service_config_validation() {
+        let mut cfg = Config::default();
+        cfg.server.integrations.google_workspace_client_secret_file =
+            Some(PathBuf::from("/run/secrets/google-client.json"));
+        cfg.server.integrations.google_workspace_accounts =
+            vec!["acct-1".to_string(), "acct-2".to_string()];
+        cfg.server.integrations.google_workspace_scopes = vec![
+            "openid".to_string(),
+            "https://www.googleapis.com/auth/userinfo.email".to_string(),
+        ];
+        cfg.server.integrations.google_workspace_redirect_uri =
+            Some("http://127.0.0.1:18766/oauth2callback".to_string());
+        cfg.server.integrations.tablet_register_url =
+            Some("https://connect.example.com/device".to_string());
+        cfg.server.integrations.tablet_register_cmd =
+            vec!["tablet-register".to_string(), "--stdin".to_string()];
+        cfg.server.integrations.vpn_gitlab_auth_socket =
+            Some(PathBuf::from("/run/nb-gitlab-auth/helper.sock"));
+        cfg.server.integrations.slack_probe_auth_test = true;
+        cfg.server.integrations.guides.insert(
+            "obsidian".to_string(),
+            IntegrationGuideConfig {
+                title: "Obsidian Sync".to_string(),
+                summary: "Run ob login on the server.".to_string(),
+                steps: vec![IntegrationGuideStepConfig {
+                    title: "Authenticate".to_string(),
+                    detail: Some("Run as service user".to_string()),
+                    command: Some("ob login".to_string()),
+                    url: Some("https://docs.example.com/obsidian".to_string()),
+                }],
+            },
+        );
+        cfg.validate().unwrap();
+
+        // Fallback to mcp["google-workspace"].env["GOOGLE_CLIENT_SECRET_PATH"] when explicit path unset.
+        let mut fallback_cfg = Config::default();
+        let mut gw_mcp = McpServer {
+            enabled: true,
+            command: "workspace-mcp".to_string(),
+            ..Default::default()
+        };
+        gw_mcp.env.insert(
+            "GOOGLE_CLIENT_SECRET_PATH".to_string(),
+            "/run/secrets/gw-from-mcp.json".to_string(),
+        );
+        fallback_cfg
+            .mcp
+            .insert("google-workspace".to_string(), gw_mcp);
+        assert_eq!(
+            fallback_cfg.resolve_google_workspace_client_secret_file(),
+            Some(PathBuf::from("/run/secrets/gw-from-mcp.json"))
+        );
+
+        // Relative paths fail closed.
+        let mut bad = cfg.clone();
+        bad.server.integrations.google_workspace_client_secret_file =
+            Some(PathBuf::from("relative/secret.json"));
+        assert!(bad.validate().is_err());
+
+        let mut bad_sock = cfg.clone();
+        bad_sock.server.integrations.vpn_gitlab_auth_socket =
+            Some(PathBuf::from("/run/../etc/passwd"));
+        assert!(bad_sock.validate().is_err());
+
+        // Non-https tablet_register_url fails closed.
+        let mut bad_tab_url = cfg.clone();
+        bad_tab_url.server.integrations.tablet_register_url =
+            Some("http://127.0.0.1:8080/register".to_string());
+        assert!(bad_tab_url.validate().is_err());
+
+        // Non-loopback google_workspace_redirect_uri fails closed.
+        let mut bad_gw_redir = cfg.clone();
+        bad_gw_redir
+            .server
+            .integrations
+            .google_workspace_redirect_uri = Some("https://evil.example.com/cb".to_string());
+        assert!(bad_gw_redir.validate().is_err());
+
+        // Empty or control-char tablet_register_cmd fails closed.
+        let mut bad_tab_cmd = cfg.clone();
+        bad_tab_cmd.server.integrations.tablet_register_cmd = vec!["".to_string()];
+        assert!(bad_tab_cmd.validate().is_err());
+
+        let mut bad_tab_ctrl = cfg.clone();
+        bad_tab_ctrl.server.integrations.tablet_register_cmd =
+            vec!["bin".to_string(), "arg\nnewline".to_string()];
+        assert!(bad_tab_ctrl.validate().is_err());
+
+        // Guide with > 10 steps or javascript: URL or control chars fails closed.
+        let mut too_many_steps = cfg.clone();
+        too_many_steps.server.integrations.guides.insert(
+            "mcp_slack".to_string(),
+            IntegrationGuideConfig {
+                title: "Too many".to_string(),
+                summary: String::new(),
+                steps: (0..11)
+                    .map(|i| IntegrationGuideStepConfig {
+                        title: format!("Step {i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+        );
+        assert!(too_many_steps.validate().is_err());
+
+        let mut bad_guide_url = cfg.clone();
+        bad_guide_url.server.integrations.guides.insert(
+            "mcp_slack".to_string(),
+            IntegrationGuideConfig {
+                title: "Bad URL".to_string(),
+                summary: String::new(),
+                steps: vec![IntegrationGuideStepConfig {
+                    title: "Click".to_string(),
+                    url: Some("javascript:alert(1)".to_string()),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(bad_guide_url.validate().is_err());
+
+        let mut bad_guide_ctrl = cfg;
+        bad_guide_ctrl.server.integrations.guides.insert(
+            "mcp_slack".to_string(),
+            IntegrationGuideConfig {
+                title: "Bad\nTitle".to_string(),
+                summary: String::new(),
+                steps: Vec::new(),
+            },
+        );
+        assert!(bad_guide_ctrl.validate().is_err());
     }
 }

@@ -22,9 +22,27 @@ export type IntegrationActionKind =
   | 'agy_login'
   | 'claude_token'
   | 'oauth'
+  | 'google_workspace_oauth'
+  | 'spotify_credentials'
   | 'qr_pair'
   | 'tablet_code'
+  | 'tablet_register'
+  | 'vpn_login'
+  | 'guided_help'
   | 'external_link';
+
+export interface IntegrationGuideStep {
+  title: string;
+  detail?: string;
+  command?: string;
+  url?: string;
+}
+
+export interface IntegrationGuide {
+  title: string;
+  summary: string;
+  steps: IntegrationGuideStep[];
+}
 
 export interface IntegrationStatus {
   id: IntegrationId;
@@ -34,6 +52,7 @@ export interface IntegrationStatus {
   expires_at_ms?: number;
   action_kind: IntegrationActionKind;
   action_url?: string;
+  guide?: IntegrationGuide;
   last_checked_ms: number;
 }
 
@@ -82,6 +101,25 @@ export interface StartAgyLoginResponse {
 export interface StartOAuthResponse {
   authorize_url: string;
   state: string;
+}
+
+export type GoogleWorkspaceOAuthMode = 'web_callback' | 'paste_redirect';
+
+export interface StartGoogleWorkspaceOAuthResponse {
+  authorize_url: string;
+  state: string;
+  mode: GoogleWorkspaceOAuthMode;
+}
+
+export interface FinishOAuthResponse {
+  ok: boolean;
+  provider: string;
+  expires_at_ms?: number;
+}
+
+export interface StartVpnLoginResponse {
+  status: 'url' | 'already_connected';
+  authorize_url?: string;
 }
 
 export interface PairStartResponse {

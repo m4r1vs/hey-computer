@@ -7,19 +7,37 @@
     cancelAgyLogin,
     cancelPlatformPair,
     finishAgyLogin,
+    finishGoogleWorkspaceOAuth,
     generateTabletPairCode,
     getIntegrationsHealth,
+    registerTabletDevice,
     saveClaudeToken,
+    saveSpotifyCredentials,
     startAgyLogin,
+    startGoogleWorkspaceOAuth,
     startOAuth,
     startPlatformPair,
+    startVpnGitlabLogin,
   } from '../lib/api';
+  import {
+    actionButtonLabel,
+    parseGoogleWorkspacePasteInput,
+    resolveConnectionAction,
+    shouldShowGuideButton,
+  } from '../lib/connections';
   import {
     formatExpiryCountdown,
     formatRelativeTime,
     isSafeHttpUrl,
   } from '../lib/format';
-  import type { IntegrationId, IntegrationState, IntegrationStatus, PairEvent } from '../lib/types';
+  import type {
+    GoogleWorkspaceOAuthMode,
+    IntegrationGuide,
+    IntegrationId,
+    IntegrationState,
+    IntegrationStatus,
+    PairEvent,
+  } from '../lib/types';
   import { dashboardWs } from '../lib/ws';
 
   interface Props {
@@ -31,6 +49,8 @@
     label: string;
     items: IntegrationStatus[];
   }
+
+  const MAX_SPOTIFY_FILE_BYTES = 16 * 1024;
 
   const GROUP_DEFS: ReadonlyArray<{ id: string; label: string; ids: ReadonlyArray<IntegrationId> }> = [
     { id: 'ai', label: 'AI Agents & Models', ids: ['agy', 'claude'] },
@@ -63,6 +83,23 @@
   let claudeToken = $state('');
   let claudeError = $state<string | null>(null);
 
+  // Google Workspace OAuth modal state (Web 1-click OR Desktop paste fallback)
+  let gwModalOpen = $state(false);
+  let gwBusy = $state(false);
+  let gwLoginHint = $state('');
+  let gwMode = $state<GoogleWorkspaceOAuthMode | null>(null);
+  let gwAuthorizeUrl = $state<string | null>(null);
+  let gwState = $state('');
+  let gwPasteInput = $state('');
+  let gwError = $state<string | null>(null);
+
+  // Spotify credentials modal state
+  let spotifyModalOpen = $state(false);
+  let spotifyBusy = $state(false);
+  let spotifyJson = $state('');
+  let spotifyFileName = $state<string | null>(null);
+  let spotifyError = $state<string | null>(null);
+
   // QR pairing modal state (WhatsApp / Signal)
   let qrModalPlatform = $state<'whatsapp' | 'signal' | null>(null);
   let qrStatus = $state<'starting' | 'qr' | 'paired' | 'error' | 'cancelled' | 'timeout'>('starting');
@@ -73,11 +110,31 @@
   let qrEventSource: EventSource | null = null;
   let qrCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
-  // Tablet pair code modal state
+  // Tablet pairing code modal state
   let tabletModalOpen = $state(false);
   let tabletBusy = $state(false);
   let tabletCode = $state<string | null>(null);
   let tabletError = $state<string | null>(null);
+
+  // Tablet registration modal state (reMarkable / one-time code -> stdin)
+  let tabletRegModalOpen = $state(false);
+  let tabletRegBusy = $state(false);
+  let tabletRegUrl = $state<string | null>(null);
+  let tabletRegCode = $state('');
+  let tabletRegError = $state<string | null>(null);
+
+  // VPN / GitLab SSO login modal state (Option 1B socket helper)
+  let vpnModalOpen = $state(false);
+  let vpnBusy = $state(false);
+  let vpnStatus = $state<'idle' | 'already_connected' | 'url'>('idle');
+  let vpnAuthorizeUrl = $state<string | null>(null);
+  let vpnError = $state<string | null>(null);
+  let vpnGuide = $state<IntegrationGuide | null>(null);
+
+  // Guided instructions modal state (Obsidian, Slack/MCP, or any card's Guide button)
+  let guideModalOpen = $state(false);
+  let guideModalName = $state('');
+  let guideModalData = $state<IntegrationGuide | null>(null);
 
   // OAuth launch busy state
   let oauthBusyId = $state<string | null>(null);
@@ -145,17 +202,17 @@
       } catch {
         // Ignore history restrictions.
       }
-      void loadHealth(false);
+      void loadHealth(false, true);
     }
   });
 
-  async function loadHealth(showSpinner = true) {
+  async function loadHealth(showSpinner = true, forceRefresh = false) {
     if (showSpinner) {
       refreshing = true;
     }
     error = null;
     try {
-      const res = await getIntegrationsHealth();
+      const res = await getIntegrationsHealth(forceRefresh);
       integrations = res.integrations;
       nowMs = Date.now();
     } catch (err) {
@@ -253,7 +310,7 @@
       agyAuthorizeUrl = null;
       agyModalOpen = false;
       toast = 'Antigravity (agy) authentication completed.';
-      await loadHealth(false);
+      await loadHealth(false, true);
     } catch (err) {
       agyError =
         err instanceof ApiError || err instanceof Error
@@ -293,7 +350,7 @@
       claudeToken = '';
       claudeModalOpen = false;
       toast = 'Claude OAuth token saved with 0600 permissions.';
-      await loadHealth(false);
+      await loadHealth(false, true);
     } catch (err) {
       claudeError =
         err instanceof ApiError || err instanceof Error
@@ -310,7 +367,146 @@
     claudeModalOpen = false;
   }
 
-  // --- OAuth launch ---
+  // --- Google Workspace OAuth modal (Web 1-click + Desktop paste fallback) ---
+  function openGoogleWorkspaceModal() {
+    gwLoginHint = '';
+    gwMode = null;
+    gwAuthorizeUrl = null;
+    gwState = '';
+    gwPasteInput = '';
+    gwError = null;
+    gwBusy = false;
+    gwModalOpen = true;
+  }
+
+  async function beginGoogleWorkspaceOAuth(event: SubmitEvent) {
+    event.preventDefault();
+    gwBusy = true;
+    gwError = null;
+    try {
+      const res = await startGoogleWorkspaceOAuth(gwLoginHint);
+      if (!isSafeHttpUrl(res.authorize_url)) {
+        throw new Error('Server returned an invalid Google OAuth authorization URL.');
+      }
+      if (res.mode === 'web_callback') {
+        window.location.assign(res.authorize_url);
+        return;
+      }
+      gwMode = res.mode;
+      gwAuthorizeUrl = res.authorize_url;
+      gwState = res.state;
+      gwPasteInput = '';
+    } catch (err) {
+      gwError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to start Google Workspace OAuth flow.';
+    } finally {
+      gwBusy = false;
+    }
+  }
+
+  async function submitGoogleWorkspacePaste(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = gwPasteInput.trim();
+    if (!trimmed) return;
+    gwBusy = true;
+    gwError = null;
+    try {
+      const payload = parseGoogleWorkspacePasteInput(trimmed, gwState);
+      await finishGoogleWorkspaceOAuth(payload);
+      closeGoogleWorkspaceModal();
+      toast = 'Google Workspace account authenticated and saved (0600).';
+      await loadHealth(false, true);
+    } catch (err) {
+      gwError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to complete Google Workspace OAuth handshake.';
+    } finally {
+      gwBusy = false;
+    }
+  }
+
+  function closeGoogleWorkspaceModal() {
+    gwLoginHint = '';
+    gwMode = null;
+    gwAuthorizeUrl = null;
+    gwState = '';
+    gwPasteInput = '';
+    gwError = null;
+    gwBusy = false;
+    gwModalOpen = false;
+  }
+
+  // --- Spotify credentials modal ---
+  function openSpotifyModal() {
+    spotifyJson = '';
+    spotifyFileName = null;
+    spotifyError = null;
+    spotifyBusy = false;
+    spotifyModalOpen = true;
+  }
+
+  function handleSpotifyFileSelect(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    spotifyError = null;
+    if (!file) return;
+    if (file.size === 0 || file.size > MAX_SPOTIFY_FILE_BYTES) {
+      spotifyError = `Selected file must be between 1 byte and ${MAX_SPOTIFY_FILE_BYTES} bytes.`;
+      input.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      input.value = '';
+      if (!spotifyModalOpen) return;
+      if (typeof reader.result === 'string') {
+        spotifyJson = reader.result;
+        spotifyFileName = file.name;
+      } else {
+        spotifyError = 'Failed to read selected JSON file as text.';
+      }
+    };
+    reader.onerror = () => {
+      input.value = '';
+      if (!spotifyModalOpen) return;
+      spotifyError = 'Failed to read selected JSON file.';
+    };
+    reader.readAsText(file);
+  }
+
+  async function submitSpotifyCredentials(event: SubmitEvent) {
+    event.preventDefault();
+    const payload = spotifyJson.trim();
+    if (!payload) return;
+    spotifyBusy = true;
+    spotifyError = null;
+    try {
+      await saveSpotifyCredentials(payload);
+      closeSpotifyModal();
+      toast = 'Spotify credentials saved with 0600 permissions.';
+      await loadHealth(false, true);
+    } catch (err) {
+      spotifyError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to save Spotify credentials.';
+    } finally {
+      spotifyBusy = false;
+    }
+  }
+
+  function closeSpotifyModal() {
+    spotifyJson = '';
+    spotifyFileName = null;
+    spotifyError = null;
+    spotifyBusy = false;
+    spotifyModalOpen = false;
+  }
+
+  // --- OAuth launch (Linear MCP DCR / generic OAuth) ---
   async function launchOAuth(provider: 'google_workspace' | 'linear' | 'spotify') {
     oauthBusyId = provider;
     error = null;
@@ -387,7 +583,7 @@
             qrMessage = ev.detail || `${platform} linked successfully.`;
             cleanupQrResources();
             toast = qrMessage;
-            void loadHealth(false);
+            void loadHealth(false, true);
             break;
           case 'error':
             qrStatus = 'error';
@@ -470,6 +666,103 @@
     tabletModalOpen = false;
   }
 
+  // --- Tablet registration modal (reMarkable / one-time code -> stdin) ---
+  function openTabletRegisterModal(registerUrl: string | null) {
+    tabletRegUrl = registerUrl;
+    tabletRegCode = '';
+    tabletRegError = null;
+    tabletRegBusy = false;
+    tabletRegModalOpen = true;
+  }
+
+  async function submitTabletRegistration(event: SubmitEvent) {
+    event.preventDefault();
+    const code = tabletRegCode.trim();
+    if (!code) return;
+    tabletRegBusy = true;
+    tabletRegError = null;
+    try {
+      await registerTabletDevice(code);
+      closeTabletRegisterModal();
+      toast = 'Tablet device registered successfully.';
+      await loadHealth(false, true);
+    } catch (err) {
+      tabletRegError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to register tablet device.';
+    } finally {
+      tabletRegBusy = false;
+    }
+  }
+
+  function closeTabletRegisterModal() {
+    tabletRegCode = '';
+    tabletRegError = null;
+    tabletRegBusy = false;
+    tabletRegModalOpen = false;
+  }
+
+  // --- VPN / GitLab SSO modal (Option 1B) ---
+  function openVpnLoginModal(guide: IntegrationGuide | undefined) {
+    vpnStatus = 'idle';
+    vpnAuthorizeUrl = null;
+    vpnError = null;
+    vpnBusy = false;
+    vpnGuide = guide ?? null;
+    vpnModalOpen = true;
+  }
+
+  async function triggerVpnLoginStart() {
+    vpnBusy = true;
+    vpnError = null;
+    vpnAuthorizeUrl = null;
+    vpnStatus = 'idle';
+    try {
+      const res = await startVpnGitlabLogin();
+      if (res.status === 'already_connected') {
+        vpnStatus = 'already_connected';
+        toast = 'VPN session is already connected — health refreshed.';
+        void loadHealth(false, true);
+      } else if (res.status === 'url' && isSafeHttpUrl(res.authorize_url)) {
+        vpnStatus = 'url';
+        vpnAuthorizeUrl = res.authorize_url;
+      } else {
+        throw new Error('VPN helper returned an invalid SSO authorization URL.');
+      }
+    } catch (err) {
+      vpnError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to start NetBird SSO login.';
+    } finally {
+      vpnBusy = false;
+    }
+  }
+
+  function closeVpnLoginModal() {
+    vpnStatus = 'idle';
+    vpnAuthorizeUrl = null;
+    vpnError = null;
+    vpnBusy = false;
+    vpnGuide = null;
+    vpnModalOpen = false;
+  }
+
+  // --- Guided Instructions modal ---
+  function openGuideModal(item: IntegrationStatus) {
+    if (!item.guide) return;
+    guideModalName = item.name;
+    guideModalData = item.guide;
+    guideModalOpen = true;
+  }
+
+  function closeGuideModal() {
+    guideModalOpen = false;
+    guideModalName = '';
+    guideModalData = null;
+  }
+
   async function copyText(text: string, label: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -480,7 +773,8 @@
   }
 
   function triggerAction(item: IntegrationStatus) {
-    switch (item.action_kind) {
+    const resolved = resolveConnectionAction(item);
+    switch (resolved.kind) {
       case 'agy_login':
         void openAgyModal();
         break;
@@ -488,54 +782,42 @@
         openClaudeModal();
         break;
       case 'oauth':
-        if (
-          item.id === 'google_workspace' ||
-          item.id === 'linear' ||
-          item.id === 'spotify'
-        ) {
-          void launchOAuth(item.id);
-        }
+        void launchOAuth(resolved.provider);
+        break;
+      case 'google_workspace_oauth':
+        openGoogleWorkspaceModal();
+        break;
+      case 'spotify_credentials':
+        openSpotifyModal();
         break;
       case 'qr_pair':
-        if (item.id === 'whatsapp' || item.id === 'signal') {
-          void openQrPairModal(item.id);
-        }
+        void openQrPairModal(resolved.platform);
         break;
       case 'tablet_code':
         void openTabletModal();
         break;
+      case 'tablet_register':
+        openTabletRegisterModal(resolved.registerUrl);
+        break;
+      case 'vpn_login':
+        openVpnLoginModal(item.guide);
+        break;
+      case 'guided_help':
+        openGuideModal(item);
+        break;
       default:
         break;
     }
   }
 
-  function actionButtonLabel(item: IntegrationStatus): string {
-    switch (item.action_kind) {
-      case 'agy_login':
-        return item.state === 'ok' ? 'Re-authenticate' : 'Login (No-Browser)';
-      case 'claude_token':
-        return 'Update Token';
-      case 'oauth':
-        return item.state === 'ok' ? 'Reconnect OAuth' : 'Connect OAuth';
-      case 'qr_pair':
-        return 'Pair via QR';
-      case 'tablet_code':
-        return 'Generate Pair Code';
-      case 'external_link':
-        return 'Open Sign-In';
-      default:
-        return '';
-    }
-  }
-
   onMount(() => {
-    void loadHealth(false);
+    void loadHealth(false, false);
     clockTimer = setInterval(() => {
       nowMs = Date.now();
     }, 1000);
     unsubWs = dashboardWs.onDashboardEvent((ev) => {
       if (ev === 'health_changed') {
-        void loadHealth(false);
+        void loadHealth(false, false);
       }
     });
   });
@@ -553,6 +835,20 @@
     }
     if (clockTimer !== null) clearInterval(clockTimer);
     unsubWs?.();
+    // Clear all sensitive in-memory credential / token / code buffers on unmount.
+    agyCode = '';
+    agyAuthorizeUrl = null;
+    claudeToken = '';
+    gwLoginHint = '';
+    gwAuthorizeUrl = null;
+    gwState = '';
+    gwPasteInput = '';
+    spotifyJson = '';
+    spotifyFileName = null;
+    tabletCode = null;
+    tabletRegCode = '';
+    vpnAuthorizeUrl = null;
+    qrData = null;
   });
 </script>
 
@@ -568,7 +864,7 @@
       type="button"
       class="btn btn-sm"
       disabled={refreshing}
-      onclick={() => loadHealth(true)}
+      onclick={() => loadHealth(true, true)}
     >
       <Icon name="refresh" size={14} />
       <span>{refreshing ? 'Refreshing…' : 'Refresh Health'}</span>
@@ -698,6 +994,16 @@
                   </div>
 
                   <div class="row">
+                    {#if shouldShowGuideButton(item)}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        onclick={() => openGuideModal(item)}
+                      >
+                        Guide
+                      </button>
+                    {/if}
+
                     {#if item.action_kind === 'external_link' && isSafeHttpUrl(item.action_url)}
                       <a
                         class="btn btn-sm"
@@ -708,7 +1014,7 @@
                         <span>{actionButtonLabel(item)}</span>
                         <Icon name="external" size={13} />
                       </a>
-                    {:else if item.action_kind !== 'none'}
+                    {:else if item.action_kind !== 'none' && item.action_kind !== 'external_link'}
                       <button
                         type="button"
                         class="btn btn-sm {item.state === 'auth_required' ? 'btn-primary' : ''}"
@@ -717,6 +1023,10 @@
                       >
                         {#if item.action_kind === 'qr_pair' || item.action_kind === 'tablet_code'}
                           <Icon name="qr" size={13} />
+                        {:else if item.action_kind === 'vpn_login'}
+                          <Icon name="shield" size={13} />
+                        {:else if item.action_kind === 'claude_token' || item.action_kind === 'spotify_credentials' || item.action_kind === 'tablet_register'}
+                          <Icon name="key" size={13} />
                         {/if}
                         <span>{oauthBusyId === item.id ? 'Redirecting…' : actionButtonLabel(item)}</span>
                       </button>
@@ -747,6 +1057,11 @@
           <Icon name="x" size={16} />
         </button>
       </div>
+
+      <p class="xs muted" style="margin: 0">
+        Sign in with the opened link on any browser. Google will display a one-time authorization
+        code — copy and paste it below to warm the daemon agent.
+      </p>
 
       {#if agyError}
         <div class="alert alert-err">
@@ -806,6 +1121,15 @@
               />
             </div>
             <div class="modal-footer">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={refreshing}
+                onclick={() => loadHealth(true, true)}
+              >
+                <Icon name="refresh" size={13} />
+                <span>Re-check Health</span>
+              </button>
               <button type="button" class="btn" disabled={agyBusy} onclick={closeAgyModal}>
                 Cancel
               </button>
@@ -814,6 +1138,19 @@
               </button>
             </div>
           </form>
+        </div>
+      {:else}
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={refreshing}
+            onclick={() => loadHealth(true, true)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>Re-check Health</span>
+          </button>
+          <button type="button" class="btn" onclick={closeAgyModal}>Close</button>
         </div>
       {/if}
     </div>
@@ -837,8 +1174,24 @@
       </div>
 
       <p class="small secondary" style="margin: 0">
-        The token is written atomically with mode <code>0600</code> and never logged or echoed back.
+        Generate a fresh token on a trusted workstation and paste it below. The token is written
+        atomically with mode <code>0600</code> and never logged or echoed back.
       </p>
+
+      <div class="field">
+        <span class="field-label">Command to mint a token</span>
+        <div class="cmd-row">
+          <div class="code-box" style="flex: 1">claude setup-token</div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => copyText('claude setup-token', 'command')}
+          >
+            <Icon name="copy" size={13} />
+            <span>Copy</span>
+          </button>
+        </div>
+      </div>
 
       {#if claudeError}
         <div class="alert alert-err">
@@ -865,11 +1218,277 @@
           />
         </div>
         <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            disabled={refreshing}
+            onclick={() => loadHealth(true, true)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>Re-check Health</span>
+          </button>
           <button type="button" class="btn" disabled={claudeBusy} onclick={closeClaudeModal}>
             Cancel
           </button>
           <button type="submit" class="btn btn-primary" disabled={claudeBusy || !claudeToken.trim()}>
             {claudeBusy ? 'Saving…' : 'Save Token'}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- Google Workspace OAuth Modal (Web 1-click + Desktop paste fallback) -->
+{#if gwModalOpen}
+  <div class="modal-backdrop" role="presentation">
+    <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="gw-modal-title">
+      <div class="modal-header">
+        <h2 id="gw-modal-title">Connect Google Workspace Account</h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeGoogleWorkspaceModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      {#if gwError}
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{gwError}</span>
+          </span>
+        </div>
+      {/if}
+
+      {#if gwMode !== 'paste_redirect'}
+        <p class="small secondary" style="margin: 0">
+          Authenticate a Google account for Gmail, Calendar, Contacts, Drive, and Tasks. Credentials
+          are saved atomically with mode <code>0600</code>.
+        </p>
+
+        <form class="stack" onsubmit={beginGoogleWorkspaceOAuth}>
+          <div class="field">
+            <label for="gw-hint-input">Account Email Hint (optional)</label>
+            <input
+              id="gw-hint-input"
+              class="input"
+              type="email"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="name@example.com (optional)"
+              bind:value={gwLoginHint}
+              disabled={gwBusy}
+            />
+            <span class="xs muted">
+              Pre-selects the Google account on the sign-in screen; leave blank to choose in Google.
+            </span>
+          </div>
+
+          <div class="modal-footer">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={refreshing}
+              onclick={() => loadHealth(true, true)}
+            >
+              <Icon name="refresh" size={13} />
+              <span>Re-check Health</span>
+            </button>
+            <button type="button" class="btn" disabled={gwBusy} onclick={closeGoogleWorkspaceModal}>
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" disabled={gwBusy}>
+              {gwBusy ? 'Starting…' : 'Connect Account'}
+            </button>
+          </div>
+        </form>
+      {:else}
+        <div class="stack">
+          <div class="field">
+            <label for="gw-url-box">Step 1 — Open Google authorization URL</label>
+            {#if gwAuthorizeUrl}
+              <div id="gw-url-box" class="code-box">{gwAuthorizeUrl}</div>
+              <div class="row">
+                {#if isSafeHttpUrl(gwAuthorizeUrl)}
+                  <a
+                    class="btn btn-primary btn-sm"
+                    href={gwAuthorizeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>Open Google Sign-In</span>
+                    <Icon name="external" size={13} />
+                  </a>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onclick={() => gwAuthorizeUrl && copyText(gwAuthorizeUrl, 'Google sign-in URL')}
+                >
+                  <Icon name="copy" size={13} />
+                  <span>Copy URL</span>
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <form class="stack" onsubmit={submitGoogleWorkspacePaste}>
+            <div class="field">
+              <label for="gw-paste-input">Step 2 — Paste redirected localhost URL</label>
+              <span class="xs muted">
+                After approving in Google, your browser will redirect to a
+                <code>http://127.0.0.1:…/oauth2callback?…</code> address that fails to load — that
+                is expected for Desktop OAuth clients. Copy the entire URL from the browser address
+                bar and paste it below.
+              </span>
+              <input
+                id="gw-paste-input"
+                class="input mono"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="http://127.0.0.1:18766/oauth2callback?state=…&code=…"
+                bind:value={gwPasteInput}
+                disabled={gwBusy}
+                required
+              />
+            </div>
+
+            <div class="modal-footer">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={refreshing}
+                onclick={() => loadHealth(true, true)}
+              >
+                <Icon name="refresh" size={13} />
+                <span>Re-check Health</span>
+              </button>
+              <button type="button" class="btn" disabled={gwBusy} onclick={closeGoogleWorkspaceModal}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                disabled={gwBusy || !gwPasteInput.trim()}
+              >
+                {gwBusy ? 'Exchanging…' : 'Complete Connection'}
+              </button>
+            </div>
+          </form>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<!-- Spotify Credentials Modal -->
+{#if spotifyModalOpen}
+  <div class="modal-backdrop" role="presentation">
+    <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="spotify-modal-title">
+      <div class="modal-header">
+        <h2 id="spotify-modal-title">Upload Spotify Credentials</h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeSpotifyModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      <p class="small secondary" style="margin: 0">
+        Upload or paste your librespot <code>credentials.json</code> from an authenticated
+        <code>spotify-player</code> installation. Validated server-side and saved atomically with
+        mode <code>0600</code>.
+      </p>
+
+      <p class="xs muted" style="margin: 0">
+        Headless <code>spotify_player</code> needs both <code>credentials.json</code> (upload/paste
+        below) and the Web API OAuth token (<code>*_token.json</code>, created via
+        <code>spotify_player authenticate</code> on port <code>8989</code>).
+      </p>
+
+      <div class="field">
+        <span class="field-label">Read credentials on your workstation</span>
+        <div class="cmd-row">
+          <div class="code-box" style="flex: 1">cat ~/.cache/spotify-player/credentials.json</div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() =>
+              copyText('cat ~/.cache/spotify-player/credentials.json', 'credentials command')}
+          >
+            <Icon name="copy" size={13} />
+            <span>Copy</span>
+          </button>
+        </div>
+      </div>
+
+      {#if spotifyError}
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{spotifyError}</span>
+          </span>
+        </div>
+      {/if}
+
+      <form class="stack" onsubmit={submitSpotifyCredentials}>
+        <div class="field">
+          <label for="spotify-file-input">Pick credentials.json (client-side only)</label>
+          <input
+            id="spotify-file-input"
+            class="input"
+            type="file"
+            accept=".json,application/json"
+            disabled={spotifyBusy}
+            onchange={handleSpotifyFileSelect}
+          />
+          {#if spotifyFileName}
+            <span class="xs muted">Loaded: {spotifyFileName}</span>
+          {/if}
+        </div>
+
+        <div class="field">
+          <label for="spotify-json-input">Or paste credentials.json</label>
+          <textarea
+            id="spotify-json-input"
+            class="textarea mono"
+            rows={5}
+            autocomplete="off"
+            spellcheck="false"
+            placeholder={'{"username":"...","auth_type":1,"auth_data":"..."}'}
+            bind:value={spotifyJson}
+            disabled={spotifyBusy}
+            required
+          ></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            disabled={refreshing}
+            onclick={() => loadHealth(true, true)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>Re-check Health</span>
+          </button>
+          <button type="button" class="btn" disabled={spotifyBusy} onclick={closeSpotifyModal}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            disabled={spotifyBusy || !spotifyJson.trim()}
+          >
+            {spotifyBusy ? 'Saving…' : 'Save Credentials (0600)'}
           </button>
         </div>
       </form>
@@ -921,6 +1540,15 @@
       {/if}
 
       <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={refreshing}
+          onclick={() => loadHealth(true, true)}
+        >
+          <Icon name="refresh" size={13} />
+          <span>Re-check Health</span>
+        </button>
         {#if qrStatus === 'starting' || qrStatus === 'qr'}
           <button
             type="button"
@@ -977,6 +1605,15 @@
           <div class="modal-footer" style="width: 100%">
             <button
               type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={refreshing}
+              onclick={() => loadHealth(true, true)}
+            >
+              <Icon name="refresh" size={13} />
+              <span>Re-check Health</span>
+            </button>
+            <button
+              type="button"
               class="btn btn-sm"
               onclick={() => tabletCode && copyText(tabletCode, 'pairing code')}
             >
@@ -989,6 +1626,337 @@
           </div>
         </div>
       {/if}
+    </div>
+  </div>
+{/if}
+
+<!-- Tablet / reMarkable Registration Modal -->
+{#if tabletRegModalOpen}
+  <div class="modal-backdrop" role="presentation">
+    <div
+      class="modal stack"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="tablet-reg-modal-title"
+    >
+      <div class="modal-header">
+        <h2 id="tablet-reg-modal-title">Register Tablet Device</h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeTabletRegisterModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      {#if tabletRegError}
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{tabletRegError}</span>
+          </span>
+        </div>
+      {/if}
+
+      <div class="field">
+        <span class="field-label">Step 1 — Generate one-time device code</span>
+        <p class="xs muted" style="margin: 0">
+          Open the tablet registration portal to obtain an 8-letter one-time code, then paste it
+          below. The code is piped strictly over stdin and never logged.
+        </p>
+        {#if isSafeHttpUrl(tabletRegUrl)}
+          <div class="row" style="margin-top: 0.25rem">
+            <a
+              class="btn btn-sm"
+              href={tabletRegUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <span>Open reMarkable Connect</span>
+              <Icon name="external" size={13} />
+            </a>
+          </div>
+        {/if}
+      </div>
+
+      <form class="stack" onsubmit={submitTabletRegistration}>
+        <div class="field">
+          <label for="tablet-reg-code-input">Step 2 — Enter one-time registration code</label>
+          <input
+            id="tablet-reg-code-input"
+            class="input mono"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength={64}
+            placeholder="Paste 8-letter one-time code"
+            bind:value={tabletRegCode}
+            disabled={tabletRegBusy}
+            required
+          />
+        </div>
+
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            disabled={refreshing}
+            onclick={() => loadHealth(true, true)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>Re-check Health</span>
+          </button>
+          <button
+            type="button"
+            class="btn"
+            disabled={tabletRegBusy}
+            onclick={closeTabletRegisterModal}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            disabled={tabletRegBusy || !tabletRegCode.trim()}
+          >
+            {tabletRegBusy ? 'Registering…' : 'Register Device'}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- VPN / GitLab NetBird SSO Modal (Option 1B) -->
+{#if vpnModalOpen}
+  <div class="modal-backdrop" role="presentation">
+    <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="vpn-modal-title">
+      <div class="modal-header">
+        <h2 id="vpn-modal-title">VPN / GitLab SSO Login</h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeVpnLoginModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      <p class="small secondary" style="margin: 0">
+        Request a single-use NetBird SSO login link from the server's narrow auth helper socket.
+      </p>
+
+      {#if vpnError}
+        <div class="alert alert-err">
+          <span class="alert-body">
+            <Icon name="alert" size={15} />
+            <span>{vpnError}</span>
+          </span>
+        </div>
+      {/if}
+
+      {#if vpnStatus === 'already_connected'}
+        <div class="alert alert-ok">
+          <span class="alert-body">
+            <Icon name="check" size={15} />
+            <span>Already connected — session refreshed.</span>
+          </span>
+        </div>
+      {:else if vpnStatus === 'url' && vpnAuthorizeUrl}
+        <div class="field">
+          <span class="field-label">Complete NetBird SSO in your browser</span>
+          <div class="code-box">{vpnAuthorizeUrl}</div>
+          <div class="row">
+            {#if isSafeHttpUrl(vpnAuthorizeUrl)}
+              <a
+                class="btn btn-primary btn-sm"
+                href={vpnAuthorizeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Open NetBird SSO</span>
+                <Icon name="external" size={13} />
+              </a>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => vpnAuthorizeUrl && copyText(vpnAuthorizeUrl, 'NetBird SSO URL')}
+            >
+              <Icon name="copy" size={13} />
+              <span>Copy URL</span>
+            </button>
+          </div>
+          <span class="xs muted">
+            After approving in your SSO provider, click Re-check Health to confirm GitLab
+            reachability.
+          </span>
+        </div>
+      {/if}
+
+      {#if vpnGuide}
+        <details class="guide-fallback">
+          <summary class="small secondary">SSH / Manual Fallback Instructions</summary>
+          <div class="stack-sm" style="margin-top: 0.65rem">
+            {#if vpnGuide.summary}
+              <p class="xs muted" style="margin: 0">{vpnGuide.summary}</p>
+            {/if}
+            {#each vpnGuide.steps as step, idx (idx)}
+              <div class="guide-step">
+                <div class="guide-step-head">
+                  <span class="badge badge-muted mono tabular">{idx + 1}</span>
+                  <strong class="small">{step.title}</strong>
+                </div>
+                {#if step.detail}
+                  <p class="xs secondary" style="margin: 0">{step.detail}</p>
+                {/if}
+                {#if step.command}
+                  <div class="cmd-row">
+                    <div class="code-box" style="flex: 1">{step.command}</div>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={() => step.command && copyText(step.command, 'command')}
+                    >
+                      <Icon name="copy" size={13} />
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                {/if}
+                {#if isSafeHttpUrl(step.url)}
+                  <div>
+                    <a
+                      class="btn btn-sm"
+                      href={step.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <span>Open Link</span>
+                      <Icon name="external" size={13} />
+                    </a>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </details>
+      {/if}
+
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={refreshing}
+          onclick={() => loadHealth(true, true)}
+        >
+          <Icon name="refresh" size={13} />
+          <span>Re-check Health</span>
+        </button>
+        <button type="button" class="btn" disabled={vpnBusy} onclick={closeVpnLoginModal}>
+          Close
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled={vpnBusy}
+          onclick={triggerVpnLoginStart}
+        >
+          {#if vpnBusy}
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Contacting Helper…</span>
+          {:else}
+            <span>Start NetBird SSO Login</span>
+          {/if}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Guided Instructions Modal (Obsidian, Slack/MCP, and per-card Guides) -->
+{#if guideModalOpen && guideModalData}
+  <div class="modal-backdrop" role="presentation">
+    <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="guide-modal-title">{guideModalData.title}</h2>
+          {#if guideModalName}
+            <span class="xs muted">{guideModalName}</span>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeGuideModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      {#if guideModalData.summary}
+        <p class="small secondary" style="margin: 0">{guideModalData.summary}</p>
+      {/if}
+
+      {#if guideModalData.steps.length > 0}
+        <div class="stack-sm">
+          {#each guideModalData.steps as step, idx (idx)}
+            <div class="guide-step">
+              <div class="guide-step-head">
+                <span class="badge badge-muted mono tabular">{idx + 1}</span>
+                <strong class="small">{step.title}</strong>
+              </div>
+              {#if step.detail}
+                <p class="xs secondary" style="margin: 0">{step.detail}</p>
+              {/if}
+              {#if step.command}
+                <div class="cmd-row">
+                  <div class="code-box" style="flex: 1">{step.command}</div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onclick={() => step.command && copyText(step.command, 'command')}
+                  >
+                    <Icon name="copy" size={13} />
+                    <span>Copy</span>
+                  </button>
+                </div>
+              {/if}
+              {#if isSafeHttpUrl(step.url)}
+                <div>
+                  <a
+                    class="btn btn-sm"
+                    href={step.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>Open Link</span>
+                    <Icon name="external" size={13} />
+                  </a>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={refreshing}
+          onclick={() => loadHealth(true, true)}
+        >
+          <Icon name="refresh" size={13} />
+          <span>{refreshing ? 'Checking…' : 'Re-check Health'}</span>
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" onclick={closeGuideModal}>
+          Done
+        </button>
+      </div>
     </div>
   </div>
 {/if}
@@ -1090,5 +2058,39 @@
     letter-spacing: 0.1em;
     text-align: center;
     width: 100%;
+  }
+
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .guide-step {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.7rem 0.85rem;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .guide-step-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .guide-fallback {
+    padding: 0.65rem 0.85rem;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .guide-fallback summary {
+    cursor: pointer;
+    font-weight: 600;
   }
 </style>

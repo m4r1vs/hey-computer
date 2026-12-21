@@ -193,10 +193,15 @@ impl MultiHostPresenter {
                 Some(cid) => format!("hc-{kind_str}-{cid}"),
                 None => format!("hc-{kind_str}"),
             };
+            let push_title = if item.title.trim().is_empty() {
+                "Hey Computer".to_string()
+            } else {
+                item.title.clone()
+            };
             PushPayload::clamped(
                 event_id.clone(),
                 kind_str,
-                item.title.clone(),
+                push_title,
                 item.body.clone(),
                 conversation_id.map(|c| c.to_string()),
                 turn_id.map(|t| t as i64),
@@ -372,7 +377,7 @@ impl Presenter for MultiHostPresenter {
                 let is_fast_or_voice =
                     threshold > 0.0 && (*is_voice || elapsed.as_secs_f64() <= threshold);
                 let payload = NodePresentation {
-                    title: "Answer ready".to_string(),
+                    title: String::new(),
                     body: text.clone(),
                     urgency: NodeUrgency::Normal,
                     conversation_id: Some(*conversation_id),
@@ -683,17 +688,17 @@ mod tests {
         assert!(matches!(
             rx_a.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(10), ref item, .. } if item.speak)
+                if matches!(*event, PushEvent::Present { turn_id: Some(10), ref item, .. } if item.speak && item.title.is_empty())
         ));
         assert!(rx_b.try_recv().is_err());
 
-        // Long-horizon completion -> active unlocked desktop (node-b).
+        // Long-horizon completion -> active unlocked desktop (node-b), titleless.
         router.record_turn_origin(2, 20, Some("node-a".to_string()));
         router.present(completion(2, 20, 90, false));
         assert!(matches!(
             rx_b.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(20), .. })
+                if matches!(*event, PushEvent::Present { turn_id: Some(20), ref item, .. } if item.title.is_empty())
         ));
         assert!(rx_a.try_recv().is_err());
 
@@ -879,6 +884,70 @@ mod tests {
         assert_eq!(router.offline_queue_len(), 0);
         reg.unregister("node-a", conn_a).await;
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b2_1_offline_web_push_uses_fallback_title_when_completion_title_is_empty() {
+        struct RecordingPushSink {
+            payloads: Mutex<Vec<PushPayload>>,
+        }
+        impl OfflinePushSink for RecordingPushSink {
+            fn send_push<'a>(
+                &'a self,
+                payload: &'a PushPayload,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<usize>> + Send + 'a>,
+            > {
+                self.payloads.lock().unwrap().push(payload.clone());
+                Box::pin(async { Ok(1) })
+            }
+        }
+
+        let (dir, reg, store) = setup_registry().await;
+        let local = LocalRecorder::new();
+        let sink = Arc::new(RecordingPushSink {
+            payloads: Mutex::new(Vec::new()),
+        });
+        let router = MultiHostPresenter::new(local, Arc::clone(&reg)).with_push_sink(sink.clone());
+
+        let (conn_a, _rx_a) = register_node(&reg, &store, "node-a", true, 0).await;
+
+        // Titleless ThreadComplete -> offline queue item keeps empty title,
+        // while Web Push PushPayload gets the non-empty "Hey Computer" fallback.
+        router.record_turn_origin(11, 110, Some("node-a".to_string()));
+        router.present(completion(11, 110, 90, false));
+
+        // Non-empty Notice title passes through untouched to Web Push.
+        router.present(Presentation::Notice {
+            summary: "Brief".to_string(),
+            body: "Daily summary".to_string(),
+            urgency: Urgency::Normal,
+            replaces_id: None,
+        });
+
+        let drained = router.drain_offline_queue();
+        assert_eq!(drained.len(), 2);
+        assert!(drained[0].item.title.is_empty());
+        assert_eq!(drained[1].item.title, "Brief");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.payloads.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for offline push sink");
+
+        let sent = sink.payloads.lock().unwrap().clone();
+        let comp_push = sent.iter().find(|p| p.kind == "completion").unwrap();
+        assert_eq!(comp_push.title, "Hey Computer");
+        assert_eq!(comp_push.body, "answer");
+
+        let notice_push = sent.iter().find(|p| p.kind == "notification").unwrap();
+        assert_eq!(notice_push.title, "Brief");
+
+        reg.unregister("node-a", conn_a).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

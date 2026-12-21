@@ -2633,3 +2633,1477 @@ async fn headless_agy_login_warm_starts_stopped_oauth_agent_and_broadcasts_healt
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn self_service_endpoints_enforce_auth_csrf_step_up_and_deny_unknown_fields() {
+    let h = DashboardHarness::start(|cfg, dir| {
+        cfg.server.integrations.spotify_credentials_file =
+            Some(dir.join("spotify/credentials.json"));
+        cfg.server.integrations.tablet_register_cmd = vec!["true".to_string()];
+        cfg.server.integrations.vpn_gitlab_auth_socket = Some(dir.join("vpn.sock"));
+    })
+    .await;
+    let client = h.client();
+
+    let endpoints = [
+        (
+            "/api/v1/integrations/google-workspace/oauth/start",
+            serde_json::json!({}),
+        ),
+        (
+            "/api/v1/integrations/google-workspace/oauth/finish",
+            serde_json::json!({ "code": "c", "state": "s" }),
+        ),
+        (
+            "/api/v1/integrations/spotify/credentials",
+            serde_json::json!({ "credentials_json": "{}" }),
+        ),
+        (
+            "/api/v1/integrations/tablet/register",
+            serde_json::json!({ "code": "ABCDEFGH" }),
+        ),
+        (
+            "/api/v1/integrations/vpn-gitlab/login/start",
+            serde_json::json!({}),
+        ),
+    ];
+
+    // 1. Unauthenticated -> 401.
+    for (path, body) in &endpoints {
+        let r = client
+            .post(format!("{}{path}", h.dash_base))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "401 on {path}");
+    }
+
+    // 2. Authenticated session: check Origin (403), CSRF (403), and expired step-up (403).
+    let (mut authn, cookie, csrf) = h.register_and_login(&client).await;
+
+    for (path, body) in &endpoints {
+        let bad_origin = client
+            .post(format!("{}{path}", h.dash_base))
+            .header("Cookie", &cookie)
+            .header("Origin", "https://evil.example.com")
+            .header(CSRF_HEADER, &csrf)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_origin.status(),
+            StatusCode::FORBIDDEN,
+            "bad Origin 403 on {path}"
+        );
+
+        let bad_csrf = client
+            .post(format!("{}{path}", h.dash_base))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, "wrong-csrf")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_csrf.status(),
+            StatusCode::FORBIDDEN,
+            "bad CSRF 403 on {path}"
+        );
+    }
+
+    h.expire_all_step_ups();
+    for (path, body) in &endpoints {
+        let no_step_up = client
+            .post(format!("{}{path}", h.dash_base))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            no_step_up.status(),
+            StatusCode::FORBIDDEN,
+            "step-up 403 on {path}"
+        );
+    }
+
+    // 3. After fresh step-up, unknown JSON fields are rejected (400 via deny_unknown_fields).
+    h.perform_step_up(&client, &mut authn, &cookie, &csrf).await;
+    for (path, _) in &endpoints {
+        let unknown = client
+            .post(format!("{}{path}", h.dash_base))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "unexpected_field": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown.status(),
+            StatusCode::BAD_REQUEST,
+            "deny_unknown_fields 400 on {path}"
+        );
+    }
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn google_workspace_web_callback_and_desktop_paste_multi_account_sec10() {
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    struct MockGoogleState {
+        exchanges: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    }
+
+    let mock_state = MockGoogleState {
+        exchanges: Arc::new(Mutex::new(Vec::new())),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://127.0.0.1:{}", mock_addr.port());
+
+    let mock_app = Router::new()
+        .route(
+            "/token",
+            post(
+                |State(st): State<MockGoogleState>, body: Bytes| async move {
+                    let params: HashMap<String, String> = url::form_urlencoded::parse(&body)
+                        .into_owned()
+                        .collect();
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    st.exchanges.lock().unwrap().push(params);
+                    let (access, refresh) = if code == "GW_CODE_ALICE" {
+                        ("GW_ACCESS_CANARY_ALICE_111", "GW_REFRESH_CANARY_ALICE_222")
+                    } else {
+                        ("GW_ACCESS_CANARY_BOB_333", "GW_REFRESH_CANARY_BOB_444")
+                    };
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "access_token": access,
+                            "refresh_token": refresh,
+                            "expires_in": 3600,
+                            "scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify",
+                            "token_type": "Bearer"
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/userinfo",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let email = if auth.contains("GW_ACCESS_CANARY_ALICE_111") {
+                    "Alice@Example.COM"
+                } else {
+                    "bob@example.com"
+                };
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "email": email,
+                        "email_verified": true
+                    })),
+                )
+            }),
+        )
+        .with_state(mock_state.clone());
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mock_base_c = mock_base.clone();
+    let h = DashboardHarness::start(|cfg, dir| {
+        let creds_dir = dir.join("gw-creds");
+        let secret_file = dir.join("gw-client-secret.json");
+        std::fs::write(
+            &secret_file,
+            serde_json::json!({
+                "web": {
+                    "client_id": "gw-web-client-id",
+                    "client_secret": "GW_CLIENT_SECRET_CANARY_999",
+                    "auth_uri": format!("{mock_base_c}/auth"),
+                    "token_uri": format!("{mock_base_c}/token"),
+                    "redirect_uris": ["https://localhost/api/v1/oauth/google_workspace/callback"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut mcp_gw = hey_computer::config::McpServer {
+            enabled: true,
+            command: "workspace-mcp".to_string(),
+            ..Default::default()
+        };
+        mcp_gw.env.insert(
+            "WORKSPACE_MCP_CREDENTIALS_DIR".to_string(),
+            creds_dir.display().to_string(),
+        );
+        cfg.mcp.insert("google-workspace".to_string(), mcp_gw);
+        cfg.server.integrations.google_workspace_client_secret_file = Some(secret_file);
+        cfg.server.integrations.google_workspace_accounts =
+            vec!["acct-primary".to_string(), "acct-secondary".to_string()];
+    })
+    .await;
+
+    h.handles
+        .oauth_store()
+        .set_google_userinfo_url(format!("{mock_base}/userinfo"));
+
+    let client = h.client();
+    let (_, cookie, csrf) = h.register_and_login(&client).await;
+
+    // 0. Initial health: 0 of 2 -> AuthRequired with GoogleWorkspaceOAuth action.
+    let h0: serde_json::Value = client
+        .get(format!(
+            "{}/api/v1/integrations/health?refresh=1",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gw0 = h0["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "google_workspace")
+        .unwrap();
+    assert_eq!(gw0["state"], "auth_required");
+    assert_eq!(gw0["action_kind"], "google_workspace_oauth");
+    assert_eq!(gw0["summary"], "0 of 2 accounts authenticated");
+
+    // 1. Web client 1-click flow: start -> callback interstitial -> finish.
+    let start_web: serde_json::Value = client
+        .post(format!(
+            "{}/api/v1/integrations/google-workspace/oauth/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "login_hint": "alice@example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_web["mode"], "web_callback");
+    let web_auth_url = Url::parse(start_web["authorize_url"].as_str().unwrap()).unwrap();
+    let web_params: HashMap<String, String> = web_auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        web_params.get("redirect_uri").map(String::as_str),
+        Some("https://localhost/api/v1/oauth/google_workspace/callback")
+    );
+    assert_eq!(
+        web_params.get("access_type").map(String::as_str),
+        Some("offline")
+    );
+    assert_eq!(
+        web_params.get("prompt").map(String::as_str),
+        Some("consent")
+    );
+    assert_eq!(
+        web_params.get("login_hint").map(String::as_str),
+        Some("alice@example.com")
+    );
+    let web_state = start_web["state"].as_str().unwrap().to_string();
+
+    // GET /api/v1/oauth/google_workspace/callback without cookie returns CSP interstitial.
+    let cb = client
+        .get(format!(
+            "{}/api/v1/oauth/google_workspace/callback?code=GW_CODE_ALICE&state={web_state}",
+            h.dash_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+    assert!(cb.headers().contains_key("content-security-policy"));
+
+    // Interstitial POSTs to /api/v1/oauth/google_workspace/finish.
+    let fin_web = client
+        .post(format!(
+            "{}/api/v1/oauth/google_workspace/finish",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "code": "GW_CODE_ALICE", "state": web_state }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fin_web.status(), StatusCode::OK);
+
+    // Verify alice@example.com.json schema + 0600 permissions + PKCE S256 verifier.
+    let alice_path = h.dir.join("gw-creds/alice@example.com.json");
+    assert_eq!(
+        std::fs::metadata(&alice_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let alice_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&alice_path).unwrap()).unwrap();
+    assert_eq!(alice_json["token"], "GW_ACCESS_CANARY_ALICE_111");
+    assert_eq!(alice_json["refresh_token"], "GW_REFRESH_CANARY_ALICE_222");
+    assert_eq!(alice_json["client_id"], "gw-web-client-id");
+    assert_eq!(alice_json["client_secret"], "GW_CLIENT_SECRET_CANARY_999");
+    assert_eq!(alice_json["token_uri"], format!("{mock_base}/token"));
+    assert!(alice_json["scopes"].is_array());
+    let alice_expiry = alice_json["expiry"].as_str().unwrap();
+    assert!(
+        !alice_expiry.ends_with('Z') && alice_expiry.contains('T'),
+        "expected naive-UTC ISO expiry, got {alice_expiry}"
+    );
+    {
+        let ex = mock_state.exchanges.lock().unwrap();
+        assert_eq!(
+            pkce_s256_challenge(ex[0].get("code_verifier").unwrap()),
+            *web_params.get("code_challenge").unwrap()
+        );
+    }
+
+    // Health now shows Warn: "1 of 2 accounts authenticated".
+    let h1: serde_json::Value = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gw1 = h1["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "google_workspace")
+        .unwrap();
+    assert_eq!(gw1["state"], "warn");
+    assert_eq!(gw1["summary"], "1 of 2 accounts authenticated");
+
+    // 2. Desktop ("installed") fallback flow: swap client secret JSON to "installed" type.
+    std::fs::write(
+        h.dir.join("gw-client-secret.json"),
+        serde_json::json!({
+            "installed": {
+                "client_id": "gw-desktop-client-id",
+                "client_secret": "GW_DESKTOP_SECRET_CANARY_888",
+                "auth_uri": format!("{mock_base}/auth"),
+                "token_uri": format!("{mock_base}/token"),
+                "redirect_uris": ["http://localhost"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let start_desktop: serde_json::Value = client
+        .post(format!(
+            "{}/api/v1/integrations/google-workspace/oauth/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_desktop["mode"], "paste_redirect");
+    let desk_url = Url::parse(start_desktop["authorize_url"].as_str().unwrap()).unwrap();
+    let desk_params: HashMap<String, String> = desk_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        desk_params.get("redirect_uri").map(String::as_str),
+        Some("http://127.0.0.1:18766/oauth2callback")
+    );
+    let desk_state = start_desktop["state"].as_str().unwrap().to_string();
+
+    // Pasted callback_url missing `state` MUST be rejected (400) even when `state`
+    // is supplied in the JSON body (prevents CSRF state bypass).
+    let missing_state_paste = client
+        .post(format!(
+            "{}/api/v1/integrations/google-workspace/oauth/finish",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({
+            "callback_url": "http://127.0.0.1:18766/oauth2callback?code=GW_CODE_BOB",
+            "state": desk_state
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_state_paste.status(), StatusCode::BAD_REQUEST);
+
+    // Finish by pasting full localhost callback URL.
+    let pasted = format!(
+        "http://127.0.0.1:18766/oauth2callback?code=GW_CODE_BOB&state={desk_state}&scope=openid"
+    );
+    let fin_desk = client
+        .post(format!(
+            "{}/api/v1/integrations/google-workspace/oauth/finish",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "callback_url": pasted, "state": desk_state }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fin_desk.status(), StatusCode::OK);
+
+    let bob_path = h.dir.join("gw-creds/bob@example.com.json");
+    assert_eq!(
+        std::fs::metadata(&bob_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Health now shows Ok: "2 account(s) authenticated", ZERO email/secret leakage!
+    let health_text = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let health_json: serde_json::Value = serde_json::from_str(&health_text).unwrap();
+    let gw2 = health_json["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "google_workspace")
+        .unwrap();
+    assert_eq!(gw2["state"], "ok");
+    assert_eq!(gw2["summary"], "2 account(s) authenticated");
+
+    let audit_text = client
+        .get(format!("{}/api/v1/audit?limit=100", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    for canary in [
+        "alice@example.com",
+        "bob@example.com",
+        "GW_ACCESS_CANARY_ALICE_111",
+        "GW_REFRESH_CANARY_ALICE_222",
+        "GW_ACCESS_CANARY_BOB_333",
+        "GW_REFRESH_CANARY_BOB_444",
+        "GW_CLIENT_SECRET_CANARY_999",
+        "GW_DESKTOP_SECRET_CANARY_888",
+    ] {
+        assert!(
+            !health_text.contains(canary),
+            "SEC-10 violation: {canary} leaked into health"
+        );
+        assert!(
+            !audit_text.contains(canary),
+            "SEC-10 violation: {canary} leaked into audit_log"
+        );
+    }
+
+    mock_task.abort();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn linear_mcp_dcr_oauth_preserves_siblings_links_agents_and_decouples_mcp_slack() {
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    struct MockLinearDcrState {
+        base: String,
+        spoof_issuer: Arc<std::sync::atomic::AtomicBool>,
+        dcr_payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+        token_exchanges: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://127.0.0.1:{}", mock_addr.port());
+    let mcp_url = format!("{mock_base}/mcp");
+
+    let dcr_state = MockLinearDcrState {
+        base: mock_base.clone(),
+        spoof_issuer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dcr_payloads: Arc::new(Mutex::new(Vec::new())),
+        token_exchanges: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(|State(st): State<MockLinearDcrState>| async move {
+                axum::Json(serde_json::json!({
+                    "resource": format!("{}/mcp", st.base),
+                    "authorization_servers": [st.base],
+                    "scopes_supported": ["read", "write"]
+                }))
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(|State(st): State<MockLinearDcrState>| async move {
+                let issuer = if st.spoof_issuer.load(Ordering::Relaxed) {
+                    "https://mismatched-issuer.example.com".to_string()
+                } else {
+                    st.base.clone()
+                };
+                axum::Json(serde_json::json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{}/authorize", st.base),
+                    "token_endpoint": format!("{}/token", st.base),
+                    "registration_endpoint": format!("{}/register", st.base),
+                    "code_challenge_methods_supported": ["S256"],
+                    "authorization_response_iss_parameter_supported": true
+                }))
+            }),
+        )
+        .route(
+            "/register",
+            post(
+                |State(st): State<MockLinearDcrState>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    st.dcr_payloads.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "client_id": "dcr-linear-client-123"
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/token",
+            post(
+                |State(st): State<MockLinearDcrState>, body: Bytes| async move {
+                    let params: HashMap<String, String> =
+                        url::form_urlencoded::parse(&body).into_owned().collect();
+                    st.token_exchanges.lock().unwrap().push(params);
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "access_token": "LIN_DCR_ACCESS_CANARY_111",
+                            "refresh_token": "LIN_DCR_REFRESH_CANARY_222",
+                            "token_type": "Bearer",
+                            "expires_in": 7200
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(dcr_state.clone());
+
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let mcp_url_c = mcp_url.clone();
+    let h = DashboardHarness::start(|cfg, dir| {
+        let shared_tokens = dir.join("shared-mcp-oauth-tokens.json");
+        std::fs::write(
+            &shared_tokens,
+            serde_json::json!({
+                "https://mcp.sibling.example/mcp": {
+                    "client_id": "sibling-client",
+                    "token": {
+                        "access_token": "SIBLING_TOKEN_KEEP",
+                        "refresh_token": "SIBLING_REFRESH_KEEP"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        cfg.agent.mcp_oauth_tokens_file = shared_tokens;
+
+        cfg.mcp.insert(
+            "linear".to_string(),
+            hey_computer::config::McpServer {
+                enabled: true,
+                url: mcp_url_c,
+                ..Default::default()
+            },
+        );
+
+        let slack_tok = dir.join("slack-xoxc");
+        std::fs::write(&slack_tok, "xoxc-slack-canary-000").unwrap();
+        let mut slack_srv = hey_computer::config::McpServer {
+            enabled: true,
+            command: "slack-mcp".to_string(),
+            ..Default::default()
+        };
+        slack_srv
+            .env_files
+            .insert("SLACK_MCP_XOXC_TOKEN".to_string(), slack_tok);
+        cfg.mcp.insert("slack".to_string(), slack_srv);
+    })
+    .await;
+
+    h.handles
+        .oauth_store()
+        .set_allow_loopback_mcp_discovery(true);
+
+    let client = h.client();
+    let (_, cookie, csrf) = h.register_and_login(&client).await;
+
+    // 1. Before Linear auth: linear card is AuthRequired + OAuth (NOT AgyLogin);
+    //    mcp_slack card is Ok + GuidedHelp (decoupled from Linear!).
+    let h0: serde_json::Value = client
+        .get(format!(
+            "{}/api/v1/integrations/health?refresh=1",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let linear0 = h0["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "linear")
+        .unwrap();
+    assert_eq!(linear0["state"], "auth_required");
+    assert_eq!(linear0["action_kind"], "oauth");
+
+    let slack0 = h0["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "mcp_slack")
+        .unwrap();
+    assert_eq!(slack0["state"], "ok");
+    assert_eq!(slack0["action_kind"], "guided_help");
+    assert!(slack0["guide"]["steps"].as_array().unwrap().len() >= 2);
+
+    // 2. Start Linear MCP OAuth (RFC 9728 -> RFC 8414 -> RFC 7591 DCR).
+    let start1: serde_json::Value = client
+        .post(format!("{}/api/v1/oauth/linear/start", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auth_url = Url::parse(start1["authorize_url"].as_str().unwrap()).unwrap();
+    let auth_params: HashMap<String, String> = auth_url.query_pairs().into_owned().collect();
+    assert_eq!(
+        auth_params.get("client_id").map(String::as_str),
+        Some("dcr-linear-client-123")
+    );
+    assert_eq!(
+        auth_params.get("resource").map(String::as_str),
+        Some(mcp_url.as_str())
+    );
+    assert_eq!(
+        auth_params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    {
+        let dcr = dcr_state.dcr_payloads.lock().unwrap();
+        assert_eq!(dcr.len(), 1);
+        assert_eq!(dcr[0]["token_endpoint_auth_method"], "none");
+        assert_eq!(dcr[0]["client_name"], "Hey Computer");
+        assert_eq!(
+            dcr[0]["redirect_uris"],
+            serde_json::json!(["https://localhost/api/v1/oauth/linear/callback"])
+        );
+    }
+
+    // 3a. RFC 8414 §3.3 mismatched metadata `issuer` fails closed (502).
+    dcr_state.spoof_issuer.store(true, Ordering::Relaxed);
+    let spoofed_start = client
+        .post(format!("{}/api/v1/oauth/linear/start", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed_start.status(), StatusCode::BAD_GATEWAY);
+    dcr_state.spoof_issuer.store(false, Ordering::Relaxed);
+
+    // 3b. RFC 9207 issuer mismatch rejected (400).
+    let bad_iss = client
+        .post(format!("{}/api/v1/oauth/linear/finish", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({
+            "code": "LIN_CODE_1",
+            "state": start1["state"].as_str().unwrap(),
+            "iss": "https://attacker.example.com"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_iss.status(), StatusCode::BAD_REQUEST);
+
+    // 3c. RFC 9207 `iss` stripping attack: omitting `iss` when server advertises
+    // `authorization_response_iss_parameter_supported: true` MUST fail closed (400).
+    let start_omit: serde_json::Value = client
+        .post(format!("{}/api/v1/oauth/linear/start", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let omitted_iss = client
+        .post(format!("{}/api/v1/oauth/linear/finish", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({
+            "code": "LIN_CODE_OMIT",
+            "state": start_omit["state"].as_str().unwrap()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(omitted_iss.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Fresh start + valid finish with matching RFC 9207 `iss`.
+    let start2: serde_json::Value = client
+        .post(format!("{}/api/v1/oauth/linear/start", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let auth_url2 = Url::parse(start2["authorize_url"].as_str().unwrap()).unwrap();
+    let auth_params2: HashMap<String, String> = auth_url2.query_pairs().into_owned().collect();
+
+    let fin_ok = client
+        .post(format!("{}/api/v1/oauth/linear/finish", h.dash_base))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({
+            "code": "LIN_CODE_2",
+            "state": start2["state"].as_str().unwrap(),
+            "iss": mock_base
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fin_ok.status(), StatusCode::OK);
+
+    // Verify PKCE S256 verifier + RFC 8707 resource sent to token endpoint.
+    {
+        let ex = dcr_state.token_exchanges.lock().unwrap();
+        assert_eq!(ex.len(), 1);
+        assert_eq!(
+            pkce_s256_challenge(ex[0].get("code_verifier").unwrap()),
+            *auth_params2.get("code_challenge").unwrap()
+        );
+        assert_eq!(
+            ex[0].get("resource").map(String::as_str),
+            Some(mcp_url.as_str())
+        );
+    }
+
+    // Verify mcp_oauth_tokens.json mode 0600, sibling preserved, Linear entry written, and linked into BOTH agents!
+    let shared_tokens = h.dir.join("shared-mcp-oauth-tokens.json");
+    assert_eq!(
+        std::fs::metadata(&shared_tokens)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&shared_tokens).unwrap()).unwrap();
+    assert_eq!(
+        saved["https://mcp.sibling.example/mcp"]["token"]["access_token"],
+        "SIBLING_TOKEN_KEEP"
+    );
+    assert_eq!(saved[&mcp_url]["client_id"], "dcr-linear-client-123");
+    assert_eq!(
+        saved[&mcp_url]["token"]["access_token"],
+        "LIN_DCR_ACCESS_CANARY_111"
+    );
+    assert_eq!(
+        saved[&mcp_url]["token"]["refresh_token"],
+        "LIN_DCR_REFRESH_CANARY_222"
+    );
+    assert!(saved[&mcp_url]["token"]["expiry"].as_str().is_some());
+
+    let agy_link = h
+        .state_dir
+        .join("agy/antigravity-cli/mcp_oauth_tokens.json");
+    let auto_link = h
+        .state_dir
+        .join("automated/agy/antigravity-cli/mcp_oauth_tokens.json");
+    assert_eq!(std::fs::read_link(&agy_link).unwrap(), shared_tokens);
+    assert_eq!(std::fs::read_link(&auto_link).unwrap(), shared_tokens);
+
+    // Linear card is now Ok with action_kind == "oauth" (reconnect), zero secrets leaked.
+    let health_text = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let health_json: serde_json::Value = serde_json::from_str(&health_text).unwrap();
+    let linear1 = health_json["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "linear")
+        .unwrap();
+    assert_eq!(linear1["state"], "ok");
+    assert_eq!(linear1["action_kind"], "oauth");
+
+    let audit_text = client
+        .get(format!("{}/api/v1/audit?limit=100", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for canary in [
+        "LIN_DCR_ACCESS_CANARY_111",
+        "LIN_DCR_REFRESH_CANARY_222",
+        "xoxc-slack-canary-000",
+    ] {
+        assert!(!health_text.contains(canary));
+        assert!(!audit_text.contains(canary));
+    }
+
+    mock_task.abort();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spotify_credentials_and_tablet_register_stdin_only_and_timeout_pgid() {
+    let spotify_canary = "SPOTIFY_AUTH_DATA_CANARY_555";
+    let tablet_canary = "RM-CODE-9876";
+
+    let h = DashboardHarness::start(|cfg, dir| {
+        let spotify_path = dir.join("spotify/credentials.json");
+        let tablet_script = dir.join("mock-tablet-reg.sh");
+        let argv_file = dir.join("tablet-argv.txt");
+        let stdin_file = dir.join("tablet-stdin.txt");
+        let mode_file = dir.join("tablet-mode.txt");
+        let child_pid_file = dir.join("tablet-child.pid");
+        std::fs::write(&mode_file, "ok").unwrap();
+
+        write_executable_script(
+            &tablet_script,
+            &format!(
+                r#"#!/bin/sh
+mode="$(cat '{}')"
+if [ "$mode" = "hang" ]; then
+    sleep 30 &
+    echo "$!" > '{}'
+    wait
+    exit 0
+fi
+printf '%s' "$*" > '{}'
+read code
+printf '%s' "$code" > '{}'
+exit 0
+"#,
+                mode_file.display(),
+                child_pid_file.display(),
+                argv_file.display(),
+                stdin_file.display(),
+            ),
+        );
+
+        cfg.server.integrations.spotify_credentials_file = Some(spotify_path);
+        cfg.server.integrations.tablet_register_url =
+            Some("https://connect.example.com/device".to_string());
+        cfg.server.integrations.tablet_register_cmd = vec![
+            tablet_script.display().to_string(),
+            "--static-flag".to_string(),
+        ];
+    })
+    .await;
+    let client = h.client();
+    let (_, cookie, csrf) = h.register_and_login(&client).await;
+
+    // 1. Spotify validation: invalid JSON, missing fields, oversized, and symlink rejection.
+    for bad_payload in [
+        "not json".to_string(),
+        r#"{"username":"u","auth_type":"wrong","auth_data":"x"}"#.to_string(),
+        r#"{"username":"","auth_type":1,"auth_data":"x"}"#.to_string(),
+        format!(
+            r#"{{"username":"u","auth_type":1,"auth_data":"{}"}}"#,
+            "A".repeat(17 * 1024)
+        ),
+    ] {
+        let r = client
+            .post(format!(
+                "{}/api/v1/integrations/spotify/credentials",
+                h.dash_base
+            ))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "credentials_json": bad_payload }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status() == StatusCode::BAD_REQUEST || r.status() == StatusCode::PAYLOAD_TOO_LARGE,
+            "expected 400/413 for bad spotify payload, got {}",
+            r.status()
+        );
+    }
+
+    // Symlink target refused without modifying outside file.
+    let spotify_dir = h.dir.join("spotify");
+    std::fs::create_dir_all(&spotify_dir).unwrap();
+    let outside = h.dir.join("outside.txt");
+    std::fs::write(&outside, "PROTECTED").unwrap();
+    let spotify_file = spotify_dir.join("credentials.json");
+    symlink(&outside, &spotify_file).unwrap();
+
+    let valid_spotify = serde_json::json!({
+        "username": "listener-user",
+        "auth_type": 1,
+        "auth_data": spotify_canary
+    })
+    .to_string();
+    let sym_resp = client
+        .post(format!(
+            "{}/api/v1/integrations/spotify/credentials",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "credentials_json": valid_spotify }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sym_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "PROTECTED");
+    std::fs::remove_file(&spotify_file).unwrap();
+
+    // Valid Spotify save -> 200, 0600, zero secret echo.
+    let ok_spotify = client
+        .post(format!(
+            "{}/api/v1/integrations/spotify/credentials",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "credentials_json": valid_spotify }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_spotify.status(), StatusCode::OK);
+    let ok_spotify_text = ok_spotify.text().await.unwrap();
+    assert!(!ok_spotify_text.contains(spotify_canary));
+    assert_eq!(
+        std::fs::metadata(&spotify_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 2. Tablet register: reject invalid chars, verify stdin-only pipe (NOT argv!).
+    for bad_code in ["", "BAD;INJECT", "has space", &"A".repeat(65)] {
+        let r = client
+            .post(format!(
+                "{}/api/v1/integrations/tablet/register",
+                h.dash_base
+            ))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "code": bad_code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let ok_tablet = client
+        .post(format!(
+            "{}/api/v1/integrations/tablet/register",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "code": tablet_canary }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_tablet.status(), StatusCode::OK);
+    let argv_seen = std::fs::read_to_string(h.dir.join("tablet-argv.txt")).unwrap();
+    let stdin_seen = std::fs::read_to_string(h.dir.join("tablet-stdin.txt")).unwrap();
+    assert_eq!(argv_seen, "--static-flag");
+    assert!(
+        !argv_seen.contains(tablet_canary),
+        "tablet code must NEVER appear in argv"
+    );
+    assert_eq!(stdin_seen, tablet_canary);
+
+    // Verify tablet card reports action_kind == "tablet_register" and action_url.
+    let health: serde_json::Value = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tablet_row = health["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "tablet")
+        .unwrap();
+    assert_eq!(tablet_row["action_kind"], "tablet_register");
+    assert_eq!(
+        tablet_row["action_url"],
+        "https://connect.example.com/device"
+    );
+
+    // 3. Timeout kills entire process group.
+    h.handles
+        .pairing_manager()
+        .set_timeout(Duration::from_millis(300));
+    std::fs::write(h.dir.join("tablet-mode.txt"), "hang").unwrap();
+    let timeout_resp = client
+        .post(format!(
+            "{}/api/v1/integrations/tablet/register",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "code": "TIMEOUT1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    // Give kernel a brief moment to reap the killed child group.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if let Ok(pid_str) = std::fs::read_to_string(h.dir.join("tablet-child.pid"))
+        && let Ok(pid) = pid_str.trim().parse::<i32>()
+    {
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
+        assert!(
+            !alive,
+            "grandchild sleep pid {pid} should be killed with process group"
+        );
+    }
+
+    // SEC-10 audit sweep.
+    let audit_text = client
+        .get(format!("{}/api/v1/audit?limit=100", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!audit_text.contains(spotify_canary));
+    assert!(!audit_text.contains(tablet_canary));
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        r#"{"status":"already_connected"}"#.to_string(),
+        r#"{"status":"url","url":"https://sso.example.com/netbird?token=VPN_SSO_SECRET_CANARY_777"}"#
+            .to_string(),
+        r#"{"status":"url","url":"javascript:alert(1)"}"#.to_string(),
+        r#"{"status":"url","url":"http://insecure.example.com/sso"}"#.to_string(),
+    ])));
+    let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let h = DashboardHarness::start(|cfg, dir| {
+        let obsidian_code_file = dir.join("obsidian-rc.txt");
+        std::fs::write(&obsidian_code_file, "0").unwrap();
+        let obsidian_script = dir.join("mock-obsidian-status.sh");
+        write_executable_script(
+            &obsidian_script,
+            &format!(
+                "#!/bin/sh\nexit \"$(cat '{}')\"\n",
+                obsidian_code_file.display()
+            ),
+        );
+
+        cfg.server.integrations.obsidian_status_cmd = vec![obsidian_script.display().to_string()];
+        cfg.server.integrations.vpn_gitlab_auth_socket = Some(dir.join("vpn-helper.sock"));
+    })
+    .await;
+
+    // Bind mock Unix socket helper at vpn-helper.sock.
+    let sock_path = h.dir.join("vpn-helper.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    let replies_c = Arc::clone(&replies);
+    let seen_c = Arc::clone(&seen_requests);
+    let sock_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = unix_listener.accept().await {
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            seen_c.lock().unwrap().push(line.trim().to_string());
+            let reply = replies_c
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| r#"{"status":"error","message":"exhausted"}"#.to_string());
+            let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = write_half.flush().await;
+        }
+    });
+
+    let client = h.client();
+    let (_, cookie, csrf) = h.register_and_login(&client).await;
+
+    // 1. VPN socket helper: already_connected -> 200.
+    let r1: serde_json::Value = client
+        .post(format!(
+            "{}/api/v1/integrations/vpn-gitlab/login/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["status"], "already_connected");
+    assert!(r1.get("authorize_url").is_none());
+
+    // 2. VPN socket helper: valid https:// SSO URL -> 200.
+    let r2: serde_json::Value = client
+        .post(format!(
+            "{}/api/v1/integrations/vpn-gitlab/login/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["status"], "url");
+    assert_eq!(
+        r2["authorize_url"],
+        "https://sso.example.com/netbird?token=VPN_SSO_SECRET_CANARY_777"
+    );
+
+    // Verify fixed parameterless request was sent.
+    {
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs[0], r#"{"op":"start_login"}"#);
+        assert_eq!(reqs[1], r#"{"op":"start_login"}"#);
+    }
+
+    // 3. Malicious javascript: and non-HTTPS http:// replies rejected (502).
+    for _ in 0..2 {
+        let bad = client
+            .post(format!(
+                "{}/api/v1/integrations/vpn-gitlab/login/start",
+                h.dash_base
+            ))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    // 4. Symlink socket path refused (502).
+    sock_task.abort();
+    let real_sock = h.dir.join("real-vpn.sock");
+    let _kept_listener = UnixListener::bind(&real_sock).unwrap();
+    std::fs::remove_file(&sock_path).unwrap();
+    symlink(&real_sock, &sock_path).unwrap();
+    let sym_vpn = client
+        .post(format!(
+            "{}/api/v1/integrations/vpn-gitlab/login/start",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sym_vpn.status(), StatusCode::BAD_GATEWAY);
+
+    // Verify SSO query token NEVER leaked into audit_log.
+    let audit_text = client
+        .get(format!("{}/api/v1/audit?limit=100", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!audit_text.contains("VPN_SSO_SECRET_CANARY_777"));
+
+    // 5. Obsidian probe exit codes (0 -> ok, 2 -> auth_required, 1 -> warn) + ?refresh=1 + 2s rate floor.
+    let rc_file = h.dir.join("obsidian-rc.txt");
+    let fetch_obs = |refresh: bool| {
+        let client_c = client.clone();
+        let url = if refresh {
+            format!("{}/api/v1/integrations/health?refresh=1", h.dash_base)
+        } else {
+            format!("{}/api/v1/integrations/health", h.dash_base)
+        };
+        let cookie_c = cookie.clone();
+        async move {
+            let v: serde_json::Value = client_c
+                .get(url)
+                .header("Cookie", cookie_c)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["integrations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "obsidian")
+                .unwrap()
+                .clone()
+        }
+    };
+
+    // Exit 0 -> ok ("Vault sync active") + guided_help.
+    let obs0 = fetch_obs(false).await;
+    assert_eq!(obs0["state"], "ok");
+    assert_eq!(obs0["summary"], "Vault sync active");
+    assert_eq!(obs0["action_kind"], "guided_help");
+    assert!(obs0["guide"]["steps"].as_array().unwrap().len() >= 2);
+
+    // Flip exit code to 2: plain GET still returns cached ok; ?refresh=1 immediately bypasses cache -> auth_required!
+    std::fs::write(&rc_file, "2").unwrap();
+    let obs_cached = fetch_obs(false).await;
+    assert_eq!(obs_cached["state"], "ok");
+
+    let obs_forced = fetch_obs(true).await;
+    assert_eq!(obs_forced["state"], "auth_required");
+    assert_eq!(obs_forced["summary"], "Obsidian Sync login/setup required");
+
+    // Flip exit code to 1 and call ?refresh=1 immediately -> 2s rate floor holds cached auth_required!
+    std::fs::write(&rc_file, "1").unwrap();
+    let obs_floored = fetch_obs(true).await;
+    assert_eq!(obs_floored["state"], "auth_required");
+
+    // Wait > 2s and call ?refresh=1 -> rate floor expires and returns warn!
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let obs_warn = fetch_obs(true).await;
+    assert_eq!(obs_warn["state"], "warn");
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spotify_health_probe_checks_cli_credentials_and_web_api_token() {
+    let spotify_cred_canary = "SPOTIFY_HEALTH_CRED_CANARY_4242";
+    let spotify_tok_canary = "SPOTIFY_HEALTH_WEBAPI_CANARY_9191";
+
+    let h = DashboardHarness::start(|cfg, dir| {
+        cfg.server.integrations.spotify_credentials_file =
+            Some(dir.join("spotify/credentials.json"));
+    })
+    .await;
+    let client = h.client();
+    let (_, cookie, csrf) = h.register_and_login(&client).await;
+
+    let fetch_spotify = || {
+        let client_c = client.clone();
+        let url = format!("{}/api/v1/integrations/health?refresh=1", h.dash_base);
+        let cookie_c = cookie.clone();
+        let cache = h.handles.health_cache();
+        async move {
+            cache.invalidate();
+            let v: serde_json::Value = client_c
+                .get(url)
+                .header("Cookie", cookie_c)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            v["integrations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "spotify")
+                .unwrap()
+                .clone()
+        }
+    };
+
+    // 1. CLI missing on PATH -> warn.
+    h.handles
+        .health_cache()
+        .set_spotify_cli_override(Some(false));
+    let no_cli = fetch_spotify().await;
+    assert_eq!(no_cli["state"], "warn");
+    assert_eq!(
+        no_cli["summary"],
+        "spotify_player CLI not installed on PATH"
+    );
+    assert_eq!(no_cli["action_kind"], "spotify_credentials");
+
+    // 2. CLI on PATH, missing credentials.json -> auth_required.
+    h.handles
+        .health_cache()
+        .set_spotify_cli_override(Some(true));
+    let no_creds = fetch_spotify().await;
+    assert_eq!(no_creds["state"], "auth_required");
+    assert_eq!(
+        no_creds["summary"],
+        "Authenticate spotify-player credentials"
+    );
+
+    // 3. Upload valid credentials.json via self-service endpoint, but no `*_token.json` yet -> auth_required for Web API token.
+    let valid_spotify = serde_json::json!({
+        "username": "listener-health",
+        "auth_type": 1,
+        "auth_data": spotify_cred_canary
+    })
+    .to_string();
+    let upload = client
+        .post(format!(
+            "{}/api/v1/integrations/spotify/credentials",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .header("Origin", &h.origin)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "credentials_json": valid_spotify }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::OK);
+
+    let no_web_token = fetch_spotify().await;
+    assert_eq!(no_web_token["state"], "auth_required");
+    assert_eq!(
+        no_web_token["summary"],
+        "Authenticate spotify-player Web API token (run spotify_player authenticate)"
+    );
+
+    // 4. Symlinked `*_token.json` must be rejected (still auth_required, SEC-10 metadata-only).
+    let spotify_dir = h.dir.join("spotify");
+    let outside_tok = h.dir.join("outside-tok.json");
+    std::fs::write(&outside_tok, spotify_tok_canary).unwrap();
+    let token_path = spotify_dir.join("client99_token.json");
+    symlink(&outside_tok, &token_path).unwrap();
+
+    let sym_token = fetch_spotify().await;
+    assert_eq!(sym_token["state"], "auth_required");
+    assert_eq!(
+        sym_token["summary"],
+        "Authenticate spotify-player Web API token (run spotify_player authenticate)"
+    );
+    std::fs::remove_file(&token_path).unwrap();
+
+    // 5. Regular non-empty `*_token.json` -> ok, zero secret or filename leakage (SEC-10).
+    std::fs::write(
+        &token_path,
+        serde_json::json!({ "access_token": spotify_tok_canary }).to_string(),
+    )
+    .unwrap();
+    let healthy = fetch_spotify().await;
+    assert_eq!(healthy["state"], "ok");
+    assert_eq!(healthy["summary"], "Authenticated via spotify-player");
+    assert_eq!(healthy["action_kind"], "spotify_credentials");
+
+    let serialized = serde_json::to_string(&healthy).unwrap();
+    for forbidden in [
+        spotify_cred_canary,
+        spotify_tok_canary,
+        "listener-health",
+        "client99_token.json",
+        "credentials.json",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "SEC-10 violation: {forbidden} leaked in Spotify health response"
+        );
+    }
+
+    h.stop().await;
+}

@@ -11,15 +11,18 @@
 //! - Never logs tokens, pasted auth codes, or tablet pairing codes (`SEC-10`).
 
 use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
@@ -30,7 +33,7 @@ use crate::daemon::DaemonServices;
 use crate::lines::{self, Line};
 use crate::protocol::DashboardEvent;
 use crate::server::health::{force_kill_process_group, kill_process_group};
-use crate::server::oauth::{atomic_write_0600, wipe_string};
+use crate::server::oauth::{atomic_write_0600, wipe_bytes, wipe_string};
 use crate::store::{self, AuditOutcome, NewAuditEvent};
 
 const DEFAULT_PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
@@ -38,8 +41,13 @@ const AGY_URL_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const TABLET_CODE_TIMEOUT: Duration = Duration::from_secs(10);
+const TABLET_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+const VPN_LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SECRET_INPUT_BYTES: usize = 4096;
+const MAX_SPOTIFY_CREDENTIALS_BYTES: usize = 16 * 1024;
 const MAX_HELPER_LINE_BYTES: usize = 8192;
+const MAX_VPN_REPLY_BYTES: usize = 8192;
+const MAX_VPN_URL_BYTES: usize = 4096;
 
 /// Structured Server-Sent Event emitted during WhatsApp/Signal QR pairing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,16 +165,60 @@ impl Drop for AgyStartGuard {
     }
 }
 
+struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Coordinates single-active pairing and headless login subprocesses.
 pub struct PairingManager {
     timeout_ms: AtomicU64,
     qr_jobs: Arc<Mutex<HashMap<Platform, ActiveQrJob>>>,
     agy_job: Arc<Mutex<AgyJobSlot>>,
+    vpn_login_in_flight: Arc<AtomicBool>,
 }
 
 impl Default for PairingManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ChildProcessGroupGuard {
+    child: tokio::process::Child,
+    pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl ChildProcessGroupGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        let pid = Arc::new(Mutex::new(child.id()));
+        Self { child, pid }
+    }
+
+    fn clear_pid(&self) {
+        if let Ok(mut guard) = self.pid.lock() {
+            *guard = None;
+        }
+    }
+
+    async fn terminate(&mut self) {
+        terminate_child(&mut self.child, &self.pid).await;
+    }
+}
+
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pid.lock()
+            && let Some(pid) = guard.take()
+        {
+            kill_process_group(pid);
+            force_kill_process_group(pid);
+        }
     }
 }
 
@@ -176,6 +228,7 @@ impl PairingManager {
             timeout_ms: AtomicU64::new(DEFAULT_PAIRING_TIMEOUT.as_millis() as u64),
             qr_jobs: Arc::new(Mutex::new(HashMap::new())),
             agy_job: Arc::new(Mutex::new(AgyJobSlot::Empty)),
+            vpn_login_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1142,6 +1195,619 @@ pub(crate) async fn generate_tablet_pair_code(
     }
 }
 
+fn validate_spotify_credentials_json(raw: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SPOTIFY_CREDENTIALS_BYTES {
+        return Err("Spotify credentials JSON must be 1..=16384 bytes");
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|_| "Spotify credentials must be valid JSON")?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Spotify credentials must be a JSON object");
+    };
+    let valid_username = obj
+        .get("username")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|u| !u.trim().is_empty() && !u.chars().any(char::is_control));
+    if !valid_username {
+        return Err("Spotify credentials must include a non-empty `username` string");
+    }
+    let valid_auth_type = obj
+        .get("auth_type")
+        .and_then(serde_json::Value::as_i64)
+        .is_some();
+    if !valid_auth_type {
+        return Err("Spotify credentials must include an integer `auth_type`");
+    }
+    let valid_auth_data = match obj.get("auth_data") {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Array(arr)) => {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| v.as_u64().is_some_and(|byte| byte <= u8::MAX as u64))
+        }
+        _ => false,
+    };
+    if !valid_auth_data {
+        return Err("Spotify credentials must include non-empty `auth_data`");
+    }
+    let serialized =
+        serde_json::to_vec(&parsed).map_err(|_| "failed to serialize Spotify credentials")?;
+    drop(parsed);
+    Ok(serialized)
+}
+
+/// Validate librespot `credentials.json` (`<= 16 KiB`, object with `username`,
+/// integer `auth_type`, non-empty `auth_data`) and atomically persist `0600`
+/// (refusing symlinks) without logging or echoing secrets (`SEC-10`).
+pub(crate) async fn save_spotify_credentials(
+    svc: &DaemonServices,
+    mut raw_json: String,
+) -> std::result::Result<(), (StatusCode, String)> {
+    let Some(target_path) = svc
+        .config
+        .server
+        .integrations
+        .spotify_credentials_file
+        .clone()
+    else {
+        wipe_string(&mut raw_json);
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "spotify_credentials_file is not configured".to_string(),
+        ));
+    };
+
+    let validated = validate_spotify_credentials_json(&raw_json);
+    wipe_string(&mut raw_json);
+    let mut payload = match validated {
+        Ok(bytes) => bytes,
+        Err(msg) => return Err((StatusCode::BAD_REQUEST, msg.to_string())),
+    };
+
+    let write_res = tokio::task::spawn_blocking(move || {
+        let res = atomic_write_0600(&target_path, &payload);
+        wipe_bytes(&mut payload);
+        res
+    })
+    .await;
+
+    let now_ms = store::unix_timestamp_ms();
+    match write_res {
+        Ok(Ok(())) => {
+            svc.health_cache.invalidate();
+            let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
+            let _ = svc
+                .store
+                .append_audit_event(NewAuditEvent {
+                    created_at: now_ms,
+                    actor: "webauthn".to_string(),
+                    device_id: None,
+                    turn_id: None,
+                    event_type: "spotify_credentials_update".to_string(),
+                    summary: "updated Spotify credentials file".to_string(),
+                    outcome: AuditOutcome::Ok,
+                    meta: serde_json::json!({}),
+                })
+                .await;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            let is_symlink_err = msg.contains("symlink") || msg.contains("non-regular");
+            let _ = svc
+                .store
+                .append_audit_event(NewAuditEvent {
+                    created_at: now_ms,
+                    actor: "webauthn".to_string(),
+                    device_id: None,
+                    turn_id: None,
+                    event_type: "spotify_credentials_update".to_string(),
+                    summary: "failed to update Spotify credentials file".to_string(),
+                    outcome: AuditOutcome::Error,
+                    meta: serde_json::json!({}),
+                })
+                .await;
+            if is_symlink_err {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    "refusing to write Spotify credentials over symlink or non-regular target"
+                        .to_string(),
+                ))
+            } else {
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to persist Spotify credentials".to_string(),
+                ))
+            }
+        }
+        Err(_) => {
+            let _ = svc
+                .store
+                .append_audit_event(NewAuditEvent {
+                    created_at: now_ms,
+                    actor: "webauthn".to_string(),
+                    device_id: None,
+                    turn_id: None,
+                    event_type: "spotify_credentials_update".to_string(),
+                    summary: "failed to update Spotify credentials file".to_string(),
+                    outcome: AuditOutcome::Error,
+                    meta: serde_json::json!({}),
+                })
+                .await;
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to persist Spotify credentials".to_string(),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct StartVpnLoginResponse {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum VpnHelperReply {
+    Url {
+        url: String,
+    },
+    AlreadyConnected,
+    Error {
+        #[serde(default)]
+        message: String,
+    },
+}
+
+fn validate_vpn_sso_https_url(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_VPN_URL_BYTES
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("VPN login URL failed format validation");
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "VPN login URL is not valid")?;
+    if parsed.scheme() != "https" || parsed.host().is_none() {
+        return Err("VPN login URL must use https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("VPN login URL must not embed credentials");
+    }
+    Ok(trimmed.to_string())
+}
+
+impl PairingManager {
+    /// Register a tablet companion device by piping a validated one-time code
+    /// strictly to **stdin** (never argv) of `tablet_register_cmd` in its own
+    /// process group with a 15s timeout and kill-on-drop.
+    pub(crate) async fn register_tablet_device(
+        &self,
+        svc: &DaemonServices,
+        mut code: String,
+    ) -> std::result::Result<(), (StatusCode, String)> {
+        let cmd_vec = &svc.config.server.integrations.tablet_register_cmd;
+        let Some((bin, args)) = cmd_vec.split_first() else {
+            wipe_string(&mut code);
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tablet_register_cmd is not configured".to_string(),
+            ));
+        };
+
+        let trimmed = code.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            wipe_string(&mut code);
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "registration code must be 1..=64 ASCII alphanumeric or dash characters"
+                    .to_string(),
+            ));
+        }
+
+        let mut payload = format!("{trimmed}\n");
+        wipe_string(&mut code);
+
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // SAFETY: setpgid(0, 0) is async-signal-safe and isolates the helper in its own process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                wipe_string(&mut payload);
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("failed to invoke tablet registration command: {e}"),
+                ));
+            }
+        };
+        let mut child_guard = ChildProcessGroupGuard::new(child);
+
+        if let Some(mut stdin) = child_guard.child.stdin.take() {
+            let write_res = stdin.write_all(payload.as_bytes()).await;
+            wipe_string(&mut payload);
+            let _ = stdin.flush().await;
+            drop(stdin);
+            if write_res.is_err() {
+                child_guard.terminate().await;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "failed to deliver registration code to helper".to_string(),
+                ));
+            }
+        } else {
+            wipe_string(&mut payload);
+            child_guard.terminate().await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tablet registration command stdin unavailable".to_string(),
+            ));
+        }
+
+        let timeout = self.current_timeout().min(TABLET_REGISTER_TIMEOUT);
+        let now_ms = store::unix_timestamp_ms();
+        let wait_res = tokio::time::timeout(timeout, child_guard.child.wait()).await;
+
+        match wait_res {
+            Ok(Ok(st)) => {
+                child_guard.clear_pid();
+                if st.success() {
+                    svc.health_cache.invalidate();
+                    let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
+                    let _ = svc
+                        .store
+                        .append_audit_event(NewAuditEvent {
+                            created_at: now_ms,
+                            actor: "webauthn".to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "tablet_register".to_string(),
+                            summary: "registered tablet companion device".to_string(),
+                            outcome: AuditOutcome::Ok,
+                            meta: serde_json::json!({}),
+                        })
+                        .await;
+                    Ok(())
+                } else {
+                    let _ = svc
+                        .store
+                        .append_audit_event(NewAuditEvent {
+                            created_at: now_ms,
+                            actor: "webauthn".to_string(),
+                            device_id: None,
+                            turn_id: None,
+                            event_type: "tablet_register".to_string(),
+                            summary: "tablet registration command failed".to_string(),
+                            outcome: AuditOutcome::Error,
+                            meta: serde_json::json!({}),
+                        })
+                        .await;
+                    Err((
+                        StatusCode::BAD_GATEWAY,
+                        "tablet registration command failed".to_string(),
+                    ))
+                }
+            }
+            Ok(Err(_)) => {
+                child_guard.terminate().await;
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "tablet_register".to_string(),
+                        summary: "tablet registration process error".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({}),
+                    })
+                    .await;
+                Err((
+                    StatusCode::BAD_GATEWAY,
+                    "tablet registration process failed".to_string(),
+                ))
+            }
+            Err(_) => {
+                child_guard.terminate().await;
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "tablet_register".to_string(),
+                        summary: "tablet registration command timed out".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({}),
+                    })
+                    .await;
+                Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "tablet registration command timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Trigger VPN / GitLab SSO login over the narrow Unix socket helper
+    /// (`vpn_gitlab_auth_socket`, Option 1B): refuses symlinks, enforces a
+    /// single in-flight request, sends fixed parameterless `{"op":"start_login"}\n`,
+    /// reads bounded `<= 8 KiB` JSON reply, validates strict `https://` URL, and
+    /// writes metadata-only `audit_log` (never logging SSO URL query tokens!).
+    pub(crate) async fn start_vpn_gitlab_login(
+        &self,
+        svc: &DaemonServices,
+    ) -> std::result::Result<StartVpnLoginResponse, (StatusCode, String)> {
+        let Some(sock_path) = svc
+            .config
+            .server
+            .integrations
+            .vpn_gitlab_auth_socket
+            .clone()
+        else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "vpn_gitlab_auth_socket is not configured".to_string(),
+            ));
+        };
+
+        if self
+            .vpn_login_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "a VPN login request is already in progress".to_string(),
+            ));
+        }
+        let _in_flight = AtomicFlagGuard {
+            flag: Arc::clone(&self.vpn_login_in_flight),
+        };
+
+        let check_path = sock_path.clone();
+        let meta_res = tokio::task::spawn_blocking(move || fs::symlink_metadata(&check_path)).await;
+        match meta_res {
+            Ok(Ok(meta)) => {
+                if meta.file_type().is_symlink() {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "refusing symlink vpn_gitlab_auth_socket".to_string(),
+                    ));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "vpn_gitlab_auth_socket is not a Unix domain socket".to_string(),
+                    ));
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "VPN login helper socket is not available".to_string(),
+                ));
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "failed to inspect VPN login helper socket".to_string(),
+                ));
+            }
+        }
+
+        let timeout = self.current_timeout().min(VPN_LOGIN_TIMEOUT);
+        let now_ms = store::unix_timestamp_ms();
+        let io_fut = async {
+            let stream = UnixStream::connect(&sock_path).await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "failed to connect to VPN login helper",
+                )
+            })?;
+            let (read_half, mut write_half) = stream.into_split();
+            write_half
+                .write_all(b"{\"op\":\"start_login\"}\n")
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "failed sending request to VPN login helper",
+                    )
+                })?;
+            let _ = write_half.flush().await;
+            let mut reader = BufReader::new(read_half);
+            match lines::read(&mut reader, MAX_VPN_REPLY_BYTES).await {
+                Ok(Line::Text(raw)) => Ok(raw),
+                Ok(Line::TooLong(_)) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    "VPN login helper reply exceeded 8 KiB limit",
+                )),
+                _ => Err((
+                    StatusCode::BAD_GATEWAY,
+                    "VPN login helper returned invalid or empty reply",
+                )),
+            }
+        };
+
+        let mut raw_reply = match tokio::time::timeout(timeout, io_fut).await {
+            Ok(Ok(line)) => line,
+            Ok(Err((status, msg))) => {
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "vpn_gitlab_login_start".to_string(),
+                        summary: "VPN login helper request failed".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({ "status": "io_error" }),
+                    })
+                    .await;
+                return Err((status, msg.to_string()));
+            }
+            Err(_) => {
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "vpn_gitlab_login_start".to_string(),
+                        summary: "VPN login helper timed out".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({ "status": "timeout" }),
+                    })
+                    .await;
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "VPN login helper timed out".to_string(),
+                ));
+            }
+        };
+
+        let parsed: std::result::Result<VpnHelperReply, _> = serde_json::from_str(raw_reply.trim());
+        wipe_string(&mut raw_reply);
+
+        match parsed {
+            Ok(VpnHelperReply::AlreadyConnected) => {
+                svc.health_cache.invalidate();
+                let _ = svc.dashboard_events_tx.send(DashboardEvent::HealthChanged);
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "vpn_gitlab_login_start".to_string(),
+                        summary: "VPN session already connected".to_string(),
+                        outcome: AuditOutcome::Ok,
+                        meta: serde_json::json!({ "status": "already_connected" }),
+                    })
+                    .await;
+                Ok(StartVpnLoginResponse {
+                    status: "already_connected",
+                    authorize_url: None,
+                })
+            }
+            Ok(VpnHelperReply::Url { mut url }) => {
+                let validated = validate_vpn_sso_https_url(&url);
+                wipe_string(&mut url);
+                match validated {
+                    Ok(safe_url) => {
+                        let _ = svc
+                            .store
+                            .append_audit_event(NewAuditEvent {
+                                created_at: now_ms,
+                                actor: "webauthn".to_string(),
+                                device_id: None,
+                                turn_id: None,
+                                event_type: "vpn_gitlab_login_start".to_string(),
+                                summary: "started VPN SSO login".to_string(),
+                                outcome: AuditOutcome::Ok,
+                                meta: serde_json::json!({ "status": "url" }),
+                            })
+                            .await;
+                        Ok(StartVpnLoginResponse {
+                            status: "url",
+                            authorize_url: Some(safe_url),
+                        })
+                    }
+                    Err(reason) => {
+                        let _ = svc
+                            .store
+                            .append_audit_event(NewAuditEvent {
+                                created_at: now_ms,
+                                actor: "webauthn".to_string(),
+                                device_id: None,
+                                turn_id: None,
+                                event_type: "vpn_gitlab_login_start".to_string(),
+                                summary: "VPN login helper returned invalid URL".to_string(),
+                                outcome: AuditOutcome::Error,
+                                meta: serde_json::json!({ "status": "invalid_url" }),
+                            })
+                            .await;
+                        Err((StatusCode::BAD_GATEWAY, reason.to_string()))
+                    }
+                }
+            }
+            Ok(VpnHelperReply::Error { message }) => {
+                let clean_msg: String = message
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(200)
+                    .collect();
+                let display = if clean_msg.is_empty() {
+                    "VPN login helper reported an error".to_string()
+                } else {
+                    clean_msg
+                };
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "vpn_gitlab_login_start".to_string(),
+                        summary: "VPN login helper returned error".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({ "status": "error" }),
+                    })
+                    .await;
+                Err((StatusCode::BAD_GATEWAY, display))
+            }
+            Err(_) => {
+                let _ = svc
+                    .store
+                    .append_audit_event(NewAuditEvent {
+                        created_at: now_ms,
+                        actor: "webauthn".to_string(),
+                        device_id: None,
+                        turn_id: None,
+                        event_type: "vpn_gitlab_login_start".to_string(),
+                        summary: "VPN login helper returned malformed JSON".to_string(),
+                        outcome: AuditOutcome::Error,
+                        meta: serde_json::json!({ "status": "bad_json" }),
+                    })
+                    .await;
+                Err((
+                    StatusCode::BAD_GATEWAY,
+                    "VPN login helper returned malformed JSON".to_string(),
+                ))
+            }
+        }
+    }
+}
+
 fn resolve_platform_dir(svc: &DaemonServices, platform: Platform) -> anyhow::Result<PathBuf> {
     match platform {
         Platform::Whatsapp => {
@@ -1276,5 +1942,58 @@ mod tests {
             Some("https://auth.example.com/authorize?state=123".to_string())
         );
         assert_eq!(extract_auth_url("http://evil.example.com/nope"), None);
+    }
+
+    #[test]
+    fn validates_spotify_credentials_and_vpn_https_urls() {
+        assert!(
+            validate_spotify_credentials_json(
+                r#"{"username":"listener-1","auth_type":1,"auth_data":"base64payload=="}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_spotify_credentials_json(
+                r#"{"username":"listener-1","auth_type":1,"auth_data":[1,2,3]}"#
+            )
+            .is_ok()
+        );
+        // Reject missing/empty fields, non-int auth_type, non-object, oversized.
+        assert!(validate_spotify_credentials_json(r#"{"auth_type":1,"auth_data":"x"}"#).is_err());
+        assert!(
+            validate_spotify_credentials_json(
+                r#"{"username":"u","auth_type":"1","auth_data":"x"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            validate_spotify_credentials_json(r#"{"username":"u","auth_type":1,"auth_data":""}"#)
+                .is_err()
+        );
+        assert!(validate_spotify_credentials_json("[]").is_err());
+        let big = format!(
+            r#"{{"username":"u","auth_type":1,"auth_data":"{}"}}"#,
+            "a".repeat(MAX_SPOTIFY_CREDENTIALS_BYTES)
+        );
+        assert!(validate_spotify_credentials_json(&big).is_err());
+
+        // VPN SSO URL must be strictly https:// with no control chars or credentials.
+        assert_eq!(
+            validate_vpn_sso_https_url("https://sso.example.com/device?code=abc").unwrap(),
+            "https://sso.example.com/device?code=abc"
+        );
+        for bad in [
+            "http://sso.example.com/login",
+            "http://127.0.0.1:8080/login",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://user:pass@sso.example.com/login",
+            "https://sso.example.com/login\nX-Inject: 1",
+        ] {
+            assert!(
+                validate_vpn_sso_https_url(bad).is_err(),
+                "expected invalid VPN URL `{bad}` to be rejected"
+            );
+        }
     }
 }

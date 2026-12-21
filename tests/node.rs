@@ -1399,7 +1399,9 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
     .await
     .expect("timed out waiting for smart-routed PushEvents");
 
+    assert!(plat_a.presented.lock().unwrap()[0].title.is_empty());
     assert_eq!(plat_a.presented.lock().unwrap()[0].body, "noon");
+    assert!(plat_b.presented.lock().unwrap()[0].title.is_empty());
     assert_eq!(plat_b.presented.lock().unwrap()[0].body, "done");
     assert_eq!(
         plat_b.presented.lock().unwrap()[1].kind,
@@ -1455,6 +1457,7 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
     });
     assert_eq!(router.offline_queue_len(), 1);
     let drained = router.drain_offline_queue();
+    assert!(drained[0].item.title.is_empty());
     assert_eq!(drained[0].item.body, "queued");
 
     srv.stop().await;

@@ -4,6 +4,7 @@ import type {
   DeviceRecord,
   DeviceRole,
   EnrollTokenResponse,
+  FinishOAuthResponse,
   IntegrationsHealthResponse,
   LoginFinishResponse,
   PairStartResponse,
@@ -13,7 +14,9 @@ import type {
   RpcReply,
   RpcRequest,
   StartAgyLoginResponse,
+  StartGoogleWorkspaceOAuthResponse,
   StartOAuthResponse,
+  StartVpnLoginResponse,
   StepUpFinishResponse,
   TabletPairCodeResponse,
   VapidKeyResponse,
@@ -435,8 +438,58 @@ export async function logout(): Promise<void> {
 // Integrations & Pairing API
 // ---------------------------------------------------------------------------
 
-export function getIntegrationsHealth(): Promise<IntegrationsHealthResponse> {
-  return apiFetch<IntegrationsHealthResponse>('/api/v1/integrations/health');
+export function getIntegrationsHealth(refresh = false): Promise<IntegrationsHealthResponse> {
+  const path = refresh ? '/api/v1/integrations/health?refresh=1' : '/api/v1/integrations/health';
+  return apiFetch<IntegrationsHealthResponse>(path);
+}
+
+export function startGoogleWorkspaceOAuth(
+  loginHint?: string
+): Promise<StartGoogleWorkspaceOAuthResponse> {
+  const trimmed = loginHint?.trim();
+  const body = trimmed ? { login_hint: trimmed } : {};
+  return apiFetch<StartGoogleWorkspaceOAuthResponse>(
+    '/api/v1/integrations/google-workspace/oauth/start',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+}
+
+export function finishGoogleWorkspaceOAuth(params: {
+  callbackUrl?: string;
+  code?: string;
+  state?: string;
+}): Promise<FinishOAuthResponse> {
+  const body: Record<string, string> = {};
+  if (params.callbackUrl?.trim()) body.callback_url = params.callbackUrl.trim();
+  if (params.code?.trim()) body.code = params.code.trim();
+  if (params.state?.trim()) body.state = params.state.trim();
+  return apiFetch<FinishOAuthResponse>('/api/v1/integrations/google-workspace/oauth/finish', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function saveSpotifyCredentials(credentialsJson: string): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>('/api/v1/integrations/spotify/credentials', {
+    method: 'POST',
+    body: JSON.stringify({ credentials_json: credentialsJson }),
+  });
+}
+
+export function registerTabletDevice(code: string): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>('/api/v1/integrations/tablet/register', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
+}
+
+export function startVpnGitlabLogin(): Promise<StartVpnLoginResponse> {
+  return apiFetch<StartVpnLoginResponse>('/api/v1/integrations/vpn-gitlab/login/start', {
+    method: 'POST',
+  });
 }
 
 export function startAgyLogin(): Promise<StartAgyLoginResponse> {

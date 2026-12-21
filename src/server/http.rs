@@ -28,7 +28,10 @@ use crate::server::auth::{
     self, AuthenticatedDevice, PeerClientCertDer, PendingChallenge, RateLimiter, WebAuthnState,
 };
 use crate::server::ca::PrivateCa;
-use crate::server::oauth::{FinishOAuthRequest, OAuthCallbackQuery, OAuthProvider};
+use crate::server::oauth::{
+    FinishGoogleWorkspaceOAuthRequest, FinishOAuthRequest, OAuthCallbackQuery, OAuthProvider,
+    StartGoogleWorkspaceOAuthRequest,
+};
 use crate::server::push::PushPayload;
 use crate::server::{assets, oauth, pairing, pty_ws, push, ws};
 use crate::store::{
@@ -122,8 +125,28 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             post(dashboard_pair_cancel),
         )
         .route(
+            "/api/v1/integrations/google-workspace/oauth/start",
+            post(dashboard_google_workspace_oauth_start),
+        )
+        .route(
+            "/api/v1/integrations/google-workspace/oauth/finish",
+            post(dashboard_google_workspace_oauth_finish),
+        )
+        .route(
+            "/api/v1/integrations/spotify/credentials",
+            post(dashboard_spotify_credentials),
+        )
+        .route(
             "/api/v1/integrations/tablet/pair-code",
             post(dashboard_tablet_pair_code),
+        )
+        .route(
+            "/api/v1/integrations/tablet/register",
+            post(dashboard_tablet_register),
+        )
+        .route(
+            "/api/v1/integrations/vpn-gitlab/login/start",
+            post(dashboard_vpn_gitlab_login_start),
         )
         .route(
             "/api/v1/oauth/{provider}/start",
@@ -1685,14 +1708,29 @@ async fn dashboard_audit(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct IntegrationsHealthQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
 async fn dashboard_integrations_health(
     State(state): State<DashboardState>,
     headers: HeaderMap,
+    Query(query): Query<IntegrationsHealthQuery>,
 ) -> Response {
     if let Err(r) = require_web_session(&state, &headers).await {
         return r;
     }
-    let integrations = state.svc.health_cache.get_or_probe(&state.svc).await;
+    let force = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
+    let integrations = state
+        .svc
+        .health_cache
+        .get_or_probe_force(&state.svc, force)
+        .await;
     (
         StatusCode::OK,
         Json(serde_json::json!({ "integrations": integrations })),
@@ -1952,6 +1990,156 @@ async fn dashboard_pair_cancel(
         .into_response()
 }
 
+const MAX_GW_START_BODY_BYTES: usize = 4 * 1024;
+const MAX_GW_FINISH_BODY_BYTES: usize = 16 * 1024;
+const MAX_SPOTIFY_BODY_BYTES: usize = 24 * 1024;
+const MAX_TABLET_REGISTER_BODY_BYTES: usize = 4 * 1024;
+const MAX_EMPTY_BODY_BYTES: usize = 1024;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EmptyPostRequest {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpotifyCredentialsRequest {
+    credentials_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabletRegisterRequest {
+    code: String,
+}
+
+async fn dashboard_google_workspace_oauth_start(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    if raw_body.len() > MAX_GW_START_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    let body = if raw_body.is_empty() {
+        StartGoogleWorkspaceOAuthRequest::default()
+    } else {
+        match serde_json::from_slice::<StartGoogleWorkspaceOAuthRequest>(&raw_body) {
+            Ok(b) => b,
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+            }
+        }
+    };
+    match oauth::start_google_workspace_oauth(
+        &state.svc,
+        &state.webauthn.rp_origin,
+        &sess.session_hash,
+        body,
+    )
+    .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_google_workspace_oauth_finish(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    if raw_body.len() > MAX_GW_FINISH_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    let body = match serde_json::from_slice::<FinishGoogleWorkspaceOAuthRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+        }
+    };
+    match oauth::finish_google_workspace_oauth(&state.svc, &sess.session_hash, body).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_spotify_credentials(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    if raw_body.len() > MAX_SPOTIFY_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    let body = match serde_json::from_slice::<SpotifyCredentialsRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+        }
+    };
+    match pairing::save_spotify_credentials(&state.svc, body.credentials_json).await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
 async fn dashboard_tablet_pair_code(
     State(state): State<DashboardState>,
     headers: HeaderMap,
@@ -1972,11 +2160,20 @@ async fn dashboard_tablet_pair_code(
     }
 }
 
-async fn dashboard_oauth_start(
+async fn dashboard_tablet_register(
     State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Path(provider): Path<String>,
+    raw_body: axum::body::Bytes,
 ) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
     let (raw_sess, sess) = match require_web_session(&state, &headers).await {
         Ok(pair) => pair,
         Err(r) => return r,
@@ -1987,6 +2184,93 @@ async fn dashboard_oauth_start(
     if let Err(r) = require_step_up(&sess) {
         return r;
     }
+    if raw_body.len() > MAX_TABLET_REGISTER_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    let body = match serde_json::from_slice::<TabletRegisterRequest>(&raw_body) {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+        }
+    };
+    match state
+        .svc
+        .pairing
+        .register_tablet_device(&state.svc, body.code)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_vpn_gitlab_login_start(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    if raw_body.len() > MAX_EMPTY_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    if !raw_body.is_empty() && serde_json::from_slice::<EmptyPostRequest>(&raw_body).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+    }
+    match state.svc.pairing.start_vpn_gitlab_login(&state.svc).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_oauth_start(
+    State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    raw_body: axum::body::Bytes,
+) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    if raw_body.len() > MAX_EMPTY_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
+    if !raw_body.is_empty() && serde_json::from_slice::<EmptyPostRequest>(&raw_body).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "invalid request JSON");
+    }
     let Some(prov) = OAuthProvider::parse(&provider) else {
         return json_error(StatusCode::NOT_FOUND, "unknown OAuth provider");
     };
@@ -1995,7 +2279,9 @@ async fn dashboard_oauth_start(
         &state.webauthn.rp_origin,
         prov,
         &sess.session_hash,
-    ) {
+    )
+    .await
+    {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err((status, msg)) => json_error(status, msg),
     }
@@ -2013,16 +2299,28 @@ async fn dashboard_oauth_callback(
 
 async fn dashboard_oauth_finish(
     State(state): State<DashboardState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(provider): Path<String>,
     raw_body: axum::body::Bytes,
 ) -> Response {
+    let client_ip = client_rate_limit_ip(
+        addr.ip(),
+        &headers,
+        state.svc.config.server.trust_proxy_mtls_headers,
+    );
+    if !state.rate_limiter.check_and_record(client_ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+    }
     let (raw_sess, sess) = match require_web_session(&state, &headers).await {
         Ok(pair) => pair,
         Err(r) => return r,
     };
     if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
         return r;
+    }
+    if raw_body.len() > MAX_GW_FINISH_BODY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
     let Some(prov) = OAuthProvider::parse(&provider) else {
         return json_error(StatusCode::NOT_FOUND, "unknown OAuth provider");
