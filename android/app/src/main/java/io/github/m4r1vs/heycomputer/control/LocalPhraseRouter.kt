@@ -58,10 +58,10 @@ object SetTimerMatcher : LocalPhraseMatcher {
         """^(?:please\s+)?set\s+(?:a|an)\s+(?:minute|min)\s+timer$""",
     )
     private val DE_PATTERN = Regex(
-        """^(?:bitte\s+)?(?:stell|stelle|setz|setze)\s+(?:einen|eine|ein)\s+(.+?)\s+(?:minute|minuten|min)\s+timer$""",
+        """^(?:bitte\s+)?(?:(?:stell|stelle|setz|setze)\s+(?:(?:einen|eine|ein)\s+)?)?(.+?)\s+(?:minute|minuten|min)\s+timer$""",
     )
     private val DE_SINGLE_MINUTE_PATTERN = Regex(
-        """^(?:bitte\s+)?(?:stell|stelle|setz|setze)\s+(?:einen|eine|ein)\s+(?:minute|min)\s+timer$""",
+        """^(?:bitte\s+)?(?:(?:stell|stelle|setz|setze)\s+)?(?:einen|eine|ein)\s+(?:minute|min)\s+timer$""",
     )
 
     private val DECIMAL_NUMBER = Regex("""^\d+(?:\.\d+)?$""")

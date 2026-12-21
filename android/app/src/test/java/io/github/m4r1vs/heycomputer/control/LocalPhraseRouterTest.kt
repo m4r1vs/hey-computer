@@ -53,6 +53,18 @@ class LocalPhraseRouterTest {
         val deSingle = router.match("stell eine Minute Timer") as LocalAction.SetTimer
         assertEquals(60, deSingle.lengthSeconds)
         assertEquals("1-Minute-Timer gestellt", deSingle.confirmationHeadline)
+
+        val bareDe = router.match("5 Minuten Timer.") as LocalAction.SetTimer
+        assertEquals(300, bareDe.lengthSeconds)
+        assertEquals("5-Minuten-Timer gestellt", bareDe.confirmationHeadline)
+
+        assertEquals(300, (router.match("5-Minuten-Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(300, (router.match("fünf Minuten Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(90, (router.match("1,5 Minuten Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(60, (router.match("1 Minute Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(60, (router.match("eine Minute Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(600, (router.match("bitte 10 Minuten Timer") as LocalAction.SetTimer).lengthSeconds)
+        assertEquals(300, (router.match("stell 5 Minuten Timer") as LocalAction.SetTimer).lengthSeconds)
     }
 
     @Test
@@ -61,6 +73,8 @@ class LocalPhraseRouterTest {
         assertNull(router.match("set a -5 minute timer"))
         assertNull(router.match("set a 1441 minute timer"))
         assertNull(router.match("Set a 5 minute timer and check the weather"))
+        assertNull(router.match("wie stelle ich einen 5 Minuten Timer"))
+        assertNull(router.match("5 Minuten Timer und weck mich"))
         assertNull(router.match("What is the weather?"))
         assertNull(router.match("   "))
     }
