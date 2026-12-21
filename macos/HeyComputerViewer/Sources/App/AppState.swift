@@ -158,7 +158,7 @@ public struct BootFlags: Equatable, Sendable {
         assetsDir: String? = nil,
         startBridgeJs: String? = nil,
         dropCap: Bool = false,
-        showTurnInfo: Bool = true,
+        showTurnInfo: Bool = false,
         vaultDir: String? = nil,
         stateDir: String? = nil
     ) {
@@ -533,7 +533,7 @@ public final class AppState {
             )
             applyBootPayload(bootRes)
             guard let resume = bootRes.resumeState else {
-                await loadHistory(query: recallQuery)
+                await openLatestThreadFallback(bootThread: bootRes.thread)
                 return
             }
             switch resume.viewMode {
@@ -560,11 +560,34 @@ public final class AppState {
                 if let tid = resume.turnId, tid > 0 {
                     await selectTurn(tid, scrollY: resume.scrollY > 0 ? resume.scrollY : nil)
                 } else if let file = resume.file, !file.isEmpty {
-                    await openMarkdownFile(file)
+                    let expanded = (file as NSString).expandingTildeInPath
+                    if FileManager.default.fileExists(atPath: expanded) {
+                        await openMarkdownFile(expanded)
+                    } else {
+                        await openLatestThreadFallback(bootThread: bootRes.thread)
+                    }
+                } else {
+                    await openLatestThreadFallback(bootThread: bootRes.thread)
                 }
             }
         } catch {
-            await loadHistory(query: recallQuery)
+            await openLatestThreadFallback(bootThread: nil)
+        }
+    }
+
+    private func openLatestThreadFallback(bootThread: ViewerThread?) async {
+        selectedTab = .threads
+        if let tid = bootThread?.latestTurnId, tid > 0 {
+            await selectTurn(tid)
+            return
+        }
+        if historyFeed.activeThreads.isEmpty && historyFeed.items.isEmpty {
+            await loadHistory(query: "")
+        }
+        if let firstActive = historyFeed.activeThreads.first {
+            await selectTurn(firstActive.turnId)
+        } else if let first = historyFeed.items.first {
+            await selectTurn(first.turnId)
         }
     }
 

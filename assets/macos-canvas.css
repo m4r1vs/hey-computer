@@ -325,31 +325,27 @@ body {
 }
 
 .turn-info-strip {
-  display: flex;
   max-width: 720px;
   width: 100%;
   margin: 0 auto;
   padding: 0.42rem 0.68rem;
   border-radius: 8px;
-  background-color: var(--hc-surface-subtle);
-  border: 1px solid var(--hc-surface-border);
   font-size: 0.74rem;
-  color: rgb(var(--muted-text-color));
   flex-wrap: wrap;
   align-items: center;
   gap: 0.34rem 0.5rem;
-}
-
-body.show-turn-info .turn-info-strip:empty,
-.turn-info-strip:empty,
-body.hide-turn-info .turn-info-strip {
-  display: none;
 }
 
 body.show-turn-info .turn-info-strip {
   background-color: var(--hc-surface-translucent);
   border-color: var(--card-border);
   color: rgb(var(--secondary-text-color));
+}
+
+body.show-turn-info .turn-info-strip:empty,
+.turn-info-strip:empty,
+body.hide-turn-info .turn-info-strip {
+  display: none;
 }
 
 .turn-info-strip .info-kv {
