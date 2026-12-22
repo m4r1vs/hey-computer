@@ -90,6 +90,41 @@ git add flake.lock && git commit -m "flake(hey-computer): bump ..." && git push 
 nix develop -c ssh brainix 'sudo comin fetch && comin status'
 ```
 
+### Inspecting threads, transcripts & server state (`brainix`)
+
+To inspect a thread (`#<id>`):
+
+1. **Quick metadata & final answer (from any enrolled workstation):**
+   ```sh
+   hey-computer tasks show <id> --json                       # request, answer, session_id, status_notes, origin_host
+   hey-computer history --no-threads --all --include-hidden --json -n 60
+   hey-computer server audit --limit 50                      # metadata-only server audit log
+   ```
+   Local workstation Host Node `exec` audit trail (metadata only — `argv0`, `cmd_sha256`, byte counts, exit code):
+   ```sh
+   journalctl --user -u hey-computer-node.service --since "1 hour ago" --no-pager | grep "conversation_id=<id>"
+   ```
+
+2. **Full SQLite DB, AGY tool-call transcripts & server artifacts on `brainix` (read-only):**
+   `ssh brainix` tunnels via IAP (`gcloud`), so invoke it from `~/NixConfig`'s devShell (always `cd ~/NixConfig` first so its `git-hooks.nix` `shellHook` does not write hooks into this repo):
+   ```sh
+   # Query turns & audit_log in history.db (state dir is owned by hey-computer; read via sudo -n):
+   (cd ~/NixConfig && nix develop -c ssh brainix \
+     'sudo -n sqlite3 -readonly -json /var/lib/hey-computer/state/history.db "SELECT * FROM turns WHERE conversation_id=<id> ORDER BY id;"')
+
+   # Stream the full AGY transcript for a turn's session_id locally (inspect with jq; brainix has no python3 in root PATH):
+   (cd ~/NixConfig && nix develop -c ssh brainix \
+     'sudo -n cat /var/lib/hey-computer/state/agy/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl') \
+     > /tmp/thread_<id>.jsonl
+   ```
+   Key server paths on `brainix` under `/var/lib/hey-computer/state/`:
+   - `history.db` — SQLite store (`turns`, `audit_log`, `schedules`, `coding_sessions`, `devices`, `draft_checkpoints`).
+   - `agy/antigravity-cli/brain/<session_id>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}` — full ACP turn log (model thinking, every tool call + arguments + results); large spooled tool outputs live in `.../.system_generated/steps/<N>/output.txt`.
+   - `artifacts/` — server `$HEY_COMPUTER_ARTIFACTS_DIR`.
+   - Daemon logs: `(cd ~/NixConfig && nix develop -c ssh brainix 'sudo -n journalctl -u hey-computer.service --since "1 hour ago" --no-pager')`.
+
+   Never commit or paste raw `transcript*.jsonl` payloads into the repository (public repo — they carry account/session identifiers and private content).
+
 ## Architecture
 
 One Cargo package (no workspace), four binaries: `hey-computer` (`daemon`, `node`, `ask`,
