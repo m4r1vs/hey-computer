@@ -836,7 +836,7 @@ async fn dispatch_request_inner(
                 .await;
             }
         },
-        _ => request,
+        CallerTrust::LocalUnix | CallerTrust::MtlsDevice(_) => request,
     };
 
     let handle = &svc.handle;
@@ -1034,7 +1034,10 @@ async fn dispatch_request_inner(
                     }
                 }
             };
-            let is_sandbox_caller = matches!(&trust, CallerTrust::SandboxCaller { .. });
+            let is_sandbox_caller = match &trust {
+                CallerTrust::SandboxCaller { .. } => true,
+                CallerTrust::LocalUnix | CallerTrust::MtlsDevice(_) => false,
+            };
             let params = conductor::AskParams {
                 text,
                 new,
@@ -1601,7 +1604,11 @@ async fn dispatch_request_inner(
                 CallerTrust::MtlsDevice(dev) if dev.role == store::DeviceRole::HostNode => {
                     Some(dev.id.clone())
                 }
-                _ => None,
+                // `None` is unrestricted. A sandbox caller never gets here:
+                // `authorize_coding_request` refused it above.
+                CallerTrust::MtlsDevice(_)
+                | CallerTrust::LocalUnix
+                | CallerTrust::SandboxCaller { .. } => None,
             };
 
             match svc
@@ -2711,19 +2718,28 @@ async fn dispatch_request_inner(
             caller_turn_id,
             from_mcp,
         } => {
-            if matches!(trust, CallerTrust::MtlsDevice(_)) {
-                audit_host_denied(svc, &trust, caller_turn_id, "node.list_hosts", "mtls_pivot")
-                    .await;
+            let denied = match &trust {
+                CallerTrust::LocalUnix => None,
+                CallerTrust::MtlsDevice(_) => Some((
+                    "mtls_pivot",
+                    "host listing is denied for mTLS device callers",
+                )),
+                CallerTrust::SandboxCaller { .. } => Some((
+                    "non_local_caller",
+                    "host listing is only permitted via local daemon socket",
+                )),
+            };
+            if let Some((reason, message)) = denied {
+                audit_host_denied(svc, &trust, caller_turn_id, "node.list_hosts", reason).await;
                 return send_reply(
                     &reply_tx,
                     Reply::Error {
-                        message: "host listing is denied for mTLS device callers".to_string(),
+                        message: message.to_string(),
                     },
                 )
                 .await;
             }
-            if matches!(trust, CallerTrust::LocalUnix)
-                && (from_mcp || caller_turn_id.is_some())
+            if (from_mcp || caller_turn_id.is_some())
                 && let Err(reason) = svc
                     .handle
                     .authorize_host_rpc("list_hosts", caller_turn_id, false)
@@ -2740,7 +2756,7 @@ async fn dispatch_request_inner(
                 return send_reply(&reply_tx, Reply::Error { message: reason }).await;
             }
             let mut hosts = svc.nodes.list_all_devices();
-            if matches!(trust, CallerTrust::LocalUnix) && !from_mcp && caller_turn_id.is_none() {
+            if !from_mcp && caller_turn_id.is_none() {
                 for host in &mut hosts {
                     host.active_window_hint = None;
                 }
@@ -3502,7 +3518,7 @@ async fn audit_host_denied(
 ) {
     let device_id = match trust {
         CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
-        _ => None,
+        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => None,
     };
     let _ = svc
         .store
@@ -3528,7 +3544,7 @@ async fn audit_coding_auth_denied(
 ) {
     let device_id = match trust {
         CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
-        _ => None,
+        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => None,
     };
     let _ = svc
         .store
