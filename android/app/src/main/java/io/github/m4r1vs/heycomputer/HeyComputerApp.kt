@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import androidx.core.content.ContextCompat
 import io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService
@@ -22,8 +24,11 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerRepository
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.MtlsHttpClientProvider
+import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
+import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.lang.ref.WeakReference
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -62,6 +67,9 @@ class AppContainer(context: Context) {
     @Volatile
     private var phoneRpcDispatcherRef: PhoneRpcDispatcher? = null
 
+    @Volatile
+    private var turnNotificationManagerRef: TurnNotificationManager? = null
+
     val wsClient = HeyComputerWsClient(
         scope = applicationScope,
         onRevoked = {
@@ -77,6 +85,25 @@ class AppContainer(context: Context) {
         onNodeRpcRequest = { rpcId, rpc ->
             phoneRpcDispatcherRef?.handleRpc(rpcId, rpc)
         },
+        onPushEvent = { event ->
+            when (event) {
+                is PushEvent.Present -> turnNotificationManagerRef?.onServerPushPresent(
+                    eventId = event.eventId,
+                    conversationId = event.conversationId ?: event.item.conversationId,
+                    turnId = event.turnId ?: event.item.turnId,
+                    title = event.item.title,
+                    body = event.item.body,
+                    kind = event.item.kind.name.lowercase(Locale.ROOT),
+                )
+
+                is PushEvent.Dismiss -> turnNotificationManagerRef?.onServerPushDismiss(
+                    conversationId = event.conversationId,
+                    turnId = event.turnId,
+                )
+
+                is PushEvent.Unknown -> Unit
+            }
+        },
     )
 
     val repository = HeyComputerRepository(
@@ -88,6 +115,27 @@ class AppContainer(context: Context) {
         wsClient = wsClient,
         deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
     ).also { repositoryRef = it }
+
+    val turnNotificationManager = TurnNotificationManager(
+        context = appContext,
+        scope = applicationScope,
+        activeTurn = repository.activeTurn,
+    ).also { turnNotificationManagerRef = it }
+
+    init {
+        try {
+            val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
+            connectivityManager?.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        wsClient.nudgeReconnect()
+                    }
+                },
+            )
+        } catch (_: Throwable) {
+            // Best-effort network callback registration.
+        }
+    }
 
     val localPhraseRouter = LocalPhraseRouter()
 
@@ -116,6 +164,7 @@ class AppContainer(context: Context) {
         isAccessibilityConnected = HarnessAccessibilityService.isConnected,
         isNotificationListenerConnected = HeyComputerNotificationListenerService.isConnected,
         isKeyguardLocked = { deviceControlExecutor.permissionsStatus().isKeyguardLocked },
+        hasNotificationPermission = { turnNotificationManager.hasNotificationPermission() },
         actionHandler = phoneActionHandler,
     ).also { dispatcher ->
         phoneRpcDispatcherRef = dispatcher

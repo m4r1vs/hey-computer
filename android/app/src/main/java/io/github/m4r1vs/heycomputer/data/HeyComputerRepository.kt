@@ -43,6 +43,7 @@ data class ActiveTurnSnapshot(
     val failReason: FailReason? = null,
     val errorMessage: String? = null,
     val isRevoked: Boolean = false,
+    val startedAtMs: Long = System.currentTimeMillis(),
 )
 
 interface HeyComputerBackend {
@@ -140,6 +141,7 @@ class HeyComputerRepository(
         _activeTurn.value = ActiveTurnSnapshot(
             promptText = trimmed,
             isStreaming = true,
+            startedAtMs = nowMs(),
         )
 
         val request = Request.Ask(
@@ -187,6 +189,7 @@ class HeyComputerRepository(
             conversationId = conversationId,
             promptText = "",
             isStreaming = true,
+            startedAtMs = nowMs(),
         )
 
         activeTurnJob = applicationScope.launch {

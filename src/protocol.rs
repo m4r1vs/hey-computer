@@ -1477,6 +1477,8 @@ pub struct NodeCapabilities {
     pub phone_notifications: bool,
     #[serde(default)]
     pub phone_ui: bool,
+    #[serde(default)]
+    pub phone_notify: bool,
 }
 
 impl NodeCapabilities {
@@ -1497,6 +1499,7 @@ impl NodeCapabilities {
             (self.phone_device, "phone_device"),
             (self.phone_notifications, "phone_notifications"),
             (self.phone_ui, "phone_ui"),
+            (self.phone_notify, "phone_notify"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1528,6 +1531,7 @@ impl NodeCapabilities {
                 "phone_device" => caps.phone_device = true,
                 "phone_notifications" => caps.phone_notifications = true,
                 "phone_ui" => caps.phone_ui = true,
+                "phone_notify" => caps.phone_notify = true,
                 _ => {}
             }
         }
@@ -1550,6 +1554,7 @@ impl NodeCapabilities {
             phone_device: self.phone_device && other.phone_device,
             phone_notifications: self.phone_notifications && other.phone_notifications,
             phone_ui: self.phone_ui && other.phone_ui,
+            phone_notify: self.phone_notify && other.phone_notify,
         }
     }
 
@@ -1570,6 +1575,7 @@ impl NodeCapabilities {
                 phone_device: false,
                 phone_notifications: false,
                 phone_ui: false,
+                phone_notify: false,
             },
             crate::store::DeviceRole::Mobile => Self {
                 clipboard_copy: true,
@@ -1578,6 +1584,7 @@ impl NodeCapabilities {
                 phone_device: true,
                 phone_notifications: true,
                 phone_ui: true,
+                phone_notify: true,
                 ..Self::default()
             },
             crate::store::DeviceRole::Cli | crate::store::DeviceRole::Web => Self::default(),
@@ -3355,13 +3362,21 @@ mod tests {
             "present",
             "exec",
             "coding",
+            "phone_notify",
             "unknown",
         ]);
         assert_eq!(
             caps.to_names(),
-            vec!["gather_context", "present", "exec", "coding"]
+            vec![
+                "gather_context",
+                "present",
+                "exec",
+                "coding",
+                "phone_notify"
+            ]
         );
         assert!(caps.coding);
+        assert!(caps.phone_notify);
         assert!(!caps.clipboard_copy);
         assert_eq!(NodeCapabilities::from_names(caps.to_names()), caps);
         assert_eq!(
@@ -3848,6 +3863,7 @@ mod tests {
         assert!(mobile.phone_device);
         assert!(mobile.phone_notifications);
         assert!(mobile.phone_ui);
+        assert!(mobile.phone_notify);
         assert!(mobile.clipboard_copy);
         assert!(mobile.open_url);
         assert!(!mobile.gather_context);
@@ -3866,6 +3882,7 @@ mod tests {
         assert!(!host.phone_device);
         assert!(!host.phone_notifications);
         assert!(!host.phone_ui);
+        assert!(!host.phone_notify);
 
         assert_eq!(
             NodeCapabilities::allowed_for_role(crate::store::DeviceRole::Cli),
@@ -3883,6 +3900,7 @@ mod tests {
         assert!(names.contains(&"phone_device".to_string()));
         assert!(names.contains(&"phone_notifications".to_string()));
         assert!(names.contains(&"phone_ui".to_string()));
+        assert!(names.contains(&"phone_notify".to_string()));
 
         assert_eq!(
             host.intersect(mobile).to_names(),

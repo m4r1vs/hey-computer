@@ -6,6 +6,7 @@ import io.github.m4r1vs.heycomputer.wire.NodePresence
 import io.github.m4r1vs.heycomputer.wire.NodeRpc
 import io.github.m4r1vs.heycomputer.wire.NodeRpcResult
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
+import io.github.m4r1vs.heycomputer.wire.PushEvent
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.Request
 import io.github.m4r1vs.heycomputer.wire.WsClientFrame
@@ -57,6 +58,7 @@ class HeyComputerWsClient(
     private val onRevoked: () -> Unit = {},
     private val onConnected: () -> Unit = {},
     private val onNodeRpcRequest: (rpcId: String, rpc: NodeRpc) -> Unit = { _, _ -> },
+    private val onPushEvent: (PushEvent) -> Unit = {},
     private val reconnectBaseMs: Long = 500L,
     private val reconnectMaxMs: Long = 30_000L,
     private val helloTimeoutMs: Long = 10_000L,
@@ -67,6 +69,7 @@ class HeyComputerWsClient(
 
     private val reqCounter = AtomicLong(0L)
     private val inFlight = ConcurrentHashMap<String, InFlightRequest>()
+    private val reconnectNudge = Channel<Unit>(Channel.CONFLATED)
 
     private val stateLock = Any()
     private var running: Boolean = false
@@ -468,6 +471,10 @@ class HeyComputerWsClient(
                 onNodeRpcRequest(frame.rpcId, frame.rpc)
             }
 
+            is WsServerFrame.PushEventFrame -> {
+                onPushEvent(frame.event)
+            }
+
             is WsServerFrame.Unknown -> Unit
         }
     }
@@ -500,6 +507,15 @@ class HeyComputerWsClient(
         }
     }
 
+    fun nudgeReconnect() {
+        val shouldNudge = synchronized(stateLock) {
+            running && !revoked
+        }
+        if (shouldNudge) {
+            reconnectNudge.trySend(Unit)
+        }
+    }
+
     private suspend fun setErrorAndBackoff(generation: Long, message: String) {
         val waitMs = synchronized(stateLock) {
             if (currentGeneration != generation || !running || revoked) return
@@ -509,7 +525,9 @@ class HeyComputerWsClient(
             backoffMs = (current * 2L).coerceAtMost(reconnectMaxMs)
             current + jitter
         }
-        delay(waitMs)
+        withTimeoutOrNull(waitMs) {
+            reconnectNudge.receive()
+        }
     }
 
     private fun clearCurrentSocket(generation: Long, socket: WebSocket) {

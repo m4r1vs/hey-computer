@@ -102,6 +102,7 @@ impl MockPlatform {
                     phone_device: false,
                     phone_notifications: false,
                     phone_ui: false,
+                    phone_notify: false,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),
@@ -2578,6 +2579,7 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
                 phone_device: true,
                 phone_notifications: true,
                 phone_ui: true,
+                phone_notify: true,
             },
         },
     };
@@ -2986,5 +2988,266 @@ async fn mobile_phone_rpcs_end_to_end_and_metadata_only_audit() {
         );
     }
 
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn mobile_phone_notify_schedule_and_reconnect_replay() {
+    let srv = ServerHarness::start().await;
+    let cert_m = srv.dir.join("mobile-notify-pki");
+    let mob_id = srv
+        .enroll("pixel-notify", DeviceRole::Mobile, &cert_m)
+        .await;
+
+    let mut ws = connect_mobile_ws(&srv, &cert_m).await;
+    let presence_frame = WsClientFrame::NodePresence {
+        presence: NodePresence {
+            locked: false,
+            location_tag: "pocket".to_string(),
+            idle_secs: 0,
+            active_window_hint: None,
+            capabilities: NodeCapabilities::allowed_for_role(DeviceRole::Mobile),
+        },
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&presence_frame).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let reg = srv.handles.node_registry();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(m) = reg.resolve_device(&mob_id)
+                && m.capabilities.phone_notify
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for phone_notify presence");
+
+    let local_rec = Arc::new(Recorder::default());
+    let presenter =
+        MultiHostPresenter::new(Arc::clone(&local_rec) as Arc<dyn Presenter>, reg.clone());
+
+    // 1. Online scheduled ThreadComplete + reminder deliver over /v1/ws with zero desktop hosts online.
+    presenter.record_schedule_turn(10, 100, "Morning Brief".to_string());
+    presenter.present(Presentation::ThreadComplete {
+        conversation_id: 10,
+        turn_id: 100,
+        request: "morning-digest".to_string(),
+        text: "Today's brief".to_string(),
+        denied: Vec::new(),
+        profile: None,
+        project_slug: None,
+        widgets: Vec::new(),
+        icons: Vec::new(),
+        elapsed: Duration::from_secs(2),
+        is_voice: false,
+        fast_return_secs: 0.0,
+    });
+    let frame1 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected PushEvent frame, got {other:?}"),
+    };
+    assert!(matches!(
+        frame1,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: Some(10), turn_id: Some(100), ref item, .. }
+                if item.title == "Morning Brief" && item.body == "Today's brief")
+    ));
+
+    presenter.notify_schedule_event(
+        "Reminder: timer-5m".to_string(),
+        "Check oven".to_string(),
+        hey_computer::present::Urgency::Normal,
+    );
+    let frame2 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected PushEvent frame, got {other:?}"),
+    };
+    assert!(matches!(
+        frame2,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: None, turn_id: None, ref item, .. }
+                if item.title == "Reminder: timer-5m" && item.body == "Check oven")
+    ));
+
+    // 2. Online mobile-originated detached completion, question, and dismiss.
+    presenter.record_turn_origin(20, 200, Some(mob_id.clone()));
+    presenter.present(Presentation::ThreadComplete {
+        conversation_id: 20,
+        turn_id: 200,
+        request: "Check build status".to_string(),
+        text: "All green.".to_string(),
+        denied: Vec::new(),
+        profile: None,
+        project_slug: None,
+        widgets: Vec::new(),
+        icons: Vec::new(),
+        elapsed: Duration::from_secs(12),
+        is_voice: false,
+        fast_return_secs: 0.0,
+    });
+    let frame3 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected PushEvent frame, got {other:?}"),
+    };
+    assert!(matches!(
+        frame3,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: Some(20), turn_id: Some(200), ref item, .. }
+                if item.title == "Check build status" && item.body == "All green.")
+    ));
+
+    presenter.record_turn_origin(21, 201, Some(mob_id.clone()));
+    presenter.present(Presentation::ThreadQuestion {
+        conversation_id: 21,
+        turn_id: 201,
+        profile: None,
+        project_slug: None,
+        question: "Deploy?".to_string(),
+        kind: QuestionKind::YesNo,
+    });
+    let frame4 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected PushEvent frame, got {other:?}"),
+    };
+    assert!(matches!(
+        frame4,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: Some(21), turn_id: Some(201), ref item, .. }
+                if item.title == "Question" && item.body == "Deploy?")
+    ));
+
+    presenter.present(Presentation::DismissThreadQuestion {
+        conversation_id: 21,
+    });
+    let frame5 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected PushEvent frame, got {other:?}"),
+    };
+    assert!(matches!(
+        frame5,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Dismiss { conversation_id: 21, turn_id: None, .. })
+    ));
+
+    // 3. Disconnect and verify offline buffering + replay on reconnect (with pruned dismiss).
+    drop(ws);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if reg.resolve_device(&mob_id).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for mobile disconnect");
+
+    presenter.record_turn_origin(30, 300, Some(mob_id.clone()));
+    presenter.present(Presentation::ThreadQuestion {
+        conversation_id: 30,
+        turn_id: 300,
+        profile: None,
+        project_slug: None,
+        question: "Dismissed offline?".to_string(),
+        kind: QuestionKind::YesNo,
+    });
+    presenter.present(Presentation::DismissThreadQuestion {
+        conversation_id: 30,
+    });
+
+    presenter.record_turn_origin(31, 301, Some(mob_id.clone()));
+    presenter.present(Presentation::Failure {
+        conversation_id: 31,
+        turn_id: 301,
+        reason: hey_computer::protocol::FailReason::AgentError,
+        message: "Offline boom".to_string(),
+        profile: None,
+        icons: Vec::new(),
+    });
+    presenter.notify_schedule_event(
+        "Reminder: hydrate".to_string(),
+        "Drink water".to_string(),
+        hey_computer::present::Urgency::Normal,
+    );
+
+    let mut ws2 = connect_mobile_ws(&srv, &cert_m).await;
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&presence_frame).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let replayed1 = match tokio::time::timeout(Duration::from_secs(5), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected replayed failure, got {other:?}"),
+    };
+    assert!(matches!(
+        replayed1,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: Some(31), turn_id: Some(301), ref item, .. }
+                if item.title == "Request failed" && item.body == "Offline boom")
+    ));
+
+    let replayed2 = match tokio::time::timeout(Duration::from_secs(5), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => serde_json::from_str::<WsServerFrame>(&t).unwrap(),
+        other => panic!("expected replayed reminder, got {other:?}"),
+    };
+    assert!(matches!(
+        replayed2,
+        WsServerFrame::PushEvent { event }
+            if matches!(*event, PushEvent::Present { conversation_id: None, turn_id: None, ref item, .. }
+                if item.title == "Reminder: hydrate" && item.body == "Drink water")
+    ));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws2.next())
+            .await
+            .is_err(),
+        "no stale or duplicate push events expected after replay"
+    );
+
+    drop(ws2);
     srv.stop().await;
 }

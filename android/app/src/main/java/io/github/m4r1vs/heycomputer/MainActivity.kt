@@ -35,6 +35,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
+import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
@@ -52,10 +53,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_CONVERSATION_ID = "io.github.m4r1vs.heycomputer.extra.CONVERSATION_ID"
         const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
+        const val EXTRA_OPEN_ACTIVE_TURN = TurnNotificationManager.EXTRA_OPEN_ACTIVE_TURN
     }
 
     private var pendingConversationId by mutableLongStateOf(-1L)
     private var pendingRequestMic by mutableStateOf(false)
+    private var pendingOpenActiveTurn by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,6 +74,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeConversationId = { pendingConversationId = -1L },
                     pendingRequestMic = pendingRequestMic,
                     onConsumeRequestMic = { pendingRequestMic = false },
+                    pendingOpenActiveTurn = pendingOpenActiveTurn,
+                    onConsumeOpenActiveTurn = { pendingOpenActiveTurn = false },
                 )
             }
         }
@@ -95,6 +100,10 @@ class MainActivity : ComponentActivity() {
             pendingRequestMic = true
             intent.removeExtra(EXTRA_REQUEST_MIC)
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_ACTIVE_TURN, false)) {
+            pendingOpenActiveTurn = true
+            intent.removeExtra(EXTRA_OPEN_ACTIVE_TURN)
+        }
     }
 }
 
@@ -106,6 +115,8 @@ private fun HeyComputerRoot(
     onConsumeConversationId: () -> Unit,
     pendingRequestMic: Boolean,
     onConsumeRequestMic: () -> Unit,
+    pendingOpenActiveTurn: Boolean,
+    onConsumeOpenActiveTurn: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -120,11 +131,23 @@ private fun HeyComputerRoot(
     var speechSupport by remember { mutableStateOf<SpeechSupportStatus?>(null) }
     var isCheckingSpeech by remember { mutableStateOf(false) }
     var resumeTick by remember { mutableStateOf(0) }
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasMicPermission = granted || hasRecordAudioPermission(context)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        permissionsStatus = container.deviceControlExecutor.permissionsStatus()
+        if (granted) {
+            container.phoneRpcDispatcher.publishPresenceNow()
+        }
     }
 
     LaunchedEffect(pendingRequestMic) {
@@ -140,15 +163,33 @@ private fun HeyComputerRoot(
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasMicPermission = hasRecordAudioPermission(context)
-                isDefaultAssistant = isHeyComputerDefaultAssistant(context)
-                permissionsStatus = container.deviceControlExecutor.permissionsStatus()
-                resumeTick++
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    hasMicPermission = hasRecordAudioPermission(context)
+                    isDefaultAssistant = isHeyComputerDefaultAssistant(context)
+                    val updatedPermissions = container.deviceControlExecutor.permissionsStatus()
+                    val notifyChanged =
+                        updatedPermissions.notificationsGranted != permissionsStatus.notificationsGranted
+                    permissionsStatus = updatedPermissions
+                    if (notifyChanged) {
+                        container.phoneRpcDispatcher.publishPresenceNow()
+                    }
+                    resumeTick++
+                }
+
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            container.turnNotificationManager.setMainActivityState(resumed = false, conversationId = null)
+        }
     }
 
     LaunchedEffect(isLoaded, enrollmentState.preferredLanguageTag, resumeTick) {
@@ -162,9 +203,20 @@ private fun HeyComputerRoot(
 
     var route by remember { mutableStateOf<MainRoute?>(null) }
 
-    LaunchedEffect(isLoaded, pendingConversationId) {
+    LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn) {
         if (!isLoaded) return@LaunchedEffect
-        if (pendingConversationId >= 0L) {
+        if (pendingOpenActiveTurn) {
+            val targetConversationId = if (pendingConversationId >= 0L) {
+                pendingConversationId
+            } else {
+                container.repository.activeTurn.value?.conversationId
+            }
+            route = MainRoute.ThreadDetail(conversationId = targetConversationId)
+            onConsumeOpenActiveTurn()
+            if (pendingConversationId >= 0L) {
+                onConsumeConversationId()
+            }
+        } else if (pendingConversationId >= 0L) {
             route = MainRoute.ThreadDetail(pendingConversationId)
             onConsumeConversationId()
         } else if (route == null) {
@@ -174,6 +226,13 @@ private fun HeyComputerRoot(
                 MainRoute.Setup
             }
         }
+    }
+
+    LaunchedEffect(isResumed, route) {
+        container.turnNotificationManager.setMainActivityState(
+            resumed = isResumed,
+            conversationId = (route as? MainRoute.ThreadDetail)?.conversationId,
+        )
     }
 
     Surface(modifier = Modifier.fillMaxSize()) {
@@ -225,6 +284,9 @@ private fun HeyComputerRoot(
                 onOpenConversations = { route = MainRoute.Conversations },
                 onRequestMicPermission = {
                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                onRequestNotificationPermission = {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 },
                 onRefreshReadiness = refreshReadiness,
             )

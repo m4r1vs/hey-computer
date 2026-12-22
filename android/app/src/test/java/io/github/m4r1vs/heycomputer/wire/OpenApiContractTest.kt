@@ -202,11 +202,17 @@ class OpenApiContractTest {
                         phoneDevice = true,
                         phoneNotifications = true,
                         phoneUi = true,
+                        phoneNotify = true,
                     ),
                 ),
             ),
         )
         validator.assertValid(presenceMaximal, "WsClientFrame", "WsClientFrame.NodePresenceFrame maximal")
+        assertEquals(
+            "true",
+            presenceMaximal.jsonObject["presence"]!!.jsonObject["capabilities"]!!
+                .jsonObject["phone_notify"]!!.jsonPrimitive.content,
+        )
 
         val rpcResults: List<Pair<String, NodeRpcResult>> = listOf(
             "Ok" to NodeRpcResult.Ok,
@@ -846,6 +852,73 @@ class OpenApiContractTest {
                     },
                 )
             },
+            "push_event present minimal" to buildJsonObject {
+                put("op", "push_event")
+                put(
+                    "event",
+                    buildJsonObject {
+                        put("kind", "present")
+                        put("event_id", "evt-1")
+                        put(
+                            "item",
+                            buildJsonObject {
+                                put("title", "Morning Brief")
+                                put("body", "3 items today")
+                                put("urgency", "normal")
+                                put("kind", "notification")
+                                put("speak", false)
+                            },
+                        )
+                    },
+                )
+            },
+            "push_event present maximal" to buildJsonObject {
+                put("op", "push_event")
+                put(
+                    "event",
+                    buildJsonObject {
+                        put("kind", "present")
+                        put("event_id", "evt-2")
+                        put("conversation_id", 42L)
+                        put("turn_id", 99L)
+                        put(
+                            "item",
+                            buildJsonObject {
+                                put("title", "Question")
+                                put("body", "Deploy now?")
+                                put("urgency", "low")
+                                put("conversation_id", 42L)
+                                put("turn_id", 99L)
+                                put("kind", "question")
+                                put("speak", true)
+                            },
+                        )
+                    },
+                )
+            },
+            "push_event dismiss minimal" to buildJsonObject {
+                put("op", "push_event")
+                put(
+                    "event",
+                    buildJsonObject {
+                        put("kind", "dismiss")
+                        put("conversation_id", 42L)
+                        put("reason", "")
+                    },
+                )
+            },
+            "push_event dismiss maximal" to buildJsonObject {
+                put("op", "push_event")
+                put(
+                    "event",
+                    buildJsonObject {
+                        put("kind", "dismiss")
+                        put("conversation_id", 42L)
+                        put("turn_id", 99L)
+                        put("reason", "viewed_on_desktop")
+                    },
+                )
+            },
         )
 
         for ((label, jsonObj) in frames) {
@@ -900,6 +973,64 @@ class OpenApiContractTest {
         ) as WsServerFrame.NodeRpcRequestFrame
         assertTrue(unknownRpcFrame.rpc is NodeRpc.Unknown)
         assertEquals("future_rpc_v99", (unknownRpcFrame.rpc as NodeRpc.Unknown).kind)
+
+        val draftDismissFrameJson = buildJsonObject {
+            put("op", "push_event")
+            put(
+                "event",
+                buildJsonObject {
+                    put("kind", "draft_dismiss")
+                    put("id", 7L)
+                    put("token", "tok-1")
+                },
+            )
+        }
+        validator.assertValid(draftDismissFrameJson, "WsServerFrame", "WsServerFrame(push_event draft_dismiss)")
+        val draftDismissFrame = InboundJson.decodeFromJsonElement(
+            WsServerFrame.serializer(),
+            draftDismissFrameJson,
+        ) as WsServerFrame.PushEventFrame
+        assertTrue(draftDismissFrame.event is PushEvent.Unknown)
+        assertEquals("draft_dismiss", (draftDismissFrame.event as PushEvent.Unknown).kind)
+
+        val notifyAckFrameJson = buildJsonObject {
+            put("op", "push_event")
+            put(
+                "event",
+                buildJsonObject {
+                    put("kind", "notify_ack")
+                    put("event_id", "evt-ack")
+                },
+            )
+        }
+        validator.assertValid(notifyAckFrameJson, "WsServerFrame", "WsServerFrame(push_event notify_ack)")
+        val notifyAckFrame = InboundJson.decodeFromJsonElement(
+            WsServerFrame.serializer(),
+            notifyAckFrameJson,
+        ) as WsServerFrame.PushEventFrame
+        assertTrue(notifyAckFrame.event is PushEvent.Unknown)
+        assertEquals("notify_ack", (notifyAckFrame.event as PushEvent.Unknown).kind)
+
+        val futurePushEventJson = buildJsonObject {
+            put("kind", "future_push_v99")
+            put("payload", 123)
+        }
+        val futurePushEvent = InboundJson.decodeFromJsonElement(PushEvent.serializer(), futurePushEventJson)
+        assertTrue(futurePushEvent is PushEvent.Unknown)
+        futurePushEvent as PushEvent.Unknown
+        assertEquals("future_push_v99", futurePushEvent.kind)
+        assertEquals(futurePushEventJson, futurePushEvent.raw)
+
+        // Verify serde(default) fields can be omitted during inbound decoding.
+        val omittedReasonDismiss = InboundJson.decodeFromJsonElement(
+            PushEvent.serializer(),
+            buildJsonObject {
+                put("kind", "dismiss")
+                put("conversation_id", 42L)
+            },
+        ) as PushEvent.Dismiss
+        assertEquals("", omittedReasonDismiss.reason)
+        assertNull(omittedReasonDismiss.turnId)
     }
 
     @Test
@@ -1061,6 +1192,8 @@ class OpenApiContractTest {
         assertEnumMatches("DndMode", DndMode.entries, DndMode.serializer())
         assertEnumMatches("ScrollDirection", ScrollDirection.entries, ScrollDirection.serializer())
         assertEnumMatches("PhoneGlobalAction", PhoneGlobalAction.entries, PhoneGlobalAction.serializer())
+        assertEnumMatches("NodeUrgency", NodeUrgency.entries, NodeUrgency.serializer())
+        assertEnumMatches("NodePresentationKind", NodePresentationKind.entries, NodePresentationKind.serializer())
     }
 
     @Test
@@ -1110,8 +1243,13 @@ class OpenApiContractTest {
         }
 
         val serverFrameMapping = schemas["WsServerFrame"]!!.jsonObject["discriminator"]!!.jsonObject["mapping"]!!.jsonObject
-        for (tag in listOf("hello", "reply", "done", "pong", "error", "node_rpc_request")) {
+        for (tag in listOf("hello", "reply", "done", "pong", "error", "node_rpc_request", "push_event")) {
             assertTrue("Missing WsServerFrame discriminator tag '$tag'", serverFrameMapping.containsKey(tag))
+        }
+
+        val pushEventMapping = schemas["PushEvent"]!!.jsonObject["discriminator"]!!.jsonObject["mapping"]!!.jsonObject
+        for (tag in listOf("present", "dismiss", "draft_dismiss", "notify_ack")) {
+            assertTrue("Missing PushEvent discriminator tag '$tag'", pushEventMapping.containsKey(tag))
         }
 
         val nodeRpcMapping = schemas["NodeRpc"]!!.jsonObject["discriminator"]!!.jsonObject["mapping"]!!.jsonObject

@@ -4,4 +4,8 @@
     <string name="accessibility_service_label">Hey Computer Control</string>
     <string name="accessibility_service_description">Lets your paired Hey Computer assistant inspect and operate apps on your screen when you ask.</string>
     <string name="notification_listener_label">Hey Computer Notifications</string>
+    <string name="notification_channel_live_name">Live assistant activity</string>
+    <string name="notification_channel_live_desc">Shows live progress when an assistant request runs in the background.</string>
+    <string name="notification_channel_completed_name">Completed replies &amp; schedules</string>
+    <string name="notification_channel_completed_desc">Alerts when backgrounded requests finish or scheduled briefs arrive.</string>
 </resources>

@@ -248,6 +248,56 @@ class PhoneRpcDispatcherTest {
         }
     }
 
+    @Test
+    fun advertisesPhoneNotifyIndependentlyOfRemoteControlKillSwitch() = runTest {
+        val connection = MutableStateFlow<WsConnectionState>(
+            WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+        )
+        val enrollment = MutableStateFlow(EnrollmentState(remoteControlEnabled = false))
+        val a11y = MutableStateFlow(true)
+        val notif = MutableStateFlow(true)
+        var notifyPerm = true
+        val sentPresence = mutableListOf<NodePresence>()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = connection,
+                enrollmentState = enrollment,
+                isAccessibilityConnected = a11y,
+                isNotificationListenerConnected = notif,
+                isKeyguardLocked = { false },
+                sendPresence = { sentPresence += it; true },
+                sendRpcResponse = { _, _ -> true },
+                actionHandler = RecordingPhoneActionHandler(),
+                hasNotificationPermission = { notifyPerm },
+            )
+            advanceUntilIdle()
+
+            val capsWhenControlOff = sentPresence.last().capabilities
+            assertTrue(capsWhenControlOff.phoneNotify)
+            assertFalse(capsWhenControlOff.phoneClock)
+            assertFalse(capsWhenControlOff.phoneDevice)
+            assertFalse(capsWhenControlOff.phoneNotifications)
+            assertFalse(capsWhenControlOff.phoneUi)
+            assertFalse(capsWhenControlOff.clipboardCopy)
+            assertFalse(capsWhenControlOff.openUrl)
+
+            notifyPerm = false
+            assertEquals(NodeCapabilities(), dispatcher.buildPresence().capabilities)
+
+            enrollment.value = enrollment.value.copy(remoteControlEnabled = true)
+            notifyPerm = true
+            advanceUntilIdle()
+            val capsWhenBothOn = sentPresence.last().capabilities
+            assertTrue(capsWhenBothOn.phoneNotify)
+            assertTrue(capsWhenBothOn.phoneClock)
+            assertTrue(capsWhenBothOn.phoneDevice)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private class RecordingPhoneActionHandler : PhoneActionHandler {
         val calls = mutableListOf<String>()
 

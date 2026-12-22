@@ -941,6 +941,11 @@ async fn execute_job(
                 Ok(stdout) if job.no_agent => {
                     let body = stdout.trim().to_string();
                     if !body.is_empty() {
+                        presenter.notify_schedule_event(
+                            format!("Schedule: {}", job.name),
+                            body.clone(),
+                            Urgency::Normal,
+                        );
                         presenter.present(Presentation::Notice {
                             summary: format!("Schedule: {}", job.name),
                             body,
@@ -978,6 +983,11 @@ async fn execute_job(
         } else {
             job.prompt.trim().to_string()
         };
+        presenter.notify_schedule_event(
+            format!("Reminder: {}", job.name),
+            body.clone(),
+            Urgency::Normal,
+        );
         presenter.present(Presentation::Notice {
             summary: format!("Reminder: {}", job.name),
             body,
@@ -1118,6 +1128,11 @@ async fn run_agent_job(
             project_slug,
             ..
         }) => {
+            presenter.record_schedule_turn(
+                conversation_id.unwrap_or(id),
+                id,
+                humanize_schedule_name(&job.name),
+            );
             presenter.present(Presentation::ThreadComplete {
                 conversation_id: conversation_id.unwrap_or(id),
                 turn_id: id,
@@ -1178,6 +1193,7 @@ fn route_failure(
                 } else {
                     message.to_string()
                 };
+                presenter.notify_schedule_event(summary.clone(), body.clone(), Urgency::Normal);
                 presenter.present(Presentation::Error {
                     summary,
                     body,

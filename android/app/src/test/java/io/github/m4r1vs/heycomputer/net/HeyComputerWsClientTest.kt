@@ -8,11 +8,15 @@ import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodeCapabilities
 import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
 import io.github.m4r1vs.heycomputer.wire.NodePresence
+import io.github.m4r1vs.heycomputer.wire.NodePresentation
+import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
 import io.github.m4r1vs.heycomputer.wire.NodeRpc
 import io.github.m4r1vs.heycomputer.wire.NodeRpcResult
+import io.github.m4r1vs.heycomputer.wire.NodeUrgency
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
+import io.github.m4r1vs.heycomputer.wire.PushEvent
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.Request
@@ -419,6 +423,95 @@ class HeyComputerWsClientTest {
             }
             assertEquals("rpc-99", responseFrame["rpc_id"]?.jsonPrimitive?.contentOrNull)
             assertEquals("ok", responseFrame["result"]!!.jsonObject["kind"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            wsClient.stop()
+        }
+    }
+
+    @Test
+    fun receivesPushEventFramesForPresentAndDismiss() = runBlocking {
+        val eventsLatch = CountDownLatch(2)
+        val receivedEvents = Collections.synchronizedList(mutableListOf<PushEvent>())
+        val serverListener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(
+                    OutboundJson.encodeToString(
+                        WsServerFrame.serializer(),
+                        WsServerFrame.Hello(
+                            protocolVersion = 2L,
+                            deviceId = "dev-push",
+                            role = DeviceRole.MOBILE,
+                        ),
+                    ),
+                )
+                webSocket.send(
+                    OutboundJson.encodeToString(
+                        WsServerFrame.serializer(),
+                        WsServerFrame.PushEventFrame(
+                            event = PushEvent.Present(
+                                eventId = "evt-1",
+                                conversationId = 12L,
+                                turnId = 34L,
+                                item = NodePresentation(
+                                    title = "Morning Brief",
+                                    body = "All systems green",
+                                    urgency = NodeUrgency.NORMAL,
+                                    conversationId = 12L,
+                                    turnId = 34L,
+                                    kind = NodePresentationKind.COMPLETION,
+                                    speak = false,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                webSocket.send(
+                    OutboundJson.encodeToString(
+                        WsServerFrame.serializer(),
+                        WsServerFrame.PushEventFrame(
+                            event = PushEvent.Dismiss(
+                                conversationId = 12L,
+                                turnId = 34L,
+                                reason = "viewed",
+                            ),
+                        ),
+                    ),
+                )
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }
+        server.enqueue(MockResponse.Builder().webSocketUpgrade(serverListener).build())
+
+        val wsClient = HeyComputerWsClient(
+            scope = clientScope,
+            onPushEvent = { event ->
+                receivedEvents.add(event)
+                eventsLatch.countDown()
+            },
+        )
+        try {
+            wsClient.start(wsUrl(), httpClient)
+            withTimeout(5_000L) {
+                wsClient.connectionState.first { it is WsConnectionState.Connected }
+            }
+            assertTrue("Expected both push events", eventsLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(2, receivedEvents.size)
+
+            val present = receivedEvents[0] as PushEvent.Present
+            assertEquals("evt-1", present.eventId)
+            assertEquals(12L, present.conversationId)
+            assertEquals(34L, present.turnId)
+            assertEquals("Morning Brief", present.item.title)
+            assertEquals("All systems green", present.item.body)
+            assertEquals(NodePresentationKind.COMPLETION, present.item.kind)
+
+            val dismiss = receivedEvents[1] as PushEvent.Dismiss
+            assertEquals(12L, dismiss.conversationId)
+            assertEquals(34L, dismiss.turnId)
+            assertEquals("viewed", dismiss.reason)
         } finally {
             wsClient.stop()
         }

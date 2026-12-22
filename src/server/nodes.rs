@@ -2,7 +2,7 @@
 //! typed capability RPC routing, `SEC-4`/`SEC-5` double-enforcement, and
 //! metadata-only audit logging.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,9 @@ pub type CodingEventSink = Arc<
 const MAX_LOCATION_TAG_CHARS: usize = 64;
 const MAX_WINDOW_HINT_CHARS: usize = 160;
 const MAX_DISMISS_REASON_CHARS: usize = 128;
+const MAX_PENDING_MOBILE_PER_DEVICE: usize = 32;
+const MAX_RECENT_SCHEDULE_PUSHES: usize = 32;
+const MOBILE_PUSH_TTL_MS: i64 = 24 * 3_600_000;
 
 /// Reason a live `HostNode` WebSocket session is being closed by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +104,30 @@ impl Drop for PendingRpcGuard {
     }
 }
 
+struct PendingMobilePush {
+    event: PushEvent,
+    conversation_id: Option<u64>,
+    turn_id: Option<u64>,
+    created_at_ms: i64,
+}
+
+struct SequencedMobilePush {
+    seq: u64,
+    event: PushEvent,
+    created_at_ms: i64,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     by_id: HashMap<String, LiveNode>,
     by_name: HashMap<String, String>,
     pending_rpcs: HashMap<String, PendingRpc>,
     next_conn_id: u64,
+    known_mobile_ids: HashSet<String>,
+    pending_mobile_by_device: HashMap<String, VecDeque<PendingMobilePush>>,
+    recent_schedule_pushes: VecDeque<SequencedMobilePush>,
+    next_schedule_seq: u64,
+    mobile_schedule_cursor: HashMap<String, u64>,
 }
 
 impl RegistryInner {
@@ -233,6 +254,9 @@ impl NodeRegistry {
             guard
                 .by_name
                 .insert(dev.name.to_ascii_lowercase(), dev.id.clone());
+            if dev.role == DeviceRole::Mobile {
+                guard.known_mobile_ids.insert(dev.id.clone());
+            }
             guard.by_id.insert(
                 dev.id.clone(),
                 LiveNode {
@@ -329,6 +353,58 @@ impl NodeRegistry {
                 capabilities: effective_caps,
             };
             node.last_seen_at_ms = now_ms;
+            let flush_tx = (node.role == DeviceRole::Mobile && effective_caps.phone_notify)
+                .then(|| node.tx.clone());
+            if let Some(tx) = flush_tx {
+                let mut remove_empty = false;
+                if let Some(queue) = guard.pending_mobile_by_device.get_mut(device_id) {
+                    queue.retain(|e| now_ms.saturating_sub(e.created_at_ms) <= MOBILE_PUSH_TTL_MS);
+                    while let Some(entry) = queue.pop_front() {
+                        if tx
+                            .try_send(WsServerFrame::PushEvent {
+                                event: Box::new(entry.event.clone()),
+                            })
+                            .is_err()
+                        {
+                            queue.push_front(entry);
+                            break;
+                        }
+                    }
+                    remove_empty = queue.is_empty();
+                }
+                if remove_empty {
+                    guard.pending_mobile_by_device.remove(device_id);
+                }
+
+                guard
+                    .recent_schedule_pushes
+                    .retain(|e| now_ms.saturating_sub(e.created_at_ms) <= MOBILE_PUSH_TTL_MS);
+                let mut cursor = guard
+                    .mobile_schedule_cursor
+                    .get(device_id)
+                    .copied()
+                    .unwrap_or(0);
+                for entry in &guard.recent_schedule_pushes {
+                    if entry.seq <= cursor {
+                        continue;
+                    }
+                    if tx
+                        .try_send(WsServerFrame::PushEvent {
+                            event: Box::new(entry.event.clone()),
+                        })
+                        .is_ok()
+                    {
+                        cursor = entry.seq;
+                    } else {
+                        break;
+                    }
+                }
+                if cursor > 0 {
+                    guard
+                        .mobile_schedule_cursor
+                        .insert(device_id.to_string(), cursor);
+                }
+            }
             Some((presence.locked, sanitized_loc))
         };
 
@@ -736,6 +812,139 @@ impl NodeRegistry {
         }
     }
 
+    /// Return `true` if `device_id` has registered as a [`DeviceRole::Mobile`] device.
+    pub fn is_known_mobile(&self, device_id: &str) -> bool {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard.known_mobile_ids.contains(device_id)
+    }
+
+    /// Deliver a [`PushEvent`] to a specific [`DeviceRole::Mobile`] device advertising
+    /// `phone_notify`, or buffer it per-device (bounded, TTL-expiring) until reconnect.
+    ///
+    /// Returns `true` when queued immediately onto a live WebSocket channel.
+    pub fn deliver_to_mobile(&self, device_id: &str, event: PushEvent) -> bool {
+        let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+        if let Some(node) = guard.by_id.get(device_id)
+            && node.role == DeviceRole::Mobile
+            && node.presence.capabilities.phone_notify
+            && node
+                .tx
+                .try_send(WsServerFrame::PushEvent {
+                    event: Box::new(event.clone()),
+                })
+                .is_ok()
+        {
+            return true;
+        }
+        let now_ms = store::unix_timestamp_ms();
+        let (conversation_id, turn_id) = match &event {
+            PushEvent::Present {
+                conversation_id,
+                turn_id,
+                ..
+            } => (*conversation_id, *turn_id),
+            PushEvent::Dismiss {
+                conversation_id,
+                turn_id,
+                ..
+            } => (Some(*conversation_id), *turn_id),
+            PushEvent::DraftDismiss { .. } | PushEvent::NotifyAck { .. } => (None, None),
+        };
+        let queue = guard
+            .pending_mobile_by_device
+            .entry(device_id.to_string())
+            .or_default();
+        queue.retain(|e| now_ms.saturating_sub(e.created_at_ms) <= MOBILE_PUSH_TTL_MS);
+        while queue.len() >= MAX_PENDING_MOBILE_PER_DEVICE {
+            queue.pop_front();
+        }
+        queue.push_back(PendingMobilePush {
+            event,
+            conversation_id,
+            turn_id,
+            created_at_ms: now_ms,
+        });
+        false
+    }
+
+    /// Record a scheduled [`PushEvent`] in the bounded replay buffer and push it to
+    /// every currently online [`DeviceRole::Mobile`] device advertising `phone_notify`.
+    ///
+    /// Returns the number of online mobile devices that accepted the frame immediately.
+    pub fn deliver_schedule_to_mobile(&self, event: PushEvent) -> usize {
+        let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+        let now_ms = store::unix_timestamp_ms();
+        guard
+            .recent_schedule_pushes
+            .retain(|e| now_ms.saturating_sub(e.created_at_ms) <= MOBILE_PUSH_TTL_MS);
+        guard.next_schedule_seq = guard.next_schedule_seq.saturating_add(1);
+        let seq = guard.next_schedule_seq;
+        while guard.recent_schedule_pushes.len() >= MAX_RECENT_SCHEDULE_PUSHES {
+            guard.recent_schedule_pushes.pop_front();
+        }
+        guard.recent_schedule_pushes.push_back(SequencedMobilePush {
+            seq,
+            event: event.clone(),
+            created_at_ms: now_ms,
+        });
+
+        let mut delivered_ids = Vec::new();
+        for (id, node) in &guard.by_id {
+            if node.role == DeviceRole::Mobile
+                && node.presence.capabilities.phone_notify
+                && node
+                    .tx
+                    .try_send(WsServerFrame::PushEvent {
+                        event: Box::new(event.clone()),
+                    })
+                    .is_ok()
+            {
+                delivered_ids.push(id.clone());
+            }
+        }
+        let sent = delivered_ids.len();
+        for id in delivered_ids {
+            guard.mobile_schedule_cursor.insert(id, seq);
+        }
+        sent
+    }
+
+    /// Dismiss matching pending mobile notifications for `device_id`, and emit a
+    /// live [`PushEvent::Dismiss`] frame when connected with `phone_notify`.
+    pub fn dismiss_on_mobile(
+        &self,
+        device_id: &str,
+        conversation_id: u64,
+        turn_id: Option<u64>,
+        reason: &str,
+    ) {
+        let sanitized_reason = sanitize_single_line(reason, MAX_DISMISS_REASON_CHARS);
+        let mut guard = self.inner.lock().expect("node registry mutex poisoned");
+        let mut remove_empty = false;
+        if let Some(queue) = guard.pending_mobile_by_device.get_mut(device_id) {
+            queue.retain(|entry| {
+                entry.conversation_id != Some(conversation_id)
+                    || turn_id.is_some_and(|t| entry.turn_id != Some(t))
+            });
+            remove_empty = queue.is_empty();
+        }
+        if remove_empty {
+            guard.pending_mobile_by_device.remove(device_id);
+        }
+        if let Some(node) = guard.by_id.get(device_id)
+            && node.role == DeviceRole::Mobile
+            && node.presence.capabilities.phone_notify
+        {
+            let _ = node.tx.try_send(WsServerFrame::PushEvent {
+                event: Box::new(PushEvent::Dismiss {
+                    conversation_id,
+                    turn_id,
+                    reason: sanitized_reason,
+                }),
+            });
+        }
+    }
+
     /// Select the most active unlocked connected desktop (`DeviceRole::HostNode`) capable of `present`
     /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
     pub fn active_unlocked_desktop(&self, exclude_device_id: Option<&str>) -> Option<HostSummary> {
@@ -792,6 +1001,9 @@ impl NodeRegistry {
         let removed = {
             let mut guard = self.inner.lock().expect("node registry mutex poisoned");
             guard.fail_pending_for(device_id, None, "host node revoked");
+            guard.known_mobile_ids.remove(device_id);
+            guard.pending_mobile_by_device.remove(device_id);
+            guard.mobile_schedule_cursor.remove(device_id);
             if let Some(mut node) = guard.by_id.remove(device_id) {
                 guard.remove_name_if_matches(&node.name, device_id);
                 Some((
@@ -1321,6 +1533,7 @@ mod tests {
             phone_device: false,
             phone_notifications: false,
             phone_ui: false,
+            phone_notify: false,
         }
     }
 
@@ -1711,6 +1924,7 @@ mod tests {
             phone_device: true,
             phone_notifications: true,
             phone_ui: true,
+            phone_notify: true,
         };
         reg.update_presence(
             "mob-a",

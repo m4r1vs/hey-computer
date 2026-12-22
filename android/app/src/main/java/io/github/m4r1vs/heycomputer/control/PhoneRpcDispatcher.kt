@@ -444,6 +444,7 @@ class PhoneRpcDispatcher internal constructor(
     private val sendPresence: (NodePresence) -> Boolean,
     private val sendRpcResponse: (String, NodeRpcResult) -> Boolean,
     private val actionHandler: PhoneActionHandler,
+    private val hasNotificationPermission: () -> Boolean = { false },
 ) {
     constructor(
         scope: CoroutineScope,
@@ -453,6 +454,7 @@ class PhoneRpcDispatcher internal constructor(
         isNotificationListenerConnected: StateFlow<Boolean>,
         isKeyguardLocked: () -> Boolean,
         actionHandler: PhoneActionHandler,
+        hasNotificationPermission: () -> Boolean = { false },
     ) : this(
         scope = scope,
         connectionState = wsClient.connectionState,
@@ -463,6 +465,7 @@ class PhoneRpcDispatcher internal constructor(
         sendPresence = wsClient::sendNodePresence,
         sendRpcResponse = wsClient::sendNodeRpcResponse,
         actionHandler = actionHandler,
+        hasNotificationPermission = hasNotificationPermission,
     )
 
     init {
@@ -483,8 +486,9 @@ class PhoneRpcDispatcher internal constructor(
 
     fun buildPresence(): NodePresence {
         val enabled = enrollmentState.value.remoteControlEnabled
+        val notifyEnabled = hasNotificationPermission()
         val capabilities = if (!enabled) {
-            NodeCapabilities()
+            NodeCapabilities(phoneNotify = notifyEnabled)
         } else {
             NodeCapabilities(
                 clipboardCopy = true,
@@ -493,6 +497,7 @@ class PhoneRpcDispatcher internal constructor(
                 phoneDevice = true,
                 phoneNotifications = isNotificationListenerConnected.value,
                 phoneUi = isAccessibilityConnected.value,
+                phoneNotify = notifyEnabled,
             )
         }
         return NodePresence(

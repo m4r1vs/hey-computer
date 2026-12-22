@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SettingsVoice
@@ -120,6 +122,7 @@ fun SetupScreen(
     onNavigateBack: () -> Unit,
     onOpenConversations: () -> Unit,
     onRequestMicPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -542,7 +545,45 @@ fun SetupScreen(
                         },
                     )
 
-                    // 3. Default Digital Assistant
+                    // 3. Notifications
+                    ReadinessItem(
+                        icon = Icons.Rounded.Notifications,
+                        title = "Notifications",
+                        status = if (permissionsStatus.notificationsGranted) {
+                            "Granted"
+                        } else {
+                            "Needed for background & scheduled alerts"
+                        },
+                        state = if (permissionsStatus.notificationsGranted) CheckState.OK else CheckState.PENDING,
+                        action = if (!permissionsStatus.notificationsGranted) {
+                            {
+                                FilledTonalButton(onClick = onRequestNotificationPermission) {
+                                    Text("Grant")
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                    )
+
+                    // 4. Live Updates / Now Bar
+                    ReadinessItem(
+                        icon = Icons.Rounded.NotificationsActive,
+                        title = "Live Updates / Now Bar",
+                        status = if (permissionsStatus.promotedNotificationsAllowed) {
+                            "Allowed"
+                        } else {
+                            "Enable for Dynamic Island / Now Bar live progress"
+                        },
+                        state = if (permissionsStatus.promotedNotificationsAllowed) CheckState.OK else CheckState.PENDING,
+                        action = {
+                            FilledTonalButton(onClick = { openNotificationPromotionSettings(context) }) {
+                                Text("Open Settings")
+                            }
+                        },
+                    )
+
+                    // 5. Default Digital Assistant
                     ReadinessItem(
                         icon = Icons.Rounded.SettingsVoice,
                         title = "Default Digital Assistant",
@@ -556,7 +597,7 @@ fun SetupScreen(
                         },
                     )
 
-                    // 4. On-Device Speech Model
+                    // 6. On-Device Speech Model
                     val defaultLanguages = remember { defaultSpeechLanguages() }
                     val configuredLanguages = remember(speechSupport, preferredLocaleInput, defaultLanguages) {
                         speechSupport?.configuredLanguages?.takeIf { it.isNotEmpty() }
@@ -1217,6 +1258,30 @@ private fun openSettingsAction(context: Context, action: String) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             },
         )
+    }
+}
+
+private fun openNotificationPromotionSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= 36) {
+        val promotionIntent = Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(promotionIntent)
+            return
+        } catch (_: ActivityNotFoundException) {
+            // Fall through to app notification settings.
+        }
+    }
+    val fallbackIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(fallbackIntent)
+    } catch (_: ActivityNotFoundException) {
+        openSettingsAction(context, Settings.ACTION_SETTINGS)
     }
 }
 

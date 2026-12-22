@@ -195,6 +195,13 @@ pub trait Presenter: Send + Sync + 'static {
         _origin_device_id: Option<String>,
     ) {
     }
+
+    /// Record a scheduled thread turn so routers can notify mobile devices with a clean title.
+    fn record_schedule_turn(&self, _conversation_id: u64, _turn_id: u64, _schedule_name: String) {}
+
+    /// Deliver a non-turn schedule notification (e.g. `--no-agent` reminder or schedule failure)
+    /// to mobile subscribers in addition to desktop routing.
+    fn notify_schedule_event(&self, _title: String, _body: String, _urgency: Urgency) {}
 }
 
 /// The limits that decide between a notification and the viewer.

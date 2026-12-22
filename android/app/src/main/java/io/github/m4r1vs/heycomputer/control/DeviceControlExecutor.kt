@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.control
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
@@ -25,6 +26,8 @@ import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.Settings
 import android.view.KeyEvent
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService
 import java.util.Locale
 import kotlin.math.abs
@@ -42,6 +45,8 @@ data class PhonePermissionsStatus(
     val dndAccessGranted: Boolean,
     val writeSettingsGranted: Boolean,
     val isKeyguardLocked: Boolean,
+    val notificationsGranted: Boolean = false,
+    val promotedNotificationsAllowed: Boolean = false,
 )
 
 class DeviceControlExecutor(
@@ -98,6 +103,22 @@ class DeviceControlExecutor(
             ) != null
         }.getOrDefault(false)
 
+        val notificationManagerCompat = NotificationManagerCompat.from(appContext)
+        val notificationsGranted = try {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED &&
+                notificationManagerCompat.areNotificationsEnabled()
+        } catch (_: Throwable) {
+            false
+        }
+        val promotedNotificationsAllowed = try {
+            notificationManagerCompat.canPostPromotedNotifications()
+        } catch (_: Throwable) {
+            false
+        }
+
         return PhonePermissionsStatus(
             clockReady = clockReady,
             accessibilityEnabled = HarnessAccessibilityService.isConnected.value,
@@ -105,6 +126,8 @@ class DeviceControlExecutor(
             dndAccessGranted = notificationManager?.isNotificationPolicyAccessGranted == true,
             writeSettingsGranted = Settings.System.canWrite(appContext),
             isKeyguardLocked = keyguardManager?.isKeyguardLocked == true,
+            notificationsGranted = notificationsGranted,
+            promotedNotificationsAllowed = promotedNotificationsAllowed,
         )
     }
 

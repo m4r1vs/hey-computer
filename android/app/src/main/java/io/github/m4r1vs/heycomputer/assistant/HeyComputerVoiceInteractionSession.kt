@@ -171,7 +171,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        (context.applicationContext as? HeyComputerApp)?.container?.setActiveOverlayContext(context)
+        val container = (context.applicationContext as? HeyComputerApp)?.container
+        container?.setActiveOverlayContext(context)
+        container?.turnNotificationManager?.setOverlayVisible(true)
         applyWindowSoftInputMode()
         moveToState(Lifecycle.State.RESUMED)
         overlayController.onSessionShown()
@@ -187,7 +189,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
     }
 
     override fun onHide() {
-        (context.applicationContext as? HeyComputerApp)?.container?.clearActiveOverlayContext(context)
+        val container = (context.applicationContext as? HeyComputerApp)?.container
+        container?.clearActiveOverlayContext(context)
+        container?.turnNotificationManager?.setOverlayVisible(false)
         overlayController.onSessionHidden()
         moveToState(Lifecycle.State.CREATED)
         super.onHide()
@@ -198,7 +202,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
     }
 
     override fun onDestroy() {
-        (context.applicationContext as? HeyComputerApp)?.container?.clearActiveOverlayContext(context)
+        val container = (context.applicationContext as? HeyComputerApp)?.container
+        container?.clearActiveOverlayContext(context)
+        container?.turnNotificationManager?.setOverlayVisible(false)
         overlayController.onSessionHidden()
         moveToState(Lifecycle.State.DESTROYED)
         sessionViewModelStore.clear()

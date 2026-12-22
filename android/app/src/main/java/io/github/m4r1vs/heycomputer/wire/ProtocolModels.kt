@@ -932,6 +932,11 @@ sealed interface WsServerFrame {
         val rpc: NodeRpc,
     ) : WsServerFrame
 
+    @Serializable
+    data class PushEventFrame(
+        val event: PushEvent,
+    ) : WsServerFrame
+
     data class Unknown(
         val op: String,
         val raw: JsonObject,
@@ -956,6 +961,10 @@ object WsServerFrameSerializer : KSerializer<WsServerFrame> {
                 WsServerFrame.NodeRpcRequestFrame.serializer(),
                 obj,
             )
+            "push_event" -> InboundJson.decodeFromJsonElement(
+                WsServerFrame.PushEventFrame.serializer(),
+                obj,
+            )
             else -> WsServerFrame.Unknown(op = op, raw = obj)
         }
     }
@@ -972,6 +981,10 @@ object WsServerFrameSerializer : KSerializer<WsServerFrame> {
             is WsServerFrame.NodeRpcRequestFrame -> withOp(
                 "node_rpc_request",
                 OutboundJson.encodeToJsonElement(WsServerFrame.NodeRpcRequestFrame.serializer(), value).jsonObject,
+            )
+            is WsServerFrame.PushEventFrame -> withOp(
+                "push_event",
+                OutboundJson.encodeToJsonElement(WsServerFrame.PushEventFrame.serializer(), value).jsonObject,
             )
             is WsServerFrame.Unknown -> value.raw
         }
@@ -1042,7 +1055,109 @@ data class NodeCapabilities(
     val phoneNotifications: Boolean = false,
     @SerialName("phone_ui")
     val phoneUi: Boolean = false,
+    @SerialName("phone_notify")
+    val phoneNotify: Boolean = false,
 )
+
+@Serializable
+enum class NodeUrgency {
+    @SerialName("low")
+    LOW,
+
+    @SerialName("normal")
+    NORMAL,
+}
+
+@Serializable
+enum class NodePresentationKind {
+    @SerialName("notification")
+    NOTIFICATION,
+
+    @SerialName("question")
+    QUESTION,
+
+    @SerialName("completion")
+    COMPLETION,
+
+    @SerialName("draft")
+    DRAFT,
+}
+
+@Serializable
+data class NodePresentation(
+    val title: String = "",
+    val body: String = "",
+    val urgency: NodeUrgency = NodeUrgency.NORMAL,
+    @SerialName("conversation_id")
+    val conversationId: Long? = null,
+    @SerialName("turn_id")
+    val turnId: Long? = null,
+    val kind: NodePresentationKind = NodePresentationKind.NOTIFICATION,
+    val speak: Boolean = false,
+)
+
+@Serializable(with = PushEventSerializer::class)
+sealed interface PushEvent {
+    @Serializable
+    data class Present(
+        @SerialName("event_id")
+        val eventId: String,
+        @SerialName("conversation_id")
+        val conversationId: Long? = null,
+        @SerialName("turn_id")
+        val turnId: Long? = null,
+        val item: NodePresentation,
+    ) : PushEvent
+
+    @Serializable
+    data class Dismiss(
+        @SerialName("conversation_id")
+        val conversationId: Long,
+        @SerialName("turn_id")
+        val turnId: Long? = null,
+        val reason: String = "",
+    ) : PushEvent
+
+    data class Unknown(
+        val kind: String,
+        val raw: JsonObject,
+    ) : PushEvent
+}
+
+object PushEventSerializer : KSerializer<PushEvent> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("PushEvent")
+
+    override fun deserialize(decoder: Decoder): PushEvent {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("PushEventSerializer requires a JSON decoder")
+        val obj = jsonDecoder.decodeJsonElement().jsonObject
+        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        return when (kind) {
+            "present" -> InboundJson.decodeFromJsonElement(PushEvent.Present.serializer(), obj)
+            "dismiss" -> InboundJson.decodeFromJsonElement(PushEvent.Dismiss.serializer(), obj)
+            else -> PushEvent.Unknown(kind = kind, raw = obj)
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: PushEvent) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("PushEventSerializer requires a JSON encoder")
+        val obj = when (value) {
+            is PushEvent.Present -> withTag(
+                "kind",
+                "present",
+                OutboundJson.encodeToJsonElement(PushEvent.Present.serializer(), value).jsonObject,
+            )
+            is PushEvent.Dismiss -> withTag(
+                "kind",
+                "dismiss",
+                OutboundJson.encodeToJsonElement(PushEvent.Dismiss.serializer(), value).jsonObject,
+            )
+            is PushEvent.Unknown -> value.raw
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+}
 
 @Serializable
 data class NodePresence(

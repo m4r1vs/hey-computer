@@ -101,6 +101,7 @@ impl NodeCapabilitiesConfig {
             phone_device: false,
             phone_notifications: false,
             phone_ui: false,
+            phone_notify: false,
         }
     }
 }
