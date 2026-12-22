@@ -52,6 +52,7 @@ import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
@@ -96,6 +97,10 @@ import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -124,6 +129,7 @@ fun SetupScreen(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
+    haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -980,6 +986,23 @@ fun SetupScreen(
                 }
             }
 
+            // Card 4: Haptics Prototype
+            HapticsPrototypeCard(
+                enrollmentState = enrollmentState,
+                haptics = haptics,
+                onSetEnabled = { enabled ->
+                    scope.launch {
+                        repository.setHapticsEnabled(enabled)
+                    }
+                },
+                onSelectStyle = { style ->
+                    scope.launch {
+                        repository.setHapticStyle(style.id)
+                    }
+                    haptics.preview(HapticCue.OVERLAY_OPEN, style)
+                },
+            )
+
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
@@ -1020,6 +1043,122 @@ fun SetupScreen(
 }
 
 private enum class CheckState { OK, WARN, PENDING }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HapticsPrototypeCard(
+    enrollmentState: EnrollmentState,
+    haptics: HapticsPlayer,
+    onSetEnabled: (Boolean) -> Unit,
+    onSelectStyle: (HapticStyle) -> Unit,
+) {
+    val activeStyle = HapticStyle.fromId(enrollmentState.hapticStyle)
+    val cueButtons = remember {
+        listOf(
+            HapticCue.OVERLAY_OPEN to "Overlay Open",
+            HapticCue.SWITCH_TO_TYPING to "Switch to Typing",
+            HapticCue.MESSAGE_SENT to "Message Sent",
+            HapticCue.MESSAGE_RECEIVED to "Message Received",
+            HapticCue.LOCAL_ACTION_DONE to "Local Timer",
+            HapticCue.QUESTION_ASKED to "Question",
+            HapticCue.ERROR to "Error",
+        )
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeDefaults.ExtraLarge,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Haptics Prototype",
+                style = MaterialTheme.typography.titleLarge,
+            )
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeDefaults.Large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Haptic feedback",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Uses Touch Haptics so cues stay active while silent",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = enrollmentState.hapticsEnabled,
+                        onCheckedChange = onSetEnabled,
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Style",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HapticStyle.entries.forEach { style ->
+                        FilterChip(
+                            selected = style == activeStyle,
+                            onClick = { onSelectStyle(style) },
+                            label = { Text(style.label) },
+                        )
+                    }
+                }
+                Text(
+                    text = activeStyle.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Preview cues",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    cueButtons.forEach { (cue, label) ->
+                        FilledTonalButton(
+                            onClick = { haptics.preview(cue, activeStyle) },
+                        ) {
+                            Text(label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ReadinessItem(

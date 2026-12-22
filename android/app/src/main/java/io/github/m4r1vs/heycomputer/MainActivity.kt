@@ -289,6 +289,7 @@ private fun HeyComputerRoot(
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 },
                 onRefreshReadiness = refreshReadiness,
+                haptics = container.hapticController,
             )
 
             MainRoute.Conversations -> ConversationsScreen(
@@ -318,6 +319,7 @@ private fun HeyComputerRoot(
                 },
                 onNavigateBack = { route = MainRoute.Conversations },
                 onOpenSetup = { route = MainRoute.Setup },
+                haptics = container.hapticController,
             )
         }
     }

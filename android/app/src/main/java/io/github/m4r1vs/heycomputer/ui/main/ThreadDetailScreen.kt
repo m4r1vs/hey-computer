@@ -83,6 +83,9 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.theme.assistantAnswerTextStyle
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -109,6 +112,7 @@ fun ThreadDetailScreen(
     onRequestMicPermission: () -> Unit,
     onNavigateBack: () -> Unit,
     onOpenSetup: () -> Unit,
+    haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -131,6 +135,10 @@ fun ThreadDetailScreen(
     var questionActionError by remember { mutableStateOf<String?>(null) }
     var isSubmittingQuestion by remember { mutableStateOf(false) }
     var isCancelling by remember { mutableStateOf(false) }
+
+    var wasStreaming by remember(conversationId) { mutableStateOf(false) }
+    var lastCelebratedTurnId by remember(conversationId) { mutableStateOf(-1L) }
+    var lastQuestionKey by remember(conversationId) { mutableStateOf<Pair<Long?, Long>?>(null) }
 
     // Cancel any quick-mic session if user leaves this screen.
     DisposableEffect(Unit) {
@@ -200,6 +208,34 @@ fun ThreadDetailScreen(
         if (targetId != null && matchingActiveTurn?.isCompleted == true) {
             repository.fetchConversation(targetId)
                 .onSuccess { turns = it }
+        }
+    }
+
+    LaunchedEffect(
+        matchingActiveTurn?.isStreaming,
+        matchingActiveTurn?.isCompleted,
+        matchingActiveTurn?.turnId,
+        matchingActiveTurn?.pendingQuestion?.askedAtMs,
+    ) {
+        val snap = matchingActiveTurn ?: return@LaunchedEffect
+        if (snap.isStreaming) {
+            wasStreaming = true
+        }
+        if (snap.isCompleted && wasStreaming) {
+            val completedTurnId = snap.turnId ?: 0L
+            if (completedTurnId != lastCelebratedTurnId) {
+                lastCelebratedTurnId = completedTurnId
+                wasStreaming = false
+                haptics.play(HapticCue.MESSAGE_RECEIVED)
+            }
+        }
+        val pending = snap.pendingQuestion
+        if (pending != null) {
+            val qKey = snap.turnId to pending.askedAtMs
+            if (qKey != lastQuestionKey) {
+                lastQuestionKey = qKey
+                haptics.play(HapticCue.QUESTION_ASKED)
+            }
         }
     }
 
@@ -327,6 +363,9 @@ fun ThreadDetailScreen(
                     micError = null
                     questionActionError = null
                     startedNewTurnHere = true
+                    lastCelebratedTurnId = -1L
+                    wasStreaming = true
+                    haptics.play(HapticCue.MESSAGE_SENT)
                     repository.startAsk(
                         text = prompt,
                         source = source,

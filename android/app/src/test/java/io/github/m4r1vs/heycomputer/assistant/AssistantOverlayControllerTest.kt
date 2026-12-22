@@ -8,6 +8,9 @@ import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
@@ -336,6 +339,7 @@ class AssistantOverlayControllerTest {
         executeLocalAction: (LocalAction) -> Result<String> = {
             Result.failure(UnsupportedOperationException("No local executor"))
         },
+        haptics: HapticsPlayer = RecordingHapticsPlayer(),
         block: suspend (AssistantOverlayController) -> Unit,
     ) {
         val controllerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScope.testScheduler))
@@ -346,6 +350,7 @@ class AssistantOverlayControllerTest {
                 speechController = speech,
                 hasRecordAudioPermission = { hasPermission },
                 executeLocalAction = executeLocalAction,
+                haptics = haptics,
             )
             block(controller)
         } finally {
@@ -574,6 +579,122 @@ class AssistantOverlayControllerTest {
         }
     }
 
+    @Test
+    fun overlayOpenHapticDelays35msAndCancelsOnFastHide() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceTimeBy(34L)
+            assertTrue(haptics.played.isEmpty())
+
+            advanceTimeBy(2L)
+            assertEquals(listOf(HapticCue.OVERLAY_OPEN), haptics.played)
+
+            haptics.played.clear()
+            controller.onSessionHidden()
+            controller.onSessionShown()
+            advanceTimeBy(15L)
+            controller.onSessionHidden()
+            advanceTimeBy(100L)
+            assertTrue(haptics.played.isEmpty())
+        }
+    }
+
+    @Test
+    fun switchToTypingAndMessageSentAndReceivedHapticsFireWithoutDoubleReceive() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onTapToEdit()
+            assertEquals(listOf(HapticCue.SWITCH_TO_TYPING), haptics.played)
+
+            // Calling onSwitchToTyping while already Editing must not re-fire.
+            controller.onSwitchToTyping()
+            assertEquals(listOf(HapticCue.SWITCH_TO_TYPING), haptics.played)
+
+            controller.onSubmitTyped("hello")
+            assertEquals(listOf(HapticCue.SWITCH_TO_TYPING, HapticCue.MESSAGE_SENT), haptics.played)
+
+            // Streaming turn emits, then completes twice with the same turnId.
+            val completedSnapshot = ActiveTurnSnapshot(
+                turnId = 101L,
+                conversationId = 5L,
+                promptText = "hello",
+                streamedMarkdown = "world",
+                isStreaming = false,
+                isCompleted = true,
+            )
+            backend.activeTurnFlow.value = completedSnapshot
+            advanceUntilIdle()
+            backend.activeTurnFlow.value = completedSnapshot.copy(streamedMarkdown = "world!")
+            advanceUntilIdle()
+
+            assertEquals(
+                listOf(
+                    HapticCue.SWITCH_TO_TYPING,
+                    HapticCue.MESSAGE_SENT,
+                    HapticCue.MESSAGE_RECEIVED,
+                ),
+                haptics.played,
+            )
+        }
+    }
+
+    @Test
+    fun localActionDonePlaysHapticOnSuccessAndErrorOnFailure() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        var shouldSucceed = true
+        withController(
+            this,
+            backend,
+            speech,
+            hasPermission = true,
+            executeLocalAction = { action ->
+                if (shouldSucceed) {
+                    Result.success((action as LocalAction.SetTimer).confirmationHeadline)
+                } else {
+                    Result.failure(IllegalStateException("Clock unavailable"))
+                }
+            },
+            haptics = haptics,
+        ) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onSubmitTyped("set a 5 minute timer")
+            advanceTimeBy(100L)
+            assertEquals(listOf(HapticCue.LOCAL_ACTION_DONE), haptics.played)
+
+            shouldSucceed = false
+            controller.onSubmitTyped("set a 5 minute timer")
+            advanceTimeBy(100L)
+            assertEquals(listOf(HapticCue.LOCAL_ACTION_DONE, HapticCue.ERROR), haptics.played)
+        }
+    }
+
+    private class RecordingHapticsPlayer : HapticsPlayer {
+        val played = mutableListOf<HapticCue>()
+        val previews = mutableListOf<Pair<HapticCue, HapticStyle>>()
+
+        override fun play(cue: HapticCue) {
+            played += cue
+        }
+
+        override fun preview(cue: HapticCue, style: HapticStyle) {
+            previews += cue to style
+        }
+    }
+
     private fun enrolledState(): EnrollmentState = EnrollmentState(
         dashboardBaseUrl = "https://example.invalid",
         apiBaseUrl = "https://api.example.invalid",
@@ -716,6 +837,14 @@ class AssistantOverlayControllerTest {
 
         override suspend fun setRemoteControlEnabled(enabled: Boolean) {
             enrollmentFlow.value = enrollmentFlow.value.copy(remoteControlEnabled = enabled)
+        }
+
+        override suspend fun setHapticsEnabled(enabled: Boolean) {
+            enrollmentFlow.value = enrollmentFlow.value.copy(hapticsEnabled = enabled)
+        }
+
+        override suspend fun setHapticStyle(styleId: String) {
+            enrollmentFlow.value = enrollmentFlow.value.copy(hapticStyle = styleId)
         }
     }
 }

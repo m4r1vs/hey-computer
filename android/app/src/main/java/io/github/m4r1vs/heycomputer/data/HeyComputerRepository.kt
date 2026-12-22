@@ -85,6 +85,10 @@ interface HeyComputerBackend {
     suspend fun setPreferredLanguageTag(tag: String)
 
     suspend fun setRemoteControlEnabled(enabled: Boolean)
+
+    suspend fun setHapticsEnabled(enabled: Boolean)
+
+    suspend fun setHapticStyle(styleId: String)
 }
 
 class HeyComputerRepository(
@@ -563,6 +567,14 @@ class HeyComputerRepository(
 
     override suspend fun setRemoteControlEnabled(enabled: Boolean) {
         store.setRemoteControlEnabled(enabled)
+    }
+
+    override suspend fun setHapticsEnabled(enabled: Boolean) {
+        store.setHapticsEnabled(enabled)
+    }
+
+    override suspend fun setHapticStyle(styleId: String) {
+        store.setHapticStyle(styleId)
     }
 
     private suspend fun <T> singleReplyRequest(

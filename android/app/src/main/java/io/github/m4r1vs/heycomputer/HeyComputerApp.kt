@@ -26,6 +26,8 @@ import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.MtlsHttpClientProvider
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
+import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.lang.ref.WeakReference
 import java.util.Locale
@@ -178,6 +180,12 @@ class AppContainer(context: Context) {
 
     val speechController = OnDeviceSpeechController(appContext)
 
+    val hapticController = AndroidHapticController(
+        context = appContext,
+        isEnabled = { enrollmentStore.state.value.hapticsEnabled },
+        currentStyle = { HapticStyle.fromId(enrollmentStore.state.value.hapticStyle) },
+    )
+
     val overlayController = AssistantOverlayController(
         scope = applicationScope,
         backend = repository,
@@ -197,6 +205,7 @@ class AppContainer(context: Context) {
                 ).map { action.confirmationHeadline }
             }
         },
+        haptics = hapticController,
     )
 }
 

@@ -8,6 +8,9 @@ import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -107,6 +110,7 @@ class AssistantOverlayController(
     private val executeLocalAction: (LocalAction) -> Result<String> = {
         Result.failure(UnsupportedOperationException("No local executor"))
     },
+    private val haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     private val _uiState = MutableStateFlow<OverlayUiState>(OverlayUiState.NotEnrolled)
     val uiState: StateFlow<OverlayUiState> = _uiState.asStateFlow()
@@ -127,6 +131,11 @@ class AssistantOverlayController(
     private var pendingConversationId: Long? = null
     private var pendingReplyToTurnId: Long? = null
     private var lastDownloadLanguageTag: String? = null
+    private var isSessionVisible: Boolean = false
+    private var overlayOpenHapticJob: Job? = null
+    private var lastReceivedHapticTurnId: Long = -1L
+    private var lastQuestionHapticKey: Pair<Long?, Long>? = null
+    private var lastErrorHapticKey: String? = null
 
     init {
         scope.launch {
@@ -157,6 +166,8 @@ class AssistantOverlayController(
     fun prepareForShow() {
         cancelSpeechAndDownload()
         cancelAutoDismiss()
+        overlayOpenHapticJob?.cancel()
+        overlayOpenHapticJob = null
         preparedForCurrentShow = true
         _sessionEpoch.value += 1L
         pendingConversationId = null
@@ -196,6 +207,12 @@ class AssistantOverlayController(
             prepareForShow()
         }
         preparedForCurrentShow = false
+        isSessionVisible = true
+        overlayOpenHapticJob?.cancel()
+        overlayOpenHapticJob = scope.launch {
+            delay(OVERLAY_OPEN_HAPTIC_DELAY_MS)
+            haptics.play(HapticCue.OVERLAY_OPEN)
+        }
 
         val enrollment = backend.enrollmentState.value
         if (!enrollment.isEnrolled) return
@@ -209,6 +226,9 @@ class AssistantOverlayController(
     }
 
     fun onSessionHidden() {
+        isSessionVisible = false
+        overlayOpenHapticJob?.cancel()
+        overlayOpenHapticJob = null
         preparedForCurrentShow = false
         // Release the mic and invalidate late callbacks, but keep any server stream running.
         cancelSpeechAndDownload()
@@ -243,6 +263,7 @@ class AssistantOverlayController(
             conversationId = current.conversationId,
             replyToTurnId = current.replyToTurnId,
         )
+        haptics.play(HapticCue.SWITCH_TO_TYPING)
     }
 
     fun onStopListening() {
@@ -283,10 +304,13 @@ class AssistantOverlayController(
         suppressTerminalSnapshot = false
         pendingReplyToTurnId = replyToTurnId
         pendingConversationId = conversationId
+        lastReceivedHapticTurnId = -1L
+        lastErrorHapticKey = null
         _uiState.value = OverlayUiState.Streaming(
             promptText = trimmed,
             conversationId = conversationId,
         )
+        haptics.play(HapticCue.MESSAGE_SENT)
         backend.startAsk(
             text = trimmed,
             source = InputSource.TYPED,
@@ -301,10 +325,13 @@ class AssistantOverlayController(
         suppressTerminalSnapshot = false
         pendingConversationId = null
         pendingReplyToTurnId = null
+        lastReceivedHapticTurnId = -1L
+        lastErrorHapticKey = null
         _uiState.value = OverlayUiState.Streaming(
             promptText = promptText,
             conversationId = null,
         )
+        haptics.play(HapticCue.MESSAGE_SENT)
         backend.startAsk(
             text = promptText,
             source = InputSource.VOICE,
@@ -336,6 +363,7 @@ class AssistantOverlayController(
 
     fun onSwitchToTyping() {
         val current = _uiState.value
+        val wasEditing = current is OverlayUiState.Editing
         val draftText = (current as? OverlayUiState.Listening)?.partialText.orEmpty()
         val conversationId = when (current) {
             is OverlayUiState.Listening -> current.conversationId
@@ -357,6 +385,9 @@ class AssistantOverlayController(
             conversationId = conversationId,
             replyToTurnId = replyToTurnId,
         )
+        if (!wasEditing) {
+            haptics.play(HapticCue.SWITCH_TO_TYPING)
+        }
     }
 
     fun onStartVoiceFromEditing() {
@@ -376,10 +407,13 @@ class AssistantOverlayController(
             suppressTerminalSnapshot = false
             pendingConversationId = current.conversationId
             pendingReplyToTurnId = current.replyToTurnId
+            lastReceivedHapticTurnId = -1L
+            lastErrorHapticKey = null
             _uiState.value = OverlayUiState.Streaming(
                 promptText = prompt,
                 conversationId = current.conversationId,
             )
+            haptics.play(HapticCue.MESSAGE_SENT)
             backend.startAsk(
                 text = prompt,
                 source = InputSource.TYPED,
@@ -675,10 +709,13 @@ class AssistantOverlayController(
                     suppressTerminalSnapshot = false
                     pendingConversationId = current.conversationId
                     pendingReplyToTurnId = current.replyToTurnId
+                    lastReceivedHapticTurnId = -1L
+                    lastErrorHapticKey = null
                     _uiState.value = OverlayUiState.Streaming(
                         promptText = trimmed,
                         conversationId = current.conversationId,
                     )
+                    haptics.play(HapticCue.MESSAGE_SENT)
                     backend.startAsk(
                         text = trimmed,
                         source = InputSource.VOICE,
@@ -737,6 +774,11 @@ class AssistantOverlayController(
                     replyToTurnId = pendingReplyToTurnId,
                     conversationId = snapshot.conversationId,
                 )
+                val errorKey = "revoked:${snapshot.turnId}"
+                if (isSessionVisible && errorKey != lastErrorHapticKey) {
+                    lastErrorHapticKey = errorKey
+                    haptics.play(HapticCue.ERROR)
+                }
             }
 
             snapshot.failReason == FailReason.CANCELLED -> {
@@ -760,6 +802,11 @@ class AssistantOverlayController(
                     replyToTurnId = pendingReplyToTurnId,
                     conversationId = snapshot.conversationId,
                 )
+                val errorKey = "fail:${snapshot.turnId}:${snapshot.failReason}:${snapshot.errorMessage}"
+                if (isSessionVisible && errorKey != lastErrorHapticKey) {
+                    lastErrorHapticKey = errorKey
+                    haptics.play(HapticCue.ERROR)
+                }
             }
 
             snapshot.isCompleted -> {
@@ -772,6 +819,11 @@ class AssistantOverlayController(
                     answerMarkdown = snapshot.streamedMarkdown,
                     statusNotes = snapshot.statusNotes,
                 )
+                val completedTurnId = snapshot.turnId ?: 0L
+                if (isSessionVisible && completedTurnId != lastReceivedHapticTurnId) {
+                    lastReceivedHapticTurnId = completedTurnId
+                    haptics.play(HapticCue.MESSAGE_RECEIVED)
+                }
             }
 
             else -> {
@@ -780,6 +832,9 @@ class AssistantOverlayController(
                 }
                 suppressTerminalSnapshot = false
                 pendingConversationId = snapshot.conversationId
+                if (snapshot.isStreaming) {
+                    lastErrorHapticKey = null
+                }
                 val previous = _uiState.value as? OverlayUiState.Streaming
                 val keepSubmitting =
                     previous != null &&
@@ -802,6 +857,14 @@ class AssistantOverlayController(
                     isSubmittingAnswer = keepSubmitting,
                     isCancelling = keepCancelling,
                 )
+                val pending = snapshot.pendingQuestion
+                if (isSessionVisible && pending != null) {
+                    val questionKey = snapshot.turnId to pending.askedAtMs
+                    if (questionKey != lastQuestionHapticKey) {
+                        lastQuestionHapticKey = questionKey
+                        haptics.play(HapticCue.QUESTION_ASKED)
+                    }
+                }
             }
         }
     }
@@ -825,6 +888,7 @@ class AssistantOverlayController(
                     isError = false,
                     autoDismissMs = dismissMs,
                 )
+                haptics.play(HapticCue.LOCAL_ACTION_DONE)
                 autoDismissJob = scope.launch {
                     delay(dismissMs)
                     _autoDismissEvents.tryEmit(Unit)
@@ -838,6 +902,7 @@ class AssistantOverlayController(
                     isError = true,
                     autoDismissMs = 0L,
                 )
+                haptics.play(HapticCue.ERROR)
             },
         )
         return true
@@ -883,5 +948,6 @@ class AssistantOverlayController(
 
     private companion object {
         const val NO_MATCH_BANNER = "Didn't catch that — tap mic or type"
+        const val OVERLAY_OPEN_HAPTIC_DELAY_MS = 35L
     }
 }
