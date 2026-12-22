@@ -6,6 +6,38 @@
 //! `acp::Client` handles and per-`sessionId` subscriptions, while lifecycle
 //! transitions (start, restart, idle stop, warm LRU session pool eviction,
 //! queueing, and shutdown) stay serialized inside `Conductor::run`.
+//!
+//! Two conductors run side by side and `Handle` routes by actor: a person's
+//! requests go to the agent signed in with the OAuth login, automated work
+//! (`Actor::Automated`: the scheduler, notification and messenger triage,
+//! phone self-chat, distill, and replies to them) to a second agent with an
+//! API key. Without a configured key automated work fails `Unconfigured`; it
+//! never falls back to the login. The rule is one-way and has to stay so:
+//! Google's terms do not allow the OAuth login for automated use.
+//!
+//! The `select!`s here are `biased` on purpose (completions before inbox and
+//! timers in the run loop; session updates before the prompt response in a
+//! turn and in `cancel_turn`), so a late chunk of a cancelled or steered turn
+//! cannot leak into the next turn on the same session.
+//!
+//! What agy does, which this code depends on (measured on agy 1.5.13):
+//!
+//! - One process serves concurrent `session/prompt` calls on distinct sessions
+//!   and routes updates, permission requests and `session/cancel` by
+//!   `sessionId`. `--process-per-session` made a second session take 1.06 s
+//!   instead of 0.02 s, so the single process is kept.
+//! - `session/cancel` takes effect in about 10 ms, but a chunk can still
+//!   arrive before its response: a cancelled turn's updates are drained first.
+//! - A rejected permission request ends the turn with no text, so the daemon
+//!   writes the `failed`/`denied` message itself.
+//! - `session/set_config_option` (model, thought level) works in the middle of
+//!   a conversation and keeps the earlier turns; that is how a warm session
+//!   changes profile.
+//! - Without a login `session/new` fails `-32000 Authentication required`, and
+//!   that process never tries the keyring again. The agent is stopped without
+//!   a scheduled restart, so the next request starts a fresh one.
+//! - Ordinary turns have no inactivity, tool-count or repeat caps of ours;
+//!   only the latency-bound lanes (notifications, triage) have deadlines.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;

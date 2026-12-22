@@ -21,6 +21,33 @@
 //!
 //! `routing` decides which host node receives a presentation (unrelated to
 //! the crate's profile `routing`); `openapi` generates `docs/openapi.json`.
+//!
+//! The `SEC-n` ids in comments and tests across the crate name these
+//! requirements:
+//!
+//! - `SEC-1`: nothing on the device API without a valid, unrevoked client
+//!   certificate from the private CA.
+//! - `SEC-2`: the dashboard needs a passkey session; OAuth callbacks need the
+//!   session, a single-use `state`, PKCE and a 5 minute limit; enrolling and
+//!   revoking devices need a fresh step-up.
+//! - `SEC-3`: only 443 is public; SSH is not (a deployment matter).
+//! - `SEC-4`: automated and restricted turns cannot reach a host node's
+//!   `exec`, desktop mutations or local coding start. Checked on the server
+//!   and again on the node.
+//! - `SEC-5`: a host node refuses `sudo` and its kind whatever the configured
+//!   deny list says, and audits metadata only, on both sides.
+//! - `SEC-6`: a sandbox reaches the VPN Git host and nothing else on the VPN.
+//! - `SEC-7`: a sandbox cannot see the server's state, secrets, user homes or
+//!   other sandboxes; its caller token cannot reach `exec` or admin requests.
+//! - `SEC-8`: the API-key agent has no keyring, and neither agent nor sandbox
+//!   can read the raw API key.
+//! - `SEC-9`: the messenger bridge stays read-only, also while pairing.
+//! - `SEC-10`: no token, key, cookie, prompt or answer text, memory content or
+//!   payload in the Nix store, the logs or `audit_log`.
+//!
+//! Other ids in older comments (`AC-n`, `B2-1`, `C2-3`) name acceptance
+//! criteria and work items of design documents that now exist only in the git
+//! history.
 
 pub mod assets;
 pub mod auth;

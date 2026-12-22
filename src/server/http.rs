@@ -1,5 +1,18 @@
 //! Axum HTTP/WSS routers for the mandatory-mTLS API listener and the
 //! Passkey-gated dashboard listener.
+//!
+//! Authentication is per handler, not middleware, so a new handler has to call
+//! the right checks itself: `require_mtls` on the API; on the dashboard
+//! `require_web_session`, `require_origin_and_csrf` on anything that mutates,
+//! `require_step_up` on anything sensitive, and the rate limiter on auth,
+//! enrollment and credential routes.
+//!
+//! Only API handlers call `daemon::dispatch_request`. No dashboard handler
+//! may: a browser session has no path to the agent, and
+//! `tests/dashboard_backend.rs` pins the dashboard's exact route set.
+//!
+//! A route added or changed here is added or changed by hand in `openapi.rs`
+//! (its tests do not catch a route that is missing from the document).
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};

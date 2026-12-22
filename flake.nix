@@ -58,23 +58,27 @@
 
     # Only what the build reads, so editing docs or Nix files does not rebuild
     # the program, and editing tests does not rebuild the release packages.
+    # `AGENTS.md` files sit next to the code they are about and are no input.
     srcFor = pkgs: withTests:
       pkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = pkgs.lib.fileset.unions (
-          [
-            ./Cargo.toml
-            ./Cargo.lock
-            ./rustfmt.toml
-            ./src
-            ./skills
-            ./assets
-            ./dashboard/dist
-          ]
-          ++ pkgs.lib.optional withTests ./tests
-          # `server::openapi`'s drift test `include_str!`s it.
-          ++ pkgs.lib.optional withTests ./docs/openapi.json
-        );
+        fileset =
+          pkgs.lib.fileset.difference
+          (pkgs.lib.fileset.unions (
+            [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./rustfmt.toml
+              ./src
+              ./skills
+              ./assets
+              ./dashboard/dist
+            ]
+            ++ pkgs.lib.optional withTests ./tests
+            # `server::openapi`'s drift test `include_str!`s it.
+            ++ pkgs.lib.optional withTests ./docs/openapi.json
+          ))
+          (pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.);
       };
 
     dashboardSrc = pkgs:

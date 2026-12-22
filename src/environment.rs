@@ -11,17 +11,31 @@
 //!   agy/                                 --gemini-dir
 //!     antigravity-cli/settings.json      written by the daemon
 //!     config/skills/<name>/…             links to the configured skills
-//!   workspace/                           the session's working directory
+//!   session/                             every session's working directory, kept empty
+//!   workspace/                           fallback for agents without `systemPrompt.append`
 //!     AGENTS.md                          the instructions, generated
 //!   artifacts/                           private (0700) scratch dir for large CLI outputs
 //!   automated/                           the API-key agent for automated work
-//!     agy/, workspace/, …                same layout, its own `settings.json`
+//!     agy/, session/, …                  same layout, its own `settings.json`
 //!                                        with `modelProvider = "gemini"`
 //! ```
 //!
 //! agy signs in once per process, so automated work (`[automation]`) runs in a
 //! second agent with its own directory: sharing one would mix its
 //! conversations, caches and settings with the OAuth agent's.
+//!
+//! Why the working directory is empty and the vault is not a workspace
+//! directory: agy reads `AGENTS.md`, `GEMINI.md` and `.agents/` in every
+//! workspace directory as trusted instructions (an `AGENTS.md` in a vault
+//! passed as `additionalDirectories` made it append a word to every answer),
+//! and one `agy acp` process keeps every `cwd` it has seen in its workspace
+//! list, also after `session/close` (measured on agy 1.5.21). So each lane's
+//! instructions travel in `session/new` `_meta.antigravity.systemPrompt.append`
+//! with `cwd` on `session/`, and the agent reaches the vault like any other
+//! folder, where the same `AGENTS.md` had no effect.
+//!
+//! agy's conversations, transcripts and logs are pruned to
+//! `agent.history_days` before an agent start, never while agy runs.
 
 use std::fmt;
 use std::io::Read;

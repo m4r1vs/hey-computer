@@ -2,6 +2,9 @@
 //! containment, scoped Git/VPN-GitLab credentials, `RunnerSocket` client +
 //! server protocol, and in-memory `FakeSandboxBackend` for offline tests).
 //!
+//! A prototype. The tests run on `FakeSandboxBackend` (a real PTY, no
+//! `bwrap`, no runner), so `cargo test` does not exercise the isolation below.
+//!
 //! Security invariants enforced here:
 //! - `SEC-6`: VPN GitLab proxy socket is mounted ONLY for `CredentialScope::VpnGitlab`
 //!   and host allowlisting blocks unallowlisted / non-VPN targets.

@@ -74,6 +74,9 @@
         (lib.fileset.maybeMissing (root + "/android/app/build"))
         (lib.fileset.maybeMissing (root + "/android/local.properties"))
         (lib.fileset.maybeMissing (root + "/android/deps.json"))
+        # Documentation is no build input.
+        (lib.fileset.maybeMissing (root + "/android/README.md"))
+        (lib.fileset.maybeMissing (root + "/android/AGENTS.md"))
       ]);
   };
 

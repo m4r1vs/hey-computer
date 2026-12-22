@@ -1,4 +1,26 @@
 //! The long-lived half: the socket, and the conductor behind it.
+//!
+//! The socket is bound before the agent directory is prepared, so a second
+//! daemon started by mistake is refused without touching the first one's
+//! files.
+//!
+//! Every `Request`, from every surface (the Unix socket, the server's API and
+//! WebSocket, the sandbox caller socket), goes through `dispatch_request` with
+//! the `CallerTrust` its surface established. `CallerTrust::SandboxCaller` is
+//! a fail-closed allowlist at the top of `dispatch_request_inner`: an `Ask`
+//! with forced fields and `CodingStatus` for its own session, nothing else.
+//! Admin requests (enrollment tokens, revocation, passkey bootstrap) are
+//! `is_admin_authorized`, which is the local socket only.
+//!
+//! A trust decision matches every `CallerTrust` variant by name
+//! (`is_admin_authorized`, `actor_label`, `authorize_coding_request`): no
+//! `_ =>` arm, so adding a variant makes the compiler list every place that
+//! has to decide.
+//!
+//! A client that goes away cancels its turn when it was waiting for the
+//! answer (`wait` without `stream`, or any `caller` request). An interactive
+//! stream (the viewer) only detaches: the turn finishes and is presented in
+//! the background.
 
 use std::future::Future;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};

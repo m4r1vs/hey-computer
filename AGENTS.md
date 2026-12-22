@@ -1,43 +1,74 @@
-# AGENTS.md
+# hey-computer
 
-`CLAUDE.md` is the canonical guide for this repository (architecture, commands, `brainix`
-deployment, ACP/agy invariants, testing, and logging/security rules). Read the relevant
-sections of `CLAUDE.md` before making non-trivial changes — `CLAUDE.md` exceeds the 24 KB
-per-file rule cap, so this file only carries the turn-1 essentials.
+A Rust daemon (edition 2024, tokio) that keeps one ACP agent warm (`agy acp`, the Antigravity CLI)
+and runs requests on it as concurrent threads. One binary, several roles: the local `daemon`; the
+same daemon as central server (`[server].enabled`: an mTLS device API and a passkey dashboard,
+`src/server/`); `node` on each workstation (`src/node/`); every other subcommand is a client.
+Around it: the Android app (`android/`), the dashboard (`dashboard/`, Svelte), the macOS viewer
+(`macos/`), the Nix modules (`nix/`) and the skills that ship to the assistant's agent (`skills/`).
 
-## Essentials
+`src/lib.rs` maps the modules, and each module's `//!` header states its role and its invariants.
+`README.md` is the overview for users.
 
-- **Public repository**: never commit credentials, tokens, private keys, or recorded agy logs
-  (they contain account/session IDs and private content). Hand-write all test fixtures.
-- **Checks**: `nix flake check` is the gate (`cargo test`, `cargo clippy --all-targets
-  --all-features -- -D warnings`, `cargo fmt --check`, `alejandra -q flake.nix nix/*.nix`,
-  dashboard checks, and NixOS/Home-Manager module checks). Flakes only see git-tracked files
-  (`git add -N` new files before building). Regenerate `docs/openapi.json` via
-  `cargo run --quiet -- debug openapi > docs/openapi.json` whenever wire types change.
-- **Central server (`brainix`)**: reached over IAP SSH (`gcloud`), so always wrap SSH in
-  `(cd ~/NixConfig && nix develop -c ssh brainix ...)` (`cd ~/NixConfig` first so its
-  `git-hooks.nix` `shellHook` does not install hooks into this repo). Never compile Rust on
-  `brainix` (2 vCPUs); build the closure locally and `nix copy` it first (see `CLAUDE.md`).
-- **Android companion app (`android/`)**: see `android/README.md` for emulator, S24 Ultra /
-  ADB, persistent keystore signing, and architecture. `nix build .#android` runs the offline
-  APK build + 9 JVM test suites (including `OpenApiContractTest` against `docs/openapi.json`);
-  use `nix run .#android-emulator` and `nix run .#android-install`.
+## Commands
 
-## Inspecting a thread (`#<id>`)
+`cargo` exists only inside `nix develop`:
 
-1. **CLI (works from any enrolled workstation):**
-   - `hey-computer tasks show <id> --json` — returns `request`, `answer`, `session_id`,
-     `status_notes`, `origin_host`, and timings.
-   - `hey-computer history --no-threads --all --include-hidden --json -n 60`
-   - `hey-computer server audit --limit 50`
-   - Local host-node `exec` audit trail:
-     `journalctl --user -u hey-computer-node.service --since "1 hour ago" --no-pager | grep "conversation_id=<id>"`
-2. **Full DB & AGY tool-call transcript on `brainix` (read-only via `sudo -n`):**
-   - SQLite DB: `/var/lib/hey-computer/state/history.db`
-     (`sudo -n sqlite3 -readonly -json /var/lib/hey-computer/state/history.db "SELECT * FROM turns WHERE conversation_id=<id> ORDER BY id;"`)
-   - Full AGY transcript (tool calls, arguments, results, thinking):
-     `/var/lib/hey-computer/state/agy/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl`
-     (stream back with `sudo -n cat ...` and inspect locally with `jq`; spooled large tool
-     outputs live in `.../.system_generated/steps/<N>/output.txt`).
-   - Server artifacts: `/var/lib/hey-computer/state/artifacts/`
-   - Server logs: `sudo -n journalctl -u hey-computer.service --since "1 hour ago" --no-pager`
+```sh
+cargo test                                # unit tests, and integration tests against a mock agent
+cargo test --test daemon <test_name>      # one integration test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --check
+alejandra -q flake.nix nix/*.nix          # never `nix fmt` without a path
+nix flake check                           # the gate: every commit passes it
+```
+
+- A flake sees only git-tracked files: `git add -N` a new file before `nix build` or
+  `nix flake check`.
+- After changing a wire type (`src/protocol.rs` or a type it embeds):
+  `cargo run --quiet -- debug openapi > docs/openapi.json`, then `nix build .#android`. Never edit
+  the JSON.
+- After adding a configuration key: document it on its field in `src/config.rs` and add its option
+  to `nix/home-manager.nix` (`nix/nixos-server.nix` for `[server]` keys).
+
+## Rules
+
+- **The repository is public.** Never commit credentials, tokens, private keys, or recorded agy
+  logs and transcripts (they carry account and session ids and private content). Test fixtures and
+  mock scripts are written by hand.
+- **Logging.** `info` carries ids, sizes, timings and tool kinds. Request and answer text, tool
+  arguments, desktop and browser context, recall queries and the agent's stderr appear at `debug`
+  only. Never, at any level: API keys, tokens, cookies, memory contents, base64 payloads, MCP
+  secrets, PTY bytes. `audit_log` holds metadata only.
+- **The OAuth login is for a person's own requests.** Automated work runs on the API-key agent or
+  is refused. Never add a path that falls back to OAuth (Google's terms forbid it).
+- **A trust decision names every `CallerTrust` variant.** No `_ =>` arm.
+- **The deny list and `NoNewPrivileges` are not boundaries.** Never describe them as one.
+- **A real agy run** spends the owner's quota and executes commands unasked: read
+  `tests/AGENTS.md` before starting one.
+- **`skills/` holds prompts for the assistant's own agent**, not documentation for this
+  repository: no `AGENTS.md` there, and write into a skill only what was checked against a real
+  system.
+
+## Conventions
+
+Comments say why, not what. `tracing` for logs. Few dependencies. A hidden `debug …` subcommand
+for checking one part on its own.
+
+## Where to read more
+
+Files in subdirectories load by themselves only when a file next to them is opened, so read the
+one for the area you are about to work in:
+
+- `src/AGENTS.md`: the Rust crate. `src/server/AGENTS.md`: the server's listeners.
+- `tests/AGENTS.md`: the test harness, and the rules for real agy runs.
+- `dashboard/AGENTS.md`, `android/AGENTS.md`, `nix/AGENTS.md`.
+- `docs/OPERATIONS.md`: deploying to the server (`brainix`) and inspecting a thread there. Never
+  let brainix compile; ssh to it only as that file says.
+- `docs/API_SPEC.md` with `docs/openapi.json`: the device API for client authors.
+
+## Keeping this file small
+
+It holds what cannot be read from the code. Add a line only after the same mistake happened twice
+or a review caught something this file should have said. How a module works belongs in that
+module's `//!` header, never here.

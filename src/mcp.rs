@@ -10,6 +10,22 @@
 //! are read from disk at prepare time and written only to the private `0600`
 //! `mcp_config.json`, so credentials never appear in `config.toml` or
 //! `/nix/store`. Resolved values are never logged.
+//!
+//! More of what agy does, which this code depends on (measured on agy 1.5.13):
+//!
+//! - With the servers in `mcp_config.json`, `session/new` gets
+//!   `mcpServers: []`.
+//! - A lazy call asks permission as `name: "call_mcp_tool"`, `kind: "execute"`,
+//!   `rawInput: {ServerName, ToolName, Arguments}`. `policy` gates on
+//!   `ServerName`, and `acp::tool_command` must not read it as a shell command.
+//! - A remote server signed in with OAuth reads its token from
+//!   `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json`. Without one,
+//!   `session/new` succeeds with no tools for that server and says nothing,
+//!   which is why `status` warns about a missing token.
+//! - A tool call is cut off after 3 minutes whatever the server does, so
+//!   `wait_coding_sessions` waits at most 120 s inline and then yields.
+//! - Stdio servers outlive `session/close`; they go when agy's process group
+//!   is killed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;

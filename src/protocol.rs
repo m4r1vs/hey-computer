@@ -43,6 +43,13 @@
 //!   memory files and refreshes the agent workspace immediately).
 //!
 //! A line the daemon cannot use gets `{"type":"error","message":"…"}`.
+//!
+//! The same `Request` and `Reply` travel over the server's `POST /v1/rpc`,
+//! `POST /v1/rpc/ndjson` and `GET /v1/ws`, so a change to a type here (or to
+//! one it embeds) is a change to the device API: regenerate
+//! `docs/openapi.json` (`hey-computer debug openapi`) and rebuild the Android
+//! app, whose wire models are checked against it. The `schemars::JsonSchema`
+//! derives exist only for that document and must not change what serde does.
 
 use std::fmt;
 use std::path::PathBuf;

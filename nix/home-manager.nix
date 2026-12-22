@@ -1333,8 +1333,9 @@ in {
         }
       '';
       description = ''
-        Contents of {file}`~/.config/hey-computer/config.toml`, see the
-        README for every key. The module fills in `instructions.vault`,
+        Contents of {file}`~/.config/hey-computer/config.toml`; the keys are
+        defined on `Config` in `src/config.rs`, and `hey-computer debug
+        config` prints them with their defaults. The module fills in `instructions.vault`,
         `instructions.memory_file`, `instructions.skills`, `present.viewer` and
         `present.clipboard` from its own options. The file is checked with the
         package's own binary when it is built, so an unknown key fails the

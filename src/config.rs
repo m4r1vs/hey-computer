@@ -1,7 +1,14 @@
 //! Configuration loaded from `~/.config/hey-computer/config.toml`.
 //!
 //! Every key has a default, so a missing file is not an error; an unknown key
-//! is, so a typo cannot silently leave a setting at its default.
+//! is, so a typo cannot silently leave a setting at its default. Every
+//! section therefore carries `#[serde(default, deny_unknown_fields)]`.
+//!
+//! This file is the reference for the keys: when a key's name does not say
+//! what it does, say it on the field.
+//! `hey-computer debug config` prints the whole configuration with every
+//! default filled in. A new key also gets its option in
+//! `nix/home-manager.nix` (and in `nix/nixos-server.nix` for `[server]`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -62,6 +69,7 @@ pub struct NodeCapabilitiesConfig {
     pub clipboard_copy: bool,
     pub open_url: bool,
     pub open_viewer: bool,
+    /// Also needs `node.allow_exec`.
     pub exec: bool,
     pub tts: bool,
     pub coding: bool,
@@ -291,12 +299,15 @@ impl ClientConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OAuthProviderConfig {
     pub client_id: String,
+    /// An absolute path. A secret is never inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+    /// Where the tokens are kept after a sign-in (an absolute path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// `https`, or `http` to a loopback address. The same holds for `token_url`.
     pub authorize_url: String,
     pub token_url: String,
 }
@@ -1048,9 +1059,11 @@ pub enum CredentialScope {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxRepoConfig {
+    /// The clone URL.
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// Which credential the sandbox gets: `none` (the default), `github` or `vpn_gitlab`.
     pub credential_scope: CredentialScope,
 }
 
@@ -1059,18 +1072,25 @@ pub struct SandboxRepoConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
     pub enabled: bool,
+    /// `runner_socket` (the unprivileged `hc-sandbox-runner`) or `bwrap` (direct).
     pub backend: SandboxBackendKind,
     pub runner_socket: PathBuf,
+    /// Where sandboxes call back with their scoped token. Never the mTLS listener.
     pub caller_socket: PathBuf,
+    /// A directory of its own: must not overlap `state_dir`.
     pub state_root: PathBuf,
+    /// The unprivileged user the sandboxes run as.
     pub uid_name: String,
     pub bwrap_bin: String,
+    /// Absolute paths bound read-only. Sensitive ones (a home, the state) are refused.
     pub ro_binds: Vec<PathBuf>,
+    /// cgroup limits for each sandbox.
     pub memory_high: String,
     pub memory_max: String,
     pub cpu_quota_percent: u32,
     pub tasks_max: u32,
     pub max_concurrent: usize,
+    /// Secret files are absolute paths read at start; a secret is never inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_oauth_token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1079,10 +1099,13 @@ pub struct SandboxConfig {
     pub github_key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_gitlab_key_file: Option<PathBuf>,
+    /// The one host a repository with `credential_scope = "vpn_gitlab"` may use.
     pub vpn_gitlab_host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_gitlab_proxy_socket: Option<PathBuf>,
+    /// Hosts a repository URL may name. Must not be empty.
     pub allowed_repo_hosts: Vec<String>,
+    /// Declared repositories, named by key in `coding start --repo <key>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, SandboxRepoConfig>,
     pub idle_ttl_secs: u64,
@@ -1350,7 +1373,10 @@ pub enum CodingTargetDefault {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodingRoutingConfig {
+    /// Where `coding start` runs without `--target`.
     pub default_target: CodingTargetDefault,
+    /// `auto` prefers a connected desktop node that has the repository, and
+    /// otherwise the sandbox when it is enabled.
     pub prefer_local_when_repo_exists: bool,
 }
 
@@ -1635,6 +1661,8 @@ pub enum AutomationAuth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Automation {
+    /// `api_key` (the default), or `oauth` to run automated work on the login
+    /// agent, which is only for agents whose terms allow that.
     pub auth: AutomationAuth,
     /// Gemini API endpoint, exported as `GOOGLE_GEMINI_BASE_URL`. Pointed at a
     /// local proxy that adds the key, the agent never holds the real key and
@@ -1815,16 +1843,24 @@ fn default_true() -> bool {
 pub struct ScheduledJobConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// When it runs, as `hey-computer schedule add` takes it: `daily 08:00`,
+    /// `every 15m`, a five-field cron line.
     pub schedule: String,
+    /// What the agent is asked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
+    /// A program run first. Without output from it the run is skipped and the
+    /// agent is not asked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script: String,
+    /// Only notify; the agent is not asked.
     pub no_agent: bool,
+    /// An answer that matches this token is not shown (a heartbeat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppress_token: Option<String>,
+    /// What a failure does: `notify`, `log` or `silent`.
     pub failure_deliver: crate::store::FailureDeliver,
 }
 

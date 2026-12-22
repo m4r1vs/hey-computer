@@ -6,6 +6,10 @@
 //! and validates each attachment inside `spawn_blocking` before replying
 //! `Accepted`, eliminating temp-file races and ensuring bad inputs fail fast
 //! without superseding a running turn.
+//!
+//! Only what agy takes is offered (measured on agy 1.5.13): `type: "image"`
+//! (a 6 MiB PNG went through) and `type: "resource"` with text. It ignores a
+//! PDF sent as a binary resource, so PDFs are not an attachment kind.
 
 use std::fs::OpenOptions;
 use std::io::Read;

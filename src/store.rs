@@ -4,6 +4,13 @@
 //! with an external-content FTS5 index over completed non-empty visible
 //! non-restricted turns. Shared by `hey-computer last`, `hey-computer history`,
 //! `hey-computer recall`, the scheduler, and `hey-computer-viewer`.
+//!
+//! A schema change bumps `DB_SCHEMA_VERSION` and adds one `if version < N`
+//! step to `migrate`. The steps are cumulative and run in one transaction;
+//! keep them additive where possible (`ALTER TABLE … ADD COLUMN`, guarded by
+//! `pragma_table_info`). There is no downgrade: a database newer than the
+//! binary is refused, and read-only openers refuse an older one until the
+//! daemon has migrated it.
 
 use std::fmt;
 use std::io::Write;
