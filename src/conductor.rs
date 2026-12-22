@@ -20,6 +20,11 @@
 //! turn and in `cancel_turn`), so a late chunk of a cancelled or steered turn
 //! cannot leak into the next turn on the same session.
 //!
+//! A turn that another thread woke (`thread_hop` 1) can never request a wake-up,
+//! whatever the target is doing. A note queued for a busy thread wakes it once
+//! its turn ends, so checking only idle targets lets two busy threads wake each
+//! other forever.
+//!
 //! What agy does, which this code depends on (measured on agy 1.5.13):
 //!
 //! - One process serves concurrent `session/prompt` calls on distinct sessions
@@ -7942,6 +7947,11 @@ impl Conductor {
         if target_conversation_id == caller_conv_id {
             return Err("cannot send a cross-thread message to self".to_string());
         }
+        // Before the target's state is looked at, because busy targets count too
+        // (module header).
+        if wake_if_idle && caller_hop >= 1 {
+            return Err("cross-thread wakeup hop limit exceeded (max thread_hop = 1)".to_string());
+        }
 
         let target_is_running = self
             .threads
@@ -7958,11 +7968,6 @@ impl Conductor {
                 return Err(
                     "cannot send message to hidden, restricted, or automated thread".to_string(),
                 );
-            }
-            if wake_if_idle && caller_hop >= 1 {
-                // Only reject cascading wakeup hops if caller is already depth >= 1;
-                // non-wakeup delivery still works safely, OR enforce AC-4.6 hop cap!
-                // Note: if wake_if_idle is true and hop >= 1, fail cleanly if wakeup would fire.
             }
             let note = InboxMessage {
                 at_ms: store::unix_timestamp_ms(),
@@ -8100,9 +8105,6 @@ impl Conductor {
             return Err(format!(
                 "thread #{target_cid} is idle and wake_if_idle is false"
             ));
-        }
-        if caller_hop >= 1 {
-            return Err("cross-thread wakeup hop limit exceeded (max thread_hop = 1)".to_string());
         }
         let body = format!("[Message from thread:#{caller_conv_id}]: {msg_text}");
         let Some(wake_ask) = self.build_internal_wakeup_ask(target_cid, body, caller_hop + 1)

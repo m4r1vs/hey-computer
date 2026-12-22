@@ -8632,6 +8632,206 @@ async fn e2e_silent_attach_to_thread_and_cross_thread_hop_cap() {
     h.stop().await;
 }
 
+/// Each side stays busy until the other's message is in its inbox, so every
+/// wake-up targets a running thread and none reaches the idle path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_threads_cannot_keep_waking_each_other() {
+    // #1 = seeded target, #2 = the thread a person starts.
+    let send = |to: u64, message: &str| {
+        serde_json::json!({
+            "mcp_threads": {
+                "tool": "send_thread_message",
+                "arguments": {
+                    "conversation_id": to,
+                    "message": message,
+                    "wake_if_idle": true,
+                    "caller_turn_id": "$TURN_ID"
+                },
+                "echo_result": true
+            }
+        })
+    };
+    let script = serde_json::json!({
+        "turns": [
+            {"match": "seed_target", "steps": [{"chunk": "ready"}]},
+            {"match": "person_starts", "steps": [
+                send(1, "PING"), {"wait_for": "pong_sent"}, {"reset_barrier": "pong_sent"}
+            ]},
+            {"match": "PING", "steps": [
+                send(2, "PONG"), {"signal": "pong_sent"},
+                {"wait_for": "ping_sent"}, {"reset_barrier": "ping_sent"}
+            ]},
+            {"match": "PONG", "steps": [
+                send(1, "PING"), {"signal": "ping_sent"},
+                {"wait_for": "pong_sent"}, {"reset_barrier": "pong_sent"}
+            ]},
+            {"match": "release_target", "steps": [{"signal": "ping_sent"}, {"chunk": "ok"}]}
+        ],
+        "default": ["echo"]
+    })
+    .to_string();
+    let h = Harness::start(&script, |_| {}).await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let turns = || -> Vec<(u64, u64, u8)> {
+        [1, 2]
+            .into_iter()
+            .flat_map(|cid| {
+                hey_computer::store::conversation_turns(&state_dir, cid, true, 0).unwrap()
+            })
+            .map(|t| (t.conversation_id, t.id, t.thread_hop))
+            .collect()
+    };
+
+    answer(&h.ask("seed_target", true).await);
+    answer(&h.ask("person_starts", true).await);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.log_count("send_thread_message err") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no wake-up was refused; (conversation, turn, hop) so far: {:?}",
+            turns()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    delegate_signal(&h.socket, "release_target").await;
+    let items = h
+        .recorder
+        .wait_for(Duration::from_secs(10), |items| {
+            items.iter().any(|i| {
+                matches!(i, Presentation::ThreadComplete { conversation_id: 1, text, .. }
+                    if text.contains("max thread_hop = 1"))
+            })
+        })
+        .await;
+    assert!(items.is_some(), "the woken turn must see the refusal");
+    assert!(h.status().await.active_threads.is_empty());
+    let hops: Vec<(u64, u8)> = turns()
+        .into_iter()
+        .map(|(cid, _, hop)| (cid, hop))
+        .collect();
+    assert_eq!(hops, [(1, 0), (1, 1), (2, 0)]);
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn woken_turn_cannot_request_a_wakeup_whatever_the_target_is_doing() {
+    let script = r##"{
+        "turns": [
+            {"match": "suspend_turn", "steps": [{"wait_for": "armed"}, {"chunk": "WAIT_CODING"}]},
+            {"match": "arm_suspend", "steps": [{"signal": "armed"}, {"chunk": "ok"}]},
+            {"match": "stay_busy", "steps": ["hang"]}
+        ],
+        "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        let mock_agy = write_gated_mock_agy(&c.state_dir().unwrap());
+        c.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+        c.threads.max_concurrent = 3;
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let send = async |caller: u64, target: u64, message: &str, wake_if_idle: bool| {
+        ipc::request(
+            &h.socket,
+            &Request::ThreadSendMessage {
+                target_conversation_id: target,
+                message: message.to_string(),
+                wake_if_idle,
+                caller_turn_id: Some(caller),
+            },
+        )
+        .await
+        .unwrap()
+    };
+
+    let (idle, mut client) = ipc::ask(&h.socket, "idle", true, true).await.unwrap();
+    client.next(Some(Duration::from_secs(10))).await.unwrap();
+    let (woken_cid, mut client) = ipc::ask(&h.socket, "to be woken", true, true)
+        .await
+        .unwrap();
+    client.next(Some(Duration::from_secs(10))).await.unwrap();
+
+    let (suspended, _suspended_client) = ipc::ask(&h.socket, "suspend_turn", true, true)
+        .await
+        .unwrap();
+    h.wait_log("suspend_turn").await;
+    let gate = h.dir.join("gate_never_opened");
+    let coding = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("work GATE:{}", gate.display()),
+        suspended,
+    )
+    .await;
+    ipc::request(
+        &h.socket,
+        &Request::ThreadWaitCoding {
+            ids: vec![coding],
+            timeout_ms: Some(0),
+            caller_turn_id: Some(suspended),
+        },
+    )
+    .await
+    .unwrap();
+    delegate_signal(&h.socket, "arm_suspend").await;
+    wait_for_thread_state(&h, suspended, ThreadRunState::WaitingCoding).await;
+
+    let (person, _person_client) = ipc::ask(&h.socket, "stay_busy person", true, true)
+        .await
+        .unwrap();
+    wait_for_thread_state(&h, person, ThreadRunState::Running).await;
+    let (running, _running_client) = ipc::ask(&h.socket, "stay_busy target", true, true)
+        .await
+        .unwrap();
+    wait_for_thread_state(&h, running, ThreadRunState::Running).await;
+
+    let woke = send(person, woken_cid, "stay_busy woken", true).await;
+    assert!(
+        matches!(&woke, Reply::Ok { message } if message.contains("woke idle thread")),
+        "{woke:?}"
+    );
+    let woken = running + 1;
+    wait_for_thread_state(&h, woken, ThreadRunState::Running).await;
+
+    // All three slots are taken now.
+    let (queued, _queued_client) = ipc::ask(&h.socket, "stay_busy queued", true, true)
+        .await
+        .unwrap();
+    wait_for_thread_state(&h, queued, ThreadRunState::Queued).await;
+
+    let mut accepted = Vec::new();
+    for (state, target) in [
+        ("running", running),
+        ("waiting_coding", suspended),
+        ("queued", queued),
+        ("idle", idle),
+    ] {
+        let reply = send(woken, target, "wake up", true).await;
+        if !matches!(&reply, Reply::Error { message } if message.contains("hop limit")) {
+            accepted.push((state, reply));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "a woken turn asked for a wake-up and was not refused: {accepted:?}"
+    );
+
+    for target in [running, suspended, queued] {
+        for (caller, wake_if_idle) in [(woken, false), (person, true), (person, false)] {
+            let reply = send(caller, target, "for your information", wake_if_idle).await;
+            assert!(
+                matches!(&reply, Reply::Ok { message } if message.contains("queued message")),
+                "caller #{caller}, target #{target}, wake_if_idle={wake_if_idle}: {reply:?}"
+            );
+        }
+    }
+
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_isolation_boundaries_automated_restricted_and_caller() {
     let script = r#"{

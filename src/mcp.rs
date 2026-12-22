@@ -2323,7 +2323,7 @@ fn threads_tool_schemas() -> Value {
                     },
                     "wake_if_idle": {
                         "type": "boolean",
-                        "description": "If true and the target conversation is idle, wake it with a follow-up turn (default false)."
+                        "description": "If true and the target conversation is idle, wake it with a follow-up turn; if it is busy, wake it once its turn ends (default false). Refused, and the message not delivered, when another thread woke the calling turn: send with false then, which reaches busy threads only."
                     },
                     "caller_turn_id": caller_turn_id_prop.clone()
                 },
