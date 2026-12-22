@@ -4,7 +4,7 @@
 >
 > The blueprint below is kept as the original design record. These parts of it no longer describe the code; the body below has been corrected to match:
 >
-> - **Web Push is removed.** There is no VAPID key, no `[server.web_push]` config section (unknown keys are rejected) and no push endpoints. The in-memory offline queue has no consumer, so when no desktop host node is online and unlocked, a completion is only visible in history. Nothing reaches a phone until a mobile client exists.
+> - **Web Push is removed.** There is no VAPID key, no `[server.web_push]` config section (unknown keys are rejected) and no push endpoints. Enrolled Android clients (`android/`, see [android/README.md](../android/README.md)) instead receive Live Updates and schedule/backgrounded completion pushes over their mTLS `/v1/ws` connection when advertising `phone_notify` (backed by a bounded TTL reconnect replay buffer), and optionally expose non-root `phone_*` RPCs.
 > - **The browser terminal is removed.** Terminal access to managed sandbox coding sessions exists only on the mTLS route (`GET /v1/coding/{id}/pty`), used by `hey-computer coding attach <id>`.
 > - **The dashboard is a connections hub without RPC or WebSocket.** It has two pages (Connections, Devices) plus passkey login and polls REST endpoints. The dashboard routes `/api/v1/rpc`, `/api/v1/rpc/ndjson`, `/api/v1/ws`, `/api/v1/coding/{id}/pty` and `/api/v1/push/*` are removed. There is no service worker and no PWA installation.
 > - **The browser-session trust level is removed.** A browser session cannot send requests to the agent. The remaining trust levels are the local Unix socket, an mTLS device (with a role) and the sandbox caller (fail-closed allowlist).

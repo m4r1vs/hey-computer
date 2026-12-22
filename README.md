@@ -28,6 +28,7 @@ every mode; what changes is where it runs and how clients reach it.
 | **Local daemon** (the original design) | `hey-computer daemon` as a systemd user service on one machine; every other subcommand talks to it over `$XDG_RUNTIME_DIR/hey-computer.sock`. | That machine. |
 | **Central server + host nodes** | `hey-computer daemon` with `[server].enabled = true` on an always-on machine (the [server](#server-mode)), plus `hey-computer node` on each workstation (a [host node](#host-node)). Nodes connect outbound over mTLS and keep a local Unix socket, so `hey-computer ask` and friends work unchanged there. | The server. |
 | **Remote client** | Any other subcommand with `--remote` or `[client].api_url`, reaching the server's mTLS API directly (`src/transport.rs`). | The server. |
+| **Android companion app** | Native Kotlin + Compose app in [`android/`](android/README.md): system `VoiceInteractionService` overlay, bilingual EN+DE on-device STT, local fast-path phrases, promoted Live Update notifications, and optional non-root `phone_*` RPCs over mTLS `/v1/ws`. | The server. |
 
 The [dashboard](#dashboard-connections-hub) is a separate, browser-facing
 surface of the server for managing integrations and devices. It cannot send
@@ -643,7 +644,8 @@ configures `services.hey-computer` on a NixOS host:
 
 ### API
 
-The wire contract for writing a client (an Android app is planned) is
+The wire contract for writing a client (used by the
+[Android companion app](android/README.md)) is
 [`docs/openapi.json`](docs/openapi.json) (OpenAPI 3.1, generated from the Rust
 wire types), with [`docs/API_SPEC.md`](docs/API_SPEC.md) as its prose
 companion. Regenerate the JSON after changing a wire type:
@@ -1352,10 +1354,13 @@ agy 1.5.13 on a Ryzen AI laptop (NixOS, Hyprland):
 
 ## Current limitations
 
-- **No mobile delivery yet.** When no desktop host node is online and
-  unlocked, a completion, an `ask_user` question or a draft is only visible in history
-  (`hey-computer history`, `tasks`); nothing reaches a phone until a mobile
-  client exists. The server's in-memory offline queue has no consumer yet.
+- **Mobile delivery uses `/v1/ws`, not browser Web Push.** Enrolled Android
+  clients ([`android/`](android/README.md)) receive live turn updates and
+  completed/scheduled notifications over `/v1/ws` when advertising
+  `phone_notify` (with a bounded reconnect replay buffer). Browser Web Push is
+  not implemented; when no desktop host node is online and no mobile device
+  reconnects within the replay TTL, a completion is only visible in history
+  (`hey-computer history`, `tasks`).
 - **The dashboard cannot talk to the agent**, by design: it manages
   integrations and devices only.
 - **Terminals** for sandbox coding sessions exist only as `hey-computer coding
@@ -1389,6 +1394,17 @@ npm test                        # vitest
 
 After changing a wire type, regenerate the API contract (see [API](#api)):
 `cargo run --quiet -- debug openapi > docs/openapi.json`.
+
+The Android companion app lives in [`android/`](android/README.md) (isolated in
+`pkgsAndroidFor` so default flake checks stay free-only):
+
+```sh
+nix develop .#android           # SDK 37.2, JDK 21, Gradle 9, adb, emulator (x86_64-linux)
+nix build .#android             # offline reproducible APK + 9 JVM unit test suites
+nix run .#android-emulator      # launch the pixel_8 API 37.2 emulator (x86_64-linux)
+nix run .#android-install       # sign with persistent local keystore & adb install -r
+nix run .#android-update-deps   # refresh android/deps.json after changing Gradle deps
+```
 
 See [CLAUDE.md](CLAUDE.md) for the architecture and how it is tested,
 [docs/CENTRALIZED_ARCHITECTURE.md](docs/CENTRALIZED_ARCHITECTURE.md) for the

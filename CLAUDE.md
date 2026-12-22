@@ -25,9 +25,12 @@ coding sandboxes and adds an mTLS device API and a passkey dashboard (`src/serve
 **host node** (`hey-computer node`, `src/node/`) on each workstation, which keeps one outbound
 mTLS WebSocket to the server, executes what the server routes to that machine (notifications,
 viewer, clipboard, URLs, TTS, ambient context, `exec`, coding sessions) and owns the local Unix
-socket there, proxying it to the server so existing front ends work unchanged; and **clients**
-(every other subcommand), which reach the local socket or the server's API through
-`src/transport.rs` (`--remote`, `[client]`).
+socket there, proxying it to the server so existing front ends work unchanged; and **clients** (every other subcommand), which reach the local socket or the server's API
+through `src/transport.rs` (`--remote`, `[client]`). The native **Android companion app**
+(`android/`, `nix/android.nix`) connects as an enrolled `mobile` mTLS `/v1/ws` client with a
+`VoiceInteractionService` overlay, bilingual EN+DE on-device STT, local fast-path phrases,
+Live Update / schedule notifications (`phone_notify`), and optional non-root phone-control RPCs
+(`phone_*` via `mcp-hosts`); see [`android/README.md`](android/README.md).
 
 The repository is public. Never commit credentials, tokens, private keys or recorded agy logs:
 they carry account and session identifiers. The owner's name, employer, e-mail address, host
@@ -49,12 +52,21 @@ nix build                                       # ./result
 nix flake check                                 # build+tests, clippy, rustfmt+alejandra, module
 cargo run --quiet -- debug openapi > docs/openapi.json   # after changing a wire type
 (cd dashboard && npm run check && npm test && npm run build)   # svelte-check+tsc, vitest, Vite
+nix build .#android                             # offline Android APK + 9 JVM tests (unfree, not in flake check)
+nix develop .#android                           # Android SDK 37.2, JDK 21, Gradle 9, adb, emulator
+nix run .#android-emulator                      # launch pixel_8 API 37.2 AVD (x86_64-linux)
+nix run .#android-install                       # sign with persistent local keystore & adb install -r
+nix run .#android-sign                          # sign APK with persistent local PKCS12 keystore
+nix run .#android-update-deps                   # refresh android/deps.json offline lockfile
 ```
 
 `nix flake check` is the gate; every commit should pass it. Its checks are `build` (tests in
 the debug profile), `clippy`, `fmt` and, on Linux, `dashboard` (`npm run check`, `npm test`,
 `npm run build` offline), `module` (`nix/module-check.nix`) and `nixos-server-module`
-(`nix/nixos-server-check.nix`). Flakes only see git-tracked files: `git add` new files (at least
+(`nix/nixos-server-check.nix`). Unfree Android SDK packages are isolated in `pkgsAndroidFor`
+(`allowUnfree = true`, `android_sdk.accept_license = true`), so `nix flake check` and
+`devShells.default` stay free-only; run `nix build .#android` explicitly when changing
+`android/` or wire types. Flakes only see git-tracked files: `git add` new files (at least
 `git add -N`) before building.
 
 ## Deployment (`NixConfig` & GCP `brainix`)
@@ -564,6 +576,19 @@ default the same path) and proxies; every other subcommand is a client.
   plain `cargo build` embeds the placeholder, and only the flake (`mkDashboard`, copied into
   `dashboard/dist` in `preBuild` of the Linux `default` and of `server`) or `dashboard_dir`
   serves the real app. A new npm dependency changes `npmDepsHash` in `flake.nix`.
+- `android/` & `nix/android.nix`: native Kotlin + Jetpack Compose Material 3 Expressive
+  companion app (`io.github.m4r1vs.heycomputer`; see [`android/README.md`](android/README.md)
+  for emulator, Samsung Galaxy S24 Ultra / Wireless Debugging ADB, signing, and architecture).
+  Built offline via `mitmCache` (`android/deps.json`), signed for physical devices with a
+  persistent local PKCS12 keystore (`android-sign`/`android-install`). `OpenApiContractTest`
+  validates wire models against `docs/openapi.json` during both `gradle testDebugUnitTest` and
+  `nix build .#android`. Over mTLS `/v1/ws` as `DeviceRole::Mobile`, it advertises live
+  `NodeCapabilities` (`phone_clock`, `phone_device`, `phone_notifications`, `phone_ui`,
+  `phone_notify`, `clipboard_copy`, `open_url`), enforces `SEC-4` (`Actor::Human` +
+  `Lane::Thread`) alongside the server and an in-app kill switch (`remoteControlEnabled`),
+  and receives `PushEvent::{Present,Dismiss}` for detached/scheduled turns with reconnect
+  replay. **Never** set `android:isAccessibilityTool="true"` on
+  `harness_accessibility_service.xml` (Play Protect flags sideloaded APKs).
 - `viewer_core`, `viewer_bridge`, `macos/`: `viewer_core` (`loader`, `stream`, `actions`,
   `palette`) is the toolkit-free viewer logic shared by `hey-computer-viewer` and the hidden
   `viewer-bridge`, a stdio NDJSON sidecar (`{"id","cmd"}` → `{"id","ok","data"|"error"}` plus

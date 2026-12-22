@@ -18,6 +18,10 @@ per-file rule cap, so this file only carries the turn-1 essentials.
   `(cd ~/NixConfig && nix develop -c ssh brainix ...)` (`cd ~/NixConfig` first so its
   `git-hooks.nix` `shellHook` does not install hooks into this repo). Never compile Rust on
   `brainix` (2 vCPUs); build the closure locally and `nix copy` it first (see `CLAUDE.md`).
+- **Android companion app (`android/`)**: see `android/README.md` for emulator, S24 Ultra /
+  ADB, persistent keystore signing, and architecture. `nix build .#android` runs the offline
+  APK build + 9 JVM test suites (including `OpenApiContractTest` against `docs/openapi.json`);
+  use `nix run .#android-emulator` and `nix run .#android-install`.
 
 ## Inspecting a thread (`#<id>`)
 

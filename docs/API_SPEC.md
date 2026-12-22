@@ -153,7 +153,8 @@ token and kept across renewals.
 | Role | Differences on the device API |
 | :--- | :--- |
 | `host_node` | Its `/v1/ws` connection registers it as a host node: it may send `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event`, and it receives `node_rpc_request` and `push_event` frames. Only one live socket per device: a newer connection replaces the older one, which is closed without a close code and whose pending node calls fail. Coding requests are narrower than for other roles: `coding_start` may only target `sandbox`, `auto`, `local` or `local:<this host>`, and `coding_output`, `coding_send`, `coding_answer`, `coding_takeover`, `coding_handback` and `coding_stop` are refused for a session that runs on another host. The enrollment token's `capabilities` list, if non-empty, caps the capabilities the node may advertise. |
-| `mobile`, `cli` | Identical on the device API. No node registration, any number of parallel `/v1/ws` connections, no node frames. Coding requests carry no target restriction. (The dashboard's integration-health view counts enrolled `mobile` devices; nothing else depends on the role.) |
+| `mobile` | May register phone-control presence over `/v1/ws` (`node_presence` with `phone_clock`, `phone_device`, `phone_notifications`, `phone_ui`, `phone_notify`, `clipboard_copy`, `open_url`, capped by the enrollment token's `capabilities` list when non-empty), answer typed `node_rpc_request` frames with `node_rpc_response` (`Human`/`Thread` lane only), and receive `push_event` frames (`present`/`dismiss`) for its own detached turns and scheduled notifications when advertising `phone_notify` (with a bounded TTL reconnect replay buffer). Never receives desktop `present`, `exec`, `gather_context`, or `coding` frames. `dismiss_event` and `coding_event` are refused. Coding requests carry no target restriction. See [`android/README.md`](../android/README.md) for the bundled Android client. |
+| `cli` | No node registration, any number of parallel `/v1/ws` connections, no node frames. Coding requests carry no target restriction. |
 | `web` | Reserved for passkey bootstrap tokens. Such a token cannot enroll a device (section 3.2). |
 
 No `Request` type is allowed for one of `mobile`/`cli`/`host_node` and refused for
@@ -438,13 +439,16 @@ server-side effect in section 4.4) and is answered by `done`. An unknown or fini
 | `req_id` already in flight | the given `req_id` |
 | 32 requests already in flight | the given `req_id` |
 | Binary frame | none |
-| Host-node frame from a device whose role is not `host_node` | none |
+| `node_presence` / `node_rpc_response` from `cli`, or `dismiss_event` / `coding_event` from a role other than `host_node` | none |
 
-**Node frames.** `node_presence`, `node_rpc_response`, `dismiss_event` and `coding_event`
-(client to server) and `node_rpc_request` and `push_event` (server to client) exist only
-for host nodes (section 2.4). Other devices never receive them; an app can ignore them
-and their schemas (`NodePresence`, `NodeRpc`, `NodeRpcResult`, `PushEvent`,
-`NodeCodingEvent`).
+**Node frames.** Host nodes (`host_node`) use all node frames: `node_presence`,
+`node_rpc_response`, `dismiss_event`, and `coding_event` (client to server) and
+`node_rpc_request` and `push_event` (server to client). Mobile devices (`mobile`) may send
+`node_presence` and `node_rpc_response` and receive typed phone/device `node_rpc_request`
+frames plus `push_event` frames (`present`/`dismiss`) when advertising `phone_notify`
+(never desktop `exec`, `present`, `gather_context`, or `coding` frames). Only `cli` apps
+can ignore these frames and their schemas (`NodePresence`, `NodeRpc`, `NodeRpcResult`,
+`PushEvent`, `NodeCodingEvent`) completely.
 
 **Closing.**
 
