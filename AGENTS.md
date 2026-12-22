@@ -33,6 +33,9 @@ nix flake check                           # the gate: every commit passes it
 
 ## Rules
 
+- **Commit freely, push only on the user's go.** Focused commits of finished, checked work are
+  encouraged. A push publishes to a public repository, so wait until the user asks for that push;
+  an earlier go does not cover later commits.
 - **The repository is public.** Never commit credentials, tokens, private keys, or recorded agy
   logs and transcripts (they carry account and session ids and private content). Test fixtures and
   mock scripts are written by hand.
@@ -42,7 +45,8 @@ nix flake check                           # the gate: every commit passes it
   secrets, PTY bytes. `audit_log` holds metadata only.
 - **The OAuth login is for a person's own requests.** Automated work runs on the API-key agent or
   is refused. Never add a path that falls back to OAuth (Google's terms forbid it).
-- **A trust decision names every `CallerTrust` variant.** No `_ =>` arm.
+- **A trust decision names every `CallerTrust` variant.** No `_ =>` arm, so that a new variant
+  fails to compile until each place has decided about it.
 - **The deny list and `NoNewPrivileges` are not boundaries.** Never describe them as one.
 - **A real agy run** spends the owner's quota and executes commands unasked: read
   `tests/AGENTS.md` before starting one.
@@ -57,8 +61,8 @@ for checking one part on its own.
 
 ## Where to read more
 
-Files in subdirectories load by themselves only when a file next to them is opened, so read the
-one for the area you are about to work in:
+Claude Code loads a subdirectory's `AGENTS.md` only when its Read tool opens a file there, not on
+`cat`, `grep` or `sed`. Read the one for the area before you work in it:
 
 - `src/AGENTS.md`: the Rust crate. `src/server/AGENTS.md`: the server's listeners.
 - `tests/AGENTS.md`: the test harness, and the rules for real agy runs.
@@ -72,3 +76,6 @@ one for the area you are about to work in:
 It holds what cannot be read from the code. Add a line only after the same mistake happened twice
 or a review caught something this file should have said. How a module works belongs in that
 module's `//!` header, never here.
+
+Do not add a `CLAUDE.md` or `CLAUDE.local.md`: with one in this directory or above it, Claude Code
+by default stops reading every `AGENTS.md` here.

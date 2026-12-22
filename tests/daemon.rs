@@ -401,7 +401,7 @@ async fn follow_ups_reuse_warm_session_within_ttl_and_seed_after_expiry() {
         answer(&h.ask_reply_to("turn", conv1).await),
         "turn 2 in mock-1"
     );
-    // Bare ask without reply_to starts a fresh conversation (AC-4.1).
+    // Bare ask without reply_to starts a fresh conversation.
     assert_eq!(answer(&h.ask("turn", false).await), "turn 1 in mock-2");
 
     // After warm_ttl_secs expires, replying to conv1 seeds a fresh session.
@@ -7380,7 +7380,7 @@ async fn same_as_oauth_with_notifications_keeps_request_review_and_reject_once_r
     h.stop().await;
 }
 
-// ---- Unified Background Threads E2E Suite (AC-1..AC-6) ----
+// ---- Unified Background Threads E2E Suite ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_concurrent_threads_queue_cap_and_explicit_cancel() {

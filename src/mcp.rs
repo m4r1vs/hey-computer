@@ -3054,7 +3054,7 @@ mod tests {
         assert_eq!(empty_servers["hosts"]["env"]["HEY_COMPUTER_ACTOR"], "human");
         assert_eq!(empty_servers["hosts"]["enabled"], true);
 
-        // `threads` and `hosts` are NEVER registered for `Actor::Automated` (`AC-6.1`, `SEC-4`).
+        // `threads` and `hosts` are never registered for `Actor::Automated` (`SEC-4`).
         let automated_doc = build_mcp_config(&empty, None, None, Actor::Automated).unwrap();
         assert_eq!(automated_doc["mcpServers"].as_object().unwrap().len(), 1);
         assert!(automated_doc["mcpServers"].get("threads").is_none());

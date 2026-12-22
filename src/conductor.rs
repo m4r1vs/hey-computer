@@ -13096,7 +13096,7 @@ done
             };
 
         // 1. Voice ask routes to `fast`, captures desktop=true, exposes active_threads,
-        //    emits zero startup Thinking toast (AC-2.2), and emits Speech* + ThreadComplete.
+        //    emits zero startup Thinking toast, and emits Speech* + ThreadComplete.
         std::fs::write(&hold_flag, b"hold").unwrap();
         let v1 = handle
             .ask(
@@ -13417,7 +13417,7 @@ done
         assert!(t1_up.exists());
         assert_eq!(handle.active_count(Actor::Human), 1);
 
-        // AC-1.1 & AC-3: bare `cancel(None)` NEVER cancels running threads!
+        // Bare `cancel(None)` never cancels running threads!
         assert_eq!(handle.cancel(None, FailReason::Cancelled), None);
         assert_eq!(handle.active_count(Actor::Human), 1);
         assert_eq!(handle.control_speak(SpeakAction::Stop), (false, false));
@@ -13433,7 +13433,7 @@ done
         assert_eq!(handle.status().queued_threads, 1);
 
         // Put T1 into `NeedsAttention` via ThreadNotify { Question }.
-        // AC-1.2: active compute count drops to 0 and T2 immediately launches!
+        // Active compute count drops to 0 and T2 immediately launches!
         let (_cancel_tx, cancel_rx) = oneshot::channel();
         let ask_fut = tokio::spawn({
             let h = handle.clone();
@@ -13458,7 +13458,7 @@ done
         assert_eq!(handle.active_count(Actor::Human), 0);
         assert_eq!(handle.status().needs_attention_count, 1);
 
-        // AC-3.4: Answering via `reply_to` resolves the pending question cleanly
+        // Answering via `reply_to` resolves the pending question cleanly
         // returning `t1` (never allocating a competing turn) and dismissing toast.
         let resolved_id = handle.ask(mk("yes", Some(t1)), Sink::Present).unwrap();
         assert_eq!(resolved_id, t1);
@@ -13812,7 +13812,7 @@ done
             sandbox_caller: false,
         };
 
-        // 1. Pre-tool Narration (AC-2.3) + Queue-Next (AC-3.2) + attach_to_thread (AC-4.3..4.4).
+        // 1. Pre-tool Narration + Queue-Next + attach_to_thread.
         let t1 = handle
             .ask(mk("NARRATE_AND_HOLD", false, None, false), Sink::Present)
             .unwrap();
@@ -13877,7 +13877,7 @@ done
             other => panic!("expected queued follow-up Answer, got {other:?}"),
         }
 
-        // 2. Steer-Now (`interrupt: true`, AC-3.3): cancels ONLY prompt without error toast,
+        // 2. Steer-Now (`interrupt: true`): cancels ONLY prompt without error toast,
         //    preserves `s1` session, and immediately runs steering prompt.
         let _t3 = handle
             .ask(
@@ -13923,7 +13923,7 @@ done
             "Steer-Now must not emit Presentation::Failure toast"
         );
 
-        // 3. `attach_to_thread` guardrails (AC-4.4) + silent rehoming (AC-4.3).
+        // 3. `attach_to_thread` guardrails + silent rehoming.
         std::fs::write(format!("{}.attach", hold_t1.display()), b"1").unwrap();
         let new_flagged = handle
             .ask(mk("HOLD_FOR_ATTACH", true, None, false), Sink::Present)
