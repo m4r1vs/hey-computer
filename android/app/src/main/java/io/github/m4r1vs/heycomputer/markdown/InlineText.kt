@@ -149,6 +149,10 @@ internal const val LAYOUT_HYPHEN = "-\u200B"
 /** The advance of [PAD] in Reforma, in em. */
 private const val PAD_ADVANCE = 0.6f
 
+/** Reforma has no arrows, and those Android puts in are smaller and lower than a browser's. */
+private val ARROWS = '\u2190'..'\u21FF'
+private val ARROW_STYLE = SpanStyle(fontFamily = JetBrainsMonoFontFamily)
+
 /** Distances from the baseline to the top and bottom of a line, in CSS pixels. */
 private class LineBox(val above: Float, val below: Float)
 
@@ -228,7 +232,11 @@ private class InlineBuilder(
     private fun appendText(text: String) {
         for (char in if (uppercase) text.uppercase(Locale.ROOT) else text) {
             val isSpace = char == ' ' || char == '\n' || char == '\t' || char == '\r'
-            if (!isSpace) out.append(char) else if (!endsWithSpace) out.append(' ')
+            when {
+                char in ARROWS -> out.withStyle(ARROW_STYLE) { append(char) }
+                !isSpace -> out.append(char)
+                !endsWithSpace -> out.append(' ')
+            }
             endsWithSpace = isSpace
         }
     }
