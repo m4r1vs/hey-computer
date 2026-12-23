@@ -231,10 +231,13 @@ a detached stream; `src/server/routing.rs`):
   online `mobile` with `phone_notify`; the last 32 (24 h) are replayed on reconnect.
 - Otherwise (scheduled turns too) fast or voice completions and failures go to the origin
   `host_node`; slower ones, questions and drafts to the most active unlocked `host_node`. Status goes
-  only to the origin, dropped if offline. Items without a device origin go to the server's local
-  presenter while no `host_node` is connected.
-- An item no `host_node` can take enters a 64-entry in-memory queue that **nothing delivers**. A
-  `cli` client gets nothing unsolicited: hold a stream or poll (`history_feed`, `turn_get`).
+  only to the origin, dropped if offline. Everything but status and dismissals is a
+  `node_rpc_request` (`present`); if a node fails it, the next one is tried.
+- An item no `host_node` can take waits in memory (64 items, 24 h, the latest per conversation) until
+  one is unlocked and has `present`. A `cli` client gets nothing unsolicited: hold a stream or poll
+  (`history_feed`, `turn_get`).
+- `item` arrives finished: show `title` and `body`, copy `text` (or `body` if absent), and offer
+  those `actions` whose `id` you know. New fields and ids can appear; ignore them.
 
 **Untyped fields** (any JSON): `ReplyCodingResult.payload`, `ReplyPhoneResult.data`,
 `NodeRpcResultPhoneJson.data`, `RequestCodingAnswer.answers`, `NodeRpcCodingAnswer.answers`,

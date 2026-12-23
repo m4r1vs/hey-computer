@@ -74,6 +74,7 @@ hey-computer [--config FILE] [--socket PATH] [--remote] [-v|-vv] COMMAND
   waits and prints it (failure on stderr, exit 1); `--json` waits and prints a JSON object.
 - When the daemon is not running, or refuses the request, `ask` without `--print` says so in a
   notification: a voice command has nobody watching stderr.
+- `notify TITLE [BODY]` shows a notification of a script on this machine, without the daemon.
 - The socket is `--socket`, else `$HEY_COMPUTER_SOCKET`, else `$XDG_RUNTIME_DIR/hey-computer.sock`;
   the state directory `state_dir`, else `$HEY_COMPUTER_STATE_DIR`, else `$XDG_STATE_HOME/hey-computer`.
 - `hey-computer debug --help` lists hidden commands that check one part at a time.
@@ -158,7 +159,8 @@ audit log, which holds metadata only. A node renews its certificate by itself.
 A **host node** executes what the server routes to its machine: notifications, the viewer, the
 clipboard, opening URLs, speech, desktop context, commands and coding sessions. Each is a switch
 under `[node.capabilities]`. Quick and spoken answers go back to the machine that asked; long
-ones, questions and drafts go to the desktop you are active on.
+ones, questions and drafts go to the desktop you are active on. If no desktop can show a
+notification, it waits on the server, for up to a day, until one is unlocked.
 
 ## The viewer
 

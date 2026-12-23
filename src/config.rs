@@ -2053,7 +2053,7 @@ impl Default for Speak {
 #[serde(default, deny_unknown_fields)]
 pub struct ToolIcons {
     /// Append sequential Nerd Font icons for tools and MCP servers used during
-    /// a turn to notification titles.
+    /// a turn to notifications on Linux. A server decides this for its nodes.
     pub enabled: bool,
     /// Maximum distinct icons shown in a notification title before appending `…`.
     pub max_icons: usize,
