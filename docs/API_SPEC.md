@@ -147,7 +147,7 @@ so no short read timeouts on streams. `/v1/ws` answers `ping {ts_ms}` with `pong
 | Limit | Value |
 | :--- | :--- |
 | HTTP body, both listeners | 24 MiB (`MAX_REQUEST_LINE`), else plain-text `413` |
-| `/v1/ws` message | 24 MiB (frame: library default); larger ends the connection, no `error` frame |
+| `/v1/ws` message | 24 MiB, in one frame or several; larger ends the connection, no `error` frame |
 | `ask.text`, JSON-encoded | 256 KiB (`MAX_PROMPT_TEXT_BYTES`) |
 | Attachments per `ask` | 8; text 512 KiB UTF-8; image 10 MiB (PNG/JPEG/WebP/GIF by magic bytes); 16 MiB raw total |
 | In-flight requests per `/v1/ws` | 32 (`MAX_CONCURRENT_WS_REQUESTS`) |

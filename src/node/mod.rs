@@ -399,7 +399,7 @@ async fn run_ws_session(
 
     let connect_fut = tokio_tungstenite::connect_async_tls_with_config(
         ws_req,
-        None,
+        Some(transport::ws_config()),
         false,
         Some(Connector::Rustls(client.tls_config())),
     );

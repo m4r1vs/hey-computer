@@ -3278,3 +3278,67 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
     drop(ws2);
     srv.stop().await;
 }
+
+/// tungstenite's default limit is 16 MiB per frame, below `MAX_REQUEST_LINE`.
+#[tokio::test]
+async fn frames_above_16_mib_pass_in_both_directions() {
+    let srv = ServerHarness::start().await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let node_socket = srv.dir.join("node-a.sock");
+    let platform = Arc::new(MockPlatform::new("lab", None));
+    let (mut handle_a, sd_a, task_a) = start_node(
+        node_config(&srv, &cert_a, &node_socket),
+        Some(node_socket.clone()),
+        Arc::clone(&platform) as Arc<dyn NodePlatform>,
+    )
+    .await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+    let large = "x".repeat(17 * 1024 * 1024);
+
+    // Server to node.
+    let copied = srv
+        .handles
+        .node_registry()
+        .call_rpc(
+            "node-a",
+            NodeRpc::ClipboardCopy {
+                text: large.clone(),
+            },
+            Some(&NodeExecAuth {
+                turn_id: 42,
+                conversation_id: 7,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            }),
+            Duration::from_secs(60),
+        )
+        .await;
+    assert_eq!(copied, Ok(NodeRpcResult::Ok));
+    assert_eq!(platform.copied.lock().unwrap()[0].len(), large.len());
+
+    // Client to server: the server answers instead of dropping the connection.
+    // Another device, because a second connection of the node's would replace
+    // its first.
+    let cli_cert = srv.dir.join("cli-pki");
+    srv.enroll("cli", DeviceRole::Cli, &cli_cert).await;
+    let client = RemoteClient::new(&srv.api_url, &cli_cert, Some(&srv.server_ca_cert)).unwrap();
+    let mut stream = client
+        .send_stream(&Request::HostClipboardCopy {
+            host: "node-a".to_string(),
+            text: large,
+            caller_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let reply = stream.next(Some(Duration::from_secs(60))).await.unwrap();
+    assert!(
+        matches!(&reply, Reply::Error { message } if message.contains("local daemon socket")),
+        "got {reply:?}"
+    );
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}

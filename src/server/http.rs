@@ -363,6 +363,7 @@ async fn api_ws(
     let svc = state.svc.clone();
     ws_upgrade
         .max_message_size(MAX_REQUEST_LINE)
+        .max_frame_size(MAX_REQUEST_LINE)
         .on_upgrade(move |socket| ws::handle_socket(socket, svc, CallerTrust::MtlsDevice(dev)))
 }
 

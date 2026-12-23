@@ -16,13 +16,16 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::ipc;
-use crate::protocol::{OriginContext, Reply, Request, WsClientFrame, WsServerFrame};
+use crate::protocol::{
+    MAX_REQUEST_LINE, OriginContext, Reply, Request, WsClientFrame, WsServerFrame,
+};
 use crate::server::ca::{self, generate_client_csr};
 use crate::store::DeviceRecord;
 
@@ -33,6 +36,15 @@ const DEVICE_META_FILE: &str = "device.json";
 
 const REMOTE_HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limits for every `/v1/ws` connection. Each JSON message is one frame,
+/// and tungstenite's default frame limit of 16 MiB is below what a request may
+/// have.
+pub(crate) fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_REQUEST_LINE))
+        .max_frame_size(Some(MAX_REQUEST_LINE))
+}
 
 /// Metadata persisted beside client mTLS credentials in `client-pki/device.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,7 +266,7 @@ impl RemoteClient {
             .with_context(|| format!("building WebSocket request for {}", self.ws_url))?;
         let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
             ws_req,
-            None,
+            Some(ws_config()),
             false,
             Some(Connector::Rustls(Arc::clone(&self.tls_config))),
         )
