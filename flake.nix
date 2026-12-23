@@ -90,7 +90,10 @@
             # `hc-markdown`'s drift test reads it.
             ++ pkgs.lib.optional withTests ./android/app/src/test/resources/markdown-golden.json
           ))
-          (pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.);
+          (pkgs.lib.fileset.unions (
+            [(pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.)]
+            ++ pkgs.lib.optional (!withTests) ./crates/hc-markdown/tests
+          ));
       };
 
     dashboardSrc = pkgs:
