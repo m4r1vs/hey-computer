@@ -119,6 +119,8 @@ data class MarkdownTheme(
     internal val body = TextStyle(
         color = text,
         fontFamily = Reforma1969FontFamily,
+        // All ligatures and other letter shapes, as in viewer.css.
+        fontFeatureSettings = "'liga', 'dlig', 'salt', 'ss07'",
         // Blanca has the weight 300 and Gris 500. A browser that looks for 400 takes Gris.
         fontWeight = FontWeight.Medium,
         fontSize = 1.25f.remText,

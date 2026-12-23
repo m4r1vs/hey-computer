@@ -699,6 +699,7 @@ html, body.hc-export-doc {
   background-color: #F2F0E5;
   color: #100F0F;
   font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, "Times New Roman", serif;
+  font-feature-settings: "liga", "dlig", "salt", "ss07";
   font-size: 17px;
   line-height: 1.66;
   -webkit-font-smoothing: antialiased;
@@ -916,6 +917,7 @@ html, body.hc-export-doc {
 math,
 math * {
   font-family: "Euler Math", "Euler-Math", "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
+  font-feature-settings: normal;
 }
 
 .markdown-content .math-inline {

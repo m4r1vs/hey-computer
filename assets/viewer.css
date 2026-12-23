@@ -239,6 +239,11 @@ html {
   font-size: 10pt;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-optical-sizing: auto;
+  /* All ligatures and other letter shapes of Reforma (ss07 is the italic Y).
+     "liga" by name also joins letters where letter-spacing would not.
+     JetBrains Mono has none of these sets, and math is reset below.
+     Same in src/render.rs and in the Android app's MarkdownTheme.kt. */
+  font-feature-settings: "liga", "dlig", "salt", "ss07";
   background-color: rgb(var(--bg-color));
   color: rgb(var(--primary-text-color));
 }
@@ -1392,6 +1397,7 @@ pre.shiki-flexoki code {
 math,
 math * {
   font-family: "Euler Math", "Euler-Math", "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
+  font-feature-settings: normal;
 }
 
 .math-inline {

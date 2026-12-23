@@ -208,6 +208,7 @@ private class ParagraphBreaker(
             this.typeface = typeface
             textSize = with(density) { font.fontSize.toPx() }
             textLocale = Locale.US
+            fontFeatureSettings = font.fontFeatureSettings
         }
         val measured = MeasuredText.Builder(word.toCharArray())
             .appendStyleRun(paint, word.length, false)
