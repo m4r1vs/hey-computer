@@ -26,6 +26,15 @@
 //!   `wait_coding_sessions` waits at most 120 s inline and then yields.
 //! - Stdio servers outlive `session/close`; they go when agy's process group
 //!   is killed.
+//! - An `image` content block in a tool result does not reach the model: agy
+//!   writes it to a file (measured on agy 1.6.2). Its `read_file` on the path
+//!   of a local image does show the image (2 MB and 8 MB PNGs). So
+//!   `host_read_file` returns the path of the artifact and no image block.
+//!
+//! `mcp-hosts` runs as a child of the agent, with the agent's rights. It is
+//! what opens the `local_path` of `host_push_file` and writes what
+//! `host_read_file` fetched into the artifacts directory; the daemon never
+//! opens a path a tool call named.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
@@ -37,16 +46,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use crate::attachments::{detect_image_mime, text_mime_for_path};
 use crate::config::{Config, McpServer};
 pub use crate::config::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER};
 use crate::ipc;
+use crate::node::files;
 use crate::protocol::{
-    ACTOR_ENV, Actor, McpOAuthWarning, McpOAuthWarningKind, NotifyKind, PhoneClockAction,
-    PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction, QuestionKind, Reply, Request,
-    WidgetSpec, actor_env_value,
+    ACTOR_ENV, Actor, Base64Data, MAX_HOST_FILE_BYTES, McpOAuthWarning, McpOAuthWarningKind,
+    NotifyKind, PhoneClockAction, PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction,
+    QuestionKind, Reply, Request, WidgetSpec, actor_env_value,
 };
 
 /// Name of the internal stdio MCP server exposing `show_widget` and
@@ -702,6 +714,20 @@ pub enum HostsToolCall {
         timeout_secs: Option<u64>,
         caller_turn_id: Option<u64>,
     },
+    HostReadFile {
+        host: String,
+        path: String,
+        caller_turn_id: Option<u64>,
+    },
+    HostPushFile {
+        host: String,
+        path: String,
+        source: PushSource,
+        overwrite: bool,
+        create_dirs: bool,
+        mode: Option<u32>,
+        caller_turn_id: Option<u64>,
+    },
     HostPresent {
         host: String,
         title: String,
@@ -747,7 +773,69 @@ pub enum HostsToolCall {
     },
 }
 
+/// Where `host_push_file` takes the contents from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushSource {
+    /// A file on the machine the agent runs on.
+    LocalPath(String),
+    /// Text the agent wrote into the call.
+    Content(String),
+}
+
 const MAX_HOST_CLIPBOARD_BYTES: usize = 256 * 1024;
+
+const MAX_HOST_PATH_BYTES: usize = 4096;
+
+/// Text up to this size is returned inline by `host_read_file`.
+const MAX_INLINE_HOST_TEXT_BYTES: usize = 16 * 1024;
+
+/// A path as it was given: unlike [`parse_required_non_empty`] this keeps
+/// surrounding spaces, which a file name may have.
+fn parse_path(args: &Value, field: &str) -> std::result::Result<String, String> {
+    parse_required_non_empty(args, field, MAX_HOST_PATH_BYTES)?;
+    Ok(args[field].as_str().unwrap_or_default().to_string())
+}
+
+fn parse_flag(args: &Value, field: &str) -> std::result::Result<bool, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("`{field}` must be a boolean")),
+    }
+}
+
+/// Octal digits in a string only: as a JSON number, 644 would mean 0o1204.
+fn parse_file_mode(args: &Value) -> std::result::Result<Option<u32>, String> {
+    let raw = match args.get("mode") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v.as_str(),
+    };
+    raw.filter(|s| (3..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| u32::from_str_radix(s, 8).ok())
+        .filter(|&mode| mode <= 0o777)
+        .map(Some)
+        .ok_or_else(|| {
+            "`mode` must be a string of octal digits up to \"0777\", like \"0644\"".to_string()
+        })
+}
+
+fn parse_push_source(args: &Value) -> std::result::Result<PushSource, String> {
+    let given = |field: &str| args.get(field).is_some_and(|v| !v.is_null());
+    match (given("local_path"), given("content")) {
+        (true, false) => Ok(PushSource::LocalPath(parse_path(args, "local_path")?)),
+        (false, true) => {
+            let content = args["content"]
+                .as_str()
+                .ok_or_else(|| "`content` must be a string".to_string())?;
+            if content.len() > MAX_HOST_FILE_BYTES {
+                return Err(format!("`content` exceeds {MAX_HOST_FILE_BYTES} bytes"));
+            }
+            Ok(PushSource::Content(content.to_string()))
+        }
+        _ => Err("give exactly one of `local_path` and `content`".to_string()),
+    }
+}
 
 fn parse_positive_caller_turn_id(args: &Value) -> std::result::Result<Option<u64>, String> {
     match args.get("caller_turn_id") {
@@ -925,6 +1013,20 @@ pub fn parse_hosts_tool_args(
                 caller_turn_id,
             })
         }
+        "host_read_file" => Ok(HostsToolCall::HostReadFile {
+            host: parse_required_non_empty(args, "host", 128)?,
+            path: parse_path(args, "path")?,
+            caller_turn_id,
+        }),
+        "host_push_file" => Ok(HostsToolCall::HostPushFile {
+            host: parse_required_non_empty(args, "host", 128)?,
+            path: parse_path(args, "path")?,
+            source: parse_push_source(args)?,
+            overwrite: parse_flag(args, "overwrite")?,
+            create_dirs: parse_flag(args, "create_dirs")?,
+            mode: parse_file_mode(args)?,
+            caller_turn_id,
+        }),
         "host_present" => {
             let host = parse_required_non_empty(args, "host", 128)?;
             let title = parse_required_non_empty(args, "title", 256)?;
@@ -1036,14 +1138,128 @@ pub fn parse_hosts_tool_args(
     }
 }
 
+/// Read what `host_push_file` sends, with this process's (the agent's) rights.
+/// Returns it encoded, with its SHA-256.
+async fn load_push_source(source: PushSource) -> Result<(Base64Data, String)> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = match source {
+            PushSource::Content(text) => text.into_bytes(),
+            PushSource::LocalPath(raw) => files::resolve_path(&raw)
+                .and_then(|path| files::read_regular_file(&path))
+                .map_err(|e| anyhow::anyhow!("`local_path`: {}", e.message))?,
+        };
+        Ok((
+            Base64Data::encode(&bytes),
+            hex::encode(Sha256::digest(&bytes)),
+        ))
+    })
+    .await
+    .context("reading the file to push")?
+}
+
+/// `HEY_COMPUTER_ARTIFACTS_DIR`, which the daemon sets for this server, or
+/// else the configured state directory's.
+fn hosts_artifacts_dir() -> Result<PathBuf> {
+    let from_env = std::env::var_os("HEY_COMPUTER_ARTIFACTS_DIR").is_some_and(|v| !v.is_empty());
+    let config = if from_env {
+        Config::default()
+    } else {
+        Config::load(None)?
+    };
+    crate::browser::resolve_artifacts_dir(&config)
+}
+
+/// Reduce `raw` to its last `max` characters that are safe in a file name
+/// everywhere. The end is kept because it holds the extension.
+fn sanitize_file_name_part(raw: &str, max: usize) -> String {
+    let clean: Vec<char> = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    clean[clean.len().saturating_sub(max)..].iter().collect()
+}
+
+/// A file as `Reply::HostFileData` brought it.
+struct PulledFile {
+    host: String,
+    device_id: String,
+    path: String,
+    size: u64,
+    sha256: String,
+    data_base64: Base64Data,
+}
+
+/// Check a pulled file against its size and SHA-256, store it privately in
+/// `artifacts_dir` and describe it for the agent. A flat name, because
+/// `environment::prune_artifacts` removes the directory's entries by age.
+fn save_pulled_file(artifacts_dir: &Path, file: PulledFile) -> Result<Value> {
+    let bytes = crate::browser::base64_decode(&file.data_base64.0)
+        .map_err(|_| anyhow::anyhow!("the host sent invalid base64"))?;
+    if bytes.len() > MAX_HOST_FILE_BYTES {
+        bail!("the host sent more than {MAX_HOST_FILE_BYTES} bytes");
+    }
+    if bytes.len() as u64 != file.size || hex::encode(Sha256::digest(&bytes)) != file.sha256 {
+        bail!("the file arrived damaged: its size or SHA-256 does not match");
+    }
+
+    let source = Path::new(&file.path);
+    let name = source.file_name().unwrap_or_default().to_string_lossy();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let artifact = artifacts_dir.join(format!(
+        "host-{}-{}-{}",
+        sanitize_file_name_part(&file.host, 32),
+        &id[..12],
+        sanitize_file_name_part(&name, 80),
+    ));
+    crate::memory::atomic_write_0600(&artifact, &bytes)?;
+
+    let image_mime = detect_image_mime(&bytes);
+    let text = String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'));
+    let mime = match (image_mime, &text) {
+        (Some(mime), _) => mime,
+        (None, Some(_)) => text_mime_for_path(source),
+        (None, None) => "application/octet-stream",
+    };
+    let mut result = json!({
+        "host": file.host,
+        "device_id": file.device_id,
+        "path": file.path,
+        "artifact_path": artifact,
+        "size": file.size,
+        "mime": mime,
+        "sha256": file.sha256,
+    });
+    match text {
+        _ if image_mime.is_some() => {
+            result["next"] = json!("To see the image, open artifact_path with read_file.");
+        }
+        Some(text) if text.len() <= MAX_INLINE_HOST_TEXT_BYTES => result["text"] = json!(text),
+        Some(_) => {
+            result["next"] =
+                json!("Too large to return inline: open artifact_path with read_file.");
+        }
+        None => {
+            result["next"] = json!("Not text: work on artifact_path with local commands.");
+        }
+    }
+    Ok(result)
+}
+
 async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value {
     let sock_path = match ipc::socket_path(socket) {
         Ok(path) => path,
         Err(e) => return mcp_error_result(format!("{e:#}")),
     };
-    let req = match &call {
+    let mut pushed_sha256 = None;
+    let req = match call {
         HostsToolCall::ListHosts { caller_turn_id } => Request::HostList {
-            caller_turn_id: *caller_turn_id,
+            caller_turn_id,
             from_mcp: true,
         },
         HostsToolCall::ProbeHostContext {
@@ -1051,9 +1267,9 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             include_browser,
             caller_turn_id,
         } => Request::HostProbeContext {
-            host: host.clone(),
-            include_browser: *include_browser,
-            caller_turn_id: *caller_turn_id,
+            host,
+            include_browser,
+            caller_turn_id,
         },
         HostsToolCall::HostExec {
             host,
@@ -1062,12 +1278,45 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             timeout_secs,
             caller_turn_id,
         } => Request::HostExec {
-            host: host.clone(),
-            command: command.clone(),
-            cwd: cwd.clone(),
-            timeout_secs: *timeout_secs,
-            caller_turn_id: *caller_turn_id,
+            host,
+            command,
+            cwd,
+            timeout_secs,
+            caller_turn_id,
         },
+        HostsToolCall::HostReadFile {
+            host,
+            path,
+            caller_turn_id,
+        } => Request::HostReadFile {
+            host,
+            path,
+            caller_turn_id,
+        },
+        HostsToolCall::HostPushFile {
+            host,
+            path,
+            source,
+            overwrite,
+            create_dirs,
+            mode,
+            caller_turn_id,
+        } => {
+            let (data_base64, sha256) = match load_push_source(source).await {
+                Ok(loaded) => loaded,
+                Err(e) => return mcp_error_result(format!("{e:#}")),
+            };
+            pushed_sha256 = Some(sha256);
+            Request::HostPushFile {
+                host,
+                path,
+                data_base64,
+                overwrite,
+                create_dirs,
+                mode,
+                caller_turn_id,
+            }
+        }
         HostsToolCall::HostPresent {
             host,
             title,
@@ -1075,65 +1324,65 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             speak,
             caller_turn_id,
         } => Request::HostPresent {
-            host: host.clone(),
-            title: title.clone(),
-            body: body.clone(),
-            speak: *speak,
-            caller_turn_id: *caller_turn_id,
+            host,
+            title,
+            body,
+            speak,
+            caller_turn_id,
         },
         HostsToolCall::HostClipboardCopy {
             host,
             text,
             caller_turn_id,
         } => Request::HostClipboardCopy {
-            host: host.clone(),
-            text: text.clone(),
-            caller_turn_id: *caller_turn_id,
+            host,
+            text,
+            caller_turn_id,
         },
         HostsToolCall::HostOpenUrl {
             host,
             url,
             caller_turn_id,
         } => Request::HostOpenUrl {
-            host: host.clone(),
-            url: url.clone(),
-            caller_turn_id: *caller_turn_id,
+            host,
+            url,
+            caller_turn_id,
         },
         HostsToolCall::PhoneClock {
             device,
             action,
             caller_turn_id,
         } => Request::PhoneClock {
-            device: device.clone(),
-            action: action.clone(),
-            caller_turn_id: *caller_turn_id,
+            device,
+            action,
+            caller_turn_id,
         },
         HostsToolCall::PhoneDevice {
             device,
             action,
             caller_turn_id,
         } => Request::PhoneDevice {
-            device: device.clone(),
-            action: action.clone(),
-            caller_turn_id: *caller_turn_id,
+            device,
+            action,
+            caller_turn_id,
         },
         HostsToolCall::PhoneNotifications {
             device,
             action,
             caller_turn_id,
         } => Request::PhoneNotifications {
-            device: device.clone(),
-            action: action.clone(),
-            caller_turn_id: *caller_turn_id,
+            device,
+            action,
+            caller_turn_id,
         },
         HostsToolCall::PhoneUi {
             device,
             action,
             caller_turn_id,
         } => Request::PhoneUi {
-            device: device.clone(),
-            action: action.clone(),
-            caller_turn_id: *caller_turn_id,
+            device,
+            action,
+            caller_turn_id,
         },
         HostsToolCall::PhoneScreenshot {
             device,
@@ -1141,10 +1390,10 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             quality,
             caller_turn_id,
         } => Request::PhoneScreenshot {
-            device: device.clone(),
-            max_width: *max_width,
-            quality: *quality,
-            caller_turn_id: *caller_turn_id,
+            device,
+            max_width,
+            quality,
+            caller_turn_id,
         },
     };
 
@@ -1196,6 +1445,58 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
                 "stderr": stderr,
                 "truncated": truncated,
                 "duration_ms": duration_ms,
+            });
+            json!({
+                "content": [{ "type": "text", "text": payload.to_string() }],
+            })
+        }
+        Reply::HostFileData {
+            host,
+            device_id,
+            path,
+            size,
+            sha256,
+            data_base64,
+        } => {
+            let file = PulledFile {
+                host,
+                device_id,
+                path,
+                size,
+                sha256,
+                data_base64,
+            };
+            let saved = tokio::task::spawn_blocking(move || {
+                save_pulled_file(&hosts_artifacts_dir()?, file)
+            })
+            .await
+            .context("storing the pulled file")
+            .and_then(|saved| saved);
+            match saved {
+                Ok(payload) => json!({
+                    "content": [{ "type": "text", "text": payload.to_string() }],
+                }),
+                Err(e) => mcp_error_result(format!("{e:#}")),
+            }
+        }
+        Reply::HostFileWritten {
+            host,
+            device_id,
+            path,
+            size,
+            sha256,
+        } => {
+            if pushed_sha256.as_ref() != Some(&sha256) {
+                return mcp_error_result(format!(
+                    "`{path}` was written on `{host}`, but not with the contents that were sent"
+                ));
+            }
+            let payload = json!({
+                "host": host,
+                "device_id": device_id,
+                "path": path,
+                "size": size,
+                "sha256": sha256,
             });
             json!({
                 "content": [{ "type": "text", "text": payload.to_string() }],
@@ -1305,6 +1606,37 @@ fn hosts_tool_schemas() -> Value {
                     "caller_turn_id": caller_turn_id_prop.clone()
                 },
                 "required": ["host", "command"]
+            }
+        },
+        {
+            "name": "host_read_file",
+            "description": "Fetch a file (up to 10 MiB) from a connected host node and store it as a local artifact. Returns artifact_path, size, mime and sha256, and text up to 16 KiB inline. Open images and larger files at artifact_path with read_file (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "path": { "type": "string", "description": "Absolute or ~/ path of a regular file on the target host." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host", "path"]
+            }
+        },
+        {
+            "name": "host_push_file",
+            "description": "Write a file (up to 10 MiB) on a connected host node, from a local file or from text. Give exactly one of local_path and content (interactive human threads only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "path": { "type": "string", "description": "Absolute or ~/ path of the file to write on the target host." },
+                    "local_path": { "type": "string", "description": "Absolute or ~/ path of the local file to send." },
+                    "content": { "type": "string", "description": "UTF-8 text to write instead of a local file." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing file (default false: refuse)." },
+                    "create_dirs": { "type": "boolean", "description": "Create missing parent directories (default false: refuse)." },
+                    "mode": { "type": "string", "description": "Optional octal permissions, at most 0777, e.g. \"0755\" for a script." },
+                    "caller_turn_id": caller_turn_id_prop.clone()
+                },
+                "required": ["host", "path"]
             }
         },
         {
@@ -2446,10 +2778,12 @@ pub fn build_mcp_config(
             INTERNAL_THREADS_MCP_SERVER.to_string(),
             build_internal_stdio_entry(&internal_cmd, "mcp-threads", socket, actor),
         );
-        servers.insert(
-            INTERNAL_HOSTS_MCP_SERVER.to_string(),
-            build_internal_stdio_entry(&internal_cmd, "mcp-hosts", socket, actor),
-        );
+        let mut hosts = build_internal_stdio_entry(&internal_cmd, "mcp-hosts", socket, actor);
+        // Said outright instead of relying on what agy passes on to its servers.
+        if let Ok(state_dir) = config.state_dir() {
+            hosts["env"]["HEY_COMPUTER_ARTIFACTS_DIR"] = json!(state_dir.join("artifacts"));
+        }
+        servers.insert(INTERNAL_HOSTS_MCP_SERVER.to_string(), hosts);
     }
     for (name, server) in &config.mcp {
         if !server.enabled {
@@ -3077,7 +3411,10 @@ mod tests {
         assert_eq!(servers["hosts"]["args"], json!(["mcp-hosts"]));
         assert_eq!(
             servers["hosts"]["env"],
-            json!({ "HEY_COMPUTER_ACTOR": "human" })
+            json!({
+                "HEY_COMPUTER_ACTOR": "human",
+                "HEY_COMPUTER_ARTIFACTS_DIR": config.state_dir().unwrap().join("artifacts"),
+            })
         );
         assert_eq!(servers["nixos"]["type"], "stdio");
         assert_eq!(servers["nixos"]["command"], "/bin/mcp-nixos");
@@ -4452,6 +4789,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn pulled(path: &str, bytes: &[u8]) -> PulledFile {
+        PulledFile {
+            host: "Desk/1".to_string(),
+            device_id: "dev-1".to_string(),
+            path: path.to_string(),
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+            data_base64: Base64Data::encode(bytes),
+        }
+    }
+
+    #[test]
+    fn pulled_files_become_private_flat_artifacts_and_only_short_text_is_inline() {
+        let dir = std::env::temp_dir().join(format!("hc-pull-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let text = save_pulled_file(&dir, pulled("/home/a/no tes ü.md", b"# hi\n")).unwrap();
+        assert_eq!(text["text"], "# hi\n");
+        assert_eq!(text["mime"], "text/markdown");
+        assert_eq!(text["path"], "/home/a/no tes ü.md");
+        assert_eq!(text["size"], 5);
+        assert!(text.get("next").is_none());
+        let artifact = PathBuf::from(text["artifact_path"].as_str().unwrap());
+        assert_eq!(artifact.parent().unwrap(), dir);
+        let name = artifact.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("host-Desk_1-"), "{name}");
+        assert!(name.ends_with("-no_tes__.md"), "{name}");
+        assert_eq!(std::fs::read(&artifact).unwrap(), b"# hi\n");
+        let mode = std::fs::metadata(&artifact).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // The same file again does not replace the first artifact.
+        let again = save_pulled_file(&dir, pulled("/home/a/no tes ü.md", b"# hi\n")).unwrap();
+        assert_ne!(again["artifact_path"], text["artifact_path"]);
+
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let image = save_pulled_file(&dir, pulled("/a/shot.png", png)).unwrap();
+        assert_eq!(image["mime"], "image/png");
+        assert!(image.get("text").is_none());
+        assert!(image["next"].as_str().unwrap().contains("read_file"));
+
+        let long = "x".repeat(MAX_INLINE_HOST_TEXT_BYTES + 1);
+        let large = save_pulled_file(&dir, pulled("/a/log.txt", long.as_bytes())).unwrap();
+        assert_eq!(large["mime"], "text/plain");
+        assert!(large.get("text").is_none());
+        assert!(large["next"].as_str().unwrap().contains("read_file"));
+
+        let binary = save_pulled_file(&dir, pulled("/a/x.bin", b"a\0b")).unwrap();
+        assert_eq!(binary["mime"], "application/octet-stream");
+        assert!(binary.get("text").is_none());
+
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let mut damaged = pulled("/a/x.txt", b"hello");
+        damaged.data_base64 = Base64Data::encode(b"hullo");
+        assert!(save_pulled_file(&dir, damaged).is_err());
+        let mut short = pulled("/a/x.txt", b"hello");
+        short.size = 4;
+        assert!(save_pulled_file(&dir, short).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn hosts_tool_schemas_never_expose_actor_or_lane_and_parse_validates() {
         let schemas = hosts_tool_schemas();
@@ -4463,6 +4863,8 @@ mod tests {
                 "list_hosts",
                 "probe_host_context",
                 "host_exec",
+                "host_read_file",
+                "host_push_file",
                 "host_present",
                 "host_clipboard_copy",
                 "host_open_url",
@@ -4520,6 +4922,58 @@ mod tests {
             .is_err()
         );
         assert!(parse_hosts_tool_args("unknown_tool", &json!({})).is_err());
+
+        assert_eq!(
+            parse_hosts_tool_args(
+                "host_read_file",
+                &json!({ "host": "desk", "path": "~/a b.png " })
+            )
+            .unwrap(),
+            HostsToolCall::HostReadFile {
+                host: "desk".to_string(),
+                path: "~/a b.png ".to_string(),
+                caller_turn_id: None,
+            }
+        );
+        assert_eq!(
+            parse_hosts_tool_args(
+                "host_push_file",
+                &json!({
+                    "host": "desk", "path": "/tmp/run.sh", "content": "", "mode": "0755",
+                    "overwrite": true, "caller_turn_id": 4
+                })
+            )
+            .unwrap(),
+            HostsToolCall::HostPushFile {
+                host: "desk".to_string(),
+                path: "/tmp/run.sh".to_string(),
+                source: PushSource::Content(String::new()),
+                overwrite: true,
+                create_dirs: false,
+                mode: Some(0o755),
+                caller_turn_id: Some(4),
+            }
+        );
+        for bad in [
+            json!({}),
+            json!({ "local_path": "/a", "content": "b" }),
+            json!({ "local_path": "" }),
+            json!({ "content": 5 }),
+            json!({ "content": "x", "mode": 644 }),
+            json!({ "content": "x", "mode": "4755" }),
+            json!({ "content": "x", "mode": "0888" }),
+            json!({ "content": "x", "mode": "+755" }),
+            json!({ "content": "x", "overwrite": "yes" }),
+        ] {
+            let mut args = json!({ "host": "desk", "path": "/tmp/x" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(
+                parse_hosts_tool_args("host_push_file", &args).is_err(),
+                "{args} must be refused"
+            );
+        }
 
         assert_eq!(
             parse_hosts_tool_args(

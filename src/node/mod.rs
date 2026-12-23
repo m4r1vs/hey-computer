@@ -7,6 +7,7 @@
 
 pub mod coding;
 pub mod exec;
+pub mod files;
 pub mod handlers;
 pub mod presence;
 

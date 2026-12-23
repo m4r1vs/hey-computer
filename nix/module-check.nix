@@ -467,8 +467,15 @@
         openViewer = true;
         exec = true;
         coding = true;
+        fileRead = true;
+        fileWrite = false;
       };
     };
+  };
+
+  # Nothing else under `node` set: the options must render on their own.
+  nodeFileCapsOnly = evaluate {
+    node.capabilities.fileWrite = false;
   };
 
   nodeWithBridge = evaluate {
@@ -862,8 +869,12 @@
     && (settingsOf linuxNode).node.enabled == true
     && (settingsOf linuxNode).node.allow_exec == true
     && (settingsOf linuxNode).node.capabilities.coding == true
+    && (settingsOf linuxNode).node.capabilities.file_read == true
+    && (settingsOf linuxNode).node.capabilities.file_write == false
   )
   "Linux mode = node must emit hey-computer-node.service (NoNewPrivileges), omit daemon/bridge services, keep TTS, and lower [client]/[node]";
+  assert lib.assertMsg ((settingsOf nodeFileCapsOnly).node.capabilities == {file_write = false;})
+  "node.capabilities.fileWrite must render without any other node option";
   assert lib.assertMsg (!(builtins.tryEval nodeWithBridge.programs.hey-computer.settings).success)
   "mode = node with messengerBridge.enable = true must fail SEC-9 / AC-5 assertion";
   # Darwin mode = "node" launchd assertions

@@ -73,6 +73,14 @@ pub struct NodeCapabilitiesConfig {
     pub exec: bool,
     pub tts: bool,
     pub coding: bool,
+    /// Let the server read files on this node (`host_read_file`), with this
+    /// user's rights. Also needs `node.allow_exec`: who turned commands off
+    /// does not expect the server to read private keys instead.
+    pub file_read: bool,
+    /// Let the server write files on this node (`host_push_file`), with this
+    /// user's rights. Also needs `node.allow_exec`: whoever may write a
+    /// startup file may run commands.
+    pub file_write: bool,
 }
 
 impl Default for NodeCapabilitiesConfig {
@@ -87,13 +95,16 @@ impl Default for NodeCapabilitiesConfig {
             exec: true,
             tts: true,
             coding: true,
+            file_read: true,
+            file_write: true,
         }
     }
 }
 
 impl NodeCapabilitiesConfig {
     /// Convert config flags to wire [`crate::protocol::NodeCapabilities`].
-    /// When `allow_exec` is `false`, `exec` is forced disabled.
+    /// When `allow_exec` is `false`, `exec`, `file_read` and `file_write` are
+    /// forced disabled.
     pub fn to_wire(&self, allow_exec: bool) -> crate::protocol::NodeCapabilities {
         crate::protocol::NodeCapabilities {
             gather_context: self.gather_context,
@@ -110,6 +121,8 @@ impl NodeCapabilitiesConfig {
             phone_notifications: false,
             phone_ui: false,
             phone_notify: false,
+            file_read: self.file_read && allow_exec,
+            file_write: self.file_write && allow_exec,
         }
     }
 }
@@ -126,7 +139,8 @@ pub struct NodeConfig {
     pub heartbeat_secs: u64,
     /// Renew the client mTLS certificate when fewer than this many days remain (`1..=60`).
     pub cert_renew_before_days: u32,
-    /// Permit non-root `NodeRpc::Exec` requests on this node.
+    /// Permit non-root `NodeRpc::Exec`, `NodeRpc::ReadFile` and
+    /// `NodeRpc::WriteFile` requests on this node.
     pub allow_exec: bool,
     /// Default timeout in seconds for `NodeRpc::Exec` (`1..=600`).
     pub exec_timeout_secs: u64,
@@ -4125,6 +4139,8 @@ mod tests {
         assert_eq!(defaults.node.reconnect_max_ms, 30_000);
         assert!(defaults.node.capabilities.exec);
         assert!(defaults.node.capabilities.present);
+        let default_caps = defaults.node.capabilities.to_wire(true);
+        assert!(default_caps.file_read && default_caps.file_write);
 
         let parsed: Config = toml::from_str(
             r#"
@@ -4156,6 +4172,10 @@ mod tests {
                 .exec
         );
         assert!(!parsed.node.capabilities.to_wire(parsed.node.allow_exec).tts);
+        // File access goes with `allow_exec`.
+        let no_exec_caps = parsed.node.capabilities.to_wire(parsed.node.allow_exec);
+        assert!(!no_exec_caps.file_read);
+        assert!(!no_exec_caps.file_write);
         let serialized = toml::to_string(&parsed).unwrap();
         let reparsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.node, parsed.node);

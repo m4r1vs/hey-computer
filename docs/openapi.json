@@ -276,6 +276,10 @@
         ],
         "type": "string"
       },
+      "Base64Data": {
+        "description": "Base64 file contents on the wire: a plain JSON string whose `Debug` shows\nonly its length, so that no `{:?}` of a request, reply or node result can\nput a file into a log or an error message.",
+        "type": "string"
+      },
       "CallerKind": {
         "description": "Coding-CLI caller identity (`--caller claude|agy`) for isolated, hidden\nassistant callbacks from external coding CLIs.",
         "enum": [
@@ -1530,6 +1534,14 @@
             "default": false,
             "type": "boolean"
           },
+          "file_read": {
+            "default": false,
+            "type": "boolean"
+          },
+          "file_write": {
+            "default": false,
+            "type": "boolean"
+          },
           "gather_context": {
             "default": false,
             "type": "boolean"
@@ -1593,6 +1605,14 @@
             "default": false,
             "type": "boolean"
           },
+          "file_read": {
+            "default": false,
+            "type": "boolean"
+          },
+          "file_write": {
+            "default": false,
+            "type": "boolean"
+          },
           "gather_context": {
             "default": false,
             "type": "boolean"
@@ -1648,7 +1668,9 @@
           "phone_device",
           "phone_notifications",
           "phone_ui",
-          "phone_notify"
+          "phone_notify",
+          "file_read",
+          "file_write"
         ],
         "type": "object"
       },
@@ -1833,7 +1855,7 @@
       },
       "NodeExecAuth": {
         "additionalProperties": false,
-        "description": "Execution provenance carried by privileged [`NodeRpc::Exec`] and mutating\n`NodeRpc::Coding*` calls so both the server and host node can independently\nenforce `SEC-4`.",
+        "description": "Execution provenance carried by privileged [`NodeRpc::Exec`], file and\nmutating `NodeRpc::Coding*` calls so both the server and host node can independently\nenforce `SEC-4`.",
         "properties": {
           "actor": {
             "$ref": "#/components/schemas/Actor"
@@ -1877,6 +1899,8 @@
               "coding": false,
               "dismiss": false,
               "exec": false,
+              "file_read": false,
+              "file_write": false,
               "gather_context": false,
               "open_url": false,
               "open_viewer": false,
@@ -2008,7 +2032,9 @@
             "phone_device": "#/components/schemas/NodeRpcPhoneDevice",
             "phone_notifications": "#/components/schemas/NodeRpcPhoneNotifications",
             "phone_ui": "#/components/schemas/NodeRpcPhoneUi",
-            "present": "#/components/schemas/NodeRpcPresent"
+            "present": "#/components/schemas/NodeRpcPresent",
+            "read_file": "#/components/schemas/NodeRpcReadFile",
+            "write_file": "#/components/schemas/NodeRpcWriteFile"
           },
           "propertyName": "kind"
         },
@@ -2033,6 +2059,12 @@
           },
           {
             "$ref": "#/components/schemas/NodeRpcExec"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcReadFile"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcWriteFile"
           },
           {
             "$ref": "#/components/schemas/NodeRpcCodingStart"
@@ -2632,6 +2664,28 @@
         ],
         "type": "object"
       },
+      "NodeRpcReadFile": {
+        "additionalProperties": false,
+        "description": "Read one regular file of at most [`MAX_HOST_FILE_BYTES`].",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "read_file",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "path",
+          "auth"
+        ],
+        "type": "object"
+      },
       "NodeRpcResult": {
         "description": "Typed result returned by a host node for a [`NodeRpc`].",
         "discriminator": {
@@ -2645,6 +2699,8 @@
             "context": "#/components/schemas/NodeRpcResultContext",
             "error": "#/components/schemas/NodeRpcResultError",
             "exec_output": "#/components/schemas/NodeRpcResultExecOutput",
+            "file_data": "#/components/schemas/NodeRpcResultFileData",
+            "file_written": "#/components/schemas/NodeRpcResultFileWritten",
             "ok": "#/components/schemas/NodeRpcResultOk",
             "phone_json": "#/components/schemas/NodeRpcResultPhoneJson",
             "phone_screenshot": "#/components/schemas/NodeRpcResultPhoneScreenshot"
@@ -2660,6 +2716,12 @@
           },
           {
             "$ref": "#/components/schemas/NodeRpcResultExecOutput"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcResultFileData"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcResultFileWritten"
           },
           {
             "$ref": "#/components/schemas/NodeRpcResultCodingStarted"
@@ -2921,6 +2983,64 @@
         ],
         "type": "object"
       },
+      "NodeRpcResultFileData": {
+        "additionalProperties": false,
+        "properties": {
+          "data_base64": {
+            "$ref": "#/components/schemas/Base64Data"
+          },
+          "kind": {
+            "const": "file_data",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "path",
+          "size",
+          "sha256",
+          "data_base64"
+        ],
+        "type": "object"
+      },
+      "NodeRpcResultFileWritten": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "file_written",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "path",
+          "size",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "NodeRpcResultOk": {
         "additionalProperties": false,
         "properties": {
@@ -2985,6 +3105,50 @@
           "data_base64",
           "width",
           "height"
+        ],
+        "type": "object"
+      },
+      "NodeRpcWriteFile": {
+        "additionalProperties": false,
+        "description": "Write one file of at most [`MAX_HOST_FILE_BYTES`].",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "create_dirs": {
+            "default": false,
+            "type": "boolean"
+          },
+          "data_base64": {
+            "$ref": "#/components/schemas/Base64Data"
+          },
+          "kind": {
+            "const": "write_file",
+            "type": "string"
+          },
+          "mode": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "overwrite": {
+            "default": false,
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "path",
+          "data_base64",
+          "overwrite",
+          "create_dirs",
+          "auth"
         ],
         "type": "object"
       },
@@ -4767,6 +4931,8 @@
             "history_feed": "#/components/schemas/ReplyHistoryFeed",
             "host_context": "#/components/schemas/ReplyHostContext",
             "host_exec_result": "#/components/schemas/ReplyHostExecResult",
+            "host_file_data": "#/components/schemas/ReplyHostFileData",
+            "host_file_written": "#/components/schemas/ReplyHostFileWritten",
             "host_list": "#/components/schemas/ReplyHostList",
             "inbox_queued": "#/components/schemas/ReplyInboxQueued",
             "last_answer": "#/components/schemas/ReplyLastAnswer",
@@ -4961,6 +5127,12 @@
           },
           {
             "$ref": "#/components/schemas/ReplyHostExecResult"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyHostFileData"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyHostFileWritten"
           },
           {
             "$ref": "#/components/schemas/ReplyPhoneResult"
@@ -5512,6 +5684,80 @@
           "stderr",
           "truncated",
           "duration_ms"
+        ],
+        "type": "object"
+      },
+      "ReplyHostFileData": {
+        "properties": {
+          "data_base64": {
+            "$ref": "#/components/schemas/Base64Data"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The path the host opened, with `~/` expanded.",
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "host_file_data",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "device_id",
+          "path",
+          "size",
+          "sha256",
+          "data_base64"
+        ],
+        "type": "object"
+      },
+      "ReplyHostFileWritten": {
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The path the host wrote, with `~/` expanded.",
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "host_file_written",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "device_id",
+          "path",
+          "size",
+          "sha256"
         ],
         "type": "object"
       },
@@ -6426,6 +6672,8 @@
             "host_open_url": "#/components/schemas/RequestHostOpenUrl",
             "host_present": "#/components/schemas/RequestHostPresent",
             "host_probe_context": "#/components/schemas/RequestHostProbeContext",
+            "host_push_file": "#/components/schemas/RequestHostPushFile",
+            "host_read_file": "#/components/schemas/RequestHostReadFile",
             "last_get": "#/components/schemas/RequestLastGet",
             "memory_append": "#/components/schemas/RequestMemoryAppend",
             "memory_inspect": "#/components/schemas/RequestMemoryInspect",
@@ -6644,6 +6892,12 @@
           },
           {
             "$ref": "#/components/schemas/RequestHostExec"
+          },
+          {
+            "$ref": "#/components/schemas/RequestHostReadFile"
+          },
+          {
+            "$ref": "#/components/schemas/RequestHostPushFile"
           },
           {
             "$ref": "#/components/schemas/RequestHostPresent"
@@ -7639,6 +7893,87 @@
         "required": [
           "type",
           "host"
+        ],
+        "type": "object"
+      },
+      "RequestHostPushFile": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: write one file on a connected host node (`SEC-4`).",
+        "properties": {
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "create_dirs": {
+            "type": "boolean"
+          },
+          "data_base64": {
+            "$ref": "#/components/schemas/Base64Data"
+          },
+          "host": {
+            "type": "string"
+          },
+          "mode": {
+            "description": "Permission bits, at most `0o777`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Absolute or `~/` path on the host.",
+            "type": "string"
+          },
+          "type": {
+            "const": "host_push_file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "path",
+          "data_base64"
+        ],
+        "type": "object"
+      },
+      "RequestHostReadFile": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: read one file from a connected host node (`SEC-4`).",
+        "properties": {
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute or `~/` path on the host.",
+            "type": "string"
+          },
+          "type": {
+            "const": "host_read_file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "path"
         ],
         "type": "object"
       },

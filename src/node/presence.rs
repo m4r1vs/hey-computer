@@ -316,6 +316,8 @@ mod tests {
         assert_eq!(fallback.idle_secs, 0);
         assert_eq!(fallback.location_tag, "office");
         assert!(!fallback.capabilities.exec);
+        assert!(!fallback.capabilities.file_read);
+        assert!(!fallback.capabilities.file_write);
     }
 
     #[tokio::test]

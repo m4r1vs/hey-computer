@@ -21,9 +21,10 @@ use hey_computer::node::handlers::{BoxFuture, NodePlatform};
 use hey_computer::node::{self, NodeHandle};
 use hey_computer::present::{Presentation, Presenter, Recorder};
 use hey_computer::protocol::{
-    Actor, Attachment, AttachmentKind, NodeCapabilities, NodeErrorCode, NodeExecAuth, NodePresence,
-    NodePresentation, NodePresentationKind, NodeRpc, NodeRpcResult, NodeUrgency, OriginContext,
-    PushEvent, QuestionKind, Reply, Request, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame,
+    Actor, Attachment, AttachmentKind, Base64Data, MAX_HOST_FILE_BYTES, NodeCapabilities,
+    NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation, NodePresentationKind, NodeRpc,
+    NodeRpcResult, NodeUrgency, OriginContext, PushEvent, QuestionKind, Reply, Request,
+    WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::generate_self_signed_server_cert;
@@ -103,6 +104,8 @@ impl MockPlatform {
                     phone_notifications: false,
                     phone_ui: false,
                     phone_notify: false,
+                    file_read: true,
+                    file_write: true,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),
@@ -2600,6 +2603,8 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
                 phone_notifications: true,
                 phone_ui: true,
                 phone_notify: true,
+                file_read: true,
+                file_write: true,
             },
         },
     };
@@ -3277,6 +3282,466 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
 
     drop(ws2);
     srv.stop().await;
+}
+
+fn human_turn_auth() -> NodeExecAuth {
+    NodeExecAuth {
+        turn_id: 42,
+        conversation_id: 7,
+        actor: Actor::Human,
+        lane: Lane::Thread,
+    }
+}
+
+fn read_rpc(path: &Path, auth: &NodeExecAuth) -> NodeRpc {
+    NodeRpc::ReadFile {
+        path: path.to_str().unwrap().to_string(),
+        auth: auth.clone(),
+    }
+}
+
+fn write_rpc(path: &Path, bytes: &[u8], overwrite: bool, auth: &NodeExecAuth) -> NodeRpc {
+    NodeRpc::WriteFile {
+        path: path.to_str().unwrap().to_string(),
+        data_base64: Base64Data::encode(bytes),
+        overwrite,
+        create_dirs: false,
+        mode: None,
+        auth: auth.clone(),
+    }
+}
+
+#[track_caller]
+fn assert_rpc_error(result: Result<NodeRpcResult, NodeErrorCode>, expected: NodeErrorCode) {
+    match result {
+        Err(code) | Ok(NodeRpcResult::Error { code, .. }) => assert_eq!(code, expected),
+        Ok(other) => panic!("expected {expected:?}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn host_files_round_trip_over_mtls_and_unfit_paths_are_refused() {
+    let srv = ServerHarness::start().await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+    let (mut handle_a, sd_a, task_a) =
+        start_node(cfg_a, None, Arc::new(MockPlatform::new("lab", None))).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let files = srv.dir.join("PATH_CANARY");
+    std::fs::create_dir_all(&files).unwrap();
+    let reg = srv.handles.node_registry();
+    let auth = human_turn_auth();
+    let call = async |rpc: NodeRpc| {
+        reg.call_rpc("node-a", rpc, Some(&auth), Duration::from_secs(60))
+            .await
+    };
+
+    // Not a repeating pattern, so that a lost or doubled chunk shows.
+    let largest: Vec<u8> = (0..MAX_HOST_FILE_BYTES)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+        .collect();
+    for (name, bytes) in [
+        ("text.md", "# CONTENT_CANARY ü\n".as_bytes()),
+        ("image.png", b"\x89PNG\r\n\x1a\n\x00\x01".as_slice()),
+        ("data.bin", b"\x00\xff\xfe\x00".as_slice()),
+        ("empty", b"".as_slice()),
+        ("largest.bin", largest.as_slice()),
+    ] {
+        let path = files.join(name);
+        let (written_size, written_sha) =
+            match call(write_rpc(&path, bytes, false, &auth)).await.unwrap() {
+                NodeRpcResult::FileWritten { size, sha256, .. } => (size, sha256),
+                other => panic!("expected FileWritten for {name}, got {other:?}"),
+            };
+        assert_eq!(written_size, bytes.len() as u64);
+        assert!(std::fs::read(&path).unwrap() == bytes, "{name} differs");
+        match call(read_rpc(&path, &auth)).await.unwrap() {
+            NodeRpcResult::FileData {
+                size,
+                sha256,
+                data_base64,
+                ..
+            } => {
+                assert_eq!(size, bytes.len() as u64);
+                assert_eq!(sha256, written_sha);
+                assert!(data_base64 == Base64Data::encode(bytes), "{name} differs");
+            }
+            other => panic!("expected FileData for {name}, got {other:?}"),
+        }
+    }
+
+    // One byte over the limit, in both directions.
+    let too_big = files.join("too-big.bin");
+    std::fs::File::create(&too_big)
+        .unwrap()
+        .set_len(MAX_HOST_FILE_BYTES as u64 + 1)
+        .unwrap();
+    assert_rpc_error(
+        call(read_rpc(&too_big, &auth)).await,
+        NodeErrorCode::InvalidArgument,
+    );
+    let mut over = largest;
+    over.push(0);
+    let over_path = files.join("over.bin");
+    assert_rpc_error(
+        call(write_rpc(&over_path, &over, false, &auth)).await,
+        NodeErrorCode::InvalidArgument,
+    );
+    assert!(!over_path.exists());
+
+    let text = files.join("text.md");
+    assert_rpc_error(
+        call(write_rpc(&text, b"second", false, &auth)).await,
+        NodeErrorCode::InvalidArgument,
+    );
+    assert_ne!(std::fs::read(&text).unwrap(), b"second");
+    assert!(matches!(
+        call(write_rpc(&text, b"second", true, &auth))
+            .await
+            .unwrap(),
+        NodeRpcResult::FileWritten { .. }
+    ));
+    assert_eq!(std::fs::read(&text).unwrap(), b"second");
+
+    let fifo = files.join("fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    for unfit in [
+        fifo.as_path(),
+        files.as_path(),
+        Path::new("relative/file.txt"),
+        &files.join("../PATH_CANARY/text.md"),
+    ] {
+        assert_rpc_error(
+            call(read_rpc(unfit, &auth)).await,
+            NodeErrorCode::InvalidArgument,
+        );
+        assert_rpc_error(
+            call(write_rpc(unfit, b"x", true, &auth)).await,
+            NodeErrorCode::InvalidArgument,
+        );
+    }
+
+    let audits = store::list_audit_events(&srv.state_dir, 100).unwrap();
+    let of_type = |event_type: &str| {
+        audits
+            .iter()
+            .filter(|a| a.event_type == event_type && a.outcome == AuditOutcome::Ok)
+            .collect::<Vec<_>>()
+    };
+    let (reads, writes) = (of_type("node.read_file"), of_type("node.write_file"));
+    assert_eq!((reads.len(), writes.len()), (5, 6));
+    for audit in reads.iter().chain(&writes) {
+        assert_eq!(audit.meta["path_sha256"].as_str().unwrap().len(), 64);
+        assert!(audit.meta["bytes"].is_u64(), "{:?}", audit.meta);
+    }
+    let dumped = serde_json::to_string(&audits).unwrap();
+    for leak in [
+        "PATH_CANARY",
+        "text.md",
+        "CONTENT_CANARY",
+        &Base64Data::encode(b"# CONTENT_CANARY").0[..16],
+    ] {
+        assert!(!dumped.contains(leak), "audit_log contains {leak:?}");
+    }
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn host_file_rpcs_are_refused_by_server_and_node_without_a_human_turn() {
+    use hey_computer::node::handlers::dispatch_node_rpc;
+    use hey_computer::policy::Policy;
+
+    let srv = ServerHarness::start().await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+    let node_cfg = cfg_a.clone();
+    let platform = Arc::new(MockPlatform::new("lab", None));
+    let (mut handle_a, sd_a, task_a) =
+        start_node(cfg_a, None, Arc::clone(&platform) as Arc<dyn NodePlatform>).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let present = srv.dir.join("PATH_CANARY.txt");
+    std::fs::write(&present, "CONTENT_CANARY").unwrap();
+    let absent = srv.dir.join("PATH_CANARY.new");
+
+    // The daemon: no turn at all, and a device reaching for another one.
+    let requests = [
+        Request::HostReadFile {
+            host: "node-a".to_string(),
+            path: present.to_str().unwrap().to_string(),
+            caller_turn_id: None,
+        },
+        Request::HostPushFile {
+            host: "node-a".to_string(),
+            path: absent.to_str().unwrap().to_string(),
+            data_base64: Base64Data::encode(b"CONTENT_CANARY"),
+            overwrite: false,
+            create_dirs: false,
+            mode: None,
+            caller_turn_id: Some(42),
+        },
+    ];
+    let mtls_client = RemoteClient::new(&srv.api_url, &cert_a, Some(&srv.server_ca_cert)).unwrap();
+    for req in &requests {
+        let local = ipc::request(&srv.socket, req).await.unwrap();
+        assert!(matches!(local, Reply::Error { .. }), "got {local:?}");
+        let pivot = mtls_client.request(req).await.unwrap();
+        assert!(
+            matches!(&pivot, Reply::Error { message } if message.contains("local daemon socket")),
+            "got {pivot:?}"
+        );
+    }
+
+    // The registry and the node, each on its own.
+    let reg = srv.handles.node_registry();
+    let human = human_turn_auth();
+    let bad_auths = [
+        NodeExecAuth {
+            actor: Actor::Automated,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Automated,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Restricted,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Caller,
+            ..human.clone()
+        },
+        NodeExecAuth::direct_human_coding(),
+    ];
+    let policy = Policy::new(&[]);
+    for bad in &bad_auths {
+        for rpc in [
+            read_rpc(&present, bad),
+            write_rpc(&absent, b"CONTENT_CANARY", true, bad),
+        ] {
+            let err = reg
+                .call_rpc("node-a", rpc.clone(), Some(bad), Duration::from_secs(5))
+                .await;
+            assert_eq!(err.unwrap_err(), NodeErrorCode::UnauthorizedLane);
+            let on_node =
+                dispatch_node_rpc(platform.as_ref(), rpc, &node_cfg, &policy, &dev_a).await;
+            assert_rpc_error(Ok(on_node), NodeErrorCode::UnauthorizedLane);
+        }
+        // A good context does not excuse what the RPC itself says.
+        let err = reg
+            .call_rpc(
+                "node-a",
+                read_rpc(&present, bad),
+                Some(&human),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(err.unwrap_err(), NodeErrorCode::UnauthorizedLane);
+    }
+    assert!(!absent.exists());
+
+    // Without `allow_exec` a node offers no file access and refuses it, too.
+    let mut no_exec = node_cfg.clone();
+    no_exec.node.allow_exec = false;
+    let rpcs = [
+        read_rpc(&present, &human),
+        write_rpc(&absent, b"x", false, &human),
+    ];
+    for rpc in &rpcs {
+        let on_node =
+            dispatch_node_rpc(platform.as_ref(), rpc.clone(), &no_exec, &policy, &dev_a).await;
+        assert_rpc_error(Ok(on_node), NodeErrorCode::UnsupportedCapability);
+    }
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    platform.presence.lock().unwrap().capabilities =
+        no_exec.node.capabilities.to_wire(no_exec.node.allow_exec);
+    let (mut handle_a, sd_a, task_a) = start_node(
+        no_exec,
+        None,
+        Arc::clone(&platform) as Arc<dyn NodePlatform>,
+    )
+    .await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+    for rpc in rpcs {
+        let refused = reg
+            .call_rpc("node-a", rpc, Some(&human), Duration::from_secs(5))
+            .await;
+        assert_eq!(refused.unwrap_err(), NodeErrorCode::UnsupportedCapability);
+    }
+    assert!(!absent.exists());
+
+    let audits = store::list_audit_events(&srv.state_dir, 100).unwrap();
+    for event_type in ["node.read_file", "node.write_file"] {
+        let denied = audits
+            .iter()
+            .filter(|a| a.event_type == event_type && a.outcome == AuditOutcome::Denied)
+            .count();
+        assert!(denied >= 2 + bad_auths.len(), "{event_type}: {denied}");
+    }
+    let dumped = serde_json::to_string(&audits).unwrap();
+    assert!(!dumped.contains("PATH_CANARY"));
+    assert!(!dumped.contains("CONTENT_CANARY"));
+    assert!(!dumped.contains(&Base64Data::encode(b"CONTENT_CANARY").0));
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
+/// The whole way of both tools: an approved call in a human turn, the real
+/// `mcp-hosts` process, the daemon, the node, and back.
+#[tokio::test]
+async fn host_file_tools_copy_between_the_agent_and_a_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let files = std::env::temp_dir().join(format!(
+        "hc-node-files-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&files);
+    std::fs::create_dir_all(&files).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\x00pixels";
+    std::fs::write(files.join("local.png"), png).unwrap();
+    // The largest file allowed has to fit every line and frame on the way.
+    let largest: Vec<u8> = (0..MAX_HOST_FILE_BYTES)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+        .collect();
+    std::fs::write(files.join("local.zip"), &largest).unwrap();
+    let large_on_host = files.join("host/large.zip");
+    let on_host = files.join("host/shot.png");
+    let note = files.join("host/note.txt");
+
+    let tool = |name: &str, arguments: serde_json::Value| {
+        let mut arguments = arguments;
+        arguments["host"] = "node-a".into();
+        arguments["caller_turn_id"] = "$TURN_ID".into();
+        serde_json::json!({
+            "mcp_hosts": { "tool": name, "arguments": arguments, "echo_result": true }
+        })
+    };
+    let script = serde_json::json!({
+        "turns": [{
+            "match": "copy files",
+            "steps": [
+                tool("host_push_file", serde_json::json!({
+                    "path": on_host,
+                    "local_path": files.join("local.png"),
+                    "create_dirs": true,
+                })),
+                tool("host_push_file", serde_json::json!({
+                    "path": note,
+                    "content": "inline-note",
+                    "mode": "0600",
+                })),
+                tool("host_push_file", serde_json::json!({
+                    "path": large_on_host,
+                    "local_path": files.join("local.zip"),
+                })),
+                tool("host_read_file", serde_json::json!({ "path": large_on_host })),
+                tool("host_read_file", serde_json::json!({ "path": on_host })),
+                tool("host_read_file", serde_json::json!({ "path": note })),
+                {"chunk": " | done"}
+            ]
+        }],
+        "default": ["echo"]
+    });
+
+    let srv = ServerHarness::start_with_script_and_config(&script.to_string(), |_| {}).await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+    let (mut handle_a, sd_a, task_a) =
+        start_node(cfg_a, None, Arc::new(MockPlatform::new("lab", None))).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let mut client = ipc::Client::send(
+        &srv.socket,
+        &Request::Ask {
+            text: "copy files".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: hey_computer::protocol::InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            thread_hop: 0,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    let answer = loop {
+        match client.next(Some(Duration::from_secs(20))).await.unwrap() {
+            Reply::Answer { text, .. } => break text,
+            Reply::Failed { message, .. } => panic!("turn failed: {message}"),
+            _ => {}
+        }
+    };
+    assert!(answer.contains("done"), "{answer}");
+
+    assert_eq!(std::fs::read(&on_host).unwrap(), png, "{answer}");
+    assert_eq!(std::fs::read(&note).unwrap(), b"inline-note", "{answer}");
+    assert!(
+        std::fs::read(&large_on_host).unwrap() == largest,
+        "{answer}"
+    );
+    let mode = std::fs::metadata(&note).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let mut artifacts: Vec<PathBuf> = std::fs::read_dir(srv.state_dir.join("artifacts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with("host-node-a-")
+        })
+        .collect();
+    artifacts.sort_by_key(|p| p.extension().map(|e| e.to_owned()));
+    assert_eq!(artifacts.len(), 3, "{artifacts:?}\n{answer}");
+    assert_eq!(std::fs::read(&artifacts[0]).unwrap(), png);
+    assert_eq!(std::fs::read(&artifacts[1]).unwrap(), b"inline-note");
+    assert!(std::fs::read(&artifacts[2]).unwrap() == largest);
+    for artifact in &artifacts {
+        let mode = std::fs::metadata(artifact).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(answer.contains(artifact.to_str().unwrap()), "{answer}");
+    }
+    assert!(answer.contains("image/png"), "{answer}");
+    assert!(answer.contains("inline-note"), "{answer}");
+    assert!(!answer.contains(&Base64Data::encode(png).0), "{answer}");
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+    let _ = std::fs::remove_dir_all(&files);
 }
 
 /// tungstenite's default limit is 16 MiB per frame, below `MAX_REQUEST_LINE`.

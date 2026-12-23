@@ -1119,7 +1119,9 @@
     || cfg.node.capabilities.openViewer != null
     || cfg.node.capabilities.exec != null
     || cfg.node.capabilities.tts != null
-    || cfg.node.capabilities.coding != null;
+    || cfg.node.capabilities.coding != null
+    || cfg.node.capabilities.fileRead != null
+    || cfg.node.capabilities.fileWrite != null;
 
   nodeConfigured =
     cfg.mode
@@ -1219,7 +1221,7 @@ in {
       allowExec = mkOption {
         type = types.nullOr types.bool;
         default = null;
-        description = "Permit `Human`-lane non-root `NodeRpc::Exec` requests on this host node (`node.allow_exec`).";
+        description = "Permit `Human`-lane non-root `NodeRpc::Exec`, `NodeRpc::ReadFile` and `NodeRpc::WriteFile` requests on this host node (`node.allow_exec`).";
       };
 
       execTimeoutSecs = mkOption {
@@ -1299,6 +1301,18 @@ in {
           type = types.nullOr types.bool;
           default = null;
           description = "Advertise `coding` capability (`node.capabilities.coding`).";
+        };
+
+        fileRead = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `file_read` capability: the server may read files with this user's rights. Also needs `node.allow_exec` (`node.capabilities.file_read`).";
+        };
+
+        fileWrite = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `file_write` capability: the server may write files with this user's rights. Also needs `node.allow_exec` (`node.capabilities.file_write`).";
         };
       };
     };
@@ -2820,6 +2834,8 @@ in {
           exec = mkIf (cfg.node.capabilities.exec != null) (mkDefault cfg.node.capabilities.exec);
           tts = mkIf (cfg.node.capabilities.tts != null) (mkDefault cfg.node.capabilities.tts);
           coding = mkIf (cfg.node.capabilities.coding != null) (mkDefault cfg.node.capabilities.coding);
+          file_read = mkIf (cfg.node.capabilities.fileRead != null) (mkDefault cfg.node.capabilities.fileRead);
+          file_write = mkIf (cfg.node.capabilities.fileWrite != null) (mkDefault cfg.node.capabilities.fileWrite);
         };
       };
     };

@@ -774,10 +774,10 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        ActiveThreadSummary, AgentState, Attachment, AttachmentKind, CallerKind, FailReason,
-        HostSummary, InputSource, NodeCapabilities, NodeCodingEvent, NodeExecAuth, NodePresence,
-        NodePresentation, NodeRpc, NodeRpcResult, OriginContext, PendingQuestion, PushEvent,
-        QuestionKind, Status, StatusNote, StatusNoteKind, ThreadRunState, WidgetSpec,
+        ActiveThreadSummary, AgentState, Attachment, AttachmentKind, Base64Data, CallerKind,
+        FailReason, HostSummary, InputSource, NodeCapabilities, NodeCodingEvent, NodeExecAuth,
+        NodePresence, NodePresentation, NodeRpc, NodeRpcResult, OriginContext, PendingQuestion,
+        PushEvent, QuestionKind, Status, StatusNote, StatusNoteKind, ThreadRunState, WidgetSpec,
     };
     use crate::store::{DeviceRole, FailureDeliver, Lane};
 
@@ -1076,6 +1076,20 @@ mod tests {
                 max_runs: Some(2),
                 expires_at: None,
             },
+            Request::HostReadFile {
+                host: "desk".into(),
+                path: "~/notes.md".into(),
+                caller_turn_id: Some(7),
+            },
+            Request::HostPushFile {
+                host: "desk".into(),
+                path: "/tmp/run.sh".into(),
+                data_base64: Base64Data::encode(b"#!/bin/sh"),
+                overwrite: true,
+                create_dirs: true,
+                mode: Some(0o755),
+                caller_turn_id: None,
+            },
         ]
     }
 
@@ -1176,6 +1190,21 @@ mod tests {
                     last_seen_at_ms: 6,
                 }],
             },
+            Reply::HostFileData {
+                host: "desk".into(),
+                device_id: "dev-2".into(),
+                path: "/home/alice/notes.md".into(),
+                size: 2,
+                sha256: "00".into(),
+                data_base64: Base64Data::encode(b"hi"),
+            },
+            Reply::HostFileWritten {
+                host: "desk".into(),
+                device_id: "dev-2".into(),
+                path: "/tmp/run.sh".into(),
+                size: 9,
+                sha256: "00".into(),
+            },
             Reply::Error {
                 message: "nope".into(),
             },
@@ -1255,6 +1284,23 @@ mod tests {
                     package_name: Some("com.example.app".into()),
                 }),
             },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p4".into(),
+                result: Box::new(NodeRpcResult::FileData {
+                    path: "/home/alice/notes.md".into(),
+                    size: 2,
+                    sha256: "00".into(),
+                    data_base64: Base64Data::encode(b"hi"),
+                }),
+            },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p5".into(),
+                result: Box::new(NodeRpcResult::FileWritten {
+                    path: "/tmp/run.sh".into(),
+                    size: 9,
+                    sha256: "00".into(),
+                }),
+            },
             WsClientFrame::CodingEvent {
                 session_id: "s1".into(),
                 event: Box::new(NodeCodingEvent::TurnRunning),
@@ -1303,6 +1349,24 @@ mod tests {
                         vibrate: Some(true),
                         skip_ui: None,
                     },
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p3".into(),
+                rpc: Box::new(NodeRpc::ReadFile {
+                    path: "~/notes.md".into(),
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p4".into(),
+                rpc: Box::new(NodeRpc::WriteFile {
+                    path: "/tmp/run.sh".into(),
+                    data_base64: Base64Data::encode(b"#!/bin/sh"),
+                    overwrite: false,
+                    create_dirs: false,
+                    mode: Some(0o755),
                     auth: NodeExecAuth::direct_human_coding(),
                 }),
             },

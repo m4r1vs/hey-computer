@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::context;
 use crate::node::coding::{NodeCodingPool, discover_node_sessions_blocking};
-use crate::node::{exec, presence};
+use crate::node::{exec, files, presence};
 use crate::notify::linux::{Display, Timing};
 use crate::notify::{actions, compose, macos};
 use crate::policy::Policy;
@@ -409,6 +409,26 @@ pub async fn dispatch_node_rpc_with_coding(
                     device_id,
                 )
                 .await
+        }
+        NodeRpc::ReadFile { path, auth } => {
+            files::read_node_file(path, &auth, &config.node, device_id).await
+        }
+        NodeRpc::WriteFile {
+            path,
+            data_base64,
+            overwrite,
+            create_dirs,
+            mode,
+            auth,
+        } => {
+            let req = files::WriteRequest {
+                path,
+                data_base64,
+                overwrite,
+                create_dirs,
+                mode,
+            };
+            files::write_node_file(req, &auth, &config.node, device_id).await
         }
         NodeRpc::CodingStart {
             session_id,

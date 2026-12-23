@@ -1097,6 +1097,8 @@ impl MockCodingPlatform {
                     phone_notifications: false,
                     phone_ui: false,
                     phone_notify: false,
+                    file_read: true,
+                    file_write: true,
                 },
             }),
             takeover_calls: Mutex::new(Vec::new()),

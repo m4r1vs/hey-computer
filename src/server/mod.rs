@@ -32,7 +32,7 @@
 //!   revoking devices need a fresh step-up.
 //! - `SEC-3`: only 443 is public; SSH is not (a deployment matter).
 //! - `SEC-4`: automated and restricted turns cannot reach a host node's
-//!   `exec`, desktop mutations or local coding start. Checked on the server
+//!   `exec`, files, desktop mutations or local coding start. Checked on the server
 //!   and again on the node.
 //! - `SEC-5`: a host node refuses `sudo` and its kind whatever the configured
 //!   deny list says, and audits metadata only, on both sides.

@@ -2943,6 +2943,94 @@ async fn dispatch_request_inner(
             };
             send_reply(&reply_tx, reply).await
         }
+        Request::HostReadFile {
+            host,
+            path,
+            caller_turn_id,
+        } => {
+            let result = call_host_file_rpc(
+                svc,
+                &trust,
+                "host_read_file",
+                "node.read_file",
+                &host,
+                caller_turn_id,
+                |auth| Ok(protocol::NodeRpc::ReadFile { path, auth }),
+            )
+            .await;
+            let reply = match result {
+                Ok((
+                    target,
+                    protocol::NodeRpcResult::FileData {
+                        path,
+                        size,
+                        sha256,
+                        data_base64,
+                    },
+                )) if data_base64.decoded_len() <= protocol::MAX_HOST_FILE_BYTES => {
+                    Reply::HostFileData {
+                        host: target.name,
+                        device_id: target.device_id,
+                        path,
+                        size,
+                        sha256,
+                        data_base64,
+                    }
+                }
+                Ok((target, result)) => unexpected_file_result("host_read_file", &target, result),
+                Err(message) => Reply::Error { message },
+            };
+            send_reply(&reply_tx, reply).await
+        }
+        Request::HostPushFile {
+            host,
+            path,
+            data_base64,
+            overwrite,
+            create_dirs,
+            mode,
+            caller_turn_id,
+        } => {
+            let result = call_host_file_rpc(
+                svc,
+                &trust,
+                "host_push_file",
+                "node.write_file",
+                &host,
+                caller_turn_id,
+                |auth| {
+                    if data_base64.decoded_len() > protocol::MAX_HOST_FILE_BYTES {
+                        return Err(format!(
+                            "the file is larger than the limit of {} bytes",
+                            protocol::MAX_HOST_FILE_BYTES
+                        ));
+                    }
+                    Ok(protocol::NodeRpc::WriteFile {
+                        path,
+                        data_base64,
+                        overwrite,
+                        create_dirs,
+                        mode,
+                        auth,
+                    })
+                },
+            )
+            .await;
+            let reply = match result {
+                Ok((target, protocol::NodeRpcResult::FileWritten { path, size, sha256 })) => {
+                    Reply::HostFileWritten {
+                        host: target.name,
+                        device_id: target.device_id,
+                        path,
+                        size,
+                        sha256,
+                    }
+                }
+                Ok((target, result)) => unexpected_file_result("host_push_file", &target, result),
+                Err(message) => Reply::Error { message },
+            };
+            send_reply(&reply_tx, reply).await
+        }
         Request::HostPresent {
             host,
             title,
@@ -3441,6 +3529,75 @@ async fn dispatch_request_inner(
             send_reply(&reply_tx, reply).await
         }
     }
+}
+
+/// How long a file may take to cross the connection to a host node. agy cuts
+/// an MCP call off after 180 s.
+const HOST_FILE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The checks and the call that `host_read_file` and `host_push_file` share.
+/// Fails with the message for the agent.
+async fn call_host_file_rpc(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    tool_name: &str,
+    event_type: &str,
+    host: &str,
+    caller_turn_id: Option<u64>,
+    build_rpc: impl FnOnce(protocol::NodeExecAuth) -> std::result::Result<protocol::NodeRpc, String>,
+) -> std::result::Result<(protocol::HostSummary, protocol::NodeRpcResult), String> {
+    match trust {
+        CallerTrust::LocalUnix => {}
+        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+            audit_host_denied(svc, trust, caller_turn_id, event_type, "non_local_caller").await;
+            return Err(format!(
+                "{tool_name} is only permitted via local daemon socket"
+            ));
+        }
+    }
+    let auth = match svc
+        .handle
+        .authorize_host_rpc(tool_name, caller_turn_id, true)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(reason) => {
+            audit_host_denied(svc, trust, caller_turn_id, event_type, "unauthorized_lane").await;
+            return Err(reason);
+        }
+    };
+    let target = svc
+        .nodes
+        .resolve_host(host)
+        .map_err(|code| format!("host `{host}` unavailable: {code:?}"))?;
+    let result = svc
+        .nodes
+        .call_rpc(
+            &target.device_id,
+            build_rpc(auth.clone())?,
+            Some(&auth),
+            HOST_FILE_TIMEOUT,
+        )
+        .await
+        .map_err(|code| format!("host `{host}` {tool_name} failed: {code:?}"))?;
+    Ok((target, result))
+}
+
+/// The reply for a file RPC that brought no file. Never prints `result`: it
+/// may hold one.
+fn unexpected_file_result(
+    tool_name: &str,
+    target: &protocol::HostSummary,
+    result: protocol::NodeRpcResult,
+) -> Reply {
+    let message = match result {
+        protocol::NodeRpcResult::Error { code, message } => format!("{code:?}: {message}"),
+        _ => format!(
+            "host `{}` sent an unusable answer to {tool_name}",
+            target.name
+        ),
+    };
+    Reply::Error { message }
 }
 
 #[allow(clippy::too_many_arguments)]

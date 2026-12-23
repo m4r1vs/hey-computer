@@ -415,7 +415,7 @@ pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn text_mime_for_path(path: &Path) -> &'static str {
+pub(crate) fn text_mime_for_path(path: &Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

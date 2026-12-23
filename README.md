@@ -218,10 +218,10 @@ lets it start an application for you also lets it start a command outside the se
 In server mode a request arrives with one of three trust levels. The **local socket** has full
 access and is the only one that may mint tokens or revoke devices. An **mTLS device** can use the
 assistant in the role it was enrolled with; automated and restricted turns can never make a host
-node run a command, which the server and the node both check. A **sandbox caller** holds a token
-for one coding session and may ask and read its own status. A browser session has no path to the
-agent. The coding sandbox is a prototype, and a host node's `exec` runs commands as the node's
-user.
+node run a command or read or write a file, which the server and the node both check. A **sandbox
+caller** holds a token for one coding session and may ask and read its own status. A browser
+session has no path to the agent. The coding sandbox is a prototype, and a host node runs commands
+and opens files as the node's user.
 
 ## What is kept, and where
 

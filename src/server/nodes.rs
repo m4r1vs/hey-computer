@@ -536,21 +536,17 @@ impl NodeRegistry {
         let event_type = rpc_event_type(&rpc);
 
         // Server-side SEC-4: privileged host capabilities require an interactive
-        // human Thread turn with a valid turn_id (and Exec never accepts direct
-        // non-turn CLI coding auth).
-        if rpc_requires_human_thread(&rpc) {
-            let ctx_ok = match &rpc {
-                NodeRpc::Exec { .. } => auth_context.is_some_and(is_human_exec_auth),
-                _ => auth_context.is_some_and(is_human_thread_auth),
-            };
+        // human Thread turn with a valid turn_id (and Exec and the file RPCs
+        // never accept direct non-turn CLI coding auth).
+        let auth_check: Option<fn(&NodeExecAuth) -> bool> = match rpc_required_auth(&rpc) {
+            RequiredAuth::None => None,
+            RequiredAuth::HumanThread => Some(is_human_thread_auth),
+            RequiredAuth::HumanExec => Some(is_human_exec_auth),
+        };
+        if let Some(is_valid) = auth_check {
+            let ctx_ok = auth_context.is_some_and(is_valid);
             let embedded_ok = match rpc_embedded_auth(&rpc) {
-                Some(auth) => {
-                    let valid = match &rpc {
-                        NodeRpc::Exec { .. } => is_human_exec_auth(auth),
-                        _ => is_human_thread_auth(auth),
-                    };
-                    valid && auth_context.is_some_and(|ctx| ctx == auth)
-                }
+                Some(auth) => is_valid(auth) && auth_context.is_some_and(|ctx| ctx == auth),
                 None => true,
             };
             if !ctx_ok || !embedded_ok {
@@ -665,6 +661,10 @@ impl NodeRegistry {
                 meta["stdout_bytes"] = serde_json::json!(stdout.len());
                 meta["stderr_bytes"] = serde_json::json!(stderr.len());
                 meta["truncated"] = serde_json::json!(truncated);
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::FileData { size, .. } | NodeRpcResult::FileWritten { size, .. }) => {
+                meta["bytes"] = serde_json::json!(size);
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
             Ok(NodeRpcResult::CodingStarted { conv_id, .. }) => {
@@ -1089,6 +1089,11 @@ pub(crate) fn exec_command_metadata(command: &str) -> (String, String) {
     (argv0_clean, sha)
 }
 
+/// What audit entries hold instead of a file path.
+pub(crate) fn path_sha256(path: &str) -> String {
+    hex::encode(Sha256::digest(path.as_bytes()))
+}
+
 /// Strip control characters (including newlines), trim, and bound char count.
 pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     raw.chars()
@@ -1122,9 +1127,14 @@ fn sort_summaries(list: &mut [HostSummary]) {
     });
 }
 
+/// The auth an RPC carries for the node's own check. No `_` arm here and in
+/// [`rpc_required_auth`]: a new RPC must not compile until it is classified,
+/// or it would skip `SEC-4` silently.
 fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
     match rpc {
         NodeRpc::Exec { auth, .. }
+        | NodeRpc::ReadFile { auth, .. }
+        | NodeRpc::WriteFile { auth, .. }
         | NodeRpc::CodingStart { auth, .. }
         | NodeRpc::CodingSend { auth, .. }
         | NodeRpc::CodingAnswer { auth, .. }
@@ -1136,7 +1146,14 @@ fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
         | NodeRpc::PhoneDevice { auth, .. }
         | NodeRpc::PhoneNotifications { auth, .. }
         | NodeRpc::PhoneUi { auth, .. } => Some(auth),
-        _ => None,
+        NodeRpc::GatherContext { .. }
+        | NodeRpc::Present { .. }
+        | NodeRpc::DismissNotification { .. }
+        | NodeRpc::ClipboardCopy { .. }
+        | NodeRpc::OpenUrl { .. }
+        | NodeRpc::OpenViewer { .. }
+        | NodeRpc::CodingDiscover { .. }
+        | NodeRpc::CodingCheckRepo { .. } => None,
     }
 }
 
@@ -1147,25 +1164,42 @@ fn actor_label(actor: Actor) -> &'static str {
     }
 }
 
-fn rpc_requires_human_thread(rpc: &NodeRpc) -> bool {
-    matches!(
-        rpc,
-        NodeRpc::Exec { .. }
-            | NodeRpc::ClipboardCopy { .. }
-            | NodeRpc::OpenUrl { .. }
-            | NodeRpc::OpenViewer { .. }
-            | NodeRpc::CodingStart { .. }
-            | NodeRpc::CodingSend { .. }
-            | NodeRpc::CodingAnswer { .. }
-            | NodeRpc::CodingTakeover { .. }
-            | NodeRpc::CodingHandback { .. }
-            | NodeRpc::CodingStop { .. }
-            | NodeRpc::CodingOutput { .. }
-            | NodeRpc::PhoneClock { .. }
-            | NodeRpc::PhoneDevice { .. }
-            | NodeRpc::PhoneNotifications { .. }
-            | NodeRpc::PhoneUi { .. }
-    )
+/// Who may cause an RPC (`SEC-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredAuth {
+    /// Anyone who reaches the registry.
+    None,
+    /// [`is_human_thread_auth`]: also a coding request a person made directly.
+    HumanThread,
+    /// [`is_human_exec_auth`]: only a running turn.
+    HumanExec,
+}
+
+fn rpc_required_auth(rpc: &NodeRpc) -> RequiredAuth {
+    match rpc {
+        NodeRpc::Exec { .. } | NodeRpc::ReadFile { .. } | NodeRpc::WriteFile { .. } => {
+            RequiredAuth::HumanExec
+        }
+        NodeRpc::ClipboardCopy { .. }
+        | NodeRpc::OpenUrl { .. }
+        | NodeRpc::OpenViewer { .. }
+        | NodeRpc::CodingStart { .. }
+        | NodeRpc::CodingSend { .. }
+        | NodeRpc::CodingAnswer { .. }
+        | NodeRpc::CodingTakeover { .. }
+        | NodeRpc::CodingHandback { .. }
+        | NodeRpc::CodingStop { .. }
+        | NodeRpc::CodingOutput { .. }
+        | NodeRpc::PhoneClock { .. }
+        | NodeRpc::PhoneDevice { .. }
+        | NodeRpc::PhoneNotifications { .. }
+        | NodeRpc::PhoneUi { .. } => RequiredAuth::HumanThread,
+        NodeRpc::GatherContext { .. }
+        | NodeRpc::Present { .. }
+        | NodeRpc::DismissNotification { .. }
+        | NodeRpc::CodingDiscover { .. }
+        | NodeRpc::CodingCheckRepo { .. } => RequiredAuth::None,
+    }
 }
 
 fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
@@ -1177,6 +1211,8 @@ fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
         NodeRpc::OpenUrl { .. } => "node.open_url",
         NodeRpc::OpenViewer { .. } => "node.open_viewer",
         NodeRpc::Exec { .. } => "node.exec",
+        NodeRpc::ReadFile { .. } => "node.read_file",
+        NodeRpc::WriteFile { .. } => "node.write_file",
         NodeRpc::CodingStart { .. } => "node.coding_start",
         NodeRpc::CodingSend { .. } => "node.coding_send",
         NodeRpc::CodingAnswer { .. } => "node.coding_answer",
@@ -1202,6 +1238,8 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
         NodeRpc::OpenUrl { .. } => caps.open_url,
         NodeRpc::OpenViewer { .. } => caps.open_viewer,
         NodeRpc::Exec { .. } => caps.exec,
+        NodeRpc::ReadFile { .. } => caps.file_read,
+        NodeRpc::WriteFile { .. } => caps.file_write,
         NodeRpc::CodingStart { .. }
         | NodeRpc::CodingSend { .. }
         | NodeRpc::CodingAnswer { .. }
@@ -1222,8 +1260,8 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
 }
 
 /// Metadata-only JSON summary for `audit_log` (never contains command args,
-/// stdout/stderr, clipboard text, viewer markdown, URL queries, prompts,
-/// answers, or coding outputs).
+/// stdout/stderr, file paths or contents, clipboard text, viewer markdown, URL
+/// queries, prompts, answers, or coding outputs).
 fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
     match rpc {
         NodeRpc::Exec { command, .. } => {
@@ -1233,6 +1271,23 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 "cmd_sha256": cmd_sha256,
             })
         }
+        NodeRpc::ReadFile { path, .. } => serde_json::json!({
+            "path_sha256": path_sha256(path),
+        }),
+        NodeRpc::WriteFile {
+            path,
+            data_base64,
+            overwrite,
+            create_dirs,
+            mode,
+            ..
+        } => serde_json::json!({
+            "path_sha256": path_sha256(path),
+            "bytes": data_base64.decoded_len(),
+            "overwrite": overwrite,
+            "create_dirs": create_dirs,
+            "mode": mode.map(|m| format!("{m:04o}")),
+        }),
         NodeRpc::OpenUrl { url } => {
             let parsed = url::Url::parse(url).ok();
             serde_json::json!({
@@ -1547,6 +1602,8 @@ mod tests {
             phone_notifications: false,
             phone_ui: false,
             phone_notify: false,
+            file_read: true,
+            file_write: true,
         }
     }
 
@@ -1940,6 +1997,8 @@ mod tests {
             phone_notifications: true,
             phone_ui: true,
             phone_notify: true,
+            file_read: true,
+            file_write: true,
         };
         reg.update_presence(
             "mob-a",

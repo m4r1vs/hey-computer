@@ -1399,7 +1399,7 @@ fn wrap_untrusted_block(
     format!("{open}\n{trimmed}\n</untrusted_browser_context>")
 }
 
-fn resolve_artifacts_dir(config: &Config) -> Result<PathBuf> {
+pub(crate) fn resolve_artifacts_dir(config: &Config) -> Result<PathBuf> {
     let dir = match std::env::var_os("HEY_COMPUTER_ARTIFACTS_DIR").filter(|v| !v.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => config.state_dir()?.join("artifacts"),

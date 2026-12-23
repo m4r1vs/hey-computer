@@ -67,6 +67,43 @@ pub const MAX_REQUEST_LINE: usize = 24 * 1024 * 1024;
 /// [`MAX_REQUEST_LINE`] permits larger inline binary attachments.
 pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 
+/// Largest file `host_read_file` and `host_push_file` transfer, in raw bytes.
+/// The host node, the server and `mcp-hosts` each check it.
+pub const MAX_HOST_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+// A file travels as base64 in one line or frame, next to a path and its auth.
+const _: () = assert!(base64_len(MAX_HOST_FILE_BYTES) + 64 * 1024 < MAX_REQUEST_LINE);
+
+/// Length of `raw` bytes in padded base64.
+pub const fn base64_len(raw: usize) -> usize {
+    raw.div_ceil(3) * 4
+}
+
+/// Base64 file contents on the wire: a plain JSON string whose `Debug` shows
+/// only its length, so that no `{:?}` of a request, reply or node result can
+/// put a file into a log or an error message.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct Base64Data(pub String);
+
+impl Base64Data {
+    pub fn encode(bytes: &[u8]) -> Self {
+        Self(crate::attachments::base64_encode(bytes))
+    }
+
+    /// Size of the decoded contents, without decoding them.
+    pub fn decoded_len(&self) -> usize {
+        let unpadded = self.0.trim_end_matches('=').len();
+        unpadded / 4 * 3 + (unpadded % 4 * 3) / 4
+    }
+}
+
+impl std::fmt::Debug for Base64Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} base64 bytes>", self.0.len())
+    }
+}
+
 /// Version advertised in [`WsServerFrame::Hello`].
 pub const WS_PROTOCOL_VERSION: u32 = 2;
 
@@ -1004,6 +1041,30 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
+    /// Internal `mcp-hosts`: read one file from a connected host node (`SEC-4`).
+    HostReadFile {
+        host: String,
+        /// Absolute or `~/` path on the host.
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
+    /// Internal `mcp-hosts`: write one file on a connected host node (`SEC-4`).
+    HostPushFile {
+        host: String,
+        /// Absolute or `~/` path on the host.
+        path: String,
+        data_base64: Base64Data,
+        #[serde(default, skip_serializing_if = "is_false")]
+        overwrite: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        create_dirs: bool,
+        /// Permission bits, at most `0o777`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
     /// Internal `mcp-hosts`: present a notification (optionally spoken) on a host node.
     HostPresent {
         host: String,
@@ -1136,6 +1197,8 @@ impl Request {
             Self::HostList { .. } => "host_list",
             Self::HostProbeContext { .. } => "host_probe_context",
             Self::HostExec { .. } => "host_exec",
+            Self::HostReadFile { .. } => "host_read_file",
+            Self::HostPushFile { .. } => "host_push_file",
             Self::HostPresent { .. } => "host_present",
             Self::HostClipboardCopy { .. } => "host_clipboard_copy",
             Self::HostOpenUrl { .. } => "host_open_url",
@@ -1439,6 +1502,23 @@ pub enum Reply {
         truncated: bool,
         duration_ms: u64,
     },
+    HostFileData {
+        host: String,
+        device_id: String,
+        /// The path the host opened, with `~/` expanded.
+        path: String,
+        size: u64,
+        sha256: String,
+        data_base64: Base64Data,
+    },
+    HostFileWritten {
+        host: String,
+        device_id: String,
+        /// The path the host wrote, with `~/` expanded.
+        path: String,
+        size: u64,
+        sha256: String,
+    },
     PhoneResult {
         device_id: String,
         device_name: String,
@@ -1486,6 +1566,10 @@ pub struct NodeCapabilities {
     pub phone_ui: bool,
     #[serde(default)]
     pub phone_notify: bool,
+    #[serde(default)]
+    pub file_read: bool,
+    #[serde(default)]
+    pub file_write: bool,
 }
 
 impl NodeCapabilities {
@@ -1507,6 +1591,8 @@ impl NodeCapabilities {
             (self.phone_notifications, "phone_notifications"),
             (self.phone_ui, "phone_ui"),
             (self.phone_notify, "phone_notify"),
+            (self.file_read, "file_read"),
+            (self.file_write, "file_write"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1539,6 +1625,8 @@ impl NodeCapabilities {
                 "phone_notifications" => caps.phone_notifications = true,
                 "phone_ui" => caps.phone_ui = true,
                 "phone_notify" => caps.phone_notify = true,
+                "file_read" => caps.file_read = true,
+                "file_write" => caps.file_write = true,
                 _ => {}
             }
         }
@@ -1562,6 +1650,8 @@ impl NodeCapabilities {
             phone_notifications: self.phone_notifications && other.phone_notifications,
             phone_ui: self.phone_ui && other.phone_ui,
             phone_notify: self.phone_notify && other.phone_notify,
+            file_read: self.file_read && other.file_read,
+            file_write: self.file_write && other.file_write,
         }
     }
 
@@ -1583,6 +1673,8 @@ impl NodeCapabilities {
                 phone_notifications: false,
                 phone_ui: false,
                 phone_notify: false,
+                file_read: true,
+                file_write: true,
             },
             crate::store::DeviceRole::Mobile => Self {
                 clipboard_copy: true,
@@ -1611,8 +1703,8 @@ pub struct NodePresence {
     pub capabilities: NodeCapabilities,
 }
 
-/// Execution provenance carried by privileged [`NodeRpc::Exec`] and mutating
-/// `NodeRpc::Coding*` calls so both the server and host node can independently
+/// Execution provenance carried by privileged [`NodeRpc::Exec`], file and
+/// mutating `NodeRpc::Coding*` calls so both the server and host node can independently
 /// enforce `SEC-4`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2084,6 +2176,23 @@ pub enum NodeRpc {
         timeout_secs: Option<u64>,
         auth: NodeExecAuth,
     },
+    /// Read one regular file of at most [`MAX_HOST_FILE_BYTES`].
+    ReadFile {
+        path: String,
+        auth: NodeExecAuth,
+    },
+    /// Write one file of at most [`MAX_HOST_FILE_BYTES`].
+    WriteFile {
+        path: String,
+        data_base64: Base64Data,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        create_dirs: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
+        auth: NodeExecAuth,
+    },
     CodingStart {
         session_id: String,
         cli: String,
@@ -2191,6 +2300,17 @@ pub enum NodeRpcResult {
         stderr: String,
         truncated: bool,
         duration_ms: u64,
+    },
+    FileData {
+        path: String,
+        size: u64,
+        sha256: String,
+        data_base64: Base64Data,
+    },
+    FileWritten {
+        path: String,
+        size: u64,
+        sha256: String,
     },
     CodingStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3555,6 +3675,18 @@ mod tests {
                     lane: crate::store::Lane::Thread,
                 },
             },
+            NodeRpc::ReadFile {
+                path: "~/notes.txt".to_string(),
+                auth: NodeExecAuth::direct_human_coding(),
+            },
+            NodeRpc::WriteFile {
+                path: "/tmp/out.bin".to_string(),
+                data_base64: Base64Data::encode(b"\x00\x01"),
+                overwrite: true,
+                create_dirs: false,
+                mode: Some(0o600),
+                auth: NodeExecAuth::direct_human_coding(),
+            },
         ];
         for rpc in &rpcs {
             let encoded = serde_json::to_string(rpc).unwrap();
@@ -3566,6 +3698,17 @@ mod tests {
                 ambient_context: Some("time: 12:00".to_string()),
             },
             NodeRpcResult::Ok,
+            NodeRpcResult::FileData {
+                path: "/home/alice/notes.txt".to_string(),
+                size: 2,
+                sha256: "ab".to_string(),
+                data_base64: Base64Data::encode(b"hi"),
+            },
+            NodeRpcResult::FileWritten {
+                path: "/tmp/out.bin".to_string(),
+                size: 2,
+                sha256: "ab".to_string(),
+            },
             NodeRpcResult::ExecOutput {
                 exit_code: Some(0),
                 stdout: "hi\n".to_string(),
@@ -3688,6 +3831,20 @@ mod tests {
                 timeout_secs: Some(15),
                 caller_turn_id: Some(7),
             },
+            Request::HostReadFile {
+                host: "desk-node".to_string(),
+                path: "~/notes.txt".to_string(),
+                caller_turn_id: Some(7),
+            },
+            Request::HostPushFile {
+                host: "desk-node".to_string(),
+                path: "/tmp/out.bin".to_string(),
+                data_base64: Base64Data::encode(b"hi"),
+                overwrite: false,
+                create_dirs: true,
+                mode: Some(0o755),
+                caller_turn_id: None,
+            },
             Request::HostPresent {
                 host: "desk-node".to_string(),
                 title: "Notice".to_string(),
@@ -3729,11 +3886,47 @@ mod tests {
                 truncated: false,
                 duration_ms: 42,
             },
+            Reply::HostFileData {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                path: "/home/alice/notes.txt".to_string(),
+                size: 2,
+                sha256: "ab".to_string(),
+                data_base64: Base64Data::encode(b"hi"),
+            },
+            Reply::HostFileWritten {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                path: "/tmp/out.bin".to_string(),
+                size: 2,
+                sha256: "ab".to_string(),
+            },
         ];
         for rep in &host_replies {
             let encoded = serde_json::to_string(rep).unwrap();
             assert_eq!(&serde_json::from_str::<Reply>(&encoded).unwrap(), rep);
         }
+    }
+
+    #[test]
+    fn base64_data_is_a_plain_string_that_debug_never_prints() {
+        for raw in [&b""[..], b"a", b"ab", b"abc", b"abcd"] {
+            let data = Base64Data::encode(raw);
+            assert_eq!(data.0.len(), base64_len(raw.len()));
+            assert_eq!(data.decoded_len(), raw.len());
+        }
+
+        let data = Base64Data::encode(b"SECRET_FILE_CANARY");
+        assert_eq!(serde_json::to_value(&data).unwrap(), data.0.as_str());
+        let result = NodeRpcResult::FileData {
+            path: "/tmp/f".to_string(),
+            size: 18,
+            sha256: String::new(),
+            data_base64: data.clone(),
+        };
+        let printed = format!("{result:?}");
+        assert!(!printed.contains(&data.0), "{printed}");
+        assert!(printed.contains("<24 base64 bytes>"), "{printed}");
     }
 
     #[test]
@@ -3979,11 +4172,20 @@ mod tests {
         assert!(!mobile.exec);
         assert!(!mobile.tts);
         assert!(!mobile.coding);
+        assert!(!mobile.file_read);
+        assert!(!mobile.file_write);
 
         let host = NodeCapabilities::allowed_for_role(crate::store::DeviceRole::HostNode);
         assert!(host.exec);
         assert!(host.coding);
         assert!(host.present);
+        assert!(host.file_read);
+        assert!(host.file_write);
+        assert_eq!(NodeCapabilities::from_names(host.to_names()), host);
+
+        // A node older than a capability does not send it.
+        let older: NodeCapabilities = serde_json::from_str(r#"{"exec":true}"#).unwrap();
+        assert!(older.exec && !older.file_read && !older.file_write);
         assert!(!host.phone_clock);
         assert!(!host.phone_device);
         assert!(!host.phone_notifications);

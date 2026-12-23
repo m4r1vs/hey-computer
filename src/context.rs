@@ -3769,6 +3769,8 @@ fi
                     phone_notifications: false,
                     phone_ui: false,
                     phone_notify: false,
+                    file_read: true,
+                    file_write: true,
                 },
                 last_seen_at_ms: 1_700_000_000_000,
             })
