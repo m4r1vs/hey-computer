@@ -9,20 +9,18 @@
 
 use std::collections::HashMap;
 
-use pulldown_cmark::{CowStr, Event, Tag};
+use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
 use serde::Serialize;
 
 use crate::disarm::disarm_html;
 use crate::highlight::{TokenRun, highlight_lines_cached, strip_final_newline};
-use crate::html::is_runnable_lang;
 use crate::pieces::{CalloutKind, Piece, pieces};
 use crate::plain::inline_text;
 
-/// Everything nested deeper is shown without its container (and is lost if that
-/// is a list or a table without its items). The parser has no limit, and
-/// whoever walks the tree does so by recursion: a line of a thousand `>` would
-/// overflow the stack, which nothing can catch.
-const MAX_DEPTH: usize = 64;
+/// What is nested deeper keeps its text but not its containers. The parser has
+/// no limit, and whoever walks the tree does so by recursion: a line of a
+/// thousand `>` would overflow the stack, which nothing can catch.
+const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Document {
@@ -57,7 +55,6 @@ pub enum Block {
     },
     Code {
         lang: String,
-        runnable: bool,
         raw: String,
         lines: Vec<Vec<TokenRun>>,
     },
@@ -126,9 +123,10 @@ pub enum Inline {
         content: Vec<Inline>,
     },
     Image {
-        url: String,
+        /// Only for `http(s)`. A local file is on the machine that answered,
+        /// and other schemes are never shown.
+        url: Option<String>,
         alt: String,
-        remote: bool,
     },
     FootnoteRef {
         label: String,
@@ -146,7 +144,7 @@ pub(crate) fn build(markdown: &str, highlight: Highlight) -> Document {
     let safe_md = disarm_html(markdown);
     let mut builder = Builder {
         pieces: pieces(&safe_md).into_iter(),
-        depth: 0,
+        open: Vec::new(),
         footnotes: HashMap::new(),
         highlight,
     };
@@ -157,7 +155,8 @@ pub(crate) fn build(markdown: &str, highlight: Highlight) -> Document {
 
 struct Builder<'a> {
     pieces: std::vec::IntoIter<Piece<'a>>,
-    depth: usize,
+    /// The containers around the current piece, and whether each is kept.
+    open: Vec<bool>,
     footnotes: HashMap<CowStr<'a>, usize>,
     highlight: Highlight,
 }
@@ -167,34 +166,39 @@ impl<'a> Builder<'a> {
     fn next(&mut self) -> Option<Piece<'a>> {
         loop {
             let piece = self.pieces.next()?;
-            match piece {
+            match &piece {
                 Piece::Event(Event::Start(_))
                 | Piece::CalloutStart(_)
                 | Piece::ImageStart { .. } => {
-                    self.depth += 1;
-                    if self.depth <= MAX_DEPTH {
+                    // A list or table goes together with its items or cells.
+                    let levels = match &piece {
+                        Piece::Event(Event::Start(Tag::List(_))) => 2,
+                        Piece::Event(Event::Start(Tag::Table(_))) => 3,
+                        _ => 1,
+                    };
+                    let kept =
+                        self.open.last() != Some(&false) && self.open.len() + levels <= MAX_DEPTH;
+                    self.open.push(kept);
+                    if kept {
                         return Some(piece);
                     }
                 }
-                Piece::Event(Event::End(_)) | Piece::CalloutEnd => {
-                    self.depth -= 1;
-                    if self.depth < MAX_DEPTH {
+                Piece::Event(Event::End(end)) => {
+                    if self.open.pop() == Some(true) {
+                        return None;
+                    }
+                    if matches!(end, TagEnd::Paragraph | TagEnd::Item | TagEnd::TableCell) {
+                        return Some(Piece::Event(Event::SoftBreak));
+                    }
+                }
+                Piece::CalloutEnd => {
+                    if self.open.pop() == Some(true) {
                         return None;
                     }
                 }
                 _ => return Some(piece),
             }
         }
-    }
-
-    /// Go into the next item, row or cell of a list or table, if there is one.
-    fn enter_child(&mut self) -> bool {
-        while let Some(piece) = self.next() {
-            if matches!(piece, Piece::Event(Event::Start(_))) {
-                return true;
-            }
-        }
-        false
     }
 
     /// The blocks of a container, and whether one was an explicit paragraph:
@@ -235,7 +239,7 @@ impl<'a> Builder<'a> {
             Piece::Event(Event::Start(Tag::List(start))) => {
                 let mut items = Vec::new();
                 let mut tight = true;
-                while self.enter_child() {
+                while self.next().is_some() {
                     let checked = self.task_state();
                     let (blocks, explicit_paragraph) = self.blocks();
                     tight &= !explicit_paragraph;
@@ -256,16 +260,15 @@ impl<'a> Builder<'a> {
                 blocks: self.blocks().0,
             },
             Piece::Code { lang, raw } => Block::Code {
-                runnable: is_runnable_lang(&lang),
                 lines: (self.highlight)(&raw, &lang),
                 raw: strip_final_newline(&raw).to_string(),
                 lang,
             },
             Piece::Event(Event::Start(Tag::Table(alignments))) => {
                 let mut rows = Vec::new();
-                while self.enter_child() {
+                while self.next().is_some() {
                     let mut cells = Vec::new();
-                    while self.enter_child() {
+                    while self.next().is_some() {
                         cells.push(self.inlines());
                     }
                     rows.push(cells);
@@ -321,6 +324,12 @@ impl<'a> Builder<'a> {
                     Inline::Math { tex }
                 }
             }
+            // Flattened containers leave many in a row.
+            Piece::Event(Event::SoftBreak)
+                if matches!(out.last(), None | Some(Inline::SoftBreak)) =>
+            {
+                return;
+            }
             Piece::Event(Event::SoftBreak) => Inline::SoftBreak,
             Piece::Event(Event::HardBreak) => Inline::HardBreak,
             Piece::Event(Event::Start(Tag::Strong)) => Inline::Strong {
@@ -332,15 +341,21 @@ impl<'a> Builder<'a> {
             Piece::Event(Event::Start(Tag::Strikethrough)) => Inline::Strike {
                 content: self.inlines(),
             },
-            Piece::Event(Event::Start(Tag::Link { dest_url, .. })) => Inline::Link {
-                url: dest_url.into_string(),
-                content: self.inlines(),
-            },
+            Piece::Event(Event::Start(Tag::Link { dest_url, .. })) => {
+                let content = self.inlines();
+                match refused_image_alt(&dest_url, &content) {
+                    Some(alt) => Inline::Image { url: None, alt },
+                    None => Inline::Link {
+                        url: dest_url.into_string(),
+                        content,
+                    },
+                }
+            }
             Piece::ImageStart { target, .. } => Inline::Image {
-                url: target.url,
+                url: target.remote.then_some(target.url),
                 alt: inline_text(&self.inlines()),
-                remote: target.remote,
             },
+            Piece::RefusedImage { alt } => Inline::Image { url: None, alt },
             Piece::Event(Event::FootnoteReference(label)) => Inline::FootnoteRef {
                 number: self.footnote_number(&label),
                 label: label.into_string(),
@@ -373,6 +388,19 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// `disarm_html` has turned `![alt](javascript:…)` into `[image: alt](…)`, which
+/// the desktop shows as that link. Here it is an image that cannot be shown.
+fn refused_image_alt(url: &str, content: &[Inline]) -> Option<String> {
+    if ["http://", "https://"]
+        .iter()
+        .any(|web| url.starts_with(web))
+    {
+        return None;
+    }
+    let text = inline_text(content);
+    text.strip_prefix("image: ").map(str::to_string)
+}
+
 fn paragraph(mut content: Vec<Inline>) -> Block {
     match content.as_mut_slice() {
         [Inline::DisplayMath { tex }] => Block::Math {
@@ -396,6 +424,7 @@ impl From<pulldown_cmark::Alignment> for Alignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plain::plain_text;
 
     const GOLDEN: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -444,22 +473,62 @@ mod tests {
         assert_eq!(checked("- [x] a\n\n- [ ] b\n"), [Some(true), Some(false)]);
     }
 
-    /// On a stack as small as an Android thread's.
+    #[test]
+    fn only_web_images_keep_their_address() {
+        let image = |md: &str| match &parse(md).blocks[..] {
+            [Block::Paragraph { content }] => match &content[..] {
+                [Inline::Image { url, alt }] => (url.clone(), alt.clone()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        let web = "https://example.org/a.png";
+        assert_eq!(
+            image(&format!("![a *b*]({web})")),
+            (Some(web.to_string()), "a b".to_string())
+        );
+        for refused in [
+            "![a](/tmp/a.png)",
+            "![a](file:///tmp/a.png)",
+            "![a](/etc/passwd)",
+            "![a](javascript:x)",
+            "![a](data:image/png;base64,AA==)",
+        ] {
+            assert_eq!(image(refused), (None, "a".to_string()), "{refused}");
+        }
+    }
+
+    /// An Android thread has about 1 MB, and these are debug builds.
     #[test]
     fn deep_nesting_keeps_the_text_and_the_stack() {
         let run = || {
-            for open in [">", "- ", "*a ", "["] {
-                let md = format!("{}deep\n\nafter\n", open.repeat(5000));
-                let document = parse(&md);
-                let json = serde_json::to_string(&document).unwrap();
-                assert!(json.contains("deep"), "{open}");
+            let table = format!("{}| cell | other |\n", "> ".repeat(31))
+                + &format!("{}|---|---|\n", "> ".repeat(31));
+            let nested = |open: &str| format!("{}cell\n", open.repeat(5000));
+            for md in [
+                nested(">"),
+                nested("- "),
+                nested("1. "),
+                nested("> - "),
+                nested("*a "),
+                nested("["),
+                format!("{}cell{}\n", "*a **b ".repeat(2000), "** *".repeat(2000)),
+                table,
+            ] {
+                let md = md + "\nafter\n";
+                let json = serde_json::to_string(&parse(&md)).unwrap();
+                assert!(json.contains("cell"), "{json}");
                 assert!(json.ends_with(
                     r#"{"type":"paragraph","content":[{"type":"text","text":"after"}]}]}"#
                 ));
+                // `serde_json` reads at most 128 levels.
+                serde_json::from_str::<serde_json::Value>(&json).unwrap();
+                let text = plain_text(&md);
+                assert!(text.contains("cell") && text.ends_with("after"));
             }
         };
         std::thread::Builder::new()
-            .stack_size(512 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(run)
             .unwrap()
             .join()

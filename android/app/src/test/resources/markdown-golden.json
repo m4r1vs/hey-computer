@@ -290,7 +290,6 @@
     {
       "type": "code",
       "lang": "sh",
-      "runnable": true,
       "raw": "echo \"hi\" # greet",
       "lines": [
         [
@@ -389,30 +388,23 @@
         {
           "type": "image",
           "url": "https://example.org/picture.png",
-          "alt": "Remote image",
-          "remote": true
+          "alt": "Remote image"
         },
         {
           "type": "soft_break"
         },
         {
           "type": "image",
-          "url": "/tmp/picture.png",
-          "alt": "Local image",
-          "remote": false
+          "url": null,
+          "alt": "Local image"
         },
         {
           "type": "soft_break"
         },
         {
-          "type": "link",
-          "url": "ftp://example.org/picture.png",
-          "content": [
-            {
-              "type": "text",
-              "text": "image: Refused"
-            }
-          ]
+          "type": "image",
+          "url": null,
+          "alt": "Refused"
         }
       ]
     },

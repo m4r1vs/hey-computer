@@ -31,14 +31,7 @@ pub struct MathLayout {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MathItem {
     /// `x` and `y` are where the glyph's origin goes, `size` is its font size.
-    Glyph {
-        id: u16,
-        x: f32,
-        y: f32,
-        size: f32,
-        /// Flipped about the middle of its advance.
-        mirrored: bool,
-    },
+    Glyph { id: u16, x: f32, y: f32, size: f32 },
     /// A filled rectangle from its top left corner.
     Rule {
         x: f32,
@@ -50,7 +43,7 @@ pub enum MathItem {
 
 /// Deeper formulas are refused: `formulary` recurses, and a stack overflow
 /// cannot be caught.
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 32;
 
 pub fn layout_math(tex: &str, display: bool) -> Option<MathLayout> {
     let mut source = mathml(tex, display)?;
@@ -150,14 +143,14 @@ fn layout_without_tables(mathml: &str, tables: &[MathLayout]) -> Option<MathLayo
                 x,
                 y,
                 size,
-                mirrored,
+                // Only right-to-left math is, which TeX never becomes.
+                mirrored: false,
                 ..
             } => items.push(MathItem::Glyph {
                 id: id.0,
                 x,
                 y,
                 size,
-                mirrored,
             }),
             Item::Rule { x, y, w, h, .. } => items.push(MathItem::Rule {
                 x,
@@ -192,18 +185,11 @@ fn layout_without_tables(mathml: &str, tables: &[MathLayout]) -> Option<MathLayo
 impl MathItem {
     fn moved(&self, dx: f32, dy: f32, scale: f32) -> Self {
         match *self {
-            Self::Glyph {
-                id,
-                x,
-                y,
-                size,
-                mirrored,
-            } => Self::Glyph {
+            Self::Glyph { id, x, y, size } => Self::Glyph {
                 id,
                 x: dx + x * scale,
                 y: dy + y * scale,
                 size: size * scale,
-                mirrored,
             },
             Self::Rule {
                 x,
@@ -474,23 +460,24 @@ mod tests {
         }
     }
 
-    /// On a stack as small as an Android thread's.
+    /// An Android thread has about 1 MB, and these are debug builds.
     #[test]
     fn deep_nesting_is_refused_before_it_overflows_the_stack() {
         let run = || {
             for (open, close) in [("{", "}"), (r"\sqrt{", "}"), ("x^{", "}")] {
                 let tex = format!("{}x{}", open.repeat(5000), close.repeat(5000));
                 assert_eq!(layout_math(&tex, true), None, "{open}");
-                let tex = format!("{}x{}", open.repeat(20), close.repeat(20));
-                assert!(layout_math(&tex, true).is_some(), "{open}");
+                let tex = format!("{}x{}", open.repeat(10), close.repeat(10));
+                let layout = layout_math(&tex, true).expect(open);
+                serde_json::to_string(&layout).unwrap();
                 // Up to the limit, wherever it is for this command.
-                for n in 21..=MAX_DEPTH {
+                for n in 11..=MAX_DEPTH {
                     layout_math(&format!("{}x{}", open.repeat(n), close.repeat(n)), true);
                 }
             }
         };
         std::thread::Builder::new()
-            .stack_size(512 * 1024)
+            .stack_size(1024 * 1024)
             .spawn(run)
             .unwrap()
             .join()

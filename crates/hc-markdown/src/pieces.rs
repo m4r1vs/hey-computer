@@ -33,6 +33,10 @@ pub(crate) enum Piece<'a> {
         tex: CowStr<'a>,
         display: bool,
     },
+    /// An image that may not be shown.
+    RefusedImage {
+        alt: String,
+    },
     /// Closed by an `Event(End(TagEnd::Image))`, with the alt text between.
     ImageStart {
         target: ImageTarget,
@@ -127,11 +131,9 @@ pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
                         }
                         i += 1;
                     }
-                    let label = match alt.trim() {
-                        "" => "[image]".to_string(),
-                        alt => format!("[image: {alt}]"),
-                    };
-                    out.push(Piece::Event(Event::Text(label.into())));
+                    out.push(Piece::RefusedImage {
+                        alt: alt.trim().to_string(),
+                    });
                 }
             }
             Event::InlineMath(tex) => out.push(Piece::Math {

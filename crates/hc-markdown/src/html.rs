@@ -15,7 +15,7 @@ use crate::pieces::{CalloutKind, ImageTarget, Piece, pieces};
 pub type CodeHighlightCache = HashMap<(String, String), String>;
 
 /// Whether a fenced code block language supports click-to-run in the viewer.
-pub(crate) fn is_runnable_lang(lang: &str) -> bool {
+fn is_runnable_lang(lang: &str) -> bool {
     matches!(lang, "sh" | "bash" | "zsh" | "shell" | "python" | "py")
 }
 
@@ -63,6 +63,8 @@ fn render_markdown_inner(
             Event::Html(block.into())
         }
         Piece::Math { tex, display } => Event::Html(render_math(&tex, display).into()),
+        Piece::RefusedImage { alt } if alt.is_empty() => Event::Text("[image]".into()),
+        Piece::RefusedImage { alt } => Event::Text(format!("[image: {alt}]").into()),
         Piece::ImageStart { target, title } => Event::Start(Tag::Image {
             link_type: LinkType::Inline,
             dest_url: image_src(target, interactive).into(),

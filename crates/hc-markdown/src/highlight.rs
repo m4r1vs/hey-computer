@@ -122,14 +122,28 @@ pub(crate) fn strip_final_newline(code: &str) -> &str {
 
 /// The token runs of each line. Empty code is one empty line.
 fn highlight_lines(code: &str, lang: &str) -> Lines {
-    let ss = syntax_set();
-    let mut parse_state = ParseState::new(resolve_syntax(ss, lang));
-    let mut scope_stack = ScopeStack::new();
-
     let code = strip_final_newline(code);
     if code.is_empty() {
         return vec![Vec::new()];
     }
+    // Before the grammars are loaded, which takes tens of milliseconds and
+    // megabytes that an answer without code never needs.
+    if matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "" | "text" | "txt" | "plain"
+    ) {
+        return LinesWithEndings::from(code)
+            .map(|line| {
+                let mut runs = Vec::new();
+                push_run(&mut runs, Token::Fg, strip_line_ending(line));
+                runs
+            })
+            .collect();
+    }
+
+    let ss = syntax_set();
+    let mut parse_state = ParseState::new(resolve_syntax(ss, lang));
+    let mut scope_stack = ScopeStack::new();
 
     let mut lines = Vec::new();
     for raw_line in LinesWithEndings::from(code) {
@@ -167,6 +181,8 @@ type Lines = Vec<Vec<TokenRun>>;
 static LINE_CACHE: Mutex<Vec<((String, String), Lines)>> = Mutex::new(Vec::new());
 
 const LINE_CACHE_BLOCKS: usize = 64;
+/// Of code. The runs take several times that.
+const LINE_CACHE_BYTES: usize = 256 * 1024;
 
 /// [`highlight_lines`], remembering the last blocks for the whole process. A
 /// streamed answer is parsed again every few words, and highlighting costs far
@@ -185,10 +201,11 @@ pub(crate) fn highlight_lines_cached(code: &str, lang: &str) -> Lines {
     let (key, lines) =
         hit.unwrap_or_else(|| ((lang.into(), code.into()), highlight_lines(code, lang)));
     let mut cache = lock();
-    if cache.len() >= LINE_CACHE_BLOCKS {
-        cache.remove(0);
-    }
     cache.push((key, lines.clone()));
+    let mut bytes: usize = cache.iter().map(|((_, code), _)| code.len()).sum();
+    while cache.len() > LINE_CACHE_BLOCKS || bytes > LINE_CACHE_BYTES {
+        bytes -= cache.remove(0).0.1.len();
+    }
     lines
 }
 
@@ -214,10 +231,6 @@ fn strip_line_ending(s: &str) -> &str {
 
 fn resolve_syntax<'a>(ss: &'a SyntaxSet, raw_lang: &str) -> &'a SyntaxReference {
     let token = raw_lang.trim().to_ascii_lowercase();
-    if token.is_empty() || token == "text" || token == "txt" || token == "plain" {
-        return ss.find_syntax_plain_text();
-    }
-
     let candidates: &[&str] = match token.as_str() {
         "rs" | "rust" => &["rs", "Rust"],
         "nix" => &["nix", "Nix"],

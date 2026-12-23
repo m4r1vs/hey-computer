@@ -586,11 +586,21 @@
           dontFixup = true;
         });
 
-        fmt =
+        fmt = let
+          rust = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./src
+              ./tests
+              ./crates
+              (pkgs.lib.fileset.maybeMissing ./android/native/src)
+            ];
+          };
+        in
           pkgs.runCommand "hey-computer-fmt" {
             nativeBuildInputs = [pkgs.rustfmt pkgs.alejandra];
           } ''
-            find ${./src} ${./tests} ${./crates} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
+            find ${rust} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
             alejandra --check --quiet ${./flake.nix} ${./nix}
             touch $out
           '';
