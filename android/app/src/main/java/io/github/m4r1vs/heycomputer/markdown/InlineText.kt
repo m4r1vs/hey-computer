@@ -125,7 +125,10 @@ internal fun layOutInline(
     style: TextStyle,
     markdown: MarkdownContext,
     uppercase: Boolean = false,
-): InlineLayout = InlineBuilder(style, markdown, uppercase).apply { append(content) }.build()
+): InlineLayout {
+    val shown = if (content.parts() > MOST_PARTS) listOf(Inline.Text(content.text())) else content
+    return InlineBuilder(style, markdown, uppercase, shown.isLong()).apply { append(shown) }.build()
+}
 
 /** The number of a footnote, as it stands above its text. */
 internal fun superscript(text: String, style: TextStyle, markdown: MarkdownContext): InlineLayout =
@@ -145,6 +148,10 @@ internal const val LAYOUT_HYPHEN = "-\u200B"
 
 /** The advance of [PAD] in Reforma, in em. */
 private const val PAD_ADVANCE = 0.6f
+
+/** Reforma has no arrows, and those Android puts in are smaller and lower than a browser's. */
+private val ARROWS = '\u2190'..'\u21FF'
+private val ARROW_STYLE = SpanStyle(fontFamily = JetBrainsMonoFontFamily)
 
 /** Distances from the baseline to the top and bottom of a line, in CSS pixels. */
 private class LineBox(val above: Float, val below: Float)
@@ -167,8 +174,12 @@ private class InlineBuilder(
     private val style: TextStyle,
     private val markdown: MarkdownContext,
     private val uppercase: Boolean,
+    private val isLong: Boolean = false,
 ) {
     private val theme = markdown.theme
+
+    /** Headings have lines of one height, whatever is in them, and long text has no time for it. */
+    private val fitLines = !isLong && style.lineHeightStyle?.mode != LineHeightStyle.Mode.Fixed
     private val out = AnnotatedString.Builder()
     private val content = mutableMapOf<String, InlineTextContent>()
     private val boxes = mutableListOf<InlineBox>()
@@ -221,7 +232,11 @@ private class InlineBuilder(
     private fun appendText(text: String) {
         for (char in if (uppercase) text.uppercase(Locale.ROOT) else text) {
             val isSpace = char == ' ' || char == '\n' || char == '\t' || char == '\r'
-            if (!isSpace) out.append(char) else if (!endsWithSpace) out.append(' ')
+            when {
+                char in ARROWS && !isLong -> out.withStyle(ARROW_STYLE) { append(char) }
+                !isSpace -> out.append(char)
+                !endsWithSpace -> out.append(' ')
+            }
             endsWithSpace = isSpace
         }
     }
@@ -353,8 +368,7 @@ private class InlineBuilder(
      * placeholders without width push it up from the baseline and down from the top of the letters.
      */
     private fun fit(box: LineBox) {
-        // Headings have lines of one height, whatever is in them.
-        if (style.lineHeightStyle?.mode == LineHeightStyle.Mode.Fixed) return
+        if (!fitLines) return
         if (box.above - line.above < 0.3f && box.below - line.below < 0.3f) return
         if (firstTallLine < 0) firstTallLine = out.length
         val above = max(box.above, line.above) / fontSize
