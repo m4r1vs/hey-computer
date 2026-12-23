@@ -17,10 +17,16 @@
 //!   everything later for that task is dropped.
 //! - A task belongs to its turn. The conductor calls `cancel_for_turns` when a
 //!   turn has finished, with whatever outcome, or runs its request anew.
-//!   Besides that, only a tool call that nobody waits for any more and the
-//!   end of the daemon cancel a task. A cancelled task is over here at once.
-//!   The node is told until it has answered, also after a reconnect: a cancel
-//!   is idempotent there, and may overtake its start.
+//!   Besides that, only a tool call that nobody waits for any more cancels a
+//!   task. A cancelled task is over here at once. The node is told until it
+//!   has answered, also after a reconnect: a cancel is idempotent there, and
+//!   may overtake its start.
+//! - When the daemon stops, `shutdown` tells the nodes to stop their tasks
+//!   and ends none of them here. An end would wake the turn that waits for
+//!   it, and that turn would start a prompt about a cancelled task which the
+//!   conductor then cuts off. So from then on nothing from a node ends a task
+//!   either, and the conductor ends the turns when it stops: only its
+//!   `cancel` still ends a task here, and sends nothing more.
 //! - A start that got no answer may have reached the node, so it is cancelled
 //!   in the same way and not just forgotten. A call whose connection ended
 //!   while it waited got no answer either: `call_rpc` returns `Offline` for
@@ -518,6 +524,10 @@ impl HostAgentManager {
         let mut to_tell = Vec::new();
         {
             let mut state = self.state();
+            // Once the daemon stops, `shutdown` has told the nodes, over
+            // connections that are closing now: the task ends here, and
+            // nothing more is sent.
+            let tell = !state.closed;
             let now = Instant::now();
             for task_id in task_ids {
                 let Some(task) = state.tasks.get_mut(task_id) else {
@@ -532,12 +542,12 @@ impl HostAgentManager {
                 task.end
                     .send_replace(Some(Arc::new(HostTaskEnd::Cancelled)));
                 task.finished_at = Some(now);
-                task.cancel_owed = true;
+                task.cancel_owed = tell;
                 tracing::info!(
                     "host task {task_id}: cancelled after {:.1} s",
                     now.duration_since(task.started_at).as_secs_f64()
                 );
-                if !task.rpc_in_flight {
+                if tell && !task.rpc_in_flight {
                     task.rpc_in_flight = true;
                     task.last_rpc = now;
                     to_tell.push((task_id.clone(), task.device_id.clone(), task.auth.clone()));
@@ -640,6 +650,10 @@ impl HostAgentManager {
 
     /// News of a task from the node that `device_id` authenticated as.
     pub async fn on_event(&self, device_id: &str, task_id: &str, event: NodeAgentEvent) {
+        if self.state().closed {
+            // Also what a node says to the cancel of `shutdown`.
+            return;
+        }
         if let NodeAgentEvent::Progress { text } = &event {
             let progress = {
                 let mut state = self.state();
@@ -767,8 +781,11 @@ impl HostAgentManager {
     }
 
     /// Whether this call ended the task: `false` when it had ended already
-    /// or is forgotten.
+    /// or is forgotten, and once the daemon stops.
     fn finish_locked(state: &mut State, task_id: &str, end: HostTaskEnd) -> bool {
+        if state.closed {
+            return false;
+        }
         let Some(task) = state.tasks.get_mut(task_id) else {
             return false;
         };
@@ -842,7 +859,7 @@ impl HostAgentManager {
             tokio::time::sleep(self.timing().tick).await;
             self.look_at_tasks(None);
             let mut state = self.state();
-            if state.tasks.is_empty() {
+            if state.tasks.is_empty() || state.closed {
                 state.ticker_running = false;
                 return;
             }
@@ -858,6 +875,9 @@ impl HostAgentManager {
         let timing = self.timing();
         let devices: Vec<String> = {
             let state = self.state();
+            if state.closed {
+                return;
+            }
             let mut devices: Vec<String> = state
                 .tasks
                 .values()
@@ -991,26 +1011,20 @@ impl HostAgentManager {
     }
 
     /// The daemon stops: nobody will read a result any more. Tell the nodes
-    /// to stop what still runs, without waiting long for them.
+    /// to stop what still runs, without waiting long for them. The tasks stay
+    /// as they are here, and their turns asleep: see the module header.
     pub async fn shutdown(&self) {
         let running: Vec<(String, String, NodeExecAuth)> = {
             let mut state = self.state();
             state.closed = true;
-            let running = state
+            // The table stays too: a task that is gone counts as cancelled
+            // for whoever waits for it.
+            state
                 .tasks
                 .iter()
                 .filter(|(_, task)| task.finished_at.is_none() || task.cancel_owed)
                 .map(|(id, task)| (id.clone(), task.device_id.clone(), task.auth.clone()))
-                .collect();
-            for task in state.tasks.values() {
-                if task.finished_at.is_none() {
-                    task.end
-                        .send_replace(Some(Arc::new(HostTaskEnd::Cancelled)));
-                }
-            }
-            state.tasks.clear();
-            state.by_turn.clear();
-            running
+                .collect()
         };
         if running.is_empty() {
             return;

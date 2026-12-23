@@ -549,7 +549,8 @@ pub async fn serve_with_full_deps_ready_and_backends(
     // Closed at once, so a client that comes now is told the daemon is not
     // running instead of waiting on a socket nobody accepts from.
     drop(listener);
-    // Before the server stops: the nodes' connections carry the cancels.
+    // Before the server stops: the nodes' connections carry the cancels. No
+    // turn wakes by them. The conductor ends the turns below.
     host_agents.shutdown().await;
     let _ = server_shutdown_tx.send(true);
     if let Some(task) = server_task {

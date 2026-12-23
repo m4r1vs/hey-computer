@@ -322,15 +322,26 @@ impl ServerHarness {
         creds.device_id
     }
 
-    async fn stop(mut self) {
+    /// Tells the daemon to stop, and returns at once.
+    fn begin_stop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        let res = tokio::time::timeout(Duration::from_secs(10), self.task)
+    }
+
+    /// Waits until the daemon has stopped. Its files stay, for a test that
+    /// reads them afterwards and removes `dir` itself.
+    async fn stopped(&mut self) {
+        self.begin_stop();
+        let res = tokio::time::timeout(Duration::from_secs(10), &mut self.task)
             .await
             .expect("server shutdown timeout")
             .expect("server panicked");
         assert!(res.is_ok(), "server exited with error: {res:?}");
+    }
+
+    async fn stop(mut self) {
+        self.stopped().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -6207,6 +6218,106 @@ async fn a_node_that_no_longer_says_how_a_task_is_fails_it() {
 
     node.leave(&rig).await;
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_stops_a_host_task_and_does_not_wake_its_turn() {
+    let mut rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            yielding_turn("long job", "task slow"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+
+    let (turn_id, mut client) = rig.ask("long job").await;
+    let (rpc_id, task_id) = node.start().await;
+    node.answer(
+        rpc_id,
+        NodeRpcResult::AgentStarted {
+            reused_session: false,
+        },
+    )
+    .await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let prompts = |log: &str| log.lines().filter(|l| l.starts_with("prompt ")).count();
+    let before = prompts(&rig.server_log());
+    assert!(before > 0, "{}", rig.server_log());
+
+    // The daemon stops, and the node is told to stop the task. It reports
+    // the end of the task before it answers, so the server has heard of that
+    // end while it still stops.
+    rig.srv.begin_stop();
+    let (rpc_id, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.send(WsClientFrame::HostAgentEvent {
+        task_id: task_id.clone(),
+        event: Box::new(NodeAgentEvent::Cancelled),
+    })
+    .await;
+    node.answer(rpc_id, NodeRpcResult::Ok).await;
+
+    // The turn ends with the daemon, from where it was parked: the agent got
+    // no prompt about a cancelled task.
+    let seen = turn_end(&mut client).await;
+    assert_eq!(
+        seen.failure(),
+        (
+            hey_computer::protocol::FailReason::AgentDown,
+            "The daemon is shutting down."
+        )
+    );
+    rig.srv.stopped().await;
+    let log = rig.server_log();
+    assert_eq!(prompts(&log), before, "{log}");
+
+    let _ = std::fs::remove_dir_all(&rig.srv.dir);
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_does_not_wait_for_a_host_task_of_a_running_turn() {
+    let mut rig = HostAskRig::start(
+        vec![serde_json::json!({
+            "match": "one job",
+            "steps": [host_ask_step("task slow", serde_json::json!({}), true)]
+        })],
+        Vec::new(),
+    )
+    .await;
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+
+    // The call of the turn waits for the task, for up to two minutes.
+    let (turn_id, mut client) = rig.ask("one job").await;
+    let (rpc_id, task_id) = node.start().await;
+    node.answer(
+        rpc_id,
+        NodeRpcResult::AgentStarted {
+            reused_session: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        rig.wait_tasks(turn_id, 1).await,
+        std::slice::from_ref(&task_id)
+    );
+
+    rig.srv.begin_stop();
+    let (rpc_id, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.answer(rpc_id, NodeRpcResult::Ok).await;
+
+    let seen = turn_end(&mut client).await;
+    assert_eq!(
+        seen.failure().0,
+        hey_computer::protocol::FailReason::AgentDown
+    );
+    rig.srv.stopped().await;
+
+    let _ = std::fs::remove_dir_all(&rig.srv.dir);
 }
 
 #[tokio::test]
