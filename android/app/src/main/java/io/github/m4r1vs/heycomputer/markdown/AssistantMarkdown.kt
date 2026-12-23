@@ -122,10 +122,10 @@ internal fun MarkdownTree(document: MarkdownDocument, theme: MarkdownTheme, modi
 private fun rememberParsedMarkdown(markdown: String, streaming: Boolean): ParsedMarkdown? {
     val latest by rememberUpdatedState(markdown)
     val isStreaming by rememberUpdatedState(streaming)
-    val parsed by produceState<ParsedMarkdown?>(null) {
+    val parsed by produceState(remember { MarkdownDocuments.known(markdown) }) {
         snapshotFlow { latest }
             .parsedAtMostEvery({ if (isStreaming) PARSE_INTERVAL_MS else 0L }) { source ->
-                MarkdownNative.document(source)?.also { it.layOutFormulas() }
+                MarkdownDocuments.load(source, isStreaming)
             }
             .flowOn(Dispatchers.Default)
             .collect { value = it }

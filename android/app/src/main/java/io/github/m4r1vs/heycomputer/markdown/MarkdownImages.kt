@@ -27,6 +27,9 @@ internal object MarkdownImages {
     private const val MAX_PIXELS = 4_000_000.0
     private const val CACHE_BYTES = 32 * 1024 * 1024
 
+    /** Each load holds a whole file in memory, and an answer can name many. */
+    private val loading = Dispatchers.IO.limitedParallelism(3)
+
     private val client by lazy {
         OkHttpClient.Builder()
             .callTimeout(20, TimeUnit.SECONDS)
@@ -44,7 +47,7 @@ internal object MarkdownImages {
     suspend fun load(url: String): LoadedImage? {
         val address = imageAddress(url) ?: return null
         return try {
-            runInterruptible(Dispatchers.IO) { fetch(address)?.let(::decode) }
+            runInterruptible(loading) { fetch(address)?.let(::decode) }
                 ?.also { cache.put(url, it) }
         } catch (e: CancellationException) {
             throw e

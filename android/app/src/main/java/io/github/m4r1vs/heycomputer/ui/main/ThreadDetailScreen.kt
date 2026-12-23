@@ -81,6 +81,7 @@ import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
+import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
@@ -193,6 +194,9 @@ fun ThreadDetailScreen(
             isLoading = false
         }
     }
+
+    // The thread opens at its end, and is read upwards from there.
+    LaunchedEffect(turns) { MarkdownDocuments.preload(turns.map { it.answer }.asReversed()) }
 
     val matchingActiveTurn: ActiveTurnSnapshot? = activeTurn?.takeIf { snapshot ->
         when {
