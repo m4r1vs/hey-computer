@@ -215,7 +215,7 @@ private class InlineBuilder(
             }
             is Inline.Link -> appendLink(inline)
             is Inline.Image -> appendImage(inline)
-            is Inline.FootnoteRef -> withColor(theme.link) { appendSuperscript("${inline.number}") }
+            is Inline.FootnoteRef -> withColor(theme.accent) { appendSuperscript("${inline.number}") }
         }
     }
 
@@ -243,7 +243,7 @@ private class InlineBuilder(
 
     private fun appendLink(link: Inline.Link) {
         if (!isOpenableUrl(link.url)) {
-            withColor(theme.link) { append(link.content) }
+            withColor(theme.accent) { append(link.content) }
             return
         }
         val annotation = LinkAnnotation.Clickable(
@@ -252,7 +252,7 @@ private class InlineBuilder(
                 pressedStyle = SpanStyle(textDecoration = TextDecoration.Underline),
             ),
         ) { markdown.onLinkClick(link.url) }
-        out.withLink(annotation) { withColor(theme.link) { append(link.content) } }
+        out.withLink(annotation) { withColor(theme.accent) { append(link.content) } }
     }
 
     private fun appendCode(text: String) {

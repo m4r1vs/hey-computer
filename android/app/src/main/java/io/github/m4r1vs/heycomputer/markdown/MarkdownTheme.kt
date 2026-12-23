@@ -1,6 +1,7 @@
 package io.github.m4r1vs.heycomputer.markdown
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
@@ -25,7 +26,7 @@ import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 
 /*
  * The look of an answer: `assets/viewer.css` as `assets/macos-canvas.css` changes it. Numbers in the
- * markdown package are the ones of those files, in their units.
+ * markdown package are the ones of those files, in their units. Only the accent is Android's.
  */
 
 /** `html { font-size: 10pt }` */
@@ -45,7 +46,6 @@ internal val JetBrainsMonoFontFamily = FontFamily(
 data class MarkdownTheme(
     val isDark: Boolean,
     val accent: Color,
-    val link: Color,
 ) {
     private fun pick(light: Long, dark: Long) = Color(if (isDark) dark else light)
 
@@ -146,10 +146,9 @@ data class MarkdownTheme(
     )
 }
 
-/** [accent] marks quotes and the edges of cards. The defaults are those of the Mac viewer. */
+/** [accent] marks links, quotes and the edges of cards. The default is the colour chosen in the settings of Android. */
 @Composable
 fun rememberMarkdownTheme(
     isDark: Boolean = isSystemInDarkTheme(),
-    accent: Color = if (isDark) Color(0xFF4385BE) else Color(0xFF205EA6),
-    link: Color = if (isDark) Color(0xFF3AA99F) else Color(0xFF24837B),
-): MarkdownTheme = remember(isDark, accent, link) { MarkdownTheme(isDark, accent, link) }
+    accent: Color = MaterialTheme.colorScheme.primary,
+): MarkdownTheme = remember(isDark, accent) { MarkdownTheme(isDark, accent) }

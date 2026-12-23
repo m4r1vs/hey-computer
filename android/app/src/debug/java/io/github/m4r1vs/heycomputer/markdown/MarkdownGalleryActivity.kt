@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import java.io.File
 import kotlinx.coroutines.delay
 
@@ -42,29 +43,35 @@ class MarkdownGalleryActivity : ComponentActivity() {
         val stream = intent.getBooleanExtra("stream", false)
         val scroll = intent.getIntExtra("scroll", 0)
         setContent {
-            val theme = rememberMarkdownTheme(isDark)
-            val scrollState = rememberScrollState()
-            LaunchedEffect(scrollState.maxValue) { scrollState.scrollTo(scroll) }
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(theme.page)
-                    .systemBarsPadding()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = 20.dp),
-            ) {
-                when {
-                    tree != null -> MarkdownTree(tree, theme, Modifier.fillMaxWidth())
-                    stream -> StreamedMarkdown(text, theme)
-                    else -> AssistantMarkdown(
-                        text, streaming = false, Modifier.fillMaxWidth(), theme, selectable = true,
-                    )
-                }
+            HeyComputerTheme(darkTheme = isDark) {
+                Gallery(tree, text, rememberMarkdownTheme(isDark), stream, scroll)
             }
         }
     }
 
     private fun read(name: String): String? = File(filesDir, name).takeIf { it.isFile }?.readText()
+}
+
+@Composable
+private fun Gallery(tree: MarkdownDocument?, text: String, theme: MarkdownTheme, stream: Boolean, scroll: Int) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(scrollState.maxValue) { scrollState.scrollTo(scroll) }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(theme.page)
+            .systemBarsPadding()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 20.dp),
+    ) {
+        when {
+            tree != null -> MarkdownTree(tree, theme, Modifier.fillMaxWidth())
+            stream -> StreamedMarkdown(text, theme)
+            else -> AssistantMarkdown(
+                text, streaming = false, Modifier.fillMaxWidth(), theme, selectable = true,
+            )
+        }
+    }
 }
 
 @Composable
