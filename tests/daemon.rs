@@ -6092,6 +6092,246 @@ async fn an_automated_request_runs_concurrently_without_replacing_a_persons_runn
     h.stop().await;
 }
 
+fn automated_request(text: &str) -> Request {
+    with_ask(ask_request(text), |_, auto, _, _| *auto = true)
+}
+
+impl Harness {
+    /// The refusal of a coding request that names no turn, as the owner's
+    /// terminal sends it, or `None` when the request is let through. The
+    /// session does not exist: a request that passes the check fails after
+    /// it, with another message.
+    async fn coding_refusal(&self) -> Option<String> {
+        match ipc::request(
+            &self.socket,
+            &Request::CodingOutput {
+                id: "cs-absent".to_string(),
+                tail: None,
+            },
+        )
+        .await
+        .unwrap()
+        {
+            Reply::Error { message } => message.contains("SEC-4").then_some(message),
+            other => panic!("expected an error for a session that does not exist, got {other:?}"),
+        }
+    }
+
+    async fn cancel_turn(&self, id: u64) {
+        let reply = ipc::request(
+            &self.socket,
+            &Request::Cancel {
+                id: Some(id),
+                keep_coding: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, Reply::Cancelled { .. }), "{reply:?}");
+    }
+
+    async fn wait_thread_state(&self, turn_id: u64, state: ThreadRunState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = self.status().await;
+            if status
+                .active_threads
+                .iter()
+                .any(|t| t.turn_id == turn_id && t.status == state)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "turn {turn_id} did not become {state:?}: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A turn that is never taken out of the list of untrusted turns would keep
+/// the owner's coding requests refused until the daemon restarts. So: after
+/// each way an automated turn ends, a request passes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_coding_passes_again_however_an_automated_turn_ends() {
+    let script = r##"{
+      "turns": [
+        {"match": "held", "steps": [{"chunk": "working"}, "hang"]},
+        {"match": "crash", "steps": [{"chunk": "partial"}, {"exit": 3}]},
+        {"match": "wedged", "steps": ["hang_uninterruptible"]},
+        {"match": "quiet", "steps": [{"chunk": "NOTHING_TO_REPORT"}]}
+      ],
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |c| {
+        with_proxy(c);
+        c.threads.max_concurrent = 1;
+    })
+    .await;
+    assert_eq!(h.coding_refusal().await, None);
+
+    // It answers.
+    let (_, reply) = h.ask_with(&automated_request("plain")).await;
+    assert!(answer(&reply).ends_with("plain"), "{reply:?}");
+    assert_eq!(h.coding_refusal().await, None);
+
+    // Its answer is suppressed.
+    let mut quiet = automated_request("quiet");
+    if let Request::Ask { suppress_token, .. } = &mut quiet {
+        *suppress_token = Some("NOTHING_TO_REPORT".to_string());
+    }
+    let (_, reply) = h.ask_with(&quiet).await;
+    assert!(
+        matches!(
+            reply,
+            Reply::Answer {
+                suppressed: true,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(h.coding_refusal().await, None);
+
+    // One runs and one waits behind it. The one that waits is cancelled: the
+    // other still stands in the way, and is the one the refusal names.
+    let (running_id, mut running) = ipc::ask_request(&h.socket, &automated_request("held one"))
+        .await
+        .unwrap();
+    h.wait_thread_state(running_id, ThreadRunState::Running)
+        .await;
+    let (queued_id, mut queued) = ipc::ask_request(&h.socket, &automated_request("held two"))
+        .await
+        .unwrap();
+    h.wait_thread_state(queued_id, ThreadRunState::Queued).await;
+    let refusal = h.coding_refusal().await.expect("refused while both exist");
+    assert!(refusal.contains(&format!("#{running_id}")), "{refusal}");
+    h.cancel_turn(queued_id).await;
+    let reply = queued.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    let refusal = h.coding_refusal().await.expect("refused while one runs");
+    assert!(refusal.contains(&format!("#{running_id}")), "{refusal}");
+    h.cancel_turn(running_id).await;
+    let reply = running.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    assert_eq!(h.coding_refusal().await, None);
+
+    // Its agent dies in the middle of it.
+    let (_, reply) = h.ask_with(&automated_request("crash")).await;
+    assert_eq!(failure(&reply).0, FailReason::AgentDown);
+    assert_eq!(h.coding_refusal().await, None);
+
+    // It is cancelled and its session does not answer the cancel.
+    let (wedged_id, mut wedged) = ipc::ask_request(&h.socket, &automated_request("wedged"))
+        .await
+        .unwrap();
+    h.wait_thread_state(wedged_id, ThreadRunState::Running)
+        .await;
+    assert!(h.coding_refusal().await.is_some());
+    h.cancel_turn(wedged_id).await;
+    let reply = wedged.next(Some(Duration::from_secs(15))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    assert_eq!(h.coding_refusal().await, None);
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_coding_passes_again_when_the_api_key_agent_cannot_start_or_open_a_session() {
+    // The agent does not start: its key file is gone.
+    let missing = std::env::temp_dir().join(format!(
+        "hc-no-key-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let h = Harness::start(SCRIPT, move |c| {
+        c.automation.auth = AutomationAuth::ApiKey;
+        c.automation.api_key_file = missing;
+    })
+    .await;
+    let (_, reply) = h.ask_with(&automated_request("plain")).await;
+    assert_eq!(failure(&reply).0, FailReason::AgentDown);
+    assert_eq!(h.coding_refusal().await, None);
+    h.stop().await;
+
+    // The agent starts and refuses every session.
+    let script = r#"{"session_error": "Authentication required", "default": ["echo"]}"#;
+    let h = Harness::start(script, with_proxy).await;
+    let (_, reply) = h.ask_with(&automated_request("plain")).await;
+    assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
+    assert_eq!(h.coding_refusal().await, None);
+    h.stop().await;
+}
+
+/// A cancel does not interrupt the start of the agent, so the turn ends, and
+/// stops being in the way, when the start is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_coding_passes_again_after_a_cancel_while_the_api_key_agent_starts() {
+    let script = r##"{
+      "init_delay_ms_with_key": 1500,
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, with_proxy).await;
+    let (id, mut client) = ipc::ask_request(&h.socket, &automated_request("plain"))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = h.status().await;
+        if status.automated_agent == Some(AgentState::Starting) && status.queued_threads == 0 {
+            assert!(status.active_threads.iter().all(|t| t.turn_id != id));
+            break;
+        }
+        assert!(Instant::now() < deadline, "the agent never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let refusal = h.coding_refusal().await.expect("refused during the start");
+    assert!(refusal.contains(&format!("#{id}")), "{refusal}");
+
+    h.cancel_turn(id).await;
+    let reply = client.next(Some(Duration::from_secs(15))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    assert_eq!(h.coding_refusal().await, None);
+    h.stop().await;
+}
+
+/// `[automation] auth = "oauth"`: the one agent runs automated turns too, and
+/// no count of an API-key agent says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_coding_is_refused_during_an_automated_turn_on_the_shared_agent() {
+    let h = Harness::warm().await;
+    let (id, mut client) = ipc::ask_request(&h.socket, &automated_request("slow"))
+        .await
+        .unwrap();
+    h.wait_log("prompt mock-").await;
+    let refusal = h
+        .coding_refusal()
+        .await
+        .expect("refused during an automated turn");
+    assert!(refusal.contains(&format!("#{id}")), "{refusal}");
+    // The refusal is on record, with the turn that was in the way.
+    let state_dir = h.dir.join("state");
+    h.eventually("the refusal in the audit log", || {
+        hey_computer::store::list_audit_events(&state_dir, 50)
+            .unwrap_or_default()
+            .iter()
+            .any(|e| {
+                e.event_type == "coding_auth_denied"
+                    && e.meta["op"] == "coding_output"
+                    && e.meta["reason"] == "unauthorized_lane"
+                    && e.meta["blocking_turn_id"] == id
+            })
+    })
+    .await;
+
+    h.cancel_turn(id).await;
+    let reply = client.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    assert_eq!(h.coding_refusal().await, None);
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
     let script = r##"{

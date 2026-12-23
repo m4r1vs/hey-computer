@@ -36,9 +36,10 @@ use hey_computer::node::{self, NodeHandle};
 use hey_computer::policy::Policy;
 use hey_computer::present::{Presentation, Presenter};
 use hey_computer::protocol::{
-    Actor, Attachment, AttachmentKind, CallerKind, CodingTarget, InputSource, NodeCapabilities,
-    NodeCodingEvent, NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation, NodeRpc,
-    NodeRpcResult, OriginContext, Reply, Request, ThreadRunState, WsClientFrame, WsServerFrame,
+    Actor, AgentState, Attachment, AttachmentKind, CallerKind, CodingTarget, InputSource,
+    NodeCapabilities, NodeCodingEvent, NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation,
+    NodeRpc, NodeRpcResult, OriginContext, Reply, Request, Status, ThreadRunState, WsClientFrame,
+    WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::{generate_client_csr, generate_self_signed_server_cert};
@@ -2997,6 +2998,198 @@ async fn automated_and_restricted_lanes_blocked_from_local_coding() {
         Reply::Error { message } => assert!(message.contains("SEC-4"), "{message}"),
         other => panic!("expected SEC-4 error for restricted lane turn, got {other:?}"),
     }
+
+    node.stop().await;
+    h.stop().await;
+}
+
+fn automated_ask(text: &str) -> Request {
+    Request::Ask {
+        text: text.to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        suppress_token: None,
+        attachments: vec![],
+        source: InputSource::Cli,
+        reply_to: None,
+        interrupt: false,
+        thread_hop: 0,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: true,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+        origin: None,
+    }
+}
+
+async fn daemon_status(socket: &Path) -> Status {
+    match ipc::request(socket, &Request::Status).await.unwrap() {
+        Reply::Status(status) => status,
+        other => panic!("expected Status, got {other:?}"),
+    }
+}
+
+/// Whether a coding request that names no turn is refused. The session does
+/// not exist: a request that is let through fails after the check, with
+/// another message.
+async fn unattributed_coding_refused(socket: &Path) -> bool {
+    match ipc::request(
+        socket,
+        &Request::CodingOutput {
+            id: "cs-absent".into(),
+            tail: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        Reply::Error { message } => message.contains("SEC-4"),
+        other => panic!("expected an error for a session that does not exist, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn local_coding_is_refused_while_the_api_key_agent_starts() {
+    // The API-key agent takes three seconds to start. For that long the
+    // automated turn is neither queued nor running.
+    let script = r#"{
+        "init_delay_ms_with_key": 3000,
+        "turns": [{"match": "SLOW_START", "steps": [{"chunk": "started late"}]}],
+        "default": ["echo"]
+    }"#;
+    let (h, api_url, dash_url, ca_cert) =
+        setup_tls_server_with_backends(script, None, None, |cfg, dir| {
+            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
+            cfg.automation.base_url = "http://127.0.0.1:9".to_string();
+            let key_file = dir.join("dummy-api.key");
+            std::fs::write(&key_file, "dummy-placeholder").unwrap();
+            cfg.automation.api_key_file = key_file;
+        })
+        .await;
+
+    let acp_script = write_mock_coding_acp_script(&h.dir, "mock-start-window-acp.sh");
+    let work_repo = h.dir.join("repo-start-window");
+    std::fs::create_dir_all(&work_repo).unwrap();
+    let platform = Arc::new(MockCodingPlatform::new("desk", true, false, 1));
+    let node = enroll_and_spawn_node(
+        &h,
+        &api_url,
+        &dash_url,
+        &ca_cert,
+        "workstation-a",
+        vec!["coding".into(), "exec".into()],
+        &acp_script,
+        Arc::clone(&platform),
+        |_| {},
+    )
+    .await;
+
+    // A session the owner started earlier, on the workstation.
+    let now = store::unix_timestamp_ms();
+    store::upsert_coding_session(
+        &h.state_dir,
+        &CodingSessionRecord {
+            id: "cs-owners-session".to_string(),
+            cli: "claude".to_string(),
+            conv_id: Some("66666666-6666-6666-6666-666666666666".to_string()),
+            project_slug: None,
+            cwd: work_repo.to_string_lossy().into_owned(),
+            title: "The owner's session".to_string(),
+            model: String::new(),
+            owner: CodingSessionOwner::Orchestrator,
+            status: CodingSessionStatus::Idle,
+            tmux_pane: None,
+            tmux_window: None,
+            handback_requested: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            handed_off_at_ms: None,
+            last_summary: String::new(),
+            last_error: None,
+            parent_turn_id: None,
+            pending_question: None,
+            last_output_path: None,
+            target_host: CodingTarget::format_local_device(&node.device_id),
+            sandbox_id: None,
+        },
+    )
+    .unwrap();
+
+    assert!(!unattributed_coding_refused(&h.socket).await);
+
+    let (auto_turn_id, mut auto_stream) = ipc::ask_request(&h.socket, &automated_ask("SLOW_START"))
+        .await
+        .unwrap();
+
+    // Wait for the window itself: the agent starts, and the turn is in no
+    // queue and in no list of running threads. A request sent right after
+    // `Accepted` would be refused for the ask that is still in the inbox.
+    let in_window = |status: &Status| {
+        status.automated_agent == Some(AgentState::Starting)
+            && status.queued_threads == 0
+            && !status
+                .active_threads
+                .iter()
+                .any(|t| t.turn_id == auto_turn_id)
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !in_window(&daemon_status(&h.socket).await) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the API-key agent did not begin to start");
+
+    for req in [
+        Request::CodingStart {
+            cli: Some("claude".into()),
+            cwd: Some(work_repo.clone()),
+            prompt: "sent while the agent starts".into(),
+            project_slug: None,
+            title: None,
+            model: None,
+            target: Some("local:workstation-a".into()),
+            repo: None,
+            parent_turn_id: None,
+            from_agent_turn: false,
+        },
+        Request::CodingSend {
+            id: "cs-owners-session".into(),
+            prompt: "sent while the agent starts".into(),
+        },
+    ] {
+        match ipc::request(&h.socket, &req).await.unwrap() {
+            Reply::Error { message } => assert!(
+                message.contains("SEC-4"),
+                "expected a SEC-4 refusal for {} while the API-key agent starts, got: {message}",
+                req.kind_name()
+            ),
+            other => panic!(
+                "expected {} to be refused while the API-key agent starts, got {other:?}",
+                req.kind_name()
+            ),
+        }
+    }
+    // Both were answered inside the window, not after it.
+    let status = daemon_status(&h.socket).await;
+    assert!(
+        in_window(&status),
+        "the API-key agent finished starting before the requests were answered: {status:?}"
+    );
+
+    // The turn ends, and the owner's requests pass again.
+    let reply = auto_stream
+        .next(Some(Duration::from_secs(20)))
+        .await
+        .expect("the automated turn ends");
+    assert!(matches!(reply, Reply::Answer { .. }), "{reply:?}");
+    assert!(!unattributed_coding_refused(&h.socket).await);
 
     node.stop().await;
     h.stop().await;

@@ -1667,16 +1667,22 @@ async fn dispatch_request_inner(
                 },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
+                Err(denied) => {
                     audit_coding_auth_denied(
                         svc,
                         &trust,
                         effective_parent_turn_id,
                         "coding_start",
-                        reason_code,
+                        &denied,
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             let restrict_host_device_id = match &trust {
@@ -1783,9 +1789,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_output", reason_code).await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_output", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc.coding.read_output(&id, tail, Some(auth)).await {
@@ -1820,9 +1832,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_send", reason_code).await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_send", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc
@@ -1867,9 +1885,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_answer", reason_code).await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_answer", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc
@@ -1951,10 +1975,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_takeover", reason_code)
-                        .await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_takeover", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc.coding.takeover_with_auth(&id, Some(auth)).await {
@@ -1990,10 +2019,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_handback", reason_code)
-                        .await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_handback", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc.coding.handback_with_auth(&id, prompt, Some(auth)).await {
@@ -2029,9 +2063,15 @@ async fn dispatch_request_inner(
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
                 Ok(auth) => auth,
-                Err((reason_code, message)) => {
-                    audit_coding_auth_denied(svc, &trust, None, "coding_stop", reason_code).await;
-                    return send_reply(&reply_tx, Reply::Error { message }).await;
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, None, "coding_stop", &denied).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             match svc.coding.stop_with_auth(&id, Some(auth)).await {
@@ -3970,12 +4010,20 @@ async fn audit_coding_auth_denied(
     trust: &CallerTrust,
     turn_id: Option<u64>,
     op: &str,
-    reason: &str,
+    denied: &CodingAuthDenied,
 ) {
     let device_id = match trust {
         CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
         CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => None,
     };
+    let reason = denied.reason;
+    let mut meta = serde_json::json!({
+        "op": op,
+        "reason": reason,
+    });
+    if let Some(blocking) = denied.blocking_turn_id {
+        meta["blocking_turn_id"] = serde_json::json!(blocking);
+    }
     let _ = svc
         .store
         .append_audit_event(store::NewAuditEvent {
@@ -3986,10 +4034,7 @@ async fn audit_coding_auth_denied(
             event_type: "coding_auth_denied".to_string(),
             summary: format!("{op} denied ({reason})"),
             outcome: store::AuditOutcome::Denied,
-            meta: serde_json::json!({
-                "op": op,
-                "reason": reason,
-            }),
+            meta,
         })
         .await;
 }
@@ -3999,23 +4044,51 @@ enum CodingAuthScope<'a> {
     ExistingSession { session_id: &'a str },
 }
 
+/// A refused coding request: the reason for the audit row, the message for
+/// the client and, when one stands in the way, the automated, restricted or
+/// caller turn.
+struct CodingAuthDenied {
+    reason: &'static str,
+    message: String,
+    blocking_turn_id: Option<u64>,
+}
+
+impl CodingAuthDenied {
+    fn new(reason: &'static str, message: String) -> Self {
+        Self {
+            reason,
+            message,
+            blocking_turn_id: None,
+        }
+    }
+
+    fn unauthorized_lane(denied: conductor::CodingDenied) -> Self {
+        Self {
+            reason: "unauthorized_lane",
+            message: denied.message,
+            blocking_turn_id: denied.blocking_turn_id,
+        }
+    }
+}
+
 /// Authoritatively determine server-side `NodeExecAuth` for a coding RPC (`SEC-4`),
 /// enforcing:
 /// - `SandboxCaller` is unconditionally denied.
 /// - `MtlsDevice` with `DeviceRole::HostNode` is scoped strictly to `sandbox` or its own
 ///   `local:<device_id>` (forbidding cross-node control).
 /// - `LocalUnix` authorizes ONLY from live running interactive human Thread turns in
-///   conductor (`!has_untrusted`) or direct unattributed human CLI (`!has_untrusted`),
-///   NEVER from historical `turn_meta` or persisted SQLite turns.
+///   conductor or direct unattributed human CLI, both only while no automated,
+///   restricted or caller turn exists, NEVER from historical `turn_meta` or persisted
+///   SQLite turns.
 fn authorize_coding_request(
     svc: &DaemonServices,
     trust: &CallerTrust,
     explicit_turn_id: Option<u64>,
     from_agent_turn: bool,
     scope: CodingAuthScope<'_>,
-) -> std::result::Result<protocol::NodeExecAuth, (&'static str, String)> {
+) -> std::result::Result<protocol::NodeExecAuth, CodingAuthDenied> {
     match trust {
-        CallerTrust::SandboxCaller { .. } => Err((
+        CallerTrust::SandboxCaller { .. } => Err(CodingAuthDenied::new(
             "sandbox_caller_denied",
             "sandbox caller token is not permitted to invoke coding RPCs (SEC-4)".to_string(),
         )),
@@ -4038,7 +4111,7 @@ fn authorize_coding_request(
                                         }
                                     };
                                     if !is_self {
-                                        return Err((
+                                        return Err(CodingAuthDenied::new(
                                             "cross_node_denied",
                                             format!(
                                                 "host node `{}` is not permitted to target different host `{host}`",
@@ -4048,7 +4121,10 @@ fn authorize_coding_request(
                                     }
                                 }
                                 Err(e) => {
-                                    return Err(("invalid_target", format!("{e:#}")));
+                                    return Err(CodingAuthDenied::new(
+                                        "invalid_target",
+                                        format!("{e:#}"),
+                                    ));
                                 }
                             }
                         }
@@ -4058,7 +4134,7 @@ fn authorize_coding_request(
                         {
                             let own_target = protocol::CodingTarget::format_local_device(&dev.id);
                             if rec.target_host != "sandbox" && rec.target_host != own_target {
-                                return Err((
+                                return Err(CodingAuthDenied::new(
                                     "cross_node_denied",
                                     format!(
                                         "host node `{}` is not permitted to manage coding session owned by `{}`",
@@ -4074,14 +4150,14 @@ fn authorize_coding_request(
                 return svc
                     .handle
                     .authorize_coding_turn(Some(tid), false)
-                    .map_err(|msg| ("unauthorized_lane", msg));
+                    .map_err(CodingAuthDenied::unauthorized_lane);
             }
             Ok(protocol::NodeExecAuth::direct_human_coding())
         }
         CallerTrust::LocalUnix => svc
             .handle
             .authorize_coding_turn(explicit_turn_id, from_agent_turn)
-            .map_err(|msg| ("unauthorized_lane", msg)),
+            .map_err(CodingAuthDenied::unauthorized_lane),
     }
 }
 

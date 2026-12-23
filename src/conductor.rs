@@ -61,6 +61,25 @@
 //! A task whose start is still on its way is covered: it is registered before
 //! the RPC is sent, and `handle_host_ask_wait` cancels it when its turn is gone.
 //!
+//! A coding request from the local socket (`authorize_coding_turn`, `SEC-4`)
+//! is refused for as long as an automated thread turn, a restricted task or a
+//! caller task exists. Each one is in `Shared` by id from the moment
+//! `Handle::ask` accepts it until it has ended, so the refusal also holds
+//! while the turn is in the inbox, waits for its agent to start, or is
+//! parked: in those states it is neither queued nor running, and a count of
+//! what runs reads zero. In return, every way a thread turn ends has to take
+//! its entry out of `thread_turns`. `finish_request_inner` does that, and so
+//! do the three places that drop an ask without it (a failed send in
+//! `Handle::ask`, a follow-up that answered a question, a follow-up that a
+//! running turn absorbed). An entry left behind would keep the owner's own
+//! coding requests refused until the daemon restarts.
+//!
+//! This refusal keeps a turn that is being steered by what it read from
+//! reaching for a coding session while it exists. It does not tell processes
+//! apart: every process of the user reaches the socket as `LocalUnix`. One
+//! that waits until no such turn exists, or that sends an `Ask` of its own as
+//! a person, is not stopped by it.
+//!
 //! What agy does, which this code depends on (measured on agy 1.5.13):
 //!
 //! - One process serves concurrent `session/prompt` calls on distinct sessions
@@ -1170,6 +1189,64 @@ struct TurnMeta {
 struct ThreadTurnEntry {
     conv_id: u64,
     token: Arc<CancelToken>,
+    /// Whose turn this is for the coding refusal (`Shared::untrusted_turn`).
+    /// It is not always the ask's: every turn of the API-key agent is
+    /// automated here, and a turn that was automated stays so.
+    actor: Actor,
+}
+
+/// A turn that keeps coding requests from the local socket refused (`SEC-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrustedTurn {
+    Automated(u64),
+    Restricted(u64),
+    Caller(u64),
+}
+
+impl UntrustedTurn {
+    fn turn_id(self) -> u64 {
+        match self {
+            Self::Automated(id) | Self::Restricted(id) | Self::Caller(id) => id,
+        }
+    }
+
+    fn denial(self) -> CodingDenied {
+        let (kind, id) = match self {
+            Self::Automated(id) => ("automated", id),
+            Self::Restricted(id) => ("restricted", id),
+            Self::Caller(id) => ("caller", id),
+        };
+        CodingDenied {
+            message: format!(
+                "coding RPC denied while {kind} turn #{id} is active or queued (SEC-4)"
+            ),
+            blocking_turn_id: Some(id),
+        }
+    }
+}
+
+/// A refused coding request: what the client is told and, for the audit row,
+/// the automated, restricted or caller turn that stands in the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodingDenied {
+    pub message: String,
+    pub blocking_turn_id: Option<u64>,
+}
+
+impl CodingDenied {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            blocking_turn_id: None,
+        }
+    }
+
+    fn on_turn(turn_id: u64, message: String) -> Self {
+        Self {
+            message,
+            blocking_turn_id: Some(turn_id),
+        }
+    }
 }
 
 struct SharedNeedsAttention {
@@ -1401,6 +1478,96 @@ impl Shared {
             remove_active_work_lock(path);
         }
         self.active_work_lock_held = false;
+    }
+
+    /// The automated thread turn, restricted task or caller task with the
+    /// lowest id, when one exists.
+    ///
+    /// This asks for the turns themselves and not for the counts that the
+    /// conductors publish: a turn is in these maps from `Handle::ask` to
+    /// `finish_request_inner`, while a count of what is queued or running
+    /// reads zero for a turn whose agent is still starting. The counts add
+    /// nothing: every turn they count is in one of the maps.
+    fn untrusted_turn(&self) -> Option<UntrustedTurn> {
+        let automated = self
+            .thread_turns
+            .iter()
+            .filter(|(_, entry)| entry.actor == Actor::Automated)
+            .map(|(&id, _)| UntrustedTurn::Automated(id));
+        let restricted = self
+            .restricted_tasks
+            .keys()
+            .map(|&id| UntrustedTurn::Restricted(id));
+        let caller = self
+            .caller_tasks
+            .keys()
+            .map(|&id| UntrustedTurn::Caller(id));
+        automated
+            .chain(restricted)
+            .chain(caller)
+            .min_by_key(|turn| turn.turn_id())
+    }
+
+    /// A coding request in the name of turn `tid`: only for an interactive
+    /// human thread turn that runs now, and never while an untrusted turn
+    /// exists.
+    fn authorize_named_coding_turn(
+        &self,
+        tid: u64,
+    ) -> std::result::Result<NodeExecAuth, CodingDenied> {
+        if tid == 0 {
+            return Err(CodingDenied::new(
+                "coding RPC denied: invalid parent_turn_id 0 (SEC-4)",
+            ));
+        }
+        if self.restricted_tasks.contains_key(&tid) {
+            return Err(CodingDenied::on_turn(
+                tid,
+                format!("coding RPC denied on restricted lane turn #{tid} (SEC-4)"),
+            ));
+        }
+        if self.caller_tasks.contains_key(&tid) {
+            return Err(CodingDenied::on_turn(
+                tid,
+                format!("coding RPC denied on caller lane turn #{tid} (SEC-4)"),
+            ));
+        }
+        if self
+            .thread_turns
+            .get(&tid)
+            .is_some_and(|entry| entry.actor == Actor::Automated)
+            || self.automated_host_auth.iter().any(|t| t.turn_id == tid)
+        {
+            return Err(CodingDenied::on_turn(
+                tid,
+                format!("coding RPC denied on automated turn #{tid} (SEC-4)"),
+            ));
+        }
+        if let Some(untrusted) = self.untrusted_turn() {
+            return Err(untrusted.denial());
+        }
+        if let Some(turn) = self.human_host_auth.iter().find(|t| t.turn_id == tid) {
+            if turn.restricted
+                || turn.is_caller
+                || turn.hidden
+                || turn.actor != Actor::Human
+                || turn.lane != Lane::Thread
+            {
+                return Err(CodingDenied::new(format!(
+                    "coding RPC requires an interactive human thread turn (turn #{tid}, SEC-4)"
+                )));
+            }
+            return Ok(NodeExecAuth {
+                turn_id: turn.turn_id,
+                conversation_id: turn.conversation_id,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            });
+        }
+        // Fail closed: historical / unknown / non-running turns can NEVER authorize coding RPCs.
+        Err(CodingDenied::new(format!(
+            "coding RPC denied: turn #{tid} is not a currently running interactive human thread turn (SEC-4)"
+        )))
     }
 
     fn record_turn_meta(&mut self, id: u64, meta: TurnMeta) {
@@ -2181,6 +2348,7 @@ impl Handle {
                     ThreadTurnEntry {
                         conv_id: cid,
                         token: Arc::clone(&token),
+                        actor,
                     },
                 );
                 if is_api_auto {
@@ -2772,102 +2940,38 @@ impl Handle {
             .and_then(|m| m.origin_device_id.clone())
     }
 
-    /// True if any automated, restricted, or caller turn is currently active or queued.
+    /// True while an automated thread turn, a restricted task or a caller
+    /// task exists, from the moment it is accepted until it has ended.
     pub fn has_active_untrusted_turn(&self) -> bool {
-        let Ok(shared) = self.shared.lock() else {
-            return false;
-        };
-        shared.automated_active_count > 0
-            || shared.automated_queued_threads > 0
-            || shared.unaccepted_automated_asks > 0
-            || !shared.automated_host_auth.is_empty()
-            || !shared.restricted_tasks.is_empty()
-            || shared.restricted_queued > 0
-            || !shared.caller_tasks.is_empty()
-            || shared.caller_queued > 0
+        // Without the state nothing can be shown to be absent.
+        self.shared
+            .lock()
+            .map_or(true, |shared| shared.untrusted_turn().is_some())
     }
 
-    /// Authoritatively authorize a local-node coding RPC from conductor's live
-    /// turn table (`SEC-4`), strictly blocking `Automated`, `Restricted`, and
-    /// `Caller` turns without ever trusting client-supplied actor/lane flags or
-    /// historical completed turns.
+    /// Authoritatively authorize a coding RPC from the local socket from
+    /// conductor's live turn table (`SEC-4`), strictly blocking `Automated`,
+    /// `Restricted`, and `Caller` turns without ever trusting client-supplied
+    /// actor/lane flags or historical completed turns.
     ///
-    /// Always fails closed whenever any untrusted (`Automated`, `Restricted`, or
-    /// `Caller`) turn is active or queued. Never falls back to `shared.turn_meta`
-    /// or persisted SQLite turns.
+    /// Always fails closed while an untrusted (`Automated`, `Restricted`, or
+    /// `Caller`) turn exists (`Shared::untrusted_turn`). Never falls back to
+    /// `shared.turn_meta` or persisted SQLite turns.
     pub fn authorize_coding_turn(
         &self,
         parent_turn_id: Option<u64>,
         from_agent_turn: bool,
-    ) -> std::result::Result<NodeExecAuth, String> {
+    ) -> std::result::Result<NodeExecAuth, CodingDenied> {
         let shared = self
             .shared
             .lock()
-            .map_err(|_| "conductor shared state unavailable".to_string())?;
-
-        let has_untrusted = shared.automated_active_count > 0
-            || shared.automated_queued_threads > 0
-            || shared.unaccepted_automated_asks > 0
-            || !shared.automated_host_auth.is_empty()
-            || !shared.restricted_tasks.is_empty()
-            || shared.restricted_queued > 0
-            || !shared.caller_tasks.is_empty()
-            || shared.caller_queued > 0;
+            .map_err(|_| CodingDenied::new("conductor shared state unavailable"))?;
 
         if let Some(tid) = parent_turn_id {
-            if tid == 0 {
-                return Err("coding RPC denied: invalid parent_turn_id 0 (SEC-4)".to_string());
-            }
-            if shared.restricted_tasks.contains_key(&tid) {
-                return Err(format!(
-                    "coding RPC denied on restricted lane turn #{tid} (SEC-4)"
-                ));
-            }
-            if shared.caller_tasks.contains_key(&tid) {
-                return Err(format!(
-                    "coding RPC denied on caller lane turn #{tid} (SEC-4)"
-                ));
-            }
-            if shared.automated_host_auth.iter().any(|t| t.turn_id == tid) {
-                return Err(format!(
-                    "coding RPC denied on automated turn #{tid} (SEC-4)"
-                ));
-            }
-            if has_untrusted {
-                return Err(
-                    "coding RPC denied while an automated, restricted, or caller turn is active (SEC-4)"
-                        .to_string(),
-                );
-            }
-            if let Some(turn) = shared.human_host_auth.iter().find(|t| t.turn_id == tid) {
-                if turn.restricted
-                    || turn.is_caller
-                    || turn.hidden
-                    || turn.actor != Actor::Human
-                    || turn.lane != Lane::Thread
-                {
-                    return Err(format!(
-                        "coding RPC requires an interactive human thread turn (turn #{tid}, SEC-4)"
-                    ));
-                }
-                return Ok(NodeExecAuth {
-                    turn_id: turn.turn_id,
-                    conversation_id: turn.conversation_id,
-                    actor: Actor::Human,
-                    lane: Lane::Thread,
-                });
-            }
-            // Fail closed: historical / unknown / non-running turns can NEVER authorize coding RPCs.
-            return Err(format!(
-                "coding RPC denied: turn #{tid} is not a currently running interactive human thread turn (SEC-4)"
-            ));
+            return shared.authorize_named_coding_turn(tid);
         }
-
-        if has_untrusted {
-            return Err(
-                "coding RPC denied while an automated, restricted, or caller turn is active (SEC-4)"
-                    .to_string(),
-            );
+        if let Some(untrusted) = shared.untrusted_turn() {
+            return Err(untrusted.denial());
         }
 
         if from_agent_turn {
@@ -2891,10 +2995,9 @@ impl Handle {
                     lane: Lane::Thread,
                 });
             }
-            return Err(
-                "coding RPC from agent turn requires an active interactive human thread turn (SEC-4)"
-                    .to_string(),
-            );
+            return Err(CodingDenied::new(
+                "coding RPC from agent turn requires an active interactive human thread turn (SEC-4)",
+            ));
         }
 
         Ok(NodeExecAuth::direct_human_coding())
@@ -6528,9 +6631,16 @@ impl Conductor {
             tracing::warn!("rehome_turn_wait({old_id} -> {target_cid}) failed: {e:#}");
         }
 
+        let rehomed_actor = self.registered_actor(target_actor);
         if let Ok(mut shared) = self.shared.lock() {
             if let Some(entry) = shared.thread_turns.get_mut(&old_id) {
                 entry.conv_id = target_cid;
+                // The ask takes the target's actor below. For the coding
+                // refusal that only ever adds: a turn that began as automated
+                // work does not stop being it by moving.
+                if entry.actor != Actor::Automated {
+                    entry.actor = rehomed_actor;
+                }
             }
             if let Some(meta) = shared.turn_meta.get_mut(&old_id) {
                 meta.conv_id = target_cid;
@@ -6577,7 +6687,25 @@ impl Conductor {
         self.enqueue_thread_ask(ask).await;
     }
 
+    /// The actor a thread turn of this conductor is registered with for the
+    /// coding refusal (`ThreadTurnEntry::actor`). Everything the API-key agent
+    /// runs is automated work, whatever the ask says, as it is in
+    /// `publish_thread_state`.
+    fn registered_actor(&self, actor: Actor) -> Actor {
+        match self.credential {
+            Credential::ApiKey => Actor::Automated,
+            Credential::OAuth => actor,
+        }
+    }
+
     fn build_internal_wakeup_ask(&self, conv_id: u64, text: String, thread_hop: u8) -> Option<Ask> {
+        // The ask below is built as a person's. Registered is what the thread
+        // is: a wakeup of an automated thread is automated work.
+        let registered_actor = self.registered_actor(
+            self.threads
+                .get(&conv_id)
+                .map_or(Actor::Human, |thread| thread.actor),
+        );
         let mut shared = self.shared.lock().ok()?;
         shared.next_id += 1;
         let id = shared.next_id;
@@ -6597,6 +6725,7 @@ impl Conductor {
             ThreadTurnEntry {
                 conv_id,
                 token: Arc::clone(&token),
+                actor: registered_actor,
             },
         );
         shared.record_turn_meta(
@@ -16702,5 +16831,481 @@ done
         assert_eq!(running.inflight_threads_calls.lock().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn automated_thread_params(text: &str) -> AskParams {
+        AskParams {
+            text: text.to_string(),
+            new: true,
+            profile: None,
+            restricted: false,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: None,
+            distill: false,
+            schedule_id: None,
+            schedule_has_script: false,
+            initial_icons: Vec::new(),
+            actor: Actor::Automated,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            orchestrated_session_id: None,
+            interrupt: false,
+            thread_hop: 0,
+            origin: None,
+            sandbox_caller: false,
+        }
+    }
+
+    /// The conductor of the API-key agent, and a handle that sends automated
+    /// work to it.
+    fn make_api_key_handle_and_conductor() -> (Handle, Conductor) {
+        let (mut handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        conductor.credential = Credential::ApiKey;
+        handle.automated = AutomatedRoute::Instance(handle.messages.clone());
+        (handle, conductor)
+    }
+
+    fn take_ask(conductor: &mut Conductor) -> Ask {
+        loop {
+            match conductor.inbox.try_recv() {
+                Ok(Message::Ask(ask)) => return *ask,
+                // What a cancel sends to make the conductor look.
+                Ok(Message::Wake) => {}
+                _ => panic!("expected an ask in the inbox"),
+            }
+        }
+    }
+
+    /// A request from a terminal, which names no turn.
+    fn terminal_coding_refused(handle: &Handle) -> bool {
+        handle.authorize_coding_turn(None, false).is_err()
+    }
+
+    /// The steps an automated thread turn takes before it runs, by hand: no
+    /// agent is started. After each one a coding request from a terminal has
+    /// to be refused. All steps are recorded before the one assertion, so that
+    /// a failure names every step that let the request through.
+    async fn coding_refusals_until_launch(
+        handle: &Handle,
+        conductor: &mut Conductor,
+    ) -> (Ask, Vec<(&'static str, bool)>) {
+        let mut seen = Vec::new();
+        handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        seen.push(("accepted, in the inbox", terminal_coding_refused(handle)));
+        let ask = take_ask(conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        seen.push(("taken from the inbox", terminal_coding_refused(handle)));
+        conductor.enqueue(ask).await;
+        seen.push(("queued", terminal_coding_refused(handle)));
+        // What `dispatch_ready` does before `launch_ask` starts the agent and
+        // opens the session.
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        conductor.publish_thread_state();
+        seen.push(("launching", terminal_coding_refused(handle)));
+        (ask, seen)
+    }
+
+    const REFUSED_AT_EVERY_STEP: [(&str, bool); 4] = [
+        ("accepted, in the inbox", true),
+        ("taken from the inbox", true),
+        ("queued", true),
+        ("launching", true),
+    ];
+
+    #[tokio::test]
+    async fn coding_is_refused_from_accept_to_finish_of_an_automated_turn() {
+        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        assert!(!terminal_coding_refused(&handle));
+        let (ask, seen) = coding_refusals_until_launch(&handle, &mut conductor).await;
+        assert_eq!(seen, REFUSED_AT_EVERY_STEP);
+
+        conductor.finish_request(
+            ask,
+            Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+            None,
+            false,
+            Vec::new(),
+        );
+        assert!(!terminal_coding_refused(&handle));
+        assert!(conductor.shared.lock().unwrap().thread_turns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coding_is_refused_for_an_automated_turn_on_the_shared_agent() {
+        // `[automation] auth = "oauth"`: one conductor runs both kinds of turn.
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        assert!(!terminal_coding_refused(&handle));
+        let (ask, seen) = coding_refusals_until_launch(&handle, &mut conductor).await;
+        assert_eq!(seen, REFUSED_AT_EVERY_STEP);
+
+        conductor.finish_request(
+            ask,
+            Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+            None,
+            false,
+            Vec::new(),
+        );
+        assert!(!terminal_coding_refused(&handle));
+        assert!(conductor.shared.lock().unwrap().thread_turns.is_empty());
+    }
+
+    fn thread_params(text: &str, actor: Actor, reply_to: Option<u64>) -> AskParams {
+        AskParams {
+            new: reply_to.is_none(),
+            reply_to,
+            actor,
+            ..automated_thread_params(text)
+        }
+    }
+
+    fn live_thread(conversation_id: u64, actor: Actor) -> LiveThread {
+        LiveThread {
+            conversation_id,
+            session: Some(format!("sess-{conversation_id}")),
+            last_turn_id: None,
+            profile_name: None,
+            model: String::new(),
+            thought_level: String::new(),
+            project_slug: None,
+            title: "test".to_string(),
+            last_used: Instant::now(),
+            turns: 0,
+            actor,
+            running: None,
+            suspended: None,
+            inbox: VecDeque::new(),
+        }
+    }
+
+    /// What `launch_ask` leaves in `threads` for a turn that runs, whose ask
+    /// is then with the task of the turn.
+    fn running_thread(ask: &Ask, handles: RunningHandles) -> LiveThread {
+        let mut thread = live_thread(ask.conversation_id, ask.actor);
+        thread.running = Some(RunningThreadState {
+            turn_id: ask.id,
+            request: ask.text.clone(),
+            started: Instant::now(),
+            actor: ask.actor,
+            hidden: ask.hidden,
+            restricted: ask.restricted,
+            is_caller: ask.is_caller(),
+            explicit_new: ask.new,
+            reply_to_was_set: ask.reply_to.is_some(),
+            thread_hop: ask.thread_hop,
+            token: Arc::clone(&ask.token),
+            handles,
+            pending_question: Arc::new(Mutex::new(None)),
+            icons: Arc::new(Mutex::new(Vec::new())),
+        });
+        thread
+    }
+
+    /// Accept `params` and bring the ask to where `enqueue` puts it.
+    async fn accept_and_enqueue(
+        handle: &Handle,
+        conductor: &mut Conductor,
+        params: AskParams,
+    ) -> u64 {
+        let id = handle.ask(params, Sink::Present).unwrap();
+        let ask = take_ask(conductor);
+        assert_eq!(ask.id, id);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        conductor.enqueue(ask).await;
+        id
+    }
+
+    fn registered_turns(handle: &Handle) -> Vec<u64> {
+        let mut ids: Vec<u64> = handle
+            .shared
+            .lock()
+            .unwrap()
+            .thread_turns
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn end(conductor: &mut Conductor, ask: Ask) {
+        conductor.finish_request(
+            ask,
+            cancelled(FailReason::Cancelled),
+            None,
+            false,
+            Vec::new(),
+        );
+    }
+
+    #[tokio::test]
+    async fn the_refusal_names_the_untrusted_turn_with_the_lowest_id() {
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let automated = handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        let (restricted, caller) = (automated + 10, automated + 20);
+        {
+            let mut shared = handle.shared.lock().unwrap();
+            shared
+                .restricted_tasks
+                .insert(restricted, Arc::new(CancelToken::default()));
+            shared
+                .caller_tasks
+                .insert(caller, Arc::new(CancelToken::default()));
+        }
+        assert!(handle.has_active_untrusted_turn());
+
+        let expect = |kind: &str, id: u64| {
+            // The same turn for a request from a terminal, from an agent turn
+            // and in the name of a turn that does not run.
+            for (turn, from_agent_turn) in [(None, false), (None, true), (Some(999), true)] {
+                let denied = handle
+                    .authorize_coding_turn(turn, from_agent_turn)
+                    .unwrap_err();
+                assert_eq!(denied.blocking_turn_id, Some(id));
+                assert_eq!(
+                    denied.message,
+                    format!(
+                        "coding RPC denied while {kind} turn #{id} is active or queued (SEC-4)"
+                    )
+                );
+            }
+        };
+        expect("automated", automated);
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .thread_turns
+            .remove(&automated);
+        expect("restricted", restricted);
+        handle
+            .shared
+            .lock()
+            .unwrap()
+            .restricted_tasks
+            .remove(&restricted);
+        expect("caller", caller);
+        handle.shared.lock().unwrap().caller_tasks.remove(&caller);
+        assert!(!handle.has_active_untrusted_turn());
+        assert!(!terminal_coding_refused(&handle));
+    }
+
+    #[tokio::test]
+    async fn a_request_in_the_name_of_an_untrusted_turn_names_that_turn() {
+        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        // Not running yet: nothing but its registration says what it is.
+        let earlier =
+            accept_and_enqueue(&handle, &mut conductor, automated_thread_params("a")).await;
+        let later = accept_and_enqueue(&handle, &mut conductor, automated_thread_params("b")).await;
+        let denied = handle.authorize_coding_turn(Some(later), true).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(later));
+        assert!(denied.message.contains("on automated turn"), "{denied:?}");
+        let denied = handle.authorize_coding_turn(None, true).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(earlier));
+    }
+
+    #[tokio::test]
+    async fn a_wakeup_is_registered_as_what_its_thread_is() {
+        // On the API-key agent every turn is automated work, also the one the
+        // conductor builds itself, as a person's.
+        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        conductor
+            .threads
+            .insert(7, live_thread(7, Actor::Automated));
+        let wake = conductor
+            .build_internal_wakeup_ask(7, "[Message from thread:#1]: done".to_string(), 1)
+            .unwrap();
+        assert_eq!(wake.actor, Actor::Human);
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(wake.id));
+        end(&mut conductor, wake);
+        assert!(!terminal_coding_refused(&handle));
+
+        // On the shared agent it goes by the thread.
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        conductor
+            .threads
+            .insert(7, live_thread(7, Actor::Automated));
+        conductor.threads.insert(8, live_thread(8, Actor::Human));
+        let of_a_person = conductor
+            .build_internal_wakeup_ask(8, "note".to_string(), 1)
+            .unwrap();
+        assert!(!terminal_coding_refused(&handle));
+        let automated = conductor
+            .build_internal_wakeup_ask(7, "note".to_string(), 1)
+            .unwrap();
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(automated.id));
+        end(&mut conductor, automated);
+        assert!(!terminal_coding_refused(&handle));
+        end(&mut conductor, of_a_person);
+        assert!(registered_turns(&handle).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_moves_to_another_thread_stays_registered_and_automated() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        conductor
+            .threads
+            .insert(7, live_thread(7, Actor::Automated));
+        conductor.threads.insert(8, live_thread(8, Actor::Human));
+
+        // A person's turn that moves onto an automated thread is automated
+        // work from then on.
+        let id = handle
+            .ask(thread_params("hello", Actor::Human, None), Sink::Present)
+            .unwrap();
+        let ask = take_ask(&mut conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        assert!(!terminal_coding_refused(&handle));
+        conductor.handle_attached_turn(ask, 7).await;
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(id));
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        assert_eq!((ask.id, ask.actor), (id, Actor::Automated));
+
+        // Moved on to a person's thread, the ask becomes a person's. What it
+        // is registered as does not go back.
+        conductor.handle_attached_turn(ask, 8).await;
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        assert_eq!((ask.id, ask.actor), (id, Actor::Human));
+        assert!(terminal_coding_refused(&handle));
+
+        end(&mut conductor, ask);
+        assert!(!terminal_coding_refused(&handle));
+        assert!(registered_turns(&handle).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_taken_out_wherever_it_waits() {
+        for api_key in [false, true] {
+            let (handle, mut conductor) = if api_key {
+                make_api_key_handle_and_conductor()
+            } else {
+                make_test_handle_and_conductor(Config::default())
+            };
+
+            // Cancelled in the inbox, before the conductor has seen it.
+            let id = handle
+                .ask(automated_thread_params("job"), Sink::Present)
+                .unwrap();
+            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+            assert!(terminal_coding_refused(&handle));
+            let ask = take_ask(&mut conductor);
+            conductor.mark_ask_accepted_from_inbox(&ask);
+            conductor.enqueue(ask).await;
+            conductor.evict_cancelled_queued();
+            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+
+            // Cancelled in the queue.
+            let id =
+                accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
+            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+            conductor.evict_cancelled_queued();
+            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+
+            // Cancelled while parked.
+            let id =
+                accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
+            let ask = conductor.thread_queue.pop_front().unwrap();
+            let cid = ask.conversation_id;
+            let mut thread = live_thread(cid, ask.actor);
+            thread.suspended = Some(SuspendedTurn {
+                ask,
+                used_profile: None,
+                started: Instant::now(),
+                waiting_for: WaitSet::default(),
+                accumulated_icons: Vec::new(),
+                accumulated_notes: Vec::new(),
+                snapshot: make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify))
+                    .snapshot,
+                watcher_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            });
+            conductor.threads.insert(cid, thread);
+            conductor.publish_thread_state();
+            // Parked, it is neither queued nor running, and still in the way.
+            let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+            assert_eq!(denied.blocking_turn_id, Some(id));
+            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+            conductor.evict_cancelled_queued();
+            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+
+            let shared = handle.shared.lock().unwrap();
+            assert!(shared.thread_turns.is_empty(), "api_key={api_key}");
+            assert_eq!(shared.unaccepted_automated_asks, 0);
+            assert_eq!(shared.unaccepted_human_asks, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_that_does_not_reach_its_conductor_is_not_registered() {
+        for api_key in [false, true] {
+            let (handle, conductor) = if api_key {
+                make_api_key_handle_and_conductor()
+            } else {
+                make_test_handle_and_conductor(Config::default())
+            };
+            // The conductor is gone, as during a shutdown.
+            drop(conductor);
+            let (tx, mut rx) = oneshot::channel();
+            handle
+                .ask(automated_thread_params("job"), Sink::Client(tx))
+                .unwrap();
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Reply::Failed {
+                    reason: FailReason::AgentDown,
+                    ..
+                })
+            ));
+            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+            assert!(registered_turns(&handle).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_that_gets_no_turn_of_its_own_is_taken_out() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (running_ask, _) = coding_refusals_until_launch(&handle, &mut conductor).await;
+        let (turn, cid) = (running_ask.id, running_ask.conversation_id);
+        let handles = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        conductor
+            .threads
+            .insert(cid, running_thread(&running_ask, handles.clone()));
+        conductor.publish_thread_state();
+        let follow_up = || thread_params("more", Actor::Human, Some(turn));
+
+        // The turn waits for an answer, and the follow-up is that answer.
+        handles.is_needs_attention.store(true, Ordering::Release);
+        accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+        assert_eq!(registered_turns(&handle), vec![turn]);
+        handles.is_needs_attention.store(false, Ordering::Release);
+
+        // The follow-up waits in the thread, and the running turn reads it.
+        let waiting = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+        assert_eq!(registered_turns(&handle), vec![turn, waiting]);
+        assert_eq!(conductor.drain_thread_inbox(cid, true).len(), 1);
+        assert_eq!(registered_turns(&handle), vec![turn]);
+
+        // The follow-up waits in the thread, and the thread goes down.
+        let waiting = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+        assert_eq!(registered_turns(&handle), vec![turn, waiting]);
+        let thread = conductor.threads.remove(&cid).unwrap();
+        conductor.fail_thread_inbox(thread, FailReason::AgentDown);
+        assert_eq!(registered_turns(&handle), vec![turn]);
+
+        // All along the turn that runs stood in the way, and it alone.
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(turn));
+        end(&mut conductor, running_ask);
+        assert!(!terminal_coding_refused(&handle));
+        assert!(registered_turns(&handle).is_empty());
     }
 }
