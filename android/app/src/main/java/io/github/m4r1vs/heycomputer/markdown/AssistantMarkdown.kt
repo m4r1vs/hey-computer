@@ -584,17 +584,23 @@ private fun MathBlock(math: Block.Math, style: TextStyle) {
     SidewaysScroll(
         Modifier
             .fillMaxWidth()
-            .cssBox(background = theme.surface, border = theme.cardBorder, highlight = theme.highlight)
-            .padding(horizontal = 1.dp + 1.2f.rem, vertical = 1.dp + 1f.rem),
+            .cssBox(
+                background = theme.surface,
+                border = theme.cardBorder,
+                highlight = theme.highlight,
+                clipContent = true,
+            )
+            .padding(1.dp),
         barColor = theme.scrollThumb,
         centred = true,
     ) {
+        val padding = Modifier.padding(horizontal = 1.2f.rem, vertical = 1f.rem)
         if (layout == null || markdown.mathFont == null) {
-            InlineText(listOf(Inline.Code(math.tex)), style)
+            InlineText(listOf(Inline.Code(math.tex)), style, padding)
         } else {
             val fontSize = with(LocalDensity.current) { 1.26f.remText.toDp() }
             Canvas(
-                Modifier
+                padding
                     .size(fontSize * layout.width, fontSize * (layout.ascent + layout.descent))
                     .semantics { contentDescription = math.tex },
             ) {

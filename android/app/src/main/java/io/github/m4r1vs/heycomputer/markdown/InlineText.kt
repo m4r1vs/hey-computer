@@ -330,8 +330,10 @@ private class InlineBuilder(
         // The formula is drawn beyond it.
         content[id] = inlineContent(layout.width * size + 2 * padding, 0.5f * fontSize) {
             Canvas(Modifier.fillMaxSize().semantics { contentDescription = tex }) {
-                val pixels = size.sp.toPx()
-                val origin = Offset(padding.sp.toPx(), this.size.height)
+                // Android enlarges small sizes more than large ones, so all follow the text's.
+                val scale = fontSize.sp.toPx() / fontSize
+                val pixels = size * scale
+                val origin = Offset(padding * scale, this.size.height)
                 drawFormula(layout, markdown.mathFont, origin, pixels, color)
                 if (struck) {
                     val top = origin.y + (0.52f * (layout.ascent + layout.descent) - layout.ascent) * pixels
@@ -387,12 +389,13 @@ private class InlineBuilder(
 /** A box that wraps is cut at the line ends, as `box-decoration-break: slice` does it. */
 private fun DrawScope.drawInlineBox(box: InlineBox, layout: TextLayoutResult, theme: MarkdownTheme) {
     val fontSize = if (box.kind == InlineBox.Kind.CODE) 1f * REM else 0.8f * REM
-    val padding = (box.kind.paddingY * REM).sp.toPx()
+    val scale = fontSize.sp.toPx() / fontSize
+    val padding = box.kind.paddingY * REM * scale
     val (up, down) = when (box.kind) {
         InlineBox.Kind.CODE ->
-            (MONO_ASCENT * fontSize).sp.toPx() + padding to (MONO_DESCENT * fontSize).sp.toPx() + padding
+            MONO_ASCENT * fontSize * scale + padding to MONO_DESCENT * fontSize * scale + padding
         InlineBox.Kind.IMAGE -> lineBox(MONO_ASCENT, MONO_DESCENT, fontSize, 1.4f).let {
-            it.above.sp.toPx() + padding + 1.dp.toPx() to it.below.sp.toPx() + padding + 1.dp.toPx()
+            it.above * scale + padding + 1.dp.toPx() to it.below * scale + padding + 1.dp.toPx()
         }
     }
     val end = box.end.coerceAtMost(layout.layoutInput.text.length)
