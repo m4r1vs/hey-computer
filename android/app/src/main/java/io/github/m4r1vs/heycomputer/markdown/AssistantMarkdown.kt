@@ -493,6 +493,7 @@ private fun FootnoteBlock(footnote: Block.Footnote, place: BlockPlace, style: Te
         InlineText(label, style)
         Blocks(footnote.blocks, place, style)
     }
+private const val CODE_LINE_HEIGHT = 1.65f
 }
 
 private val COPY_BUTTON_SIZE = 48.dp
@@ -500,7 +501,7 @@ private val COPY_BUTTON_SIZE = 48.dp
 @Composable
 private fun CodeBlock(code: Block.Code, style: TextStyle) {
     val theme = LocalMarkdown.current.theme
-    val mono = remember(theme) { theme.mono.copy(lineHeight = 1.65.em) }
+    val mono = remember(theme) { theme.mono.copy(lineHeight = CODE_LINE_HEIGHT.em) }
     val text = remember(code.lines, theme) {
         buildAnnotatedString {
             code.lines.forEachIndexed { index, line ->
@@ -571,8 +572,8 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
                 val height = 28.dp.toPx()
                 drawRect(
                     Brush.horizontalGradient(0f to ground.copy(alpha = 0f), 0.25f to ground),
-                    Offset(0f, (size.height - height) / 2),
-                    Size(size.width, height),
+                    Offset(0f, 1.1f.rem.toPx()),
+                    Size(size.width, CODE_LINE_HEIGHT * theme.mono.fontSize.toPx()),
                 )
             }
             .clickable(role = Role.Button, onClick = onClick)
