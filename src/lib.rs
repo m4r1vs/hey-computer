@@ -14,7 +14,8 @@
 //! itself is read by the `hc-markdown` crate, which the Android app shares), `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
 //! protocol, `transport` a client's choice between the local socket and the
-//! remote server, `server` the central server's HTTPS/WSS listeners, private CA,
+//! remote server, `liveness` how the two ends of a link notice that the other
+//! has gone silent, `server` the central server's HTTPS/WSS listeners, private CA,
 //! dashboard backend and the tasks it gives to host nodes, `node` the
 //! workstation host node with its file access and its own agent, `coding` coding
 //! sessions (discovery, orchestration, sandboxes, PTYs), `scheduler` scheduled
@@ -44,6 +45,7 @@ pub mod icons;
 pub mod ipc;
 pub mod keyring;
 pub mod lines;
+pub mod liveness;
 pub mod mcp;
 pub mod memory;
 pub mod messenger;

@@ -24,9 +24,7 @@ use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
 use crate::attachments;
@@ -395,31 +393,11 @@ async fn run_ws_session(
     renew_state: &mut CertRenewState,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SessionExit {
-    let ws_req = match client.ws_url().into_client_request() {
-        Ok(req) => req,
-        Err(e) => {
-            tracing::warn!("invalid WebSocket URL: {e}");
-            return SessionExit::Disconnected {
-                was_connected: false,
-            };
-        }
-    };
-
-    let connect_fut = tokio_tungstenite::connect_async_tls_with_config(
-        ws_req,
-        Some(transport::ws_config()),
-        false,
-        Some(Connector::Rustls(client.tls_config())),
-    );
     let mut ws = tokio::select! {
-        res = tokio::time::timeout(CONNECT_TIMEOUT, connect_fut) => match res {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(e)) => {
-                tracing::debug!("node WebSocket connect failed: {e}");
-                return SessionExit::Disconnected { was_connected: false };
-            }
-            Err(_) => {
-                tracing::debug!("node WebSocket connect timed out");
+        res = client.connect_ws() => match res {
+            Ok((ws, _)) => ws,
+            Err(e) => {
+                tracing::debug!("node WebSocket connect failed: {e:#}");
                 return SessionExit::Disconnected { was_connected: false };
             }
         },

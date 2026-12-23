@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::ipc;
+use crate::liveness::{Activity, Metered};
 use crate::protocol::{
     MAX_REQUEST_LINE, OriginContext, Reply, Request, WsClientFrame, WsServerFrame,
 };
@@ -45,6 +46,9 @@ pub(crate) fn ws_config() -> WebSocketConfig {
         .max_message_size(Some(MAX_REQUEST_LINE))
         .max_frame_size(Some(MAX_REQUEST_LINE))
 }
+
+/// A connection to `/v1/ws` whose signs of life are counted.
+pub(crate) type WsLink = WebSocketStream<MaybeTlsStream<Metered<TcpStream>>>;
 
 /// Metadata persisted beside client mTLS credentials in `client-pki/device.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,21 +261,47 @@ impl RemoteClient {
             .context("decoding remote RPC reply")
     }
 
-    /// Open a WebSocket stream to `/v1/ws` and send one request frame.
-    pub async fn send_stream(&self, req: &Request) -> Result<RemoteStream> {
+    /// Connect to `/v1/ws` over a stream that counts the server's signs of
+    /// life (`liveness`). The host node and direct clients both use it.
+    pub(crate) async fn connect_ws(&self) -> Result<(WsLink, Activity)> {
         let ws_req = self
             .ws_url
             .as_str()
             .into_client_request()
             .with_context(|| format!("building WebSocket request for {}", self.ws_url))?;
-        let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
-            ws_req,
-            Some(ws_config()),
-            false,
-            Some(Connector::Rustls(Arc::clone(&self.tls_config))),
-        )
-        .await
-        .with_context(|| format!("connecting WebSocket {}", self.ws_url))?;
+        let uri = ws_req.uri();
+        let host = uri
+            .host()
+            .with_context(|| format!("no host in {}", self.ws_url))?
+            .trim_matches(['[', ']'])
+            .to_string();
+        let default_port = if uri.scheme_str() == Some("ws") {
+            80
+        } else {
+            443
+        };
+        let port = uri.port_u16().unwrap_or(default_port);
+        let connect = async {
+            let stream = Metered::new(TcpStream::connect((host.as_str(), port)).await?);
+            let activity = stream.activity();
+            let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                ws_req,
+                stream,
+                Some(ws_config()),
+                Some(Connector::Rustls(self.tls_config())),
+            )
+            .await?;
+            anyhow::Ok((ws, activity))
+        };
+        tokio::time::timeout(REMOTE_CONNECT_TIMEOUT, connect)
+            .await
+            .with_context(|| format!("timed out connecting WebSocket {}", self.ws_url))?
+            .with_context(|| format!("connecting WebSocket {}", self.ws_url))
+    }
+
+    /// Open a WebSocket stream to `/v1/ws` and send one request frame.
+    pub async fn send_stream(&self, req: &Request) -> Result<RemoteStream> {
+        let (mut ws, _) = self.connect_ws().await?;
 
         // Expect Hello frame first.
         match tokio::time::timeout(REMOTE_CONNECT_TIMEOUT, ws.next())
@@ -366,7 +396,7 @@ impl RemoteClient {
 
 /// Active remote WebSocket stream bound to one `req_id`.
 pub struct RemoteStream {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: WsLink,
     req_id: String,
     done: bool,
 }
