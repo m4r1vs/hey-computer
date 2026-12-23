@@ -7,6 +7,7 @@ import android.graphics.text.MeasuredText
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.AnnotatedString
@@ -197,9 +198,9 @@ private class ParagraphBreaker(
     private fun hyphenate(start: Int, end: Int, room: Float): Split? {
         // WebKit does not start a word in less than this.
         if (room <= with(density) { style.fontSize.toPx() } * 1.25f) return null
-        if (end - start > LONGEST_WORD) return null
+        if (end - start > LONGEST_WORD || !hasOneFont(start, end)) return null
         val word = breakable.substring(start, end)
-        if (word.count(Char::isLetter) < 5 || OBJECT_REPLACEMENT in word) return null
+        if (word.count(Char::isLetter) < 5 || OBJECT_REPLACEMENT in word || PAD in word) return null
         val font = style.toSpanStyle().merge(fontAt(start))
         val typeface = fonts.resolve(
             font.fontFamily, font.fontWeight ?: FontWeight.Normal, font.fontStyle ?: FontStyle.Normal,
@@ -232,6 +233,11 @@ private class ParagraphBreaker(
             limit -= partWidth - room + 1
         }
         return null
+    }
+
+    private fun hasOneFont(start: Int, end: Int) = text.spanStyles.none {
+        val changesWithin = it.start in start + 1..<end || it.end in start + 1..<end
+        changesWithin && it.item.copy(color = Color.Unspecified, textDecoration = null) != SpanStyle()
     }
 
     private fun fontAt(offset: Int): SpanStyle =
