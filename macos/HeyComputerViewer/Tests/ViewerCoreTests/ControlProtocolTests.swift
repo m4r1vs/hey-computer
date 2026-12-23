@@ -201,7 +201,7 @@ final class ControlProtocolTests: XCTestCase {
     }
 
     func testDecodesExactRustWave1BViewerControlFrames() throws {
-        // Exact JSON serialized by Rust `src/node/handlers.rs::ViewerControlRequest`
+        // Exact JSON serialized by Rust `src/notify/macos.rs::ViewerControlRequest`
         let presentJSON = #"""
         {"type":"present_notification","title":"Question from assistant","body":"Deploy to staging?","urgency":"normal","kind":"question","conversation_id":7,"turn_id":99}
         """#
@@ -219,6 +219,16 @@ final class ControlProtocolTests: XCTestCase {
                 )
             )
         )
+
+        let answerJSON = #"""
+        {"type":"present_notification","title":"All good.","body":"","text":"All **good**.","actions":[{"id":"reply","label":"Reply"},{"id":"from_the_future","label":"New"}],"persistence":"error","expire_ms":8000,"urgency":"normal","kind":"completion","conversation_id":7,"turn_id":99,"speak":false}
+        """#
+        guard case .presentNotification(let answer) =
+            try ControlProtocol.decodeRequest(from: Data(answerJSON.utf8))
+        else { return XCTFail("not a notification") }
+        XCTAssertEqual(answer.fullText, "All **good**.")
+        XCTAssertFalse(answer.isQuestion)
+        XCTAssertEqual(answer.actions.map(\.label), ["Reply", "New"])
 
         let dismissJSON = #"""
         {"type":"dismiss_notification","conversation_id":7,"turn_id":null}

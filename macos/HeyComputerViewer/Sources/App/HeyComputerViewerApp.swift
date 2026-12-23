@@ -513,11 +513,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
-        appState.notifications.onOpenTurn = { [weak self] turnId, conversationId in
+        appState.notifications.onOpenTurn = { [weak self] turnId, conversationId, focusComposer in
             guard let self else { return }
             Task {
                 var req = OpenRequest()
                 req.turnId = turnId ?? conversationId
+                req.focusComposer = focusComposer
                 await self.appState.handleOpenRequest(req)
             }
         }
@@ -580,7 +581,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return .success
 
         case .presentNotification(let req):
-            await appState.notifications.present(req)
+            if let problem = await appState.notifications.present(req) {
+                return .failure(problem)
+            }
             return .success
 
         case .dismissNotification(let req):

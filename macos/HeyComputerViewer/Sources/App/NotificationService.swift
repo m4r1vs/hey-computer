@@ -3,18 +3,17 @@ import Foundation
 import UserNotifications
 import ViewerShared
 
+/// Shows what the daemon composed. Wording and buttons come with the notification.
 @MainActor
 public final class NotificationService: NSObject, UNUserNotificationCenterDelegate {
-    public static let categoryTurn = "HC_TURN"
-    public static let categoryQuestion = "HC_QUESTION"
-    public static let actionCopy = "COPY_ACTION"
-    public static let actionReply = "REPLY_ACTION"
-
-    /// Called when the user clicks a delivered notification to open & focus that turn.
-    public var onOpenTurn: ((_ turnId: UInt64?, _ conversationId: UInt64?) -> Void)?
+    /// Called when the user clicks a notification or one of its buttons that opens the turn.
+    public var onOpenTurn: ((_ turnId: UInt64?, _ conversationId: UInt64?, _ focusComposer: Bool) -> Void)?
 
     /// Called when the user replies inline from a notification banner.
     public var onReply: ((_ conversationId: UInt64?, _ turnId: UInt64?, _ text: String, _ isQuestion: Bool) -> Void)?
+
+    /// macOS knows buttons only as part of a category, so each set of buttons is one.
+    private var categories: [String: UNNotificationCategory] = [:]
 
     public private(set) var authorizationGranted = false
 
@@ -29,7 +28,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         super.init()
     }
 
-    /// Register notification categories, set delegate, and request authorization
+    /// Set the delegate and request authorization
     /// (no-op when running outside an `.app` bundle during dev/test runs).
     public func configure() {
         guard isBundledApp else { return }
@@ -37,42 +36,12 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         let center = UNUserNotificationCenter.current()
         center.delegate = self
 
-        let copyAction = UNNotificationAction(
-            identifier: Self.actionCopy,
-            title: "Copy",
-            options: []
-        )
-        let replyAction = UNTextInputNotificationAction(
-            identifier: Self.actionReply,
-            title: "Reply",
-            options: [],
-            textInputButtonTitle: "Send",
-            textInputPlaceholder: "Reply…"
-        )
-        let answerAction = UNTextInputNotificationAction(
-            identifier: Self.actionReply,
-            title: "Answer",
-            options: [],
-            textInputButtonTitle: "Answer",
-            textInputPlaceholder: "Type your answer…"
-        )
-
-        let turnCategory = UNNotificationCategory(
-            identifier: Self.categoryTurn,
-            actions: [copyAction, replyAction],
-            intentIdentifiers: [],
-            options: []
-        )
-        let questionCategory = UNNotificationCategory(
-            identifier: Self.categoryQuestion,
-            actions: [answerAction],
-            intentIdentifiers: [],
-            options: []
-        )
-
-        center.setNotificationCategories([turnCategory, questionCategory])
-
         Task { [weak self] in
+            // Notifications from before a restart keep their buttons.
+            for category in await center.notificationCategories()
+            where category.identifier.hasPrefix(Self.categoryPrefix) {
+                self?.categories[category.identifier] = category
+            }
             let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             await MainActor.run {
                 self?.authorizationGranted = granted
@@ -80,9 +49,58 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         }
     }
 
-    /// Present a native macOS notification matching `PresentNotificationRequest`.
-    public func present(_ req: PresentNotificationRequest) async {
-        guard isBundledApp else { return }
+    private static let categoryPrefix = "HC:"
+
+    /// The category for these buttons, registered if it is new.
+    private func category(for buttons: [NotificationButton]) async -> String {
+        let actions = buttons.compactMap(Self.action)
+        guard !actions.isEmpty else { return "" }
+        let identifier = Self.categoryPrefix
+            + actions.map { "\($0.identifier)=\($0.title)" }.joined(separator: ",")
+        if categories[identifier] == nil {
+            categories[identifier] = UNNotificationCategory(
+                identifier: identifier,
+                actions: actions,
+                intentIdentifiers: [],
+                options: []
+            )
+            let center = UNUserNotificationCenter.current()
+            center.setNotificationCategories(Set(categories.values))
+            // Setting them returns at once. Reading them back waits until they are
+            // known, or else the first notification would have no buttons.
+            _ = await center.notificationCategories()
+        }
+        return identifier
+    }
+
+    private static func action(_ button: NotificationButton) -> UNNotificationAction? {
+        switch button.id {
+        case "reply":
+            return UNTextInputNotificationAction(
+                identifier: button.id,
+                title: button.label,
+                options: [],
+                textInputButtonTitle: "Send",
+                textInputPlaceholder: "Reply…"
+            )
+        case "open", "details", "edit":
+            return UNNotificationAction(
+                identifier: button.id, title: button.label, options: [.foreground])
+        case "yes", "no", "copy", "dismiss":
+            return UNNotificationAction(identifier: button.id, title: button.label, options: [])
+        default:
+            return nil
+        }
+    }
+
+    /// Show a notification. Returns why it could not, so that the server can use
+    /// another device.
+    public func present(_ req: PresentNotificationRequest) async -> String? {
+        guard isBundledApp else { return "not running as an app" }
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        guard status == .authorized || status == .provisional else {
+            return "notifications are not allowed for Hey Computer"
+        }
 
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
@@ -92,11 +110,10 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         content.body = req.body
 
         let isLowUrgency = req.urgency.lowercased() == "low"
-        let isQuestion = req.kind.lowercased() == "question"
 
         content.sound = isLowUrgency ? nil : .default
-        content.categoryIdentifier = isQuestion ? Self.categoryQuestion : Self.categoryTurn
-        if isQuestion {
+        content.categoryIdentifier = await category(for: req.actions)
+        if req.isQuestion {
             content.interruptionLevel = .timeSensitive
         } else if isLowUrgency {
             content.interruptionLevel = .passive
@@ -113,8 +130,8 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         }
 
         var info: [String: Any] = [
-            "body": req.body,
-            "kind": req.kind,
+            "text": req.fullText,
+            "is_question": req.isQuestion,
         ]
         if let turnId = req.turnId {
             info["turn_id"] = NSNumber(value: turnId)
@@ -134,7 +151,12 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         }
 
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        try? await center.add(request)
+        do {
+            try await center.add(request)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     /// Dismiss delivered and pending notifications matching `turn_id` and/or `conversation_id`.
@@ -205,32 +227,48 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
     ) async {
         let actionId = response.actionIdentifier
         let content = response.notification.request.content
-        let categoryId = content.categoryIdentifier
-        let bodyText = (content.userInfo["body"] as? String) ?? content.body
+        let text = (content.userInfo["text"] as? String) ?? content.body
+        let isQuestion = (content.userInfo["is_question"] as? Bool) ?? false
         let turnId = Self.extractUInt64(content.userInfo["turn_id"])
         let convId = Self.extractUInt64(content.userInfo["conversation_id"])
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
 
         await MainActor.run {
             switch actionId {
-            case Self.actionCopy:
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(bodyText, forType: .string)
+            case "yes":
+                self.onReply?(convId, turnId, "Yes", isQuestion)
 
-            case Self.actionReply:
+            case "no":
+                self.onReply?(convId, turnId, "No", isQuestion)
+
+            case "reply":
                 let trimmed = (replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return }
-                let isQuestion = categoryId == Self.categoryQuestion
                 self.onReply?(convId, turnId, trimmed, isQuestion)
 
-            case UNNotificationDefaultActionIdentifier:
-                self.onOpenTurn?(turnId, convId)
+            case "copy":
+                Self.copy(text)
+
+            case "edit":
+                Self.copy(text)
+                self.onOpenTurn?(turnId, convId, true)
+
+            case "details":
+                self.onOpenTurn?(turnId, convId, true)
+
+            case "open", UNNotificationDefaultActionIdentifier:
+                self.onOpenTurn?(turnId, convId, false)
 
             default:
                 break
             }
         }
+    }
+
+    private static func copy(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     private nonisolated static func extractUInt64(_ raw: Any?) -> UInt64? {

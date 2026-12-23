@@ -412,9 +412,25 @@ public struct OpenRequest: Codable, Equatable, Sendable {
     }
 }
 
+/// A button of a notification. `src/notify/compose.rs` decides which there are and
+/// what they say.
+public struct NotificationButton: Codable, Equatable, Sendable {
+    /// What it does. A string, so that an unknown one is left out, not refused.
+    public var id: String
+    public var label: String
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
 public struct PresentNotificationRequest: Codable, Equatable, Sendable {
     public var title: String
     public var body: String
+    /// What to copy, if that is not the body.
+    public var text: String
+    public var actions: [NotificationButton]
     public var urgency: String
     public var kind: String
     public var conversationId: UInt64?
@@ -423,6 +439,8 @@ public struct PresentNotificationRequest: Codable, Equatable, Sendable {
     public init(
         title: String,
         body: String,
+        text: String = "",
+        actions: [NotificationButton] = [],
         urgency: String = "normal",
         kind: String = "notification",
         conversationId: UInt64? = nil,
@@ -430,6 +448,8 @@ public struct PresentNotificationRequest: Codable, Equatable, Sendable {
     ) {
         self.title = title
         self.body = body
+        self.text = text
+        self.actions = actions
         self.urgency = urgency
         self.kind = kind
         self.conversationId = conversationId
@@ -439,6 +459,8 @@ public struct PresentNotificationRequest: Codable, Equatable, Sendable {
     public enum CodingKeys: String, CodingKey {
         case title
         case body
+        case text
+        case actions
         case urgency
         case kind
         case conversationId = "conversation_id"
@@ -449,11 +471,18 @@ public struct PresentNotificationRequest: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.actions = try c.decodeIfPresent([NotificationButton].self, forKey: .actions) ?? []
         self.urgency = try c.decodeIfPresent(String.self, forKey: .urgency) ?? "normal"
         self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "notification"
         self.conversationId = try c.decodeIfPresent(UInt64.self, forKey: .conversationId)
         self.turnId = try c.decodeIfPresent(UInt64.self, forKey: .turnId)
     }
+
+    public var isQuestion: Bool { kind.lowercased() == "question" }
+
+    /// The whole text, which the body may show only in part.
+    public var fullText: String { text.isEmpty ? body : text }
 }
 
 public struct DismissNotificationRequest: Codable, Equatable, Sendable {
