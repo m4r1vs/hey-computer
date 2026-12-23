@@ -908,6 +908,7 @@ impl Inner {
         })
         .await
         .context("preparing its directory")??;
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
         let mut cmd = acp::build_command(
             &env.command,
             &env.session_dir,
