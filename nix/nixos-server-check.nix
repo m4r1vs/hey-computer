@@ -233,6 +233,8 @@
 
   evaluated = assert lib.assertMsg (failedAssertionsOf full == [])
   "full NixOS server config must pass all assertions, failed: ${lib.concatStringsSep "; " (failedAssertionsOf full)}";
+  assert lib.assertMsg (lib.any (lib.hasSuffix "/skills/hosts") full.services.hey-computer.settings.instructions.skills)
+  "the server links the hosts skill by default";
   assert lib.assertMsg (failedAssertionsOf customPki == [])
   "customPki NixOS server config must pass all assertions, failed: ${lib.concatStringsSep "; " (failedAssertionsOf customPki)}";
   assert lib.assertMsg (failedAssertionsOf unpinnedKeyring == [])
