@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.notify
 
+import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -76,7 +77,6 @@ class NotificationStatePolicyTest {
     @Test
     fun buildLiveContentHandlesQuestionElapsedTitleTruncationAndLastLine() {
         val streaming = buildLiveContent(
-            promptText = "A".repeat(70),
             hasTurnId = true,
             progressStatus = "Working",
             latestStatusNote = "Tool call",
@@ -88,11 +88,9 @@ class NotificationStatePolicyTest {
         assertEquals("1:23", streaming.shortCriticalText)
         assertEquals(75, streaming.progressPercent)
         assertEquals("Second line", streaming.text)
-        assertTrue(streaming.title.length <= 50)
-        assertTrue(streaming.title.endsWith("…"))
+        assertEquals("Hey Computer", streaming.title)
 
         val question = buildLiveContent(
-            promptText = "Deploy check",
             hasTurnId = true,
             progressStatus = "Waiting",
             latestStatusNote = null,
@@ -101,6 +99,7 @@ class NotificationStatePolicyTest {
             elapsedMs = 83_000L,
         )
         assertTrue(question.isQuestion)
+        assertEquals("Needs your reply", question.title)
         assertEquals("Reply?", question.shortCriticalText)
         assertEquals(90, question.progressPercent)
         assertEquals("Proceed with restart?", question.text)
@@ -138,6 +137,38 @@ class NotificationStatePolicyTest {
         assertFalse(dedup.shouldNotifyLocalCompletion(turnId = 30L, isUserViewing = false))
         assertFalse(dedup.shouldNotifyLocalCompletion(turnId = 40L, isUserViewing = false))
         assertTrue(dedup.shouldNotifyLocalCompletion(turnId = 10L, isUserViewing = false))
+    }
+
+    @Test
+    fun anAnswerIsStillShownAfterTheQuestionOfItsTurn() {
+        val dedup = TurnNotificationDeduplicator()
+        dedup.recordNotified(eventId = "question", turnId = 5L, turnGoesOn = true)
+        assertTrue(dedup.shouldNotifyServerPush(eventId = "answer", turnId = 5L, isUserViewing = false))
+        dedup.recordNotified(eventId = "answer", turnId = 5L)
+        assertFalse(dedup.shouldNotifyLocalCompletion(turnId = 5L, isUserViewing = false))
+    }
+
+    @Test
+    fun onlyButtonsThatWorkHereAreOffered() {
+        fun offered(
+            vararg ids: String,
+            conversationId: Long? = 1L,
+            turnId: Long? = 2L,
+            isQuestion: Boolean = false,
+            text: String = "answer",
+        ) = offeredActions(
+            ids.map { NotificationAction(id = it, label = it) },
+            conversationId,
+            turnId,
+            isQuestion,
+            text,
+        ).map { it.id }
+
+        assertEquals(listOf("yes", "no"), offered("yes", "no", "details", isQuestion = true))
+        assertEquals(listOf("reply"), offered("reply", "open", isQuestion = true))
+        assertEquals(listOf("reply", "copy"), offered("reply", "copy", "open", "from_the_future"))
+        assertEquals(emptyList<String>(), offered("reply", "copy", turnId = null, text = ""))
+        assertEquals(emptyList<String>(), offered("copy", text = "a".repeat(50_001)))
     }
 
     @Test

@@ -13,6 +13,7 @@ import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
 import io.github.m4r1vs.heycomputer.wire.NodeRpc
 import io.github.m4r1vs.heycomputer.wire.NodeRpcResult
 import io.github.m4r1vs.heycomputer.wire.NodeUrgency
+import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
@@ -455,6 +456,8 @@ class HeyComputerWsClientTest {
                                 item = NodePresentation(
                                     title = "Morning Brief",
                                     body = "All systems green",
+                                    text = "All systems **green**",
+                                    actions = listOf(NotificationAction(id = "reply", label = "Reply")),
                                     urgency = NodeUrgency.NORMAL,
                                     conversationId = 12L,
                                     turnId = 34L,
@@ -506,6 +509,8 @@ class HeyComputerWsClientTest {
             assertEquals(34L, present.turnId)
             assertEquals("Morning Brief", present.item.title)
             assertEquals("All systems green", present.item.body)
+            assertEquals("All systems **green**", present.item.text)
+            assertEquals(listOf("Reply"), present.item.actions.map { it.label })
             assertEquals(NodePresentationKind.COMPLETION, present.item.kind)
 
             val dismiss = receivedEvents[1] as PushEvent.Dismiss

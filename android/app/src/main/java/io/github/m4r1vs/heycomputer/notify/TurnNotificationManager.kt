@@ -11,11 +11,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import io.github.m4r1vs.heycomputer.MainActivity
 import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.NodePresentation
+import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
+import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -36,13 +40,16 @@ class TurnNotificationManager(
         const val EXTRA_OPEN_ACTIVE_TURN = "io.github.m4r1vs.heycomputer.extra.OPEN_ACTIVE_TURN"
         const val ACTION_CANCEL_TURN = "io.github.m4r1vs.heycomputer.action.CANCEL_TURN"
         const val ACTION_ANSWER_QUESTION = "io.github.m4r1vs.heycomputer.action.ANSWER_QUESTION"
+        const val ACTION_REPLY = "io.github.m4r1vs.heycomputer.action.REPLY"
+        const val ACTION_COPY = "io.github.m4r1vs.heycomputer.action.COPY"
         const val EXTRA_TURN_ID = "io.github.m4r1vs.heycomputer.extra.TURN_ID"
         const val EXTRA_ANSWER = "io.github.m4r1vs.heycomputer.extra.ANSWER"
+        const val EXTRA_TEXT = "io.github.m4r1vs.heycomputer.extra.TEXT"
+        const val EXTRA_IS_QUESTION = "io.github.m4r1vs.heycomputer.extra.IS_QUESTION"
+        const val EXTRA_NOTIFICATION_ID = "io.github.m4r1vs.heycomputer.extra.NOTIFICATION_ID"
 
         private const val REQUEST_CODE_OPEN_LIVE = 1001
         private const val REQUEST_CODE_CANCEL = 1002
-        private const val REQUEST_CODE_ANSWER_YES = 1003
-        private const val REQUEST_CODE_ANSWER_NO = 1004
         private const val TICK_INTERVAL_MS = 1_000L
         private const val MAX_COMPLETED_TITLE_CHARS = 60
         private const val MAX_COMPLETED_PREVIEW_CHARS = 120
@@ -130,9 +137,7 @@ class TurnNotificationManager(
         eventId: String,
         conversationId: Long?,
         turnId: Long?,
-        title: String,
-        body: String,
-        kind: String,
+        item: NodePresentation,
     ) {
         val viewing = isUserViewing(conversationId, turnId)
         if (!deduplicator.shouldNotifyServerPush(eventId, turnId, viewing)) {
@@ -141,26 +146,18 @@ class TurnNotificationManager(
         if (!hasNotificationPermission()) {
             return
         }
-        deduplicator.recordNotified(eventId, turnId)
-        val notificationId = notificationIdFor(conversationId, turnId, eventId)
-        val cleanTitle = compactNotificationText(title, MAX_COMPLETED_TITLE_CHARS, "Hey Computer")
-        val fullBody = body.trim().ifEmpty { "Tap to open" }
-        val preview = compactNotificationText(fullBody, MAX_COMPLETED_PREVIEW_CHARS, "Tap to open")
-        val notification = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_hey_computer)
-            .setContentTitle(cleanTitle)
-            .setContentText(preview)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(fullBody))
-            .setAutoCancel(true)
-            .setContentIntent(
-                buildOpenAppPendingIntent(
-                    requestCode = notificationId,
-                    conversationId = conversationId,
-                    openActiveTurn = false,
-                ),
-            )
-            .build()
-        notifySafely(notificationId, notification)
+        val isQuestion = item.kind == NodePresentationKind.QUESTION
+        deduplicator.recordNotified(eventId, turnId, turnGoesOn = isQuestion)
+        postMessage(
+            notificationId = notificationIdFor(conversationId, turnId, eventId),
+            title = item.title,
+            body = item.body,
+            text = item.text.ifEmpty { item.body },
+            actions = item.actions,
+            conversationId = conversationId,
+            turnId = turnId,
+            isQuestion = isQuestion,
+        )
     }
 
     fun onServerPushDismiss(conversationId: Long, turnId: Long?) {
@@ -301,7 +298,6 @@ class TurnNotificationManager(
     private fun postLiveNotification(snapshot: ActiveTurnSnapshot) {
         val elapsedMs = (System.currentTimeMillis() - trackedTurnStartMs).coerceAtLeast(0L)
         val content = buildLiveContent(
-            promptText = snapshot.promptText,
             hasTurnId = snapshot.turnId != null,
             progressStatus = snapshot.progressStatus,
             latestStatusNote = snapshot.statusNotes.lastOrNull()?.text,
@@ -333,27 +329,12 @@ class TurnNotificationManager(
                 ),
             )
 
-        val question = snapshot.pendingQuestion
         val conversationId = snapshot.conversationId
-        if (question?.kind == QuestionKind.YES_NO && conversationId != null) {
-            builder.addAction(
-                0,
-                "Yes",
-                buildAnswerPendingIntent(
-                    requestCode = REQUEST_CODE_ANSWER_YES,
-                    conversationId = conversationId,
-                    answer = "yes",
-                ),
-            )
-            builder.addAction(
-                0,
-                "No",
-                buildAnswerPendingIntent(
-                    requestCode = REQUEST_CODE_ANSWER_NO,
-                    conversationId = conversationId,
-                    answer = "no",
-                ),
-            )
+        if (snapshot.pendingQuestion?.kind == QuestionKind.YES_NO && conversationId != null) {
+            for (answer in listOf("Yes", "No")) {
+                val intent = buildAnswerPendingIntent(LIVE_NOTIFICATION_ID, conversationId, answer)
+                builder.addAction(0, answer, intent)
+            }
         }
 
         val turnId = snapshot.turnId
@@ -369,48 +350,80 @@ class TurnNotificationManager(
     }
 
     private fun postCompletedNotification(snapshot: ActiveTurnSnapshot) {
-        val notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null)
-        val title = compactNotificationText(snapshot.promptText, MAX_COMPLETED_TITLE_CHARS, "Reply ready")
-        val fullBody = snapshot.streamedMarkdown.trim().ifEmpty { "Tap to view reply." }
-        val preview = compactNotificationText(fullBody, MAX_COMPLETED_PREVIEW_CHARS, "Tap to view reply.")
-        val notification = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_hey_computer)
-            .setContentTitle(title)
-            .setContentText(preview)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(fullBody))
-            .setAutoCancel(true)
-            .setContentIntent(
-                buildOpenAppPendingIntent(
-                    requestCode = notificationId,
-                    conversationId = snapshot.conversationId,
-                    openActiveTurn = snapshot.conversationId == null,
-                ),
-            )
-            .build()
-        notifySafely(notificationId, notification)
+        val answer = snapshot.streamedMarkdown.trim()
+        postMessage(
+            notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null),
+            title = snapshot.promptText,
+            body = answer,
+            text = answer,
+            actions = ANSWER_ACTIONS,
+            conversationId = snapshot.conversationId,
+            turnId = snapshot.turnId,
+            isQuestion = false,
+        )
     }
 
     private fun postFailedNotification(snapshot: ActiveTurnSnapshot) {
-        val notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null)
-        val title = compactNotificationText(snapshot.promptText, MAX_COMPLETED_TITLE_CHARS, "Request failed")
-        val fullBody = snapshot.errorMessage?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "Assistant request could not complete."
+        postMessage(
+            notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null),
+            title = failReasonTitle(snapshot.failReason),
+            body = snapshot.errorMessage.orEmpty(),
+            text = "",
+            actions = emptyList(),
+            conversationId = snapshot.conversationId,
+            turnId = snapshot.turnId,
+            isQuestion = false,
+        )
+    }
+
+    private fun postMessage(
+        notificationId: Int,
+        title: String,
+        body: String,
+        text: String,
+        actions: List<NotificationAction>,
+        conversationId: Long?,
+        turnId: Long?,
+        isQuestion: Boolean,
+    ) {
+        val fullBody = body.trim().ifEmpty { "Tap to open" }
         val preview = compactNotificationText(fullBody, MAX_COMPLETED_PREVIEW_CHARS, fullBody)
-        val notification = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_hey_computer)
-            .setContentTitle(title)
+            .setContentTitle(compactNotificationText(title, MAX_COMPLETED_TITLE_CHARS, "Hey Computer"))
             .setContentText(preview)
             .setStyle(NotificationCompat.BigTextStyle().bigText(fullBody))
             .setAutoCancel(true)
             .setContentIntent(
                 buildOpenAppPendingIntent(
                     requestCode = notificationId,
-                    conversationId = snapshot.conversationId,
-                    openActiveTurn = snapshot.conversationId == null,
+                    conversationId = conversationId,
+                    openActiveTurn = conversationId == null && turnId != null,
                 ),
             )
-            .build()
-        notifySafely(notificationId, notification)
+        for (action in offeredActions(actions, conversationId, turnId, isQuestion, text)) {
+            when (action.id) {
+                "yes", "no" -> if (conversationId != null) {
+                    val answer = if (action.id == "yes") "Yes" else "No"
+                    val intent = buildAnswerPendingIntent(notificationId, conversationId, answer)
+                    builder.addAction(0, action.label, intent)
+                }
+
+                "reply" -> builder.addAction(
+                    NotificationCompat.Action.Builder(
+                        0,
+                        action.label,
+                        buildReplyPendingIntent(notificationId, conversationId, turnId, isQuestion),
+                    )
+                        .addRemoteInput(RemoteInput.Builder(EXTRA_ANSWER).setLabel(action.label).build())
+                        .setAllowGeneratedReplies(isQuestion)
+                        .build(),
+                )
+
+                "copy" -> builder.addAction(0, action.label, buildCopyPendingIntent(notificationId, text))
+            }
+        }
+        notifySafely(notificationId, builder.build())
     }
 
     private fun buildOpenAppPendingIntent(
@@ -439,16 +452,56 @@ class TurnNotificationManager(
     }
 
     private fun buildAnswerPendingIntent(
-        requestCode: Int,
+        notificationId: Int,
         conversationId: Long,
         answer: String,
+    ): PendingIntent = buildButtonPendingIntent(
+        ACTION_ANSWER_QUESTION,
+        notificationId,
+        button = answer,
+        PENDING_INTENT_FLAGS,
+    ) {
+        putExtra(EXTRA_CONVERSATION_ID, conversationId)
+        putExtra(EXTRA_ANSWER, answer)
+    }
+
+    private fun buildReplyPendingIntent(
+        notificationId: Int,
+        conversationId: Long?,
+        turnId: Long?,
+        isQuestion: Boolean,
+    ): PendingIntent = buildButtonPendingIntent(
+        ACTION_REPLY,
+        notificationId,
+        button = "reply",
+        // The system puts the typed text into it.
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+    ) {
+        putExtra(EXTRA_IS_QUESTION, isQuestion)
+        conversationId?.let { putExtra(EXTRA_CONVERSATION_ID, it) }
+        turnId?.let { putExtra(EXTRA_TURN_ID, it) }
+    }
+
+    private fun buildCopyPendingIntent(notificationId: Int, text: String): PendingIntent =
+        buildButtonPendingIntent(ACTION_COPY, notificationId, button = "copy", PENDING_INTENT_FLAGS) {
+            putExtra(EXTRA_TEXT, text)
+        }
+
+    private fun buildButtonPendingIntent(
+        action: String,
+        notificationId: Int,
+        button: String,
+        flags: Int,
+        extras: Intent.() -> Unit,
     ): PendingIntent {
         val intent = Intent(appContext, TurnNotificationActionReceiver::class.java).apply {
-            action = ACTION_ANSWER_QUESTION
-            putExtra(EXTRA_CONVERSATION_ID, conversationId)
-            putExtra(EXTRA_ANSWER, answer)
+            this.action = action
+            // Extras do not tell two pending intents apart, but this does.
+            identifier = "$notificationId:$button"
+            putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            extras()
         }
-        return PendingIntent.getBroadcast(appContext, requestCode, intent, PENDING_INTENT_FLAGS)
+        return PendingIntent.getBroadcast(appContext, notificationId, intent, flags)
     }
 
     @SuppressLint("MissingPermission")

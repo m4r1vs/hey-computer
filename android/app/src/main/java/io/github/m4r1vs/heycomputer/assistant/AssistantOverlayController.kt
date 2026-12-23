@@ -4,6 +4,7 @@ import io.github.m4r1vs.heycomputer.control.LocalAction
 import io.github.m4r1vs.heycomputer.control.LocalPhraseRouter
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.notify.failReasonTitle
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
@@ -931,20 +932,6 @@ class AssistantOverlayController(
 
     private fun defaultLanguageTag(): String =
         defaultSpeechLanguages().first()
-
-    private fun failReasonTitle(reason: FailReason?): String = when (reason) {
-        FailReason.TIMEOUT -> "Timed out"
-        FailReason.LIMIT_REACHED -> "Limit reached"
-        FailReason.AGENT_DOWN -> "Assistant offline"
-        FailReason.KEYRING_LOCKED -> "Keyring locked"
-        FailReason.AGENT_ERROR -> "Assistant error"
-        FailReason.DENIED -> "Request denied"
-        FailReason.EMPTY -> "Empty response"
-        FailReason.UNCONFIGURED -> "Server unconfigured"
-        FailReason.NETWORK_ERROR -> "Network error"
-        FailReason.CANCELLED -> "Cancelled"
-        null -> "Request failed"
-    }
 
     private companion object {
         const val NO_MATCH_BANNER = "Didn't catch that — tap mic or type"

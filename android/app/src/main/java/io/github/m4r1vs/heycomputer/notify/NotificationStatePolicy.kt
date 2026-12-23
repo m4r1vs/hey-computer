@@ -1,5 +1,8 @@
 package io.github.m4r1vs.heycomputer.notify
 
+import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.NotificationAction
+
 const val LIVE_NOTIFICATION_ID = 1001
 const val LIVE_CHANNEL_ID = "hey_computer_live_turn"
 const val COMPLETED_CHANNEL_ID = "hey_computer_completed_turns"
@@ -8,9 +11,10 @@ private const val NOTIFICATION_ID_BASE = 2000
 private const val NOTIFICATION_ID_SPAN = 1_000_000
 private const val DEFAULT_TITLE = "Hey Computer"
 private const val DEFAULT_LIVE_TEXT = "Thinking…"
+private const val QUESTION_TITLE = "Needs your reply"
 private const val QUESTION_CHIP_TEXT = "Reply?"
-private const val MAX_TITLE_CHARS = 50
 private const val MAX_LIVE_TEXT_CHARS = 100
+private const val MAX_COPY_CHARS = 50_000
 private const val MAX_ELAPSED_HOURS = 999L
 private val WHITESPACE_REGEX = Regex("\\s+")
 
@@ -49,8 +53,8 @@ fun computeLiveProgress(
     else -> 15
 }
 
+/** Worded like the notifications of the server, see `src/notify/compose.rs`. */
 fun buildLiveContent(
-    promptText: String,
     hasTurnId: Boolean,
     progressStatus: String?,
     latestStatusNote: String?,
@@ -71,7 +75,7 @@ fun buildLiveContent(
         else -> DEFAULT_LIVE_TEXT
     }
     return LiveNotificationContent(
-        title = compactNotificationText(promptText, MAX_TITLE_CHARS, DEFAULT_TITLE),
+        title = if (isQuestion) QUESTION_TITLE else DEFAULT_TITLE,
         text = compactNotificationText(rawText, MAX_LIVE_TEXT_CHARS, DEFAULT_LIVE_TEXT),
         shortCriticalText = if (isQuestion) QUESTION_CHIP_TEXT else formatElapsedChip(elapsedMs),
         progressPercent = computeLiveProgress(
@@ -82,6 +86,44 @@ fun buildLiveContent(
         ),
         isQuestion = isQuestion,
     )
+}
+
+/** The words of `FailReason::headline` in `src/protocol.rs`. */
+fun failReasonTitle(reason: FailReason?): String = when (reason) {
+    FailReason.CANCELLED -> "Request cancelled"
+    FailReason.TIMEOUT -> "Request timed out"
+    FailReason.LIMIT_REACHED -> "Limit reached"
+    FailReason.AGENT_DOWN -> "The assistant is not running"
+    FailReason.KEYRING_LOCKED -> "Keyring is locked"
+    FailReason.AGENT_ERROR -> "The assistant refused the request"
+    FailReason.DENIED -> "Command refused"
+    FailReason.EMPTY -> "No answer"
+    FailReason.UNCONFIGURED -> "Automation is not set up"
+    FailReason.NETWORK_ERROR -> "Network error"
+    null -> "Request failed"
+}
+
+/** The buttons under an answer, as the server sends them with one. */
+val ANSWER_ACTIONS = listOf(
+    NotificationAction(id = "reply", label = "Reply"),
+    NotificationAction(id = "copy", label = "Copy"),
+)
+
+/** The buttons this app offers. Opening is what a tap on the notification does. */
+fun offeredActions(
+    actions: List<NotificationAction>,
+    conversationId: Long?,
+    turnId: Long?,
+    isQuestion: Boolean,
+    text: String,
+): List<NotificationAction> = actions.filter { action ->
+    when (action.id) {
+        "yes", "no" -> isQuestion && conversationId != null
+        "reply" -> if (isQuestion) conversationId != null else turnId != null
+        // The text travels inside the button, where there is not room for any length.
+        "copy" -> text.isNotEmpty() && text.length <= MAX_COPY_CHARS
+        else -> false
+    }
 }
 
 fun compactNotificationText(raw: String, maxChars: Int, fallback: String): String {
@@ -137,11 +179,12 @@ class TurnNotificationDeduplicator(private val maxEntries: Int = 128) {
     }
 
     @Synchronized
-    fun recordNotified(eventId: String?, turnId: Long?) {
+    fun recordNotified(eventId: String?, turnId: Long?, turnGoesOn: Boolean = false) {
         if (!eventId.isNullOrBlank()) {
             addBounded(notifiedEventIds, eventId)
         }
-        if (turnId != null && turnId > 0L) {
+        // After a question the answer is still to come.
+        if (!turnGoesOn && turnId != null && turnId > 0L) {
             addBounded(notifiedTurnIds, turnId)
         }
     }

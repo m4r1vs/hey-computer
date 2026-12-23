@@ -1083,10 +1083,23 @@ enum class NodePresentationKind {
     DRAFT,
 }
 
+/**
+ * A button of a notification. The server decides which there are and what they say. [id] is a
+ * string, so that one this app does not know is left out and the notification still shows.
+ */
+@Serializable
+data class NotificationAction(
+    val id: String,
+    val label: String,
+)
+
 @Serializable
 data class NodePresentation(
     val title: String = "",
     val body: String = "",
+    /** What to copy, if that is not the body. */
+    val text: String = "",
+    val actions: List<NotificationAction> = emptyList(),
     val urgency: NodeUrgency = NodeUrgency.NORMAL,
     @SerialName("conversation_id")
     val conversationId: Long? = null,

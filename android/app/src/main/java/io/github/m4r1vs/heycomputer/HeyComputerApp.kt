@@ -30,7 +30,6 @@ import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.lang.ref.WeakReference
-import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -93,9 +92,7 @@ class AppContainer(context: Context) {
                     eventId = event.eventId,
                     conversationId = event.conversationId ?: event.item.conversationId,
                     turnId = event.turnId ?: event.item.turnId,
-                    title = event.item.title,
-                    body = event.item.body,
-                    kind = event.item.kind.name.lowercase(Locale.ROOT),
+                    item = event.item,
                 )
 
                 is PushEvent.Dismiss -> turnNotificationManagerRef?.onServerPushDismiss(
