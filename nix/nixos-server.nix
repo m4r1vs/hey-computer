@@ -302,6 +302,83 @@
     proxy_set_header X-SSL-Client-Cert "";
   '';
 
+  # The Android app: `/pair` and what it links to. nginx serves these files by
+  # itself, so none of it can reach the daemon or its cookies.
+  apkUser = "hc-apk-signer";
+  apkDir = "/var/lib/hey-computer-apk";
+
+  # `apksigner` prints lower case without colons, Android's assetlinks.json
+  # wants upper case with them.
+  apkFingerprints = map (fp: lib.toLower (lib.replaceStrings [":"] [""] fp)) cfg.android.certFingerprints;
+  assetlinksFile = pkgs.writeText "assetlinks.json" (builtins.toJSON [
+    {
+      relation = ["delegate_permission/common.handle_all_urls"];
+      target = {
+        namespace = "android_app";
+        package_name = "io.github.m4r1vs.heycomputer";
+        sha256_cert_fingerprints =
+          map (fp: lib.toUpper (lib.concatStringsSep ":" (lib.genList (i: lib.substring (2 * i) 2 fp) 32)))
+          apkFingerprints;
+      };
+    }
+  ]);
+
+  pairPageStyleHash = builtins.convertHash {
+    hash = builtins.hashString "sha256" (
+      lib.head (lib.splitString "</style>" (lib.elemAt (lib.splitString "<style>" (builtins.readFile ./pair.html)) 1))
+    );
+    hashAlgo = "sha256";
+    toHashFormat = "base64";
+  };
+
+  # An `add_header` in a location drops those of the server block, and these
+  # locations bypass the daemon, which sets the rest.
+  staticHeaders = ''
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Cache-Control no-cache always;
+  '';
+
+  apkSignScript = pkgs.writeShellScript "hey-computer-apk-sign" ''
+    set -euo pipefail
+
+    # Next to the target, so that publishing is a rename: whoever downloads
+    # gets the old file or the new one, and a failure leaves the old one.
+    work="$STATE_DIRECTORY/.work"
+    rm -rf "$work"
+    trap 'rm -rf "$work"' EXIT
+    mkdir -m 0700 "$work"
+
+    apksigner sign \
+      --ks "$CREDENTIALS_DIRECTORY/keystore" \
+      --ks-type PKCS12 \
+      --ks-key-alias heycomputer-dev \
+      --ks-pass "file:$CREDENTIALS_DIRECTORY/keystore-password" \
+      --v1-signing-enabled false \
+      --v2-signing-enabled true \
+      --v3-signing-enabled true \
+      --out "$work/hey-computer.apk" \
+      ${lib.escapeShellArg "${cfg.android.apk}"}
+
+    digest="$(apksigner verify --print-certs "$work/hey-computer.apk" \
+      | sed -n 's/^.* certificate SHA-256 digest: //p' | sort -u)"
+    # Android refuses an update from another key, and assetlinks.json names
+    # these. No digest and more than one do not match either.
+    case ${lib.escapeShellArg " ${lib.concatStringsSep " " apkFingerprints} "} in
+      *" $digest "*) ;;
+      *)
+        echo "not published: certificate SHA-256 '$digest' is not in certFingerprints" >&2
+        exit 1
+        ;;
+    esac
+
+    chmod 0644 "$work/hey-computer.apk"
+    mv -T "$work/hey-computer.apk" "$STATE_DIRECTORY/hey-computer.apk"
+    echo "published, certificate SHA-256 $digest"
+  '';
+
   apiUpstream = "http://${cfg.server.apiListen}";
   dashboardUpstream = "http://${cfg.server.dashboardListen}";
 in {
@@ -730,6 +807,40 @@ in {
         description = "Extra Nginx server-block directives appended to `virtualHosts.<dashboardDomain>`.";
       };
     };
+
+    android = {
+      enable = mkEnableOption "the Android app on the dashboard domain: signing it on this host, its download page `/pair` and the App Link that opens the dashboard's QR code in the app";
+
+      apk = mkOption {
+        type = types.path;
+        example = literalExpression ''"''${hey-computer-android}/hey-computer-release-unsigned.apk"'';
+        description = "The unsigned APK, a file in the Nix store. It is signed again whenever this path changes.";
+      };
+
+      certFingerprints = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          SHA-256 fingerprints of the signing certificate, with or without colons (public; `android-keystore-init` prints it).
+          They go into `/.well-known/assetlinks.json`, and an APK signed with any other key is not published.
+        '';
+      };
+
+      keystoreFile = mkOption {
+        type = types.str;
+        example = "/run/agenix/hc-android-keystore";
+        description = ''
+          Runtime path to the PKCS#12 keystore with the key `heycomputer-dev`, loaded with systemd's `LoadCredential`.
+          Must belong to root with mode `0400`: whoever can read it can sign updates of the app.
+        '';
+      };
+
+      keystorePasswordFile = mkOption {
+        type = types.str;
+        example = "/run/agenix/hc-android-keystore-password";
+        description = "Runtime path to the keystore's passphrase, loaded and to be protected like `keystoreFile`.";
+      };
+    };
   };
 
   config = mkIf cfg.enable {
@@ -807,6 +918,26 @@ in {
         assertion = cfg.server.dashboardListen == "" || (cfg.server.rpId != "" && cfg.server.rpOrigin != "");
         message = "services.hey-computer.server.rpId and rpOrigin must be set when dashboardListen is enabled.";
       }
+      {
+        assertion = !cfg.android.enable || cfg.nginx.enable;
+        message = "services.hey-computer.android.enable requires services.hey-computer.nginx.enable.";
+      }
+      {
+        assertion = !cfg.android.enable || cfg.nginx.apiDomain == "api.${cfg.nginx.dashboardDomain}";
+        message = "services.hey-computer.android.enable requires nginx.apiDomain to be \"api.\" + nginx.dashboardDomain: the app derives it from the QR code.";
+      }
+      {
+        assertion =
+          !cfg.android.enable
+          || (apkFingerprints != [] && lib.all (fp: builtins.match "[0-9a-f]{64}" fp != null) apkFingerprints);
+        message = "services.hey-computer.android.certFingerprints must hold at least one SHA-256 fingerprint, and only such (64 hex digits, with or without colons).";
+      }
+      {
+        assertion =
+          !cfg.android.enable
+          || lib.all (p: lib.hasPrefix "/" p && !(lib.hasPrefix builtins.storeDir p)) [cfg.android.keystoreFile cfg.android.keystorePasswordFile];
+        message = "services.hey-computer.android.keystoreFile and keystorePasswordFile must be absolute runtime paths outside the Nix store, which everyone can read.";
+      }
     ];
 
     users.groups =
@@ -815,6 +946,9 @@ in {
       }
       // lib.optionalAttrs cfg.sandboxRunner.enable {
         ${cfg.sandboxRunner.group} = {};
+      }
+      // lib.optionalAttrs cfg.android.enable {
+        ${apkUser} = {};
       };
 
     users.users =
@@ -833,6 +967,12 @@ in {
           group = cfg.sandboxRunner.group;
           home = cfg.sandboxRunner.stateRoot;
           createHome = true;
+        };
+      }
+      // lib.optionalAttrs cfg.android.enable {
+        ${apkUser} = {
+          isSystemUser = true;
+          group = apkUser;
         };
       };
 
@@ -1151,15 +1291,76 @@ in {
           ReadWritePaths = [cfg.sandboxRunner.stateRoot];
         };
       };
+
+      # Nothing depends on this unit: when it fails, the last published APK
+      # stays and nginx and the daemon run on.
+      #
+      # The daemon runs commands for an agent, so it must neither read the key
+      # nor replace the APK. File ownership ensures that: the key files belong
+      # to root, systemd hands copies to this unit's own user, and only that
+      # user can write to the directory nginx serves from.
+      hey-computer-apk-sign = mkIf cfg.android.enable {
+        description = "Sign and publish the hey-computer Android app";
+        wantedBy = ["multi-user.target"];
+        onFailure = cfg.onFailureUnits;
+        path = [pkgs.apksigner];
+        # Below MemoryMax, so that a large APK ends in a Java error in the log
+        # and not in a kill.
+        environment.JAVA_OPTS = "-Xmx256m";
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          User = apkUser;
+          Group = apkUser;
+          LoadCredential = [
+            "keystore:${cfg.android.keystoreFile}"
+            "keystore-password:${cfg.android.keystorePasswordFile}"
+          ];
+          StateDirectory = builtins.baseNameOf apkDir;
+          StateDirectoryMode = "0755";
+          ExecStart = apkSignScript;
+          TimeoutStartSec = 300;
+          MemoryMax = "512M";
+          Nice = 10;
+          UMask = "0022";
+          InaccessiblePaths = lib.unique ["/var/lib/hey-computer" cfg.stateDir cfg.server.pkiDir];
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = "";
+          PrivateNetwork = true;
+          RestrictAddressFamilies = "none";
+          PrivateTmp = true;
+          PrivateDevices = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectProc = "invisible";
+          ProtectClock = true;
+          ProtectHostname = true;
+          ProtectControlGroups = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          # No MemoryDenyWriteExecute: the JVM compiles at run time.
+          SystemCallArchitectures = "native";
+          SystemCallFilter = "@system-service";
+        };
+      };
     };
 
     services.nginx = mkIf cfg.nginx.enable {
       enable = mkDefault true;
       recommendedTlsSettings = mkDefault true;
       sslProtocols = mkDefault "TLSv1.3";
-      appendHttpConfig = ''
-        limit_req_zone $binary_remote_addr zone=hc_auth:10m rate=${toString cfg.nginx.rateLimitPerMin}r/m;
-      '';
+      appendHttpConfig =
+        ''
+          limit_req_zone $binary_remote_addr zone=hc_auth:10m rate=${toString cfg.nginx.rateLimitPerMin}r/m;
+        ''
+        + lib.optionalString cfg.android.enable ''
+          limit_req_zone $binary_remote_addr zone=hc_apk:1m rate=6r/m;
+        '';
 
       virtualHosts = lib.optionalAttrs (cfg.nginx.apiDomain != "" && cfg.nginx.dashboardDomain != "" && cfg.nginx.apiDomain != cfg.nginx.dashboardDomain) {
         ${cfg.nginx.apiDomain} = {
@@ -1256,6 +1457,34 @@ in {
             "/" = {
               proxyPass = dashboardUpstream;
               extraConfig = dashboardProxyHeaders;
+            };
+            "= /pair" = mkIf cfg.android.enable {
+              alias = ./pair.html;
+              extraConfig = ''
+                types { }
+                default_type "text/html; charset=utf-8";
+                ${staticHeaders}
+                add_header Content-Security-Policy "default-src 'none'; style-src 'sha256-${pairPageStyleHash}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+              '';
+            };
+            "= /pair/hey-computer.apk" = mkIf cfg.android.enable {
+              alias = "${apkDir}/hey-computer.apk";
+              extraConfig = ''
+                types { }
+                default_type application/vnd.android.package-archive;
+                limit_req zone=hc_apk burst=5 nodelay;
+                limit_req_status 429;
+                ${staticHeaders}
+                add_header Content-Disposition 'attachment; filename="hey-computer.apk"';
+              '';
+            };
+            "= /.well-known/assetlinks.json" = mkIf cfg.android.enable {
+              alias = assetlinksFile;
+              extraConfig = ''
+                types { }
+                default_type application/json;
+                ${staticHeaders}
+              '';
             };
           };
         };

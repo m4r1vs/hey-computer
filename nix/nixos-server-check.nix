@@ -13,6 +13,34 @@
   stubObsidianHeadless = pkgs.writeShellScriptBin "ob" ''echo "ob stub: $*"'';
   stubGoogleWorkspace = pkgs.writeShellScriptBin "workspace-mcp" ''echo "workspace-mcp stub: $*"'';
 
+  # Stands in for the real APK, whose SDK is unfree. Signing needs no more than
+  # a manifest with a minimum SDK version, and aapt2 needs a framework that
+  # knows that attribute.
+  stubApk = pkgs.runCommand "stub.apk" {nativeBuildInputs = [pkgs.aapt];} ''
+    mkdir -p res/values
+    echo '<resources><public type="attr" name="minSdkVersion" id="0x0101020c"/><attr name="minSdkVersion" format="integer"/></resources>' > res/values/attrs.xml
+    echo '<manifest package="android"/>' > framework.xml
+    echo '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.stub"><uses-sdk android:minSdkVersion="33"/></manifest>' > stub.xml
+    aapt2 compile -o attrs.flata res/values/attrs.xml
+    aapt2 link --manifest framework.xml -o framework.apk attrs.flata
+    aapt2 link -I framework.apk --manifest stub.xml -o $out
+  '';
+  # Google publishes aapt2 for Linux on x86_64 only.
+  testSigning = pkgs.stdenv.hostPlatform.isx86_64;
+
+  # Made up: the signing test below puts that of its own key in its place.
+  stubFingerprint = lib.concatStrings (lib.genList (_: "A1") 32);
+  android = {
+    enable = true;
+    apk =
+      if testSigning
+      then stubApk
+      else pkgs.emptyFile;
+    certFingerprints = [stubFingerprint];
+    keystoreFile = "/run/agenix/hc-android-keystore";
+    keystorePasswordFile = "/run/agenix/hc-android-keystore-password";
+  };
+
   evalServer = extraConfig:
     (nixpkgs.lib.nixosSystem {
       inherit system;
@@ -96,6 +124,7 @@
         enableACME = true;
         rateLimitPerMin = 20;
       };
+      inherit android;
       settings = {
         automation.base_url = "http://127.0.0.1:8765";
       };
@@ -208,6 +237,30 @@
     };
   };
 
+  # The message of the assertion that fails when the `android` options, or
+  # those of nginx, are replaced by the given ones.
+  androidFailures = {
+    nginx ? {},
+    android' ? {},
+  }:
+    lib.concatStringsSep "; " (failedAssertionsOf (evalServer {
+      services.hey-computer = {
+        enable = true;
+        server = {
+          rpId = "hc.example.com";
+          rpOrigin = "https://hc.example.com";
+        };
+        nginx =
+          {
+            enable = true;
+            apiDomain = "api.hc.example.com";
+            dashboardDomain = "hc.example.com";
+          }
+          // nginx;
+        android = android // android';
+      };
+    }));
+
   failedAssertionsOf = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
   initPkiSvc = full.systemd.services.hey-computer-init-pki;
@@ -219,6 +272,8 @@
   obsidianSvc = full.systemd.services.hey-computer-obsidian-sync;
   sandboxSvc = full.systemd.services.hc-sandbox-runner;
   sandboxSlice = full.systemd.slices.hc-sandbox;
+  apkSvc = full.systemd.services.hey-computer-apk-sign;
+  nginxSvc = full.systemd.services.nginx;
   apiVhost = full.services.nginx.virtualHosts."api.hc.example.com";
   dashVhost = full.services.nginx.virtualHosts."hc.example.com";
 
@@ -419,10 +474,76 @@
     && lib.hasInfix "proxy_buffering off;" dashVhost.locations."~ ^/api/v1/integrations/(whatsapp|signal)/pair/stream$".extraConfig
     && lib.hasInfix "proxy_read_timeout 3600s;" dashVhost.locations."~ ^/api/v1/integrations/(whatsapp|signal)/pair/stream$".extraConfig
   )
-  "hc.example.com Nginx vhost must enforce TLS 1.3, 25m body limit, X-Forwarded-For=$remote_addr, HSTS, auth rate-limiting, and unbuffered pairing SSE, with no RPC/WS/PTY locations"; true;
+  "hc.example.com Nginx vhost must enforce TLS 1.3, 25m body limit, X-Forwarded-For=$remote_addr, HSTS, auth rate-limiting, and unbuffered pairing SSE, with no RPC/WS/PTY locations";
+  # Android app: options
+  assert lib.assertMsg (androidFailures {} == "")
+  "the android options of the check must pass all assertions, failed: ${androidFailures {}}";
+  assert lib.assertMsg (lib.hasInfix "requires services.hey-computer.nginx.enable" (androidFailures {nginx.enable = false;}))
+  "android.enable without nginx must fail assertion";
+  assert lib.assertMsg (lib.hasInfix "derives it from the QR code" (androidFailures {nginx.apiDomain = "device.hc.example.com";}))
+  "android.enable with an apiDomain the app cannot derive must fail assertion";
+  assert lib.assertMsg (lib.all (certFingerprints: lib.hasInfix "certFingerprints must hold" (androidFailures {android' = {inherit certFingerprints;};}))
+    [[] ["A1:A1"] [stubFingerprint "SHA256:${stubFingerprint}"]])
+  "android.certFingerprints without a fingerprint, or with something else, must fail assertion";
+  assert lib.assertMsg (lib.all (android': lib.hasInfix "outside the Nix store" (androidFailures {inherit android';})) [
+    {keystoreFile = "${pkgs.emptyFile}";}
+    {keystorePasswordFile = "${pkgs.emptyFile}";}
+    {keystoreFile = "secrets/keystore";}
+  ])
+  "android key files in the Nix store must fail assertion";
+  # Android app: the daemon can neither read the key nor replace the APK
+  assert lib.assertMsg (
+    !(lib.elem apkSvc.serviceConfig.User ["root" "hey-computer" "nginx" "hc-sandbox"])
+    && full.users.users.${apkSvc.serviceConfig.User}.group == apkSvc.serviceConfig.Group
+    && lib.all (u: u.name == apkSvc.serviceConfig.User || !(lib.elem apkSvc.serviceConfig.Group ([u.group] ++ u.extraGroups))) (lib.attrValues full.users.users)
+    && full.users.groups.${apkSvc.serviceConfig.Group}.members == []
+    && apkSvc.serviceConfig.StateDirectory == "hey-computer-apk"
+    && apkSvc.serviceConfig.StateDirectoryMode == "0755"
+    && !(lib.any (lib.hasInfix "hey-computer-apk") (full.systemd.tmpfiles.rules ++ mainSvc.serviceConfig.ReadWritePaths))
+    && apkSvc.serviceConfig.LoadCredential == ["keystore:/run/agenix/hc-android-keystore" "keystore-password:/run/agenix/hc-android-keystore-password"]
+    && lib.elem "/var/lib/hey-computer/state" apkSvc.serviceConfig.InaccessiblePaths
+    && lib.elem "/var/lib/hey-computer/state/pki" apkSvc.serviceConfig.InaccessiblePaths
+  )
+  "hey-computer-apk-sign.service must run as a user of its own, whose group nobody else is in, and be the only writer of its directory";
+  # Android app: a failure is reported and stops nothing else
+  assert lib.assertMsg (
+    apkSvc.onFailure
+    == ["alert-unit-failed@%n.service"]
+    && apkSvc.wantedBy == ["multi-user.target"]
+    && !(apkSvc.unitConfig ? ConditionPathExists)
+    && lib.all (l: l == []) [apkSvc.requiredBy apkSvc.before]
+    && !(lib.any (lib.hasInfix "apk-sign") (lib.concatMap (svc: svc.after ++ svc.wants ++ svc.requires ++ svc.bindsTo) [nginxSvc mainSvc]))
+  )
+  "hey-computer-apk-sign.service must alert on failure, and neither nginx nor hey-computer.service may depend on it";
+  # Android app: static locations
+  assert lib.assertMsg (
+    lib.all (
+      name:
+        dashVhost.locations.${name}.proxyPass
+        == null
+        && lib.all (header: lib.hasInfix header dashVhost.locations.${name}.extraConfig) [
+          ''Strict-Transport-Security "max-age=63072000; includeSubDomains" always;''
+          "X-Content-Type-Options nosniff always;"
+          "Cache-Control no-cache always;"
+        ]
+    ) ["= /pair" "= /pair/hey-computer.apk" "= /.well-known/assetlinks.json"]
+    && lib.hasInfix "limit_req zone=hc_apk" dashVhost.locations."= /pair/hey-computer.apk".extraConfig
+    && lib.hasInfix "zone=hc_apk:1m" full.services.nginx.appendHttpConfig
+  )
+  "the android locations must be served by nginx itself, with the headers a location drops from its server block";
+  assert lib.assertMsg (
+    !(lib.any (lib.hasInfix "/pair") (lib.remove "~ ^/api/v1/integrations/(whatsapp|signal)/pair/stream$" (lib.attrNames customPki.services.nginx.virtualHosts."hc.example.com".locations)))
+    && !(customPki.services.nginx.virtualHosts."hc.example.com".locations ? "= /.well-known/assetlinks.json")
+    && !(lib.hasInfix "hc_apk" customPki.services.nginx.appendHttpConfig)
+    && !(customPki.systemd.services ? hey-computer-apk-sign)
+    && !(customPki.users.users ? hc-apk-signer)
+  )
+  "without android.enable the server must have none of it"; true;
 in
   assert evaluated;
-    pkgs.runCommand "hey-computer-nixos-server-module-check" {} ''
+    pkgs.runCommand "hey-computer-nixos-server-module-check" {
+      nativeBuildInputs = [pkgs.jq] ++ lib.optionals testSigning [pkgs.apksigner pkgs.openssl];
+    } ''
       set -euo pipefail
       hc=${lib.getExe package}
 
@@ -469,6 +590,53 @@ in
       $hc --config "$TMPDIR/server.toml" server init-pki --export-ca "$TMPDIR/public-ca/ca.crt" > /dev/null
       grep -q 'BEGIN CERTIFICATE' "$TMPDIR/public-ca/ca.crt"
       ! grep -q 'PRIVATE KEY' "$TMPDIR/public-ca/ca.crt"
+
+      # Android reads the fingerprint in upper case with colons.
+      jq -e '.[0].target.sha256_cert_fingerprints == ["${lib.concatStringsSep ":" (lib.genList (_: "A1") 32)}"]' \
+        ${dashVhost.locations."= /.well-known/assetlinks.json".alias} > /dev/null
+
+      # `set -e` ignores a failing `! command`.
+      refuse() {
+        if "$@"; then
+          echo "must fail: $*" >&2
+          exit 1
+        fi
+      }
+
+      # The download page has no script and loads nothing from elsewhere.
+      refuse grep -qiE '<script|https?:|url\(|[[:space:]]on[a-z]+=' ${./pair.html}
+
+      ${lib.optionalString testSigning ''
+        # The signing script itself, with a key made here.
+        export CREDENTIALS_DIRECTORY="$TMPDIR/credentials" STATE_DIRECTORY="$TMPDIR/apk"
+        mkdir "$CREDENTIALS_DIRECTORY" "$STATE_DIRECTORY"
+        apk="$STATE_DIRECTORY/hey-computer.apk"
+        printf 'made-up passphrase' > "$CREDENTIALS_DIRECTORY/keystore-password"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=stub -keyout key.pem -out cert.pem 2> /dev/null
+        openssl pkcs12 -export -name heycomputer-dev -inkey key.pem -in cert.pem \
+          -passout "file:$CREDENTIALS_DIRECTORY/keystore-password" -out "$CREDENTIALS_DIRECTORY/keystore"
+        fingerprint="$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d ' ' -f 1)"
+        sed "s/${lib.toLower stubFingerprint}/$fingerprint/" ${apkSvc.serviceConfig.ExecStart} > sign
+        grep -q "$fingerprint" sign
+
+        bash sign > log
+        grep -qx "published, certificate SHA-256 $fingerprint" log
+        test "$(wc -l < log)" = 1
+        test "$(stat -c %a "$apk")" = 644
+        apksigner verify "$apk"
+        test "$(ls -A "$STATE_DIRECTORY")" = hey-computer.apk
+
+        # Another key and a wrong passphrase both leave the published file. By
+        # inode, because signing the same APK again gives the same bytes.
+        published="$(stat -c %i "$apk")"
+        refuse bash ${apkSvc.serviceConfig.ExecStart} 2> log
+        grep -q "not published: certificate SHA-256 '$fingerprint'" log
+        echo wrong > "$CREDENTIALS_DIRECTORY/keystore-password"
+        refuse bash sign 2> log
+        grep -q 'password was incorrect' log
+        test "$(stat -c %i "$apk")" = "$published"
+        test "$(ls -A "$STATE_DIRECTORY")" = hey-computer.apk
+      ''}
 
       touch $out
     ''
