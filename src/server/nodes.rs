@@ -38,6 +38,21 @@ pub type HostAgentEventSink = Arc<
         + Sync,
 >;
 
+/// What the owner of the host agent tasks has to know about a device's
+/// connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostLinkEvent {
+    /// The first presence of a connection arrived: the device takes RPCs
+    /// again, and may have lost what it was doing.
+    Online { device_id: String },
+    /// The device's certificate was revoked. Nothing reaches it any more.
+    Revoked { device_id: String },
+}
+
+/// Called from the reader loop of the device's socket, which also reads the
+/// answers to RPCs: it has to return at once and must not wait for an RPC.
+pub type HostLinkSink = Arc<dyn Fn(HostLinkEvent) + Send + Sync>;
+
 const MAX_LOCATION_TAG_CHARS: usize = 64;
 const MAX_WINDOW_HINT_CHARS: usize = 160;
 const MAX_DISMISS_REASON_CHARS: usize = 128;
@@ -62,6 +77,9 @@ struct LiveNode {
     presence: NodePresence,
     last_seen_at_ms: i64,
     tx: mpsc::Sender<WsServerFrame>,
+    /// Whether this connection has sent a presence. Until then its
+    /// capabilities are unknown and no RPC that needs one is sent.
+    presence_seen: bool,
     replace_tx: Option<oneshot::Sender<DisconnectReason>>,
 }
 
@@ -186,6 +204,7 @@ pub struct NodeRegistry {
     deny_policy: Arc<Policy>,
     coding_event_sink: Arc<Mutex<Option<CodingEventSink>>>,
     host_agent_event_sink: Arc<Mutex<Option<HostAgentEventSink>>>,
+    host_link_sink: Arc<Mutex<Option<HostLinkSink>>>,
     desktop_ready: Arc<tokio::sync::Notify>,
 }
 
@@ -197,6 +216,7 @@ impl NodeRegistry {
             deny_policy: Arc::new(deny_policy.with_mandatory_node_exec_deny()),
             coding_event_sink: Arc::new(Mutex::new(None)),
             host_agent_event_sink: Arc::new(Mutex::new(None)),
+            host_link_sink: Arc::new(Mutex::new(None)),
             desktop_ready: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -262,6 +282,25 @@ impl NodeRegistry {
         }
     }
 
+    /// Register the consumer of [`HostLinkEvent`].
+    pub fn set_host_link_sink(&self, sink: HostLinkSink) {
+        *self
+            .host_link_sink
+            .lock()
+            .expect("host link sink mutex poisoned") = Some(sink);
+    }
+
+    fn notify_host_link(&self, event: HostLinkEvent) {
+        let sink = self
+            .host_link_sink
+            .lock()
+            .expect("host link sink mutex poisoned")
+            .clone();
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
     /// Register a newly connected `HostNode` WebSocket session, replacing any
     /// stale session for the same `device_id`.
     ///
@@ -316,6 +355,7 @@ impl NodeRegistry {
                     last_seen_at_ms: now_ms,
                     tx,
                     replace_tx: Some(replace_tx),
+                    presence_seen: false,
                 },
             );
             (conn_id, old_tx)
@@ -398,6 +438,7 @@ impl NodeRegistry {
                 active_window_hint: sanitized_hint,
                 capabilities: effective_caps,
             };
+            let first_presence = !std::mem::replace(&mut node.presence_seen, true);
             node.last_seen_at_ms = now_ms;
             let desktop_ready =
                 node.role == DeviceRole::HostNode && !presence.locked && effective_caps.present;
@@ -456,10 +497,15 @@ impl NodeRegistry {
                         .insert(device_id.to_string(), cursor);
                 }
             }
-            Some((presence.locked, sanitized_loc))
+            Some((presence.locked, sanitized_loc, first_presence))
         };
 
-        if let Some((locked, location_tag)) = persisted
+        if let Some((_, _, true)) = persisted {
+            self.notify_host_link(HostLinkEvent::Online {
+                device_id: device_id.to_string(),
+            });
+        }
+        if let Some((locked, location_tag, _)) = persisted
             && let Err(e) = self
                 .store
                 .update_device_presence(device_id.to_string(), true, locked, location_tag, now_ms)
@@ -1078,6 +1124,10 @@ impl NodeRegistry {
                 None
             }
         };
+
+        self.notify_host_link(HostLinkEvent::Revoked {
+            device_id: device_id.to_string(),
+        });
 
         if let Some((replace_tx, locked, location_tag)) = removed {
             if let Some(tx) = replace_tx {
