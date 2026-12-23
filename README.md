@@ -157,10 +157,12 @@ Tokens can only be minted on the server's own socket or in the dashboard after a
 audit log, which holds metadata only. A node renews its certificate by itself.
 
 A **host node** executes what the server routes to its machine: notifications, the viewer, the
-clipboard, opening URLs, speech, desktop context, commands and coding sessions. Each is a switch
-under `[node.capabilities]`. Quick and spoken answers go back to the machine that asked; long
-ones, questions and drafts go to the desktop you are active on. If no desktop can show a
-notification, it waits on the server, for up to a day, until one is unlocked.
+clipboard, opening URLs, speech, desktop context, commands, reading and writing files, and coding
+sessions. Each is a switch under `[node.capabilities]`. With `[node.agent]` a node also keeps an
+agent of its own, on that user's login, which does whole tasks for the assistant on the server.
+Quick and spoken answers go back to the machine that asked; long ones, questions and drafts go to
+the desktop you are active on. If no desktop can show a notification, it waits on the server, for up
+to a day, until one is unlocked.
 
 ## The viewer
 

@@ -34,6 +34,9 @@
     'exec',
     'tts',
     'coding',
+    'file_read',
+    'file_write',
+    'agent',
   ] as const;
 
   let devices = $state<DeviceRecord[]>([]);
