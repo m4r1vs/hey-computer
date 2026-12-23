@@ -976,16 +976,8 @@ async fn server_to_node_typed_rpcs_and_offline_failure() {
         .await
         .expect("mid-call disconnect must fail waiter well before 10s timeout")
         .unwrap();
-    assert!(
-        matches!(
-            mid_res,
-            Ok(NodeRpcResult::Error {
-                code: NodeErrorCode::Offline,
-                ..
-            }) | Err(NodeErrorCode::Offline)
-        ),
-        "expected Offline failure on mid-call disconnect, got {mid_res:?}"
-    );
+    // Not as an answer of the node: it gave none.
+    assert_eq!(mid_res, Err(NodeErrorCode::Offline));
     task_a.await.unwrap().unwrap();
 
     srv.stop().await;
@@ -5926,6 +5918,201 @@ async fn a_revoked_node_fails_its_task_at_once() {
     assert!(block.contains("status=\"failed\""), "{block}");
     assert!(block.contains("was revoked"), "{block}");
 
+    rig.stop().await;
+}
+
+/// The host node `node-a` played by the test over a socket of its own. It
+/// sees every request of the server and answers only what the test answers.
+/// The rig's own node has to be stopped first.
+struct PlayedNode {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl PlayedNode {
+    /// Connects and offers an agent, as a node does that has just started.
+    async fn connect(rig: &HostAskRig) -> Self {
+        let client =
+            RemoteClient::new(&rig.srv.api_url, &rig.cert_a, Some(&rig.srv.server_ca_cert))
+                .unwrap();
+        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            client.ws_url().into_client_request().unwrap(),
+            None,
+            false,
+            Some(Connector::Rustls(client.tls_config())),
+        )
+        .await
+        .unwrap();
+        let mut node = Self { ws };
+        node.send(WsClientFrame::NodePresence {
+            presence: NodePresence {
+                capabilities: NodeCapabilities::allowed_for_role(DeviceRole::HostNode),
+                ..NodePresence::default()
+            },
+        })
+        .await;
+        rig.wait_agent_offered().await;
+        node
+    }
+
+    async fn send(&mut self, frame: WsClientFrame) {
+        let text = serde_json::to_string(&frame).unwrap();
+        self.ws.send(WsMessage::Text(text.into())).await.unwrap();
+    }
+
+    /// The next request that `wanted` picks, with its RPC id. Every request
+    /// before it stays without an answer.
+    async fn request<T>(
+        &mut self,
+        what: &str,
+        mut wanted: impl FnMut(&NodeRpc) -> Option<T>,
+    ) -> (String, T) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let frame = self.ws.next().await.expect("the server hung up").unwrap();
+                let WsMessage::Text(text) = frame else {
+                    continue;
+                };
+                if let WsServerFrame::NodeRpcRequest { rpc_id, rpc } =
+                    serde_json::from_str(&text).unwrap()
+                    && let Some(found) = wanted(&rpc)
+                {
+                    return (rpc_id, found);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the server did not send {what}"))
+    }
+
+    /// The next start of a task, with the task's id.
+    async fn start(&mut self) -> (String, String) {
+        self.request("the start of a task", |rpc| match rpc {
+            NodeRpc::AgentStart { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next cancel, with the id of the task it stops.
+    async fn cancel(&mut self) -> (String, String) {
+        self.request("a cancel", |rpc| match rpc {
+            NodeRpc::AgentCancel { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn answer(&mut self, rpc_id: String, result: NodeRpcResult) {
+        self.send(WsClientFrame::NodeRpcResponse {
+            rpc_id,
+            result: Box::new(result),
+        })
+        .await;
+    }
+
+    /// The connection ends, and the server has noticed.
+    async fn leave(mut self, rig: &HostAskRig) {
+        let _ = self.ws.close(None).await;
+        let reg = rig.srv.handles.node_registry();
+        eventually("the node to be gone", || async {
+            reg.resolve_host(&rig.dev_a).is_err().then_some(())
+        })
+        .await;
+    }
+}
+
+async fn wait_forgotten(rig: &HostAskRig, task_id: &str) {
+    let hosts = rig.srv.handles.host_agents();
+    eventually("the task to be forgotten", || async {
+        hosts.view(task_id).is_none().then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_was_on_its_way_when_the_connection_ended_is_sent_again() {
+    let mut rig = HostAskRig::start(vec![yielding_turn("long job", "task slow")], Vec::new()).await;
+    rig.set_timing(|_| {});
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+
+    let (turn_id, _client) = rig.ask("long job").await;
+    let (rpc_id, task_id) = node.start().await;
+    node.answer(
+        rpc_id,
+        NodeRpcResult::AgentStarted {
+            reused_session: false,
+        },
+    )
+    .await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+
+    // The cancel reaches the node, and the connection ends before the node
+    // has answered it.
+    rig.cancel(turn_id).await;
+    let (_, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.leave(&rig).await;
+
+    // Nobody knows whether the node stopped the task: it is told again.
+    rig.set_timing(|timing| timing.status_poll = Duration::from_millis(100));
+    let mut node = PlayedNode::connect(&rig).await;
+    let (rpc_id, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.answer(rpc_id, NodeRpcResult::Ok).await;
+    wait_forgotten(&rig, &task_id).await;
+
+    node.leave(&rig).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_start_that_was_on_its_way_when_the_connection_ended_is_cancelled() {
+    let mut rig = HostAskRig::start(
+        vec![serde_json::json!({
+            "match": "one job",
+            "steps": [host_ask_step("task slow", serde_json::json!({}), true)]
+        })],
+        Vec::new(),
+    )
+    .await;
+    rig.set_timing(|_| {});
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+
+    // The start reaches the node, and the connection ends before the node
+    // has answered it.
+    let (turn_id, mut client) = rig.ask("one job").await;
+    let (_, task_id) = node.start().await;
+    node.leave(&rig).await;
+
+    // The node said nothing, so the model does not read that it refused.
+    let seen = turn_end(&mut client).await;
+    let told = seen.answer();
+    assert!(
+        told.contains("host `node-a` did not take the task (Offline)"),
+        "{told}"
+    );
+    assert!(!told.contains("refused"), "{told}");
+    assert!(
+        rig.srv
+            .handles
+            .host_agents()
+            .unread_for_turn(turn_id)
+            .is_empty()
+    );
+
+    // The node may run the task: it is told to stop it when it is back.
+    rig.set_timing(|timing| timing.status_poll = Duration::from_millis(100));
+    let mut node = PlayedNode::connect(&rig).await;
+    let (rpc_id, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.answer(rpc_id, NodeRpcResult::Ok).await;
+    wait_forgotten(&rig, &task_id).await;
+
+    node.leave(&rig).await;
     rig.stop().await;
 }
 

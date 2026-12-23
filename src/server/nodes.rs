@@ -171,21 +171,13 @@ impl RegistryInner {
         self.by_id.get(dev_id)
     }
 
-    fn fail_pending_for(&mut self, device_id: &str, conn_id: Option<u64>, message: &str) {
-        let keys: Vec<String> = self
-            .pending_rpcs
-            .iter()
-            .filter(|(_, p)| p.device_id == device_id && conn_id.is_none_or(|cid| p.conn_id == cid))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            if let Some(pending) = self.pending_rpcs.remove(&key) {
-                let _ = pending.tx.send(NodeRpcResult::Error {
-                    code: NodeErrorCode::Offline,
-                    message: message.to_string(),
-                });
-            }
-        }
+    /// The connection that carried these calls is gone. Their senders are
+    /// dropped, and `call_rpc` returns `Err(Offline)`. An answer made up here
+    /// would read like one of the node, and a caller would take a call that
+    /// may or may not have arrived for one that the node refused.
+    fn fail_pending_for(&mut self, device_id: &str, conn_id: Option<u64>) {
+        self.pending_rpcs
+            .retain(|_, p| p.device_id != device_id || conn_id.is_some_and(|cid| p.conn_id != cid));
     }
 
     fn remove_name_if_matches(&mut self, name: &str, device_id: &str) {
@@ -326,11 +318,7 @@ impl NodeRegistry {
 
             let old_tx = if let Some(mut stale) = guard.by_id.remove(&dev.id) {
                 guard.remove_name_if_matches(&stale.name, &dev.id);
-                guard.fail_pending_for(
-                    &dev.id,
-                    Some(stale.conn_id),
-                    "host node session replaced by newer connection",
-                );
+                guard.fail_pending_for(&dev.id, Some(stale.conn_id));
                 stale.replace_tx.take()
             } else {
                 None
@@ -383,7 +371,7 @@ impl NodeRegistry {
         let now_ms = store::unix_timestamp_ms();
         let removed_presence = {
             let mut guard = self.inner.lock().expect("node registry mutex poisoned");
-            guard.fail_pending_for(device_id, Some(conn_id), "host node disconnected");
+            guard.fail_pending_for(device_id, Some(conn_id));
             let matches = guard
                 .by_id
                 .get(device_id)
@@ -609,6 +597,11 @@ impl NodeRegistry {
     /// Invoke a typed capability RPC on `target`, enforcing `SEC-4` (lane/actor),
     /// `SEC-5` (command deny list), capability availability, timeout, and
     /// metadata-only audit logging.
+    ///
+    /// `Ok` is what the node itself answered, also when that is its
+    /// `NodeRpcResult::Error`. `Err(Offline)` and `Err(Timeout)` are not the
+    /// node's word: the call may have arrived there and run all the same, as
+    /// when the connection ended while it waited for its answer.
     pub async fn call_rpc(
         &self,
         target: &str,
@@ -1109,7 +1102,7 @@ impl NodeRegistry {
         let now_ms = store::unix_timestamp_ms();
         let removed = {
             let mut guard = self.inner.lock().expect("node registry mutex poisoned");
-            guard.fail_pending_for(device_id, None, "host node revoked");
+            guard.fail_pending_for(device_id, None);
             guard.known_mobile_ids.remove(device_id);
             guard.pending_mobile_by_device.remove(device_id);
             guard.mobile_schedule_cursor.remove(device_id);

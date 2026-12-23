@@ -22,7 +22,9 @@
 //!   The node is told until it has answered, also after a reconnect: a cancel
 //!   is idempotent there, and may overtake its start.
 //! - A start that got no answer may have reached the node, so it is cancelled
-//!   in the same way and not just forgotten.
+//!   in the same way and not just forgotten. A call whose connection ended
+//!   while it waited got no answer either: `call_rpc` returns `Offline` for
+//!   it, and the cancel stays owed.
 //! - An end stays until its turn has read it (`delivered`) or is over. A turn
 //!   that was not waiting when a task ended finds it with `unread_for_turn`.
 //!   What then still waits for the node's answer to a cancel is forgotten
