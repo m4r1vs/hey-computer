@@ -19,6 +19,13 @@
       url = "github:obsidianmd/obsidian-skills/b110b2f8e9eb1f287892f937050dfd40af862cbb";
       flake = false;
     };
+
+    # Only for nix/android.nix: nixpkgs' rustc has no standard library for
+    # Android targets.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = {
@@ -26,6 +33,7 @@
     nixpkgs,
     home-manager,
     obsidian-skills,
+    rust-overlay,
     ...
   }: let
     supportedSystems = [
@@ -44,8 +52,9 @@
         };
       };
     androidFor = system:
-      import ./nix/android.nix {
+      import ./nix/android.nix rec {
         pkgs = pkgsAndroidFor system;
+        rustBin = rust-overlay.lib.mkRustBin {} pkgs;
         root = ./.;
       };
 
@@ -489,6 +498,7 @@
         default = mkPackage pkgs;
         icons = mkIcons pkgs;
         android = android.apk;
+        android-jnilibs = android.jniLibs;
       }
       // pkgs.lib.optionalAttrs isLinux {
         server = mkServerPackage pkgs;
