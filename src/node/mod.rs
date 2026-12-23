@@ -226,7 +226,7 @@ pub async fn serve_node_with_ready(
             )
             .await;
 
-            coding_pool_ws.set_ws_out_tx(None);
+            coding_pool_ws.link_down();
             agent_pool_ws.set_ws_out_tx(None);
             {
                 let mut guard = link.lock().expect("node link mutex poisoned");
@@ -436,7 +436,7 @@ async fn run_ws_session(
     };
 
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(256);
-    coding_pool.set_ws_out_tx(Some(ws_out_tx.clone()));
+    coding_pool.link_up();
     agent_pool.set_ws_out_tx(Some(ws_out_tx.clone()));
     {
         let mut guard = link.lock().expect("node link mutex poisoned");
@@ -444,6 +444,14 @@ async fn run_ws_session(
     }
     let _ = connected_tx.send(true);
     tracing::info!(device_id = %device_id, "host node connected to server");
+
+    // Before the presence: only after that does the server send requests, and a
+    // new turn must not find the end of the last one behind it.
+    if send_coding_events(&mut ws, coding_pool).await.is_err() {
+        return SessionExit::Disconnected {
+            was_connected: true,
+        };
+    }
 
     // Send initial presence immediately on connect.
     let mut initial_presence = platform
@@ -493,10 +501,19 @@ async fn run_ws_session(
                     return SessionExit::RenewedReconnect;
                 }
             }
+            () = coding_pool.event_waiting() => {
+                if send_coding_events(&mut ws, coding_pool).await.is_err() {
+                    return SessionExit::Disconnected { was_connected: true };
+                }
+            }
             maybe_out = ws_out_rx.recv() => {
                 let Some(encoded) = maybe_out else {
                     break;
                 };
+                // An answer that follows from an event must not overtake it.
+                if send_coding_events(&mut ws, coding_pool).await.is_err() {
+                    return SessionExit::Disconnected { was_connected: true };
+                }
                 if ws.send(WsMessage::Text(encoded.into())).await.is_err() {
                     return SessionExit::Disconnected { was_connected: true };
                 }
@@ -603,7 +620,8 @@ async fn run_ws_session(
                     WsMessage::Close(_) => {
                         return SessionExit::Disconnected { was_connected: true };
                     }
-                    WsMessage::Pong(_) | WsMessage::Binary(_) | WsMessage::Frame(_) => {}
+                    WsMessage::Pong(payload) => coding_pool.on_pong(&payload),
+                    WsMessage::Binary(_) | WsMessage::Frame(_) => {}
                 }
             }
         }
@@ -612,6 +630,22 @@ async fn run_ws_session(
     SessionExit::Disconnected {
         was_connected: true,
     }
+}
+
+/// Write the coding events that wait, and a ping whose answer confirms them.
+async fn send_coding_events(
+    ws: &mut transport::WsLink,
+    pool: &NodeCodingPool,
+) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    let mut written = false;
+    while let Some(encoded) = pool.next_event() {
+        ws.send(WsMessage::Text(encoded.into())).await?;
+        written = true;
+    }
+    if written {
+        ws.send(WsMessage::Ping(pool.ping_payload().into())).await?;
+    }
+    Ok(())
 }
 
 async fn accept_loop(

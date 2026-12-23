@@ -1,7 +1,8 @@
 //! Host Node coding-CLI ACP driver pool (`hey-computer node`): manages live
 //! `claude` and `agy` ACP subprocesses directly on a workstation with ZERO
 //! local `history.db`, independent `SEC-4` / `SEC-5` enforcement, bounded
-//! output capture, and WebSocket lifecycle event forwarding to the server.
+//! output capture, and lifecycle events that reach the server also when its link
+//! was down when they happened (`Outbox`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 use crate::coding::discovery::{self, collapse_single_line};
 use crate::coding::driver::{
@@ -141,6 +142,104 @@ impl Drop for NodeStartSlotGuard {
     }
 }
 
+/// The coding events that the server has not confirmed yet, in the order they
+/// happened.
+///
+/// A frame written to a link that is about to end is lost without a word, and
+/// the server never asks how a session is: it would take the turn for running
+/// for ever. So an event stays here until the server has handled it, and goes
+/// out again on the next link. The proof needs nothing new from the server:
+/// the WebSocket ping after an event carries the event's mark, and as the
+/// server reads one frame after the other, the pong says that everything
+/// written before the ping was handled.
+///
+/// An event can arrive twice, when the link ends between the two. Of what is
+/// kept, only the news that still counts goes out: see [`Self::outdated`].
+#[derive(Default)]
+struct Outbox {
+    pending: Vec<PendingEvent>,
+    /// The mark of the event written last. Never reset, so that a mark names
+    /// one write in the life of the process.
+    last_mark: u64,
+    connected: bool,
+}
+
+struct PendingEvent {
+    session_id: String,
+    kind: EventKind,
+    frame: String,
+    /// Set when it was written to the current link.
+    mark: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    ConvId,
+    /// How a running turn is: it waits for an answer, or goes on.
+    Turn,
+    /// How a turn ended.
+    Result,
+    Stopped,
+}
+
+impl EventKind {
+    fn of(event: &NodeCodingEvent) -> Self {
+        match event {
+            NodeCodingEvent::ConvIdLearned { .. } => Self::ConvId,
+            NodeCodingEvent::NeedsAttention { .. } | NodeCodingEvent::TurnRunning => Self::Turn,
+            NodeCodingEvent::TurnCompleted { .. } | NodeCodingEvent::TurnFailed { .. } => {
+                Self::Result
+            }
+            NodeCodingEvent::Stopped { .. } => Self::Stopped,
+        }
+    }
+}
+
+impl Outbox {
+    /// Whether an event is no news any more once `newer` happened in the same
+    /// session. That bounds what is kept to one event of each kind. A result
+    /// stays when the session is stopped after it: it carries the text.
+    fn outdated(old: EventKind, newer: EventKind) -> bool {
+        match old {
+            EventKind::Turn => newer != EventKind::ConvId,
+            EventKind::ConvId | EventKind::Result | EventKind::Stopped => newer == old,
+        }
+    }
+
+    fn push(&mut self, session_id: &str, kind: EventKind, frame: String) {
+        self.pending
+            .retain(|e| e.session_id != session_id || !Self::outdated(e.kind, kind));
+        self.pending.push(PendingEvent {
+            session_id: session_id.to_string(),
+            kind,
+            frame,
+            mark: None,
+        });
+    }
+
+    /// A new turn starts, or a new driver takes over. What the session said
+    /// before that would set the new turn back on the server.
+    fn forget_turn(&mut self, session_id: &str) {
+        self.pending
+            .retain(|e| e.session_id != session_id || e.kind == EventKind::ConvId);
+    }
+
+    fn next_unwritten(&mut self) -> Option<String> {
+        let event = self.pending.iter_mut().find(|e| e.mark.is_none())?;
+        self.last_mark += 1;
+        event.mark = Some(self.last_mark);
+        Some(event.frame.clone())
+    }
+
+    /// Forgets what the server has handled. Returns the sessions it was about.
+    fn confirm(&mut self, mark: u64) -> Vec<String> {
+        self.pending
+            .extract_if(.., |e| e.mark.is_some_and(|m| m <= mark))
+            .map(|e| e.session_id)
+            .collect()
+    }
+}
+
 /// Stateless-on-disk (zero `history.db`) live ACP coding session pool running
 /// inside `hey-computer node`.
 pub struct NodeCodingPool {
@@ -148,7 +247,8 @@ pub struct NodeCodingPool {
     deny_policy: Policy,
     pool: Arc<Mutex<PoolState>>,
     outputs: Arc<Mutex<OutputCache>>,
-    ws_out_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    outbox: Mutex<Outbox>,
+    event_pushed: Notify,
 }
 
 impl NodeCodingPool {
@@ -160,31 +260,84 @@ impl NodeCodingPool {
             deny_policy: deny_policy.with_mandatory_node_exec_deny(),
             pool: Arc::new(Mutex::new(PoolState::default())),
             outputs: Arc::new(Mutex::new(OutputCache::default())),
-            ws_out_tx: Arc::new(Mutex::new(None)),
+            outbox: Mutex::new(Outbox::default()),
+            event_pushed: Notify::new(),
         }
     }
 
-    /// Attach or detach the active WebSocket outbound frame sender across reconnects.
-    pub fn set_ws_out_tx(&self, tx: Option<mpsc::Sender<String>>) {
-        let mut guard = self.ws_out_tx.lock().expect("node coding ws_out poisoned");
-        *guard = tx;
+    /// A link to the server is up. What the last one did not confirm is
+    /// written to this one again.
+    pub(crate) fn link_up(&self) {
+        let mut outbox = self.outbox();
+        outbox.connected = true;
+        for event in &mut outbox.pending {
+            event.mark = None;
+        }
     }
 
-    async fn emit_event(&self, session_id: &str, event: NodeCodingEvent) {
-        let tx = {
-            let guard = self.ws_out_tx.lock().expect("node coding ws_out poisoned");
-            guard.clone()
-        };
-        let Some(tx) = tx else {
+    pub(crate) fn link_down(&self) {
+        self.outbox().connected = false;
+    }
+
+    /// Resolves when there is an event to write.
+    pub(crate) async fn event_waiting(&self) {
+        loop {
+            let pushed = self.event_pushed.notified();
+            if self.outbox().pending.iter().any(|e| e.mark.is_none()) {
+                return;
+            }
+            pushed.await;
+        }
+    }
+
+    /// The next event to write, as an encoded frame. It counts as written from
+    /// here on: a link that fails at it ends, and the next one starts anew.
+    pub(crate) fn next_event(&self) -> Option<String> {
+        self.outbox().next_unwritten()
+    }
+
+    /// The payload for a ping that follows the events written so far.
+    pub(crate) fn ping_payload(&self) -> Vec<u8> {
+        self.outbox().last_mark.to_be_bytes().to_vec()
+    }
+
+    /// The server answered a ping with this payload.
+    pub(crate) fn on_pong(&self, payload: &[u8]) {
+        let Ok(mark) = payload.try_into().map(u64::from_be_bytes) else {
             return;
         };
+        let confirmed = self.outbox().confirm(mark);
+        for session_id in confirmed {
+            tracing::debug!(session_id = %session_id, "the server confirmed a coding event");
+        }
+    }
+
+    fn outbox(&self) -> std::sync::MutexGuard<'_, Outbox> {
+        self.outbox.lock().expect("node coding outbox poisoned")
+    }
+
+    fn emit_event(&self, session_id: &str, event: NodeCodingEvent) {
+        let kind = EventKind::of(&event);
         let frame = WsClientFrame::CodingEvent {
             session_id: session_id.to_string(),
             event: Box::new(event),
         };
-        if let Ok(encoded) = serde_json::to_string(&frame) {
-            let _ = tx.send(encoded).await;
+        let Ok(encoded) = serde_json::to_string(&frame) else {
+            return;
+        };
+        let connected = {
+            let mut outbox = self.outbox();
+            outbox.push(session_id, kind, encoded);
+            outbox.connected
+        };
+        if !connected {
+            tracing::info!(
+                session_id = %session_id,
+                kind = ?kind,
+                "keeping a coding event until the server is reachable"
+            );
         }
+        self.event_pushed.notify_one();
     }
 
     /// Start (or resume via `resume_conv_id`) a local ACP coding session on this node.
@@ -562,6 +715,7 @@ impl NodeCodingPool {
             .await;
 
         let _ = self.close_live_driver(&session_id).await;
+        self.outbox().forget_turn(&session_id);
 
         let cwd = resolve_node_cwd(&cwd_raw);
         let effective_model = model
@@ -638,8 +792,7 @@ impl NodeCodingPool {
             return invalid_arg(format!("{e:#}"));
         }
         let conv_id = self.close_live_driver(&session_id).await;
-        self.emit_event(&session_id, NodeCodingEvent::Stopped { conv_id })
-            .await;
+        self.emit_event(&session_id, NodeCodingEvent::Stopped { conv_id });
         emit_coding_audit(
             "node.coding_stop",
             device_id,
@@ -824,6 +977,7 @@ impl NodeCodingPool {
         handle: Arc<NodeManagedSession>,
         prompt: String,
     ) {
+        self.outbox().forget_turn(&session_id);
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -848,8 +1002,7 @@ impl NodeCodingPool {
                             let _ = slot.replace((question.clone(), user_tx));
                         }
                         pool_inner
-                            .emit_event(&id_inner, NodeCodingEvent::NeedsAttention { question })
-                            .await;
+                            .emit_event(&id_inner, NodeCodingEvent::NeedsAttention { question });
 
                         let Ok((reply, ack_tx)) = user_rx.await else {
                             return CodingElicitationReply::Cancel;
@@ -860,9 +1013,7 @@ impl NodeCodingPool {
                             )));
                             return CodingElicitationReply::Cancel;
                         }
-                        pool_inner
-                            .emit_event(&id_inner, NodeCodingEvent::TurnRunning)
-                            .await;
+                        pool_inner.emit_event(&id_inner, NodeCodingEvent::TurnRunning);
                         let _ = ack_tx.send(Ok(()));
                         reply
                     })
@@ -896,8 +1047,7 @@ impl NodeCodingPool {
                         NodeCodingEvent::ConvIdLearned {
                             conv_id: cid.clone(),
                         },
-                    )
-                    .await;
+                    );
                 }
                 return;
             }
@@ -922,8 +1072,7 @@ impl NodeCodingPool {
                             title: output.title,
                             error,
                         },
-                    )
-                    .await;
+                    );
                 }
                 Ok(output) => {
                     let summary = collapse_single_line(&output.final_text, MAX_SUMMARY_CHARS);
@@ -941,8 +1090,7 @@ impl NodeCodingPool {
                             final_text: bounded_text,
                             truncated,
                         },
-                    )
-                    .await;
+                    );
                 }
                 Err(err) => {
                     let error = format!("{err:#}");
@@ -954,8 +1102,7 @@ impl NodeCodingPool {
                             title: None,
                             error,
                         },
-                    )
-                    .await;
+                    );
                 }
             }
         });
@@ -1295,5 +1442,65 @@ mod tests {
             other => panic!("expected exists=false, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn frames(outbox: &mut Outbox) -> Vec<String> {
+        std::iter::from_fn(|| outbox.next_unwritten()).collect()
+    }
+
+    #[test]
+    fn an_event_stays_until_the_server_has_confirmed_it() {
+        let pool = make_pool();
+        pool.emit_event("cs-a", NodeCodingEvent::TurnRunning);
+        pool.link_up();
+        assert!(pool.next_event().unwrap().contains("turn_running"));
+        assert_eq!(pool.next_event(), None);
+        let before = pool.ping_payload();
+        pool.emit_event("cs-b", NodeCodingEvent::TurnRunning);
+        assert!(pool.next_event().unwrap().contains("cs-b"));
+
+        // The pong for the ping before the second event says nothing of it.
+        pool.on_pong(&before);
+        pool.on_pong(b"not a mark");
+        pool.link_down();
+        pool.link_up();
+        assert!(pool.next_event().unwrap().contains("cs-b"));
+        assert_eq!(pool.next_event(), None);
+
+        // An event that waits is not confirmed by what was written before it.
+        pool.emit_event("cs-c", NodeCodingEvent::TurnRunning);
+        pool.on_pong(&pool.ping_payload());
+        assert!(pool.next_event().unwrap().contains("cs-c"));
+        pool.on_pong(&pool.ping_payload());
+        pool.link_down();
+        pool.link_up();
+        assert_eq!(pool.next_event(), None);
+    }
+
+    #[test]
+    fn only_news_that_still_counts_is_kept() {
+        let mut outbox = Outbox::default();
+        let push = |outbox: &mut Outbox, kind, frame: &str| {
+            outbox.push("cs-a", kind, frame.to_string());
+        };
+        outbox.push("cs-b", EventKind::Turn, "other session".to_string());
+        push(&mut outbox, EventKind::Turn, "asks");
+        push(&mut outbox, EventKind::ConvId, "id 1");
+        push(&mut outbox, EventKind::Turn, "goes on");
+        push(&mut outbox, EventKind::Result, "done");
+        // What a driver says when it is stopped does not hide the end.
+        push(&mut outbox, EventKind::Stopped, "stopped");
+        push(&mut outbox, EventKind::ConvId, "id 2");
+        assert_eq!(
+            frames(&mut outbox),
+            ["other session", "done", "stopped", "id 2"]
+        );
+
+        // A new turn: the end of the one before would set it back.
+        outbox.forget_turn("cs-a");
+        for event in &mut outbox.pending {
+            event.mark = None;
+        }
+        assert_eq!(frames(&mut outbox), ["other session", "id 2"]);
     }
 }

@@ -62,6 +62,9 @@ use tokio_tungstenite::tungstenite::error::Error as WsError;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 
+mod relay;
+use relay::{Network, Relay};
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static LOG_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 
@@ -5166,4 +5169,170 @@ async fn host_node_cross_node_coding_scoping() {
     node_a.stop().await;
     node_b.stop().await;
     h.stop().await;
+}
+
+/// A coding session on a host node that is reached through a [`Relay`], with
+/// a turn that ends when the test opens its gate.
+struct OutageRig {
+    h: TestHarness,
+    relay: Relay,
+    node: RunningNode,
+    session: String,
+    gate: PathBuf,
+    log: Arc<Mutex<Vec<u8>>>,
+}
+
+impl OutageRig {
+    async fn start() -> Self {
+        let log = init_log_capture();
+        let (h, api_url, dash_url, ca_cert) =
+            setup_tls_server_with_backends(MOCK_ECHO_SCRIPT, None, None, |_, _| {}).await;
+        let relay = Relay::to(&api_url).await;
+        let acp_script = write_mock_coding_acp_script(&h.dir, "mock-node-acp.sh");
+        let repo = h.dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // The progress note of a finished turn goes there.
+        let project = h.state_dir.join("projects/outage");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("memory.md"), "# Outage\n").unwrap();
+        let node = enroll_and_spawn_node(
+            &h,
+            &relay.url(),
+            &dash_url,
+            &ca_cert,
+            "workstation-a",
+            vec!["coding".into(), "exec".into()],
+            &acp_script,
+            Arc::new(MockCodingPlatform::new("desk", true, false, 3)),
+            |_| {},
+        )
+        .await;
+        let gate = h.dir.join("gate");
+        let started = ipc::request(
+            &h.socket,
+            &Request::CodingStart {
+                cli: Some("claude".to_string()),
+                cwd: Some(repo),
+                prompt: format!("HOLD_GATE:{} ", gate.display()),
+                project_slug: Some("outage".to_string()),
+                title: Some("Outage".to_string()),
+                model: None,
+                target: Some("local:workstation-a".to_string()),
+                repo: None,
+                parent_turn_id: None,
+                from_agent_turn: false,
+            },
+        )
+        .await
+        .unwrap();
+        let session = match started {
+            Reply::CodingResult { payload } => payload["id"].as_str().unwrap().to_string(),
+            other => panic!("expected CodingResult, got {other:?}"),
+        };
+        Self {
+            h,
+            relay,
+            node,
+            session,
+            gate,
+            log,
+        }
+    }
+
+    fn record(&self) -> store::CodingSessionRecord {
+        store::get_coding_session(&self.h.state_dir, &self.session)
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn wait_link(&mut self, up: bool) {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.node.handle.connected.wait_for(|now| *now == up),
+        )
+        .await
+        .expect("timed out waiting for the node's link")
+        .unwrap();
+    }
+
+    /// Waits until the log has a line with `what` about the session.
+    async fn wait_log(&self, what: &str) {
+        self.wait("a line in the log", || self.log_count(what) > 0)
+            .await;
+    }
+
+    fn log_count(&self, what: &str) -> usize {
+        String::from_utf8_lossy(&self.log.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(what) && line.contains(&self.session))
+            .count()
+    }
+
+    async fn wait(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_status(&self, status: CodingSessionStatus) {
+        self.wait(&format!("the session to be {status}"), || {
+            self.record().status == status
+        })
+        .await;
+    }
+
+    async fn stop(self) {
+        self.node.stop().await;
+        self.h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_without_a_link_is_reported_after_the_reconnect() {
+    let mut rig = OutageRig::start().await;
+    rig.relay.set(Network::Down);
+    rig.wait_link(false).await;
+
+    std::fs::write(&rig.gate, "").unwrap();
+    rig.wait_log("keeping a coding event").await;
+    assert_eq!(rig.record().status, CodingSessionStatus::Running);
+
+    rig.relay.set(Network::Up);
+    rig.wait_link(true).await;
+    rig.wait_status(CodingSessionStatus::Idle).await;
+    let output = std::fs::read_to_string(rig.record().last_output_path.unwrap()).unwrap();
+    assert!(output.contains("UNBLOCKED"), "{output}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_coding_event_that_the_server_confirmed_is_not_sent_again() {
+    let rig = OutageRig::start().await;
+    std::fs::write(&rig.gate, "").unwrap();
+    rig.wait_status(CodingSessionStatus::Idle).await;
+    rig.wait_log("the server confirmed").await;
+    // A second report would write this again.
+    let artifact = rig.record().last_output_path.unwrap();
+    std::fs::remove_file(&artifact).unwrap();
+
+    let reg = rig.h.handles.node_registry();
+    let present = || {
+        reg.resolve_host(&rig.node.device_id)
+            .is_ok_and(|host| host.capabilities.coding)
+    };
+    rig.relay.set(Network::Down);
+    rig.wait("the server to lose the node", || !present()).await;
+    rig.relay.set(Network::Up);
+    // On a new link the events come before the first presence.
+    rig.wait("the node to be back", present).await;
+    assert!(
+        !Path::new(&artifact).exists(),
+        "the turn was reported again"
+    );
+    rig.stop().await;
 }
