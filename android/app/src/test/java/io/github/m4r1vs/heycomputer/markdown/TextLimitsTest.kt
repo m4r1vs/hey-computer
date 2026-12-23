@@ -18,7 +18,7 @@ class TextLimitsTest {
     @Test
     fun partsAreCountedAtAllDepths() {
         val nested = Inline.Strong(listOf(Inline.Text("a"), Inline.Emphasis(listOf(Inline.Code("b")))))
-        assertEquals(4, listOf(Inline.Text("c"), nested, Inline.HardBreak).parts())
+        assertEquals(3, listOf(Inline.Text("c"), nested, Inline.HardBreak).parts())
     }
 
     @Test

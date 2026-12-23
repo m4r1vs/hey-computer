@@ -42,9 +42,12 @@ private val Inline.children: List<Inline>
         else -> emptyList()
     }
 
-/** How many parts there are at all depths, not counting plain text. */
+/** How many parts there are at all depths, not counting plain text and the ends of lines. */
 internal fun List<Inline>.parts(): Int = sumOf { inline ->
-    if (inline is Inline.Text) 0 else 1 + inline.children.parts()
+    when (inline) {
+        is Inline.Text, Inline.SoftBreak, Inline.HardBreak -> 0
+        else -> 1 + inline.children.parts()
+    }
 }
 
 /** What there is to read, without markup. */

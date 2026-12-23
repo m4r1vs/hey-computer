@@ -174,7 +174,7 @@ private class InlineBuilder(
     private val style: TextStyle,
     private val markdown: MarkdownContext,
     private val uppercase: Boolean,
-    isLong: Boolean = false,
+    private val isLong: Boolean = false,
 ) {
     private val theme = markdown.theme
 
@@ -233,7 +233,7 @@ private class InlineBuilder(
         for (char in if (uppercase) text.uppercase(Locale.ROOT) else text) {
             val isSpace = char == ' ' || char == '\n' || char == '\t' || char == '\r'
             when {
-                char in ARROWS -> out.withStyle(ARROW_STYLE) { append(char) }
+                char in ARROWS && !isLong -> out.withStyle(ARROW_STYLE) { append(char) }
                 !isSpace -> out.append(char)
                 !endsWithSpace -> out.append(' ')
             }
