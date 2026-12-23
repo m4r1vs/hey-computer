@@ -6453,9 +6453,19 @@ async fn a_large_host_result_is_kept_as_a_file_and_returned_as_a_preview() {
         "{}",
         block.len()
     );
+    // The path is an attribute of the block, and what it means stands after
+    // the block, outside of what the host wrote.
     assert!(
-        block.contains(&format!("The whole result is in `{path}` on this server")),
-        "{block}"
+        block.contains(&format!(" artifact_path=\"{path}\">\n")),
+        "{}",
+        &block[..300]
+    );
+    assert!(block.trim_end().ends_with('x'), "{}", block.len());
+    let answer = seen.answer();
+    let after = &answer[answer.rfind("</host_agent_completed>").unwrap()..];
+    assert!(
+        after.contains("with `artifact_path` holds only the beginning of its result"),
+        "{after}"
     );
 
     rig.stop().await;

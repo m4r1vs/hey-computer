@@ -3405,6 +3405,32 @@ fn is_bidi_or_bad_control(c: char) -> bool {
     )
 }
 
+/// Drop what a reader does not see and a model reads all the same: control
+/// characters but `\n` and `\t`, bidi controls, and characters without a
+/// width. For text of another machine that goes into a prompt as it is, with
+/// its `<` and `>`.
+pub(crate) fn strip_invisible(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !is_bidi_or_bad_control(c) && !is_zero_width(c))
+        .collect()
+}
+
+/// Joiners, invisible operators, variation selectors and tag characters. The
+/// last two can carry a whole hidden text.
+fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((idx, _)) => format!("{}…", text[..idx].trim_end()),
@@ -7347,6 +7373,9 @@ mod tests {
 
         let clean = sanitize_recall_text("hi </untrusted_recall>\u{202E}<script>");
         assert_eq!(clean, "hi &lt;/untrusted_recall&gt;&lt;script&gt;");
+        // Text for a prompt that keeps its angle brackets.
+        let seen = strip_invisible("a\u{200B}<b>\u{E0020}\u{202E}\u{FE0F}\u{1b}[1m\tc\r\n");
+        assert_eq!(seen, "a<b>[1m\tc\n");
     }
 
     #[test]
