@@ -81,6 +81,7 @@ public final class ThemeManager {
 
     private var appearanceObservation: NSKeyValueObservation?
     private var distributedObserver: NSObjectProtocol?
+    private var paletteFileSource: (any DispatchSourceFileSystemObject)?
 
     public init() {
         self.systemDark = Self.detectSystemDark(preferAppearance: true)
@@ -144,15 +145,14 @@ public final class ThemeManager {
     }
 
     public func setCustomAccent(primaryRgb: String, secondaryRgb: String? = nil) {
-        guard let (pr, pg, pb) = Self.parseRgbTriplet(primaryRgb) else { return }
-        let (sr, sg, sb) = secondaryRgb.flatMap(Self.parseRgbTriplet) ?? (pr, pg, pb)
-        let onPrimary = Self.relativeLuminance(r: pr, g: pg, b: pb) > 0.179 ? "#100F0F" : "#FFFCF0"
+        guard let (pr, pg, pb) = WallpaperPalette.parseRgbTriplet(primaryRgb) else { return }
+        let (sr, sg, sb) = secondaryRgb.flatMap(WallpaperPalette.parseRgbTriplet) ?? (pr, pg, pb)
         customPalette = WallpaperPalette(
             primaryHex: String(format: "#%02x%02x%02x", pr, pg, pb),
             secondaryHex: String(format: "#%02x%02x%02x", sr, sg, sb),
             primaryRgb: "\(pr), \(pg), \(pb)",
             secondaryRgb: "\(sr), \(sg), \(sb)",
-            onPrimaryHex: onPrimary
+            onPrimaryHex: WallpaperPalette.onPrimaryHex(forRgb: primaryRgb)
         )
         notifyThemeChanged()
     }
@@ -204,9 +204,39 @@ public final class ThemeManager {
                 self?.refreshSystemAppearance(preferAppearance: true)
             }
         }
+
+        watchPaletteFile()
+    }
+
+    /// Follows wallpaper changes. The script that writes the file truncates it first, so it is read
+    /// a moment after the event, and watched anew in case it was replaced instead.
+    private func watchPaletteFile() {
+        paletteFileSource?.cancel()
+        paletteFileSource = nil
+        let descriptor = open(Self.localPaletteURL.path, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .extend, .delete, .rename],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.paletteFileSource?.cancel()
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, self.paletteFileSource != nil else { return }
+                self.watchPaletteFile()
+                self.refreshSystemAppearance()
+            }
+        }
+        source.setCancelHandler { close(descriptor) }
+        paletteFileSource = source
+        source.resume()
     }
 
     public func stopObserving() {
+        paletteFileSource?.cancel()
+        paletteFileSource = nil
         appearanceObservation?.invalidate()
         appearanceObservation = nil
         if let token = distributedObserver {
@@ -246,36 +276,11 @@ public final class ThemeManager {
         return style.caseInsensitiveCompare("Dark") == .orderedSame
     }
 
+    private static let localPaletteURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        .appendingPathComponent(".theme/palette.json")
+
     private static func loadLocalPaletteFile() -> WallpaperPalette? {
-        let url = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .appendingPathComponent(".theme/palette.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: localPaletteURL) else { return nil }
         return try? JSONDecoder().decode(WallpaperPalette.self, from: data)
-    }
-
-    private static func parseRgbTriplet(_ raw: String) -> (UInt8, UInt8, UInt8)? {
-        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard parts.count == 3,
-              let r = UInt8(parts[0]),
-              let g = UInt8(parts[1]),
-              let b = UInt8(parts[2])
-        else {
-            return nil
-        }
-        return (r, g, b)
-    }
-
-    private static func srgbChannelLinear(_ c: UInt8) -> Double {
-        let v = Double(c) / 255.0
-        if v <= 0.04045 {
-            return v / 12.92
-        }
-        return pow((v + 0.055) / 1.055, 2.4)
-    }
-
-    private static func relativeLuminance(r: UInt8, g: UInt8, b: UInt8) -> Double {
-        0.2126 * srgbChannelLinear(r)
-            + 0.7152 * srgbChannelLinear(g)
-            + 0.0722 * srgbChannelLinear(b)
     }
 }

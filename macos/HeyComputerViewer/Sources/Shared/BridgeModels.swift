@@ -1401,7 +1401,41 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
         self.secondaryHex = try c.decodeFlex(String.self, "secondaryHex", "secondary_hex")
         self.primaryRgb = try c.decodeFlex(String.self, "primaryRgb", "primary_rgb")
         self.secondaryRgb = try c.decodeFlex(String.self, "secondaryRgb", "secondary_rgb")
-        self.onPrimaryHex = try c.decodeFlex(String.self, "onPrimaryHex", "on_primary_hex")
+        // `~/.theme/palette.json` names only the two colors, so the text color is worked out here.
+        self.onPrimaryHex = try c.decodeFlexIfPresent(String.self, "onPrimaryHex", "on_primary_hex")
+            ?? Self.onPrimaryHex(forRgb: primaryRgb)
+    }
+
+    /// The Flexoki ink or paper that reads better on `rgb` ("104, 38, 5"), chosen as `palette.rs` does.
+    public static func onPrimaryHex(forRgb rgb: String) -> String {
+        guard let (r, g, b) = parseRgbTriplet(rgb) else { return "#FFFCF0" }
+        return relativeLuminance(r: r, g: g, b: b) > 0.179 ? "#100F0F" : "#FFFCF0"
+    }
+
+    public static func parseRgbTriplet(_ raw: String) -> (UInt8, UInt8, UInt8)? {
+        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 3,
+              let r = UInt8(parts[0]),
+              let g = UInt8(parts[1]),
+              let b = UInt8(parts[2])
+        else {
+            return nil
+        }
+        return (r, g, b)
+    }
+
+    private static func srgbChannelLinear(_ c: UInt8) -> Double {
+        let v = Double(c) / 255.0
+        if v <= 0.04045 {
+            return v / 12.92
+        }
+        return pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    private static func relativeLuminance(r: UInt8, g: UInt8, b: UInt8) -> Double {
+        0.2126 * srgbChannelLinear(r)
+            + 0.7152 * srgbChannelLinear(g)
+            + 0.0722 * srgbChannelLinear(b)
     }
 }
 

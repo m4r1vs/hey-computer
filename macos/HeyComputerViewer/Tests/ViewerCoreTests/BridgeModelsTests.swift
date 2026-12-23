@@ -3,6 +3,16 @@ import ViewerShared
 import XCTest
 
 final class BridgeModelsTests: XCTestCase {
+    /// The four keys that the wallpaper script writes to `~/.theme/palette.json`.
+    func testDecodesWallpaperPaletteFileWithoutTextColor() throws {
+        func palette(_ rgb: String) throws -> WallpaperPalette {
+            let json = ##"{"primary_hex":"#000000","secondary_hex":"#5b7f14","primary_rgb":"\##(rgb)","secondary_rgb":"91, 127, 20"}"##
+            return try JSONDecoder().decode(WallpaperPalette.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try palette("104, 38, 5").onPrimaryHex, "#FFFCF0")
+        XCTAssertEqual(try palette("254, 232, 1").onPrimaryHex, "#100F0F")
+    }
+
     func testDecodesViewerThreadAndTurnsCamelCase() throws {
         let json = #"""
         {

@@ -66,6 +66,7 @@ Claude Code loads a subdirectory's `AGENTS.md` only when its Read tool opens a f
 
 - `src/AGENTS.md`: the Rust crate. `src/server/AGENTS.md`: the server's listeners.
 - `tests/AGENTS.md`: the test harness, and the rules for real agy runs.
+- `assets/AGENTS.md`: the Markdown styles and their copy in the Obsidian theme.
 - `dashboard/AGENTS.md`, `android/AGENTS.md`, `nix/AGENTS.md`.
 - `docs/OPERATIONS.md`: deploying to the server (`brainix`) and inspecting a thread there. Never
   let brainix compile; ssh to it only as that file says.
