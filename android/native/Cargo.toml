@@ -12,7 +12,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.22.5"
-# hc-markdown = { path = "../../crates/hc-markdown", features = ["math"] }
+hc-markdown = { path = "../../crates/hc-markdown" }
+serde_json = "1.0.151"
 
 # Panics must unwind: the entry points turn one into `null`, which `panic = "abort"` would prevent.
 [profile.release]

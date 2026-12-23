@@ -10,22 +10,6 @@ use jni::objects::{JByteArray, JObject};
 use jni::sys::jboolean;
 use jni::{EnvUnowned, Outcome};
 
-/// The only place that knows the shared crate.
-mod markdown {
-    // TODO: `hc_markdown::parse` + serde_json, `plain_text` and `layout_math` + serde_json.
-    pub fn parse(_markdown: &str) -> Option<Vec<u8>> {
-        Some(br#"{"blocks":[]}"#.to_vec())
-    }
-
-    pub fn plain_text(markdown: &str) -> Option<Vec<u8>> {
-        Some(markdown.as_bytes().to_vec())
-    }
-
-    pub fn layout_math(_tex: &str, _display: bool) -> Option<Vec<u8>> {
-        None
-    }
-}
-
 fn call<'local>(
     mut env: EnvUnowned<'local>,
     input: &JByteArray<'local>,
@@ -58,7 +42,9 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     _this: JObject<'local>,
     utf8: JByteArray<'local>,
 ) -> JByteArray<'local> {
-    call(env, &utf8, markdown::parse)
+    call(env, &utf8, |text| {
+        serde_json::to_vec(&hc_markdown::parse(text)).ok()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -69,7 +55,9 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     _this: JObject<'local>,
     utf8: JByteArray<'local>,
 ) -> JByteArray<'local> {
-    call(env, &utf8, markdown::plain_text)
+    call(env, &utf8, |text| {
+        Some(hc_markdown::plain_text(text).into_bytes())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -81,5 +69,7 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     tex_utf8: JByteArray<'local>,
     display: jboolean,
 ) -> JByteArray<'local> {
-    call(env, &tex_utf8, |tex| markdown::layout_math(tex, display))
+    call(env, &tex_utf8, |tex| {
+        serde_json::to_vec(&hc_markdown::layout_math(tex, display)?).ok()
+    })
 }
