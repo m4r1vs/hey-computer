@@ -50,6 +50,9 @@
 //!   an RPC; every RPC that follows from them is spawned.
 //! - The session on the node stays warm when a task is cancelled. Only the
 //!   task ends.
+//! - A task's progress goes on to the conductor at most twice a second, and
+//!   what comes sooner is dropped here. The conductor's inbox has no bound,
+//!   and how much a node sends is up to the node.
 //! - A prompt, a progress line, a result and a failure message can hold what
 //!   the user or the agent wrote: `debug` only. `info` has ids, sizes, timings
 //!   and how a task ended.
@@ -100,6 +103,10 @@ pub struct HostAgentTiming {
     /// The node answers a start as soon as it has checked the request.
     pub start_timeout: Duration,
     pub rpc_timeout: Duration,
+    /// A line of a task's progress that comes sooner after the last one is
+    /// dropped. Half of what a node leaves between two lines (`node/agent.rs`),
+    /// so that the network's timing costs a node that keeps to it no line.
+    pub progress_interval: Duration,
 }
 
 impl Default for HostAgentTiming {
@@ -111,6 +118,7 @@ impl Default for HostAgentTiming {
             keep_finished: Duration::from_secs(3600),
             start_timeout: Duration::from_secs(20),
             rpc_timeout: Duration::from_secs(15),
+            progress_interval: Duration::from_millis(500),
         }
     }
 }
@@ -200,6 +208,8 @@ struct Task {
     /// When the first status request was sent that brought no state, since
     /// the node last said something about the task.
     unanswered_since: Option<Instant>,
+    /// When a line of progress last went on to the conductor.
+    last_progress: Option<Instant>,
 }
 
 impl Task {
@@ -355,6 +365,7 @@ impl HostAgentManager {
                     last_rpc: now,
                     absent_since: None,
                     unanswered_since: None,
+                    last_progress: None,
                 },
             );
             state
@@ -655,17 +666,29 @@ impl HostAgentManager {
             return;
         }
         if let NodeAgentEvent::Progress { text } = &event {
+            let interval = self.timing().progress_interval;
             let progress = {
                 let mut state = self.state();
                 match state.tasks.get_mut(task_id) {
                     Some(task) if task.device_id == device_id && task.is_unfinished() => {
+                        // The node is heard, whether or not the line goes on.
                         task.unanswered_since = None;
-                        Some(HostProgress {
-                            conversation_id: task.conversation_id,
-                            turn_id: task.turn_id,
-                            host: task.host.clone(),
-                            text: sanitize_single_line(text, MAX_PROGRESS_CHARS),
-                        })
+                        let now = Instant::now();
+                        let text = sanitize_single_line(text, MAX_PROGRESS_CHARS);
+                        let too_soon = task
+                            .last_progress
+                            .is_some_and(|at| now.duration_since(at) < interval);
+                        if text.is_empty() || too_soon {
+                            None
+                        } else {
+                            task.last_progress = Some(now);
+                            Some(HostProgress {
+                                conversation_id: task.conversation_id,
+                                turn_id: task.turn_id,
+                                host: task.host.clone(),
+                                text,
+                            })
+                        }
                     }
                     _ => None,
                 }
@@ -675,9 +698,7 @@ impl HostAgentManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if let (Some(progress), Some(sink)) = (progress, sink)
-                && !progress.text.is_empty()
-            {
+            if let (Some(progress), Some(sink)) = (progress, sink) {
                 sink(progress);
             }
             return;

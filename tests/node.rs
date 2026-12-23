@@ -6033,6 +6033,15 @@ impl PlayedNode {
         .await;
     }
 
+    /// An event of a task, as the node's agent reports it.
+    async fn event(&mut self, task_id: &str, event: NodeAgentEvent) {
+        self.send(WsClientFrame::HostAgentEvent {
+            task_id: task_id.to_string(),
+            event: Box::new(event),
+        })
+        .await;
+    }
+
     /// The connection ends, and the server has noticed.
     async fn leave(mut self, rig: &HostAskRig) {
         let _ = self.ws.close(None).await;
@@ -6318,6 +6327,72 @@ async fn stopping_the_daemon_does_not_wait_for_a_host_task_of_a_running_turn() {
     rig.srv.stopped().await;
 
     let _ = std::fs::remove_dir_all(&rig.srv.dir);
+}
+
+#[tokio::test]
+async fn a_node_cannot_flood_a_turn_with_the_progress_of_a_task() {
+    let yield_now = serde_json::json!({ "max_wait_secs": 0 });
+    let mut rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            serde_json::json!({
+                "match": "two jobs",
+                "steps": [
+                    host_ask_step("task one", yield_now.clone(), false),
+                    host_ask_step("task two", yield_now, false),
+                    {"chunk": "WAIT_HOST"}
+                ]
+            }),
+        ],
+        Vec::new(),
+    )
+    .await;
+    // No second line of a task is due while this test runs.
+    rig.set_timing(|timing| timing.progress_interval = Duration::from_secs(3600));
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+
+    let (turn_id, mut client) = rig.ask("two jobs").await;
+    let started = NodeRpcResult::AgentStarted {
+        reused_session: false,
+    };
+    let (rpc_id, one) = node.start().await;
+    node.answer(rpc_id, started.clone()).await;
+    let (rpc_id, two) = node.start().await;
+    node.answer(rpc_id, started).await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+
+    // The node reports far more often than it should. The other task is not
+    // held back by that: each task has its own measure.
+    for n in 1..=50 {
+        let text = format!("one {n}");
+        node.event(&one, NodeAgentEvent::Progress { text }).await;
+    }
+    for n in 1..=2 {
+        let text = format!("two {n}");
+        node.event(&two, NodeAgentEvent::Progress { text }).await;
+    }
+    // The connection's frames are handled in order: when the tasks have
+    // ended, every line before has been looked at.
+    for task_id in [&one, &two] {
+        let done = NodeAgentEvent::Completed {
+            text: "done".to_string(),
+            truncated: false,
+            duration_ms: 1,
+        };
+        node.event(task_id, done).await;
+    }
+    let seen = turn_end(&mut client).await;
+    let lines: Vec<&str> = seen
+        .progress
+        .iter()
+        .map(String::as_str)
+        .filter(|status| status.starts_with("node-a: "))
+        .collect();
+    assert_eq!(lines, ["node-a: one 1", "node-a: two 1"]);
+
+    node.leave(&rig).await;
+    rig.stop().await;
 }
 
 #[tokio::test]

@@ -158,8 +158,6 @@ const NETWORK_OFFLINE_STATUS: &str = "Network offline — waiting for connectivi
 const DEFAULT_CODING_WAIT_GRACE_MS: u64 = 30_000;
 /// Maximum inline grace wait (120s) for `wait_coding_sessions` (safely below agy's 3m MCP ceiling).
 const MAX_CODING_WAIT_GRACE_MS: u64 = 120_000;
-/// A parked or running turn shows the progress of its host tasks at most this often.
-const HOST_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 /// Instruction returned to the model when `wait_coding_sessions` arms async daemon wakeup.
 const WAIT_CODING_INSTRUCTION: &str = "The daemon is now watching these coding session(s) and will automatically resume this conversation as soon as all finish. End this step now with the exact token `WAIT_CODING` alone (no other text or tool calls).";
 
@@ -770,8 +768,6 @@ struct LiveTurnBuffer {
     queued_messages: Vec<InboxMessage>,
     primary_stream: Option<mpsc::UnboundedSender<StreamDelivery>>,
     subscribers: Vec<Subscriber>,
-    /// When a host task's progress last replaced `progress`.
-    last_host_progress: Option<Instant>,
 }
 
 impl LiveTurnBuffer {
@@ -793,7 +789,6 @@ impl LiveTurnBuffer {
             queued_messages: Vec::new(),
             primary_stream,
             subscribers: Vec::new(),
-            last_host_progress: None,
         }
     }
 
@@ -8881,6 +8876,8 @@ impl Conductor {
 
     /// Show what a host task does as the status of its turn. It replaces the
     /// status in place and is no status note: a task reports every second.
+    /// How often a line may come is the business of the tasks' manager, which
+    /// drops what is too much before it reaches the inbox.
     fn handle_host_progress(&mut self, progress: HostProgress) {
         let Some(thread) = self.threads.get(&progress.conversation_id) else {
             return;
@@ -8904,14 +8901,6 @@ impl Conductor {
             let Ok(mut snap) = snapshot.lock() else {
                 return;
             };
-            let now = Instant::now();
-            if snap
-                .last_host_progress
-                .is_some_and(|at| now.duration_since(at) < HOST_PROGRESS_INTERVAL)
-            {
-                return;
-            }
-            snap.last_host_progress = Some(now);
             snap.progress = Some(status.clone());
             snap.broadcast_all_streams(|id_ov| Reply::Progress {
                 id: id_ov.unwrap_or(progress.turn_id),
@@ -9118,7 +9107,6 @@ impl Conductor {
                 return;
             }
             snap.progress = Some(status.clone());
-            snap.last_host_progress = None;
             snap.broadcast_all_streams(|id_ov| Reply::Progress {
                 id: id_ov.unwrap_or(turn_id),
                 status: status.clone(),
@@ -16032,7 +16020,6 @@ done
             queued_messages: Vec::new(),
             primary_stream: None,
             subscribers: Vec::new(),
-            last_host_progress: None,
         }));
         RunningHandles {
             steer_flag: Arc::new(AtomicBool::new(false)),
