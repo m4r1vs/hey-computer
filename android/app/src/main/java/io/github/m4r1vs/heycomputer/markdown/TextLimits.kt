@@ -48,11 +48,13 @@ internal fun List<Inline>.text(): String = buildString {
     this@text.forEach(::append)
 }
 
-/** Where a line may end, with the start and the end of the text. */
+/** Where Android may end a line, with the start and the end of the text. */
 internal fun String.lineBreaks(): IntArray {
     val breaks = BreakIterator.getLineInstance(Locale.ENGLISH)
     breaks.setText(this)
     return generateSequence(breaks.first()) { breaks.next().takeIf { it != BreakIterator.DONE } }
+        // Unlike a browser, it does not end one after a hyphen.
+        .filter { it == length || it == 0 || this[it - 1] != '-' && this[it - 1] != '\u2010' }
         .toList()
         .toIntArray()
 }

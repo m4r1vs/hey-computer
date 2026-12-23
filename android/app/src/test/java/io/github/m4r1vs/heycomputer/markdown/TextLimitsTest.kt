@@ -26,5 +26,6 @@ class TextLimitsTest {
     fun aLineMayEndAfterASpaceAndAtTheEnds() {
         assertArrayEquals(intArrayOf(0, 4, 8, 11), "one two six".lineBreaks())
         assertArrayEquals(intArrayOf(0), "".lineBreaks())
+        assertArrayEquals(intArrayOf(0, 11, 13), "well-known a-".lineBreaks())
     }
 }
