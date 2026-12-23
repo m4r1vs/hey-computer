@@ -359,8 +359,14 @@ pub async fn serve_with_full_deps_ready_and_backends(
         store.clone(),
         crate::policy::Policy::new(&config.permissions.deny),
     ));
-    let multi_presenter =
-        crate::server::routing::MultiHostPresenter::new(Arc::clone(&presenter), Arc::clone(&nodes));
+    let multi_presenter = crate::server::routing::MultiHostPresenter::new(
+        Arc::clone(&presenter),
+        Arc::clone(&nodes),
+        crate::server::routing::Options {
+            tool_icons: config.present.tool_icons.clone(),
+            has_own_desktop: !config.server.enabled,
+        },
+    );
     let presenter: Arc<dyn Presenter> = Arc::new(multi_presenter);
     let health_cache = Arc::new(crate::server::health::HealthCache::new());
     let (handle, mut conductor) = conductor::spawn_with_full_deps(
@@ -2992,15 +2998,9 @@ async fn dispatch_request_inner(
                     .await;
                 }
             };
-            let item = crate::protocol::NodePresentation {
-                title,
-                body,
-                urgency: crate::protocol::NodeUrgency::Normal,
-                conversation_id: Some(auth.conversation_id),
-                turn_id: Some(auth.turn_id),
-                kind: crate::protocol::NodePresentationKind::Notification,
-                speak,
-            };
+            let (conversation_id, turn_id) = (auth.conversation_id, auth.turn_id);
+            let item =
+                crate::notify::compose::message(title, body, conversation_id, turn_id, speak);
             let reply = match svc
                 .nodes
                 .call_rpc(

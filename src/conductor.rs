@@ -9990,6 +9990,7 @@ fn present_outcome(
                 elapsed,
                 is_voice,
                 fast_return_secs: effective_fast_return_secs,
+                schedule: None,
             });
         }
         Outcome::Failed { reason, message } => {

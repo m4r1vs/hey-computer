@@ -1,11 +1,12 @@
-//! Showing answers: a notification when the answer is short and plain, a
-//! Markdown viewer when it is long or rich.
+//! Presenting what happens to a request: the viewer opens for a long or rich
+//! answer that arrives while the person is still waiting for it, speech, and a
+//! notification for everything else. What a notification says and how it is
+//! shown is up to [`crate::notify`].
 //!
 //! Everything goes through [`Presenter`], so the daemon can be tested with a
-//! [`Recorder`] and never touch the desktop. The real one, [`Desktop`], runs
-//! the notifier as a program (notify-send by default) rather than talking
-//! D-Bus itself: an argument vector can be swapped for a script, which is how
-//! the daemon is tested by hand without popping anything up.
+//! [`Recorder`] and never touch the desktop. The real one is [`Desktop`]. It
+//! runs programs from the configuration, so a script can take the place of
+//! `notify-send` or the viewer to test the daemon by hand.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -14,39 +15,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::JoinSet;
 
 use crate::config::{MediaDuck, Present as PresentConfig, Speak as SpeakConfig};
 use crate::ipc;
-use crate::protocol::{FailReason, QuestionKind, WidgetSpec};
+use crate::notify::Notification;
+use crate::notify::actions;
+use crate::notify::compose::{self, Target};
+use crate::notify::linux::{self, Display, Timing};
+use crate::protocol::{FailReason, NodePresentationKind, WidgetSpec};
 
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const APP_NAME: &str = "hey-computer";
-
-/// The notifier gets this long before it is given up on.
-const NOTIFIER_TIMEOUT: Duration = Duration::from_secs(5);
 /// The clipboard program gets this long to accept stdin and exit (or fork).
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a failure stays up.
-const FAILURE_EXPIRE_MS: u32 = 8_000;
-/// Mid-turn status notifications are replaced on completion; this only bounds
-/// a popup whose daemon died before replacing it.
-const PROGRESS_EXPIRE_MS: u32 = 120_000;
-const CANCELLED_EXPIRE_MS: u32 = 2_000;
-/// Brief dismissal toast replacing a persistent runtime question card.
-const QUESTION_DISMISS_EXPIRE_MS: u32 = 1_000;
-/// Brief transient toast replacing an active progress popup when a turn completes silently.
-const SILENT_DISMISS_EXPIRE_MS: u32 = 500;
-/// Brief toast replacing an in-flight status popup when the viewer auto-opens.
-const ANSWER_OPENED_EXPIRE_MS: u32 = 1_500;
 /// Character cap for extracted completion notification headlines.
 const THREAD_HEADLINE_MAX_CHARS: usize = 90;
-/// Minimum interval between live per-thread status notification replacements.
-const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
 /// A viewer that exits with an error within this long is reported as
 /// failed; one that is still running then has its window up.
 const VIEWER_GRACE: Duration = Duration::from_millis(1500);
@@ -54,15 +41,6 @@ const VIEWER_GRACE: Duration = Duration::from_millis(1500);
 const DETACHED_VIEWER_GRACE: Duration = Duration::from_millis(300);
 /// How much of a failed viewer's stderr goes into the message.
 const VIEWER_STDERR_KEPT: usize = 400;
-/// Maximum concurrent waiting action-notification tasks (`notify-send -A`).
-const MAX_ACTION_WAITERS: usize = 32;
-/// Maximum tracked per-thread notification slots before evicting the oldest idle slot.
-const MAX_THREAD_SLOTS: usize = 64;
-/// Maximum recent terminal `turn_id`s remembered to reject zombie mid-turn updates.
-const MAX_TERMINAL_TURNS: usize = 256;
-/// How long an unclicked action waiter lives before giving up.
-const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Presentation {
     /// Immediate low-urgency mid-turn status toast on `conversation_id`'s slot.
@@ -107,6 +85,14 @@ pub enum Presentation {
         elapsed: Duration,
         is_voice: bool,
         fast_return_secs: f64,
+        /// Display name of the schedule that ran this turn. Phones get those too.
+        schedule: Option<String>,
+    },
+    /// A schedule that ran without the agent, or failed. Phones get it too.
+    ScheduleNotice {
+        name: String,
+        body: String,
+        failed: bool,
     },
     SpeechStart {
         id: u64,
@@ -195,13 +181,6 @@ pub trait Presenter: Send + Sync + 'static {
         _origin_device_id: Option<String>,
     ) {
     }
-
-    /// Record a scheduled thread turn so routers can notify mobile devices with a clean title.
-    fn record_schedule_turn(&self, _conversation_id: u64, _turn_id: u64, _schedule_name: String) {}
-
-    /// Deliver a non-turn schedule notification (e.g. `--no-agent` reminder or schedule failure)
-    /// to mobile subscribers in addition to desktop routing.
-    fn notify_schedule_event(&self, _title: String, _body: String, _urgency: Urgency) {}
 }
 
 /// The limits that decide between a notification and the viewer.
@@ -1080,7 +1059,11 @@ fn atx_heading_text(line: &str) -> Option<&str> {
 /// Extract a crisp headline for delayed completion notifications: first ATX
 /// heading stripped of `#`, else first plain sentence/line (~90 chars), else
 /// first non-empty widget title, else compact request title.
-fn thread_complete_headline(text: &str, widgets: &[WidgetSpec], request: &str) -> String {
+pub(crate) fn thread_complete_headline(
+    text: &str,
+    widgets: &[WidgetSpec],
+    request: &str,
+) -> String {
     let mut fence = FenceState::default();
     let mut in_math = false;
     let mut first_plain: Option<String> = None;
@@ -1158,7 +1141,7 @@ fn thread_complete_headline(text: &str, widgets: &[WidgetSpec], request: &str) -
     "Answer ready".to_string()
 }
 
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -1384,14 +1367,7 @@ impl Desktop {
         answers_dir: PathBuf,
         socket: Option<PathBuf>,
     ) -> Arc<Self> {
-        Self::spawn_full_with_socket(
-            config,
-            answers_dir,
-            socket,
-            VIEWER_GRACE,
-            PROGRESS_UPDATE_INTERVAL,
-            ACTION_WAIT_TIMEOUT,
-        )
+        Self::spawn_full_with_socket(config, answers_dir, socket, VIEWER_GRACE, Timing::default())
     }
 
     #[cfg(test)]
@@ -1401,12 +1377,13 @@ impl Desktop {
         viewer_grace: Duration,
         progress_interval: Duration,
     ) -> Arc<Self> {
+        let click_timeout = Timing::default().click_timeout;
         Self::spawn_full(
             config,
             answers_dir,
             viewer_grace,
             progress_interval,
-            ACTION_WAIT_TIMEOUT,
+            click_timeout,
         )
     }
 
@@ -1416,16 +1393,13 @@ impl Desktop {
         answers_dir: PathBuf,
         viewer_grace: Duration,
         progress_interval: Duration,
-        action_timeout: Duration,
+        click_timeout: Duration,
     ) -> Arc<Self> {
-        Self::spawn_full_with_socket(
-            config,
-            answers_dir,
-            None,
-            viewer_grace,
+        let timing = Timing {
             progress_interval,
-            action_timeout,
-        )
+            click_timeout,
+        };
+        Self::spawn_full_with_socket(config, answers_dir, None, viewer_grace, timing)
     }
 
     fn spawn_full_with_socket(
@@ -1433,11 +1407,9 @@ impl Desktop {
         answers_dir: PathBuf,
         socket: Option<PathBuf>,
         viewer_grace: Duration,
-        progress_interval: Duration,
-        action_timeout: Duration,
+        timing: Timing,
     ) -> Arc<Self> {
         let (queue, mut items) = mpsc::unbounded_channel();
-        let (action_cancel, _) = watch::channel(false);
         let speech = Arc::new(SpeechShared::new(&config.speak, Limits::from(config)));
         let (speech_tx, speech_rx) = mpsc::unbounded_channel();
         let speech_actor_shared = Arc::clone(&speech);
@@ -1445,52 +1417,28 @@ impl Desktop {
             run_speech_actor(speech_actor_shared, speech_rx).await;
         });
 
+        let context = actions::Context {
+            config: config.clone(),
+            socket: socket.clone(),
+            opener: (!config.viewer.is_empty())
+                .then(|| viewer_opener(config, &answers_dir, socket.as_deref(), viewer_grace)),
+        };
         let mut worker = Worker {
             config: config.clone(),
             answers_dir,
             socket,
-            slots: HashMap::new(),
-            touch_seq: 0,
-            terminal_turns: VecDeque::new(),
-            terminal_turn_set: HashSet::new(),
+            notifications: Display::spawn(context, timing),
             watchers: JoinSet::new(),
-            next_waiter_seq: 0,
-            action_lru: VecDeque::new(),
-            action_waiters: JoinSet::new(),
-            action_cancel,
             viewer_grace,
-            progress_interval,
-            action_timeout,
         };
         let task = tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    item = items.recv() => item,
-                    () = sleep_until_due(worker.next_pending_due()) => {
-                        worker.flush_pending().await;
-                        continue;
-                    }
-                };
-                let Some(item) = next else {
-                    break;
-                };
+            while let Some(item) = items.recv().await {
                 worker.show(item).await;
             }
             // Let any viewer started in the last VIEWER_GRACE finish its
             // early-exit check before exit; long-running viewers are already
             // handed off to detached reapers.
             while worker.watchers.join_next().await.is_some() {}
-            // Never stall daemon shutdown on unclicked action notifications.
-            let _ = worker.action_cancel.send(true);
-            for (_, mut slot) in worker.slots.drain() {
-                if let Some((_, handle)) = slot.question_waiter.take() {
-                    handle.abort();
-                }
-            }
-            worker.action_lru.clear();
-            worker.action_waiters.abort_all();
-            while worker.action_waiters.join_next().await.is_some() {}
         });
         Arc::new(Self {
             queue: Mutex::new(Some(queue)),
@@ -1685,73 +1633,6 @@ impl Presenter for Desktop {
     }
 }
 
-struct PendingThreadStatus {
-    turn_id: u64,
-    profile: Option<String>,
-    project_slug: Option<String>,
-    status: Option<String>,
-    icons: Vec<String>,
-    due: Instant,
-}
-
-struct ThreadNotifSlot {
-    notif_id: Option<u32>,
-    last_sent: Option<Instant>,
-    touch_seq: u64,
-    last_summary: Option<String>,
-    last_status: Option<String>,
-    last_icons: Vec<String>,
-    pending_status: Option<PendingThreadStatus>,
-    question_waiter: Option<(u64, AbortHandle)>,
-}
-
-impl ThreadNotifSlot {
-    fn new(touch_seq: u64) -> Self {
-        Self {
-            notif_id: None,
-            last_sent: None,
-            touch_seq,
-            last_summary: None,
-            last_status: None,
-            last_icons: Vec::new(),
-            pending_status: None,
-            question_waiter: None,
-        }
-    }
-}
-
-fn with_profile(base: &str, profile: Option<&str>) -> String {
-    match profile {
-        Some(name) if !name.is_empty() => format!("{base} ({name})"),
-        _ => base.to_string(),
-    }
-}
-
-fn thread_context_tag<'a>(
-    project_slug: Option<&'a str>,
-    profile: Option<&'a str>,
-) -> Option<&'a str> {
-    project_slug
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            profile
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != "default")
-        })
-}
-
-fn format_thread_base_summary(
-    base: &str,
-    project_slug: Option<&str>,
-    profile: Option<&str>,
-) -> String {
-    match thread_context_tag(project_slug, profile) {
-        Some(tag) => format!("{base} · {tag}"),
-        None => base.to_string(),
-    }
-}
-
 /// Append sequential Nerd Font tool icons to a notification summary (`"  "`
 /// separator + space-separated icons, capped at `max_icons` with `" …"`).
 pub fn format_summary_with_icons(base: &str, icons: &[String], max_icons: usize) -> String {
@@ -1765,1456 +1646,188 @@ pub fn format_summary_with_icons(base: &str, icons: &[String], max_icons: usize)
     }
 }
 
-fn draft_ready_summary(
-    tool_icons: &crate::config::ToolIcons,
-    channel: &str,
-    sender: &str,
-) -> String {
-    let lower = channel.trim().to_ascii_lowercase();
-    let icon_key = if lower == "whatsapp" || lower.starts_with("whatsapp-") {
-        Some("whatsapp")
-    } else if lower == "signal" || lower.starts_with("signal-") {
-        Some("signal")
-    } else {
-        None
-    };
-    if let Some(key) = icon_key
-        && let Some(glyph) =
-            crate::icons::resolve_command_glyph(tool_icons.enabled, &tool_icons.commands, key)
-    {
-        format!("Draft reply  {glyph} · {sender}")
-    } else {
-        format!("Draft reply ({channel}) · {sender}")
-    }
-}
-
-async fn sleep_until_due(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at.into()).await,
-        None => std::future::pending().await,
-    }
-}
-
 struct Worker {
     config: PresentConfig,
     answers_dir: PathBuf,
     socket: Option<PathBuf>,
-    /// Per-thread notification state keyed by `conversation_id` (`<= MAX_THREAD_SLOTS`).
-    slots: HashMap<u64, ThreadNotifSlot>,
-    touch_seq: u64,
-    /// Recently completed/failed `turn_id`s so late mid-turn updates cannot resurrect.
-    terminal_turns: VecDeque<u64>,
-    terminal_turn_set: HashSet<u64>,
+    notifications: Display,
     /// Bounded early-exit watchers for recently launched viewers.
     watchers: JoinSet<()>,
-    /// Monotonic sequence IDs for LRU eviction of `action_waiters`.
-    next_waiter_seq: u64,
-    /// Active action-notification waiters in oldest-to-newest order (`<= MAX_ACTION_WAITERS`).
-    action_lru: VecDeque<(u64, AbortHandle)>,
-    /// Detached `notify-send -A …` waiters for completed turns, questions, and drafts.
-    action_waiters: JoinSet<u64>,
-    action_cancel: watch::Sender<bool>,
     viewer_grace: Duration,
-    progress_interval: Duration,
-    action_timeout: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Urgency {
-    Low,
-    Normal,
-}
+pub use crate::protocol::NodeUrgency as Urgency;
 
 impl Worker {
-    fn with_icons(&self, base: &str, icons: &[String]) -> String {
-        if !self.config.tool_icons.enabled || icons.is_empty() {
-            base.to_string()
-        } else {
-            format_summary_with_icons(base, icons, self.config.tool_icons.max_icons)
-        }
-    }
-
-    fn next_pending_due(&self) -> Option<Instant> {
-        self.slots
-            .values()
-            .filter_map(|slot| slot.pending_status.as_ref().map(|p| p.due))
-            .min()
-    }
-
-    fn record_terminal_turn(&mut self, turn_id: u64) {
-        if turn_id == 0 || !self.terminal_turn_set.insert(turn_id) {
-            return;
-        }
-        self.terminal_turns.push_back(turn_id);
-        while self.terminal_turns.len() > MAX_TERMINAL_TURNS {
-            if let Some(evicted) = self.terminal_turns.pop_front() {
-                self.terminal_turn_set.remove(&evicted);
-            }
-        }
-    }
-
-    fn is_terminal_turn(&self, turn_id: u64) -> bool {
-        turn_id != 0 && self.terminal_turn_set.contains(&turn_id)
-    }
-
-    fn ensure_slot(&mut self, conversation_id: u64) -> &mut ThreadNotifSlot {
-        self.touch_seq += 1;
-        let seq = self.touch_seq;
-        if !self.slots.contains_key(&conversation_id) && self.slots.len() >= MAX_THREAD_SLOTS {
-            self.evict_oldest_slot();
-        }
-        let slot = self
-            .slots
-            .entry(conversation_id)
-            .or_insert_with(|| ThreadNotifSlot::new(seq));
-        slot.touch_seq = seq;
-        slot
-    }
-
-    fn evict_oldest_slot(&mut self) {
-        // Evict the oldest idle slot first so active questions or pending
-        // status updates are preserved when capacity is reached.
-        let oldest_idle = self
-            .slots
-            .iter()
-            .filter(|(_, s)| {
-                s.pending_status.is_none()
-                    && s.question_waiter
-                        .as_ref()
-                        .is_none_or(|(_, h)| h.is_finished())
-            })
-            .min_by_key(|(_, s)| s.touch_seq)
-            .map(|(&id, _)| id);
-        let victim = oldest_idle.or_else(|| {
-            self.slots
-                .iter()
-                .min_by_key(|(_, s)| s.touch_seq)
-                .map(|(&id, _)| id)
-        });
-        if let Some(id) = victim
-            && let Some(mut slot) = self.slots.remove(&id)
-            && let Some((seq, handle)) = slot.question_waiter.take()
-        {
-            handle.abort();
-            self.action_lru.retain(|(s, _)| *s != seq);
-        }
-    }
-
-    fn abort_question_waiter_for(&mut self, conversation_id: u64) {
-        let taken = self
-            .slots
-            .get_mut(&conversation_id)
-            .and_then(|slot| slot.question_waiter.take());
-        if let Some((seq, handle)) = taken {
-            handle.abort();
-            self.action_lru.retain(|(s, _)| *s != seq);
-        }
-    }
-
-    fn take_slot_for_replacement(&mut self, conversation_id: u64) -> Option<u32> {
-        let mut slot = self.slots.remove(&conversation_id)?;
-        slot.pending_status = None;
-        if let Some((seq, handle)) = slot.question_waiter.take() {
-            handle.abort();
-            self.action_lru.retain(|(s, _)| *s != seq);
-        }
-        slot.notif_id
-    }
-
-    fn reap_action_waiters(&mut self) {
-        while let Some(res) = self.action_waiters.try_join_next() {
-            if let Ok(done_seq) = res {
-                self.action_lru.retain(|(seq, _)| *seq != done_seq);
-            }
-        }
-        self.action_lru.retain(|(_, handle)| !handle.is_finished());
-    }
-
-    fn spawn_action_waiter(
-        &mut self,
-        fut: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> (u64, AbortHandle) {
-        self.reap_action_waiters();
-        while self.action_lru.len() >= MAX_ACTION_WAITERS {
-            if let Some((_, oldest_handle)) = self.action_lru.pop_front() {
-                oldest_handle.abort();
-            }
-            while let Some(res) = self.action_waiters.try_join_next() {
-                if let Ok(done_seq) = res {
-                    self.action_lru.retain(|(seq, _)| *seq != done_seq);
-                }
-            }
-        }
-        self.next_waiter_seq += 1;
-        let seq = self.next_waiter_seq;
-        let handle = self.action_waiters.spawn(async move {
-            fut.await;
-            seq
-        });
-        self.action_lru.push_back((seq, handle.clone()));
-        (seq, handle)
-    }
-
     async fn show(&mut self, item: Presentation) {
         while self.watchers.try_join_next().is_some() {}
-        self.reap_action_waiters();
-        match item {
-            Presentation::ThreadStatus {
-                conversation_id,
-                turn_id,
-                profile,
-                project_slug,
-                status,
-                icons,
-            } => {
-                self.thread_status(
-                    conversation_id,
-                    turn_id,
-                    profile,
-                    project_slug,
-                    status,
-                    icons,
-                )
-                .await;
+        let mut document = None;
+        if let Presentation::ThreadComplete { .. } = &item {
+            match self.open_answer(&item).await {
+                Opened::Yes => return,
+                Opened::No(file) => document = file,
             }
-            Presentation::ThreadQuestion {
-                conversation_id,
-                turn_id,
-                profile,
-                project_slug,
-                question,
-                kind,
-            } => {
-                self.thread_question(
-                    conversation_id,
-                    turn_id,
-                    profile.as_deref(),
-                    project_slug.as_deref(),
-                    &question,
-                    kind,
-                )
-                .await;
-            }
-            Presentation::DismissThreadQuestion { conversation_id } => {
-                self.dismiss_thread_question(conversation_id).await;
-            }
-            Presentation::ThreadSilentComplete {
-                conversation_id,
-                turn_id,
-            } => {
-                self.thread_silent_complete(conversation_id, turn_id).await;
-            }
-            Presentation::ThreadComplete {
-                conversation_id,
-                turn_id,
-                request,
-                text,
-                denied,
-                profile,
-                project_slug,
-                widgets,
-                icons,
-                elapsed,
-                is_voice,
-                fast_return_secs,
-            } => {
-                self.thread_complete(
-                    conversation_id,
-                    turn_id,
-                    &request,
-                    &text,
-                    &denied,
-                    profile.as_deref(),
-                    project_slug.as_deref(),
-                    &widgets,
-                    &icons,
-                    elapsed,
-                    is_voice,
-                    fast_return_secs,
-                )
-                .await;
-            }
-            Presentation::SpeechStart { .. }
-            | Presentation::SpeechChunk { .. }
-            | Presentation::SpeechFinish { .. } => {}
-            Presentation::Failure {
-                conversation_id,
-                turn_id,
-                reason,
-                message,
-                profile,
-                icons,
-            } => {
-                self.thread_failure(
-                    conversation_id,
-                    turn_id,
-                    reason,
-                    &message,
-                    profile.as_deref(),
-                    &icons,
-                )
-                .await;
-            }
-            Presentation::Notice {
-                summary,
-                body,
-                urgency,
-                replaces_id,
-            } => {
-                let replaces = replaces_id.and_then(|cid| self.take_slot_for_replacement(cid));
-                let expire = match urgency {
-                    Urgency::Low => 4_000,
-                    Urgency::Normal => FAILURE_EXPIRE_MS,
-                };
-                self.notify(&summary, &escape_markup(&body), urgency, expire, replaces)
-                    .await;
-            }
-            Presentation::Error {
-                summary,
-                body,
-                replaces_id,
-            } => {
-                let replaces = replaces_id.and_then(|cid| self.take_slot_for_replacement(cid));
-                self.notify_error(
-                    &summary,
-                    &escape_markup(&body),
-                    Urgency::Normal,
-                    FAILURE_EXPIRE_MS,
-                    replaces,
-                )
-                .await;
-            }
-            Presentation::DraftReady {
-                id,
-                turn_id,
-                token,
-                channel,
-                sender,
-                context_note,
-                draft_text,
-                readonly: _,
-            } => {
-                self.draft_ready(
-                    id,
-                    turn_id,
-                    &token,
-                    &channel,
-                    &sender,
-                    &context_note,
-                    &draft_text,
-                )
-                .await;
-            }
+        }
+        if let Some(mut notification) =
+            compose::compose(&item, Target::Linux(&self.config.tool_icons))
+        {
+            notification.document = document;
+            self.notify(notification).await;
         }
     }
 
-    async fn thread_status(
-        &mut self,
-        conversation_id: u64,
-        turn_id: u64,
-        profile: Option<String>,
-        project_slug: Option<String>,
-        status: String,
-        icons: Vec<String>,
-    ) {
-        if !self.config.progress
-            || !self.config.notifications
-            || self.config.notifier.is_empty()
-            || self.is_terminal_turn(turn_id)
-        {
-            return;
-        }
-        let tool_icons_enabled = self.config.tool_icons.enabled;
-        let effective_icons = if tool_icons_enabled {
-            icons
-        } else {
-            Vec::new()
-        };
-        let new_status = (!status.trim().is_empty()).then_some(status);
-        if new_status.is_none() && effective_icons.is_empty() {
-            return;
-        }
+    async fn notify(&self, notification: Notification) -> Option<u32> {
+        // The notifier logged its failure, and a daemon has nobody else to tell.
+        self.notifications.show(notification).await.ok().flatten()
+    }
 
-        let base_summary =
-            format_thread_base_summary("Ask Computer", project_slug.as_deref(), profile.as_deref());
-        let candidate_summary = self.with_icons(&base_summary, &effective_icons);
-        let progress_interval = self.progress_interval;
-
-        let slot = self.ensure_slot(conversation_id);
-        let merged_status =
-            new_status.or_else(|| slot.pending_status.as_ref().and_then(|p| p.status.clone()));
-        let status_changed = merged_status
-            .as_deref()
-            .is_some_and(|s| slot.last_status.as_deref() != Some(s));
-        let icons_changed = tool_icons_enabled && effective_icons != slot.last_icons;
-        let summary_changed = slot.last_summary.as_deref() != Some(candidate_summary.as_str());
-        if !status_changed && !icons_changed && !summary_changed {
-            slot.pending_status = None;
-            return;
-        }
-        // If we already sent a status popup for this thread and the notifier gave
-        // no `--print-id`, avoid spamming duplicate un-replaceable popups.
-        if slot.last_sent.is_some() && slot.notif_id.is_none() {
-            slot.pending_status = None;
-            return;
-        }
-        if let Some(last) = slot.last_sent {
-            let due = last + progress_interval;
-            if Instant::now() < due {
-                slot.pending_status = Some(PendingThreadStatus {
-                    turn_id,
-                    profile,
-                    project_slug,
-                    status: merged_status,
-                    icons: effective_icons,
-                    due,
-                });
-                return;
-            }
-        }
-        slot.pending_status = None;
-        self.send_thread_status(
+    /// Write the answer for the viewer, and open it there if it does not fit a
+    /// notification and the person is still waiting for it.
+    async fn open_answer(&mut self, item: &Presentation) -> Opened {
+        let Presentation::ThreadComplete {
             conversation_id,
             turn_id,
-            profile.as_deref(),
-            project_slug.as_deref(),
-            merged_status,
-            effective_icons,
-        )
-        .await;
-    }
-
-    async fn flush_pending(&mut self) {
-        let now = Instant::now();
-        let due_convs: Vec<u64> = self
-            .slots
-            .iter()
-            .filter_map(|(&conv_id, slot)| {
-                slot.pending_status
-                    .as_ref()
-                    .filter(|p| p.due <= now)
-                    .map(|_| conv_id)
-            })
-            .collect();
-        for conv_id in due_convs {
-            let Some(pending) = self
-                .slots
-                .get_mut(&conv_id)
-                .and_then(|slot| slot.pending_status.take())
-            else {
-                continue;
-            };
-            if self.is_terminal_turn(pending.turn_id) {
-                continue;
-            }
-            self.send_thread_status(
-                conv_id,
-                pending.turn_id,
-                pending.profile.as_deref(),
-                pending.project_slug.as_deref(),
-                pending.status,
-                pending.icons,
-            )
-            .await;
-        }
-    }
-
-    async fn send_thread_status(
-        &mut self,
-        conversation_id: u64,
-        turn_id: u64,
-        profile: Option<&str>,
-        project_slug: Option<&str>,
-        status: Option<String>,
-        icons: Vec<String>,
-    ) {
-        if self.is_terminal_turn(turn_id) {
-            return;
-        }
-        let Some(slot) = self.slots.get(&conversation_id) else {
-            return;
-        };
-        let replaces = slot.notif_id;
-        let effective_status = status.as_deref().or(slot.last_status.as_deref());
-        let body = effective_status.map(to_markup).unwrap_or_default();
-        let summary = self.with_icons(
-            &format_thread_base_summary("Ask Computer", project_slug, profile),
-            &icons,
-        );
-        let shown = self
-            .notify(&summary, &body, Urgency::Low, PROGRESS_EXPIRE_MS, replaces)
-            .await;
-        let now = Instant::now();
-        if let Some(slot) = self.slots.get_mut(&conversation_id) {
-            slot.last_sent = Some(now);
-            if let Some(new_id) = shown {
-                slot.notif_id = Some(new_id);
-            }
-            if shown.is_some() || replaces.is_none() {
-                slot.last_summary = Some(summary);
-                if let Some(s) = status {
-                    slot.last_status = Some(s);
-                }
-                slot.last_icons = icons;
-            }
-        }
-    }
-
-    async fn thread_question(
-        &mut self,
-        conversation_id: u64,
-        turn_id: u64,
-        _profile: Option<&str>,
-        project_slug: Option<&str>,
-        question: &str,
-        kind: QuestionKind,
-    ) {
-        if self.is_terminal_turn(turn_id) {
-            return;
-        }
-        {
-            let slot = self.ensure_slot(conversation_id);
-            slot.pending_status = None;
-        }
-        self.abort_question_waiter_for(conversation_id);
-
-        if !self.config.notifications || self.config.notifier.is_empty() {
-            return;
-        }
-
-        let summary =
-            format_thread_base_summary("Ask Computer · Needs your reply", project_slug, None);
-        let body = to_markup(question);
-        let replaces = self.slots.get(&conversation_id).and_then(|s| s.notif_id);
-
-        let actions: Vec<(&'static str, &'static str)> = match kind {
-            QuestionKind::YesNo => vec![("yes", "Yes"), ("no", "No"), ("details", "Details")],
-            QuestionKind::Open => {
-                let mut acts = Vec::with_capacity(2);
-                if !self.config.reply_command.is_empty() || !self.config.viewer.is_empty() {
-                    acts.push(("reply", "Reply"));
-                }
-                if !self.config.viewer.is_empty() {
-                    acts.push(("open", "Open"));
-                }
-                acts
-            }
-        };
-
-        if actions.is_empty() {
-            let shown = notify_with_options(
-                &self.config,
-                &summary,
-                &body,
-                Urgency::Normal,
-                0,
-                replaces,
-                NotifyPersistence::Persistent,
-            )
-            .await;
-            if let Some(slot) = self.slots.get_mut(&conversation_id) {
-                slot.last_sent = Some(Instant::now());
-                if let Some(nid) = shown {
-                    slot.notif_id = Some(nid);
-                }
-            }
-            return;
-        }
-
-        let cancel_rx = self.action_cancel.subscribe();
-        let config = self.config.clone();
-        let answers_dir = self.answers_dir.clone();
-        let socket = self.socket.clone();
-        let question_owned = question.to_string();
-        let viewer_grace = self.viewer_grace;
-        let action_timeout = self.action_timeout;
-
-        let Some((notif_id, wait_fut)) = start_action_notification(
-            config,
-            summary,
-            body,
-            replaces,
-            actions,
-            true,
-            action_timeout,
-            cancel_rx,
-            move |chosen, cfg| {
-                let answers_dir = answers_dir.clone();
-                let socket = socket.clone();
-                let question_owned = question_owned.clone();
-                async move {
-                    dispatch_question_action(
-                        &chosen,
-                        &cfg,
-                        &answers_dir,
-                        socket.as_deref(),
-                        conversation_id,
-                        turn_id,
-                        &question_owned,
-                        viewer_grace,
-                    )
-                    .await;
-                }
-            },
-        )
-        .await
+            request,
+            text,
+            denied,
+            widgets,
+            elapsed,
+            is_voice,
+            fast_return_secs,
+            ..
+        } = item
         else {
-            return;
+            return Opened::No(None);
         };
-
-        let (seq, handle) = self.spawn_action_waiter(wait_fut);
-        if let Some(slot) = self.slots.get_mut(&conversation_id) {
-            slot.last_sent = Some(Instant::now());
-            if let Some(nid) = notif_id {
-                slot.notif_id = Some(nid);
-            }
-            slot.question_waiter = Some((seq, handle));
-        } else {
-            handle.abort();
-            self.action_lru.retain(|(s, _)| *s != seq);
+        if self.config.viewer.is_empty() {
+            return Opened::No(None);
         }
-    }
-
-    async fn dismiss_thread_question(&mut self, conversation_id: u64) {
-        self.abort_question_waiter_for(conversation_id);
-        let Some(nid) = self.slots.get(&conversation_id).and_then(|s| s.notif_id) else {
-            return;
-        };
-        if !self.config.notifications || self.config.notifier.is_empty() {
-            return;
-        }
-        let shown = notify_with_options(
-            &self.config,
-            "Ask Computer",
-            "Reply received",
-            Urgency::Low,
-            QUESTION_DISMISS_EXPIRE_MS,
-            Some(nid),
-            NotifyPersistence::ForceTransient,
-        )
-        .await;
-        if let Some(slot) = self.slots.get_mut(&conversation_id) {
-            if let Some(new_id) = shown {
-                slot.notif_id = Some(new_id);
-            }
-            slot.last_sent = None;
-            slot.last_summary = None;
-            slot.last_status = None;
-            slot.last_icons.clear();
-        }
-    }
-
-    async fn thread_silent_complete(&mut self, conversation_id: u64, turn_id: u64) {
-        self.record_terminal_turn(turn_id);
-        let replaces = self.take_slot_for_replacement(conversation_id);
-        if let Some(replaces) = replaces {
-            let _ = notify_with_options(
-                &self.config,
-                "Done",
-                "",
-                Urgency::Low,
-                SILENT_DISMISS_EXPIRE_MS,
-                Some(replaces),
-                NotifyPersistence::ForceTransient,
-            )
-            .await;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn thread_complete(
-        &mut self,
-        conversation_id: u64,
-        turn_id: u64,
-        request: &str,
-        text: &str,
-        denied: &[String],
-        profile: Option<&str>,
-        project_slug: Option<&str>,
-        widgets: &[WidgetSpec],
-        icons: &[String],
-        elapsed: Duration,
-        is_voice: bool,
-        fast_return_secs: f64,
-    ) {
-        self.record_terminal_turn(turn_id);
-        let replaces = self.take_slot_for_replacement(conversation_id);
+        let (conversation_id, turn_id) = (*conversation_id, *turn_id);
+        let soon = *fast_return_secs > 0.0 && elapsed.as_secs_f64() <= *fast_return_secs;
+        let refused = denied.join(", ");
+        let short = widgets.is_empty()
+            && is_short(
+                &format!("{}\n{refused}", text.trim()),
+                Limits::from(&self.config),
+            );
+        let wanted = !short && if *is_voice { !widgets.is_empty() } else { soon };
 
         let document = format_document(text, denied);
-        let prewritten_file = if !self.config.viewer.is_empty() {
-            match write_answer(
-                &self.answers_dir,
-                turn_id,
-                &document,
-                self.config.keep_answers,
-            ) {
-                Ok(file) => Some(file),
-                Err(e) => {
-                    tracing::warn!("cannot write the answer file: {e:#}");
-                    if (is_voice && !widgets.is_empty())
-                        || (!is_voice
-                            && fast_return_secs > 0.0
-                            && elapsed.as_secs_f64() <= fast_return_secs)
-                    {
-                        self.notify_error(
-                            "Cannot show the answer",
-                            &escape_markup(&format!("{e:#}")),
-                            Urgency::Normal,
-                            FAILURE_EXPIRE_MS,
-                            replaces,
-                        )
-                        .await;
-                        return;
-                    }
-                    None
+        let keep = self.config.keep_answers;
+        let failure = |title: &str, detail: &str| {
+            let mut failure = compose::error(title, detail);
+            failure.item.conversation_id = Some(conversation_id);
+            failure.item.turn_id = Some(turn_id);
+            failure
+        };
+        let file = match write_answer(&self.answers_dir, turn_id, &document, keep) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!("cannot write the answer file: {e:#}");
+                if !wanted {
+                    return Opened::No(None);
                 }
-            }
-        } else {
-            None
-        };
-
-        let refused = if denied.is_empty() {
-            String::new()
-        } else {
-            format!("Refused: {}", denied.join(", "))
-        };
-        let combined_for_size = if refused.is_empty() {
-            text.trim().to_string()
-        } else if text.trim().is_empty() {
-            refused.clone()
-        } else {
-            format!("{}\n\n{refused}", text.trim())
-        };
-        let short_plain =
-            widgets.is_empty() && is_short(&combined_for_size, Limits::from(&self.config));
-
-        if short_plain {
-            let mut body = to_markup(text);
-            if !refused.is_empty() {
-                if !body.is_empty() {
-                    body.push_str("\n\n");
-                }
-                body.push_str(&escape_markup(&refused));
-            }
-            let summary = self.with_icons(
-                &format_thread_base_summary("Ask Computer", project_slug, profile),
-                icons,
-            );
-            let actions = short_answer_actions(&self.config);
-            if actions.is_empty() {
-                self.notify(&summary, &body, Urgency::Normal, 0, replaces)
+                self.notify(failure("Cannot show the answer", &format!("{e:#}")))
                     .await;
-                return;
+                return Opened::Yes;
             }
-            if !self.config.notifications || self.config.notifier.is_empty() {
-                return;
-            }
-            let cancel_rx = self.action_cancel.subscribe();
-            let answers_dir = self.answers_dir.clone();
-            let socket = self.socket.clone();
-            let text_owned = text.to_string();
-            let denied_owned = denied.to_vec();
-            let viewer_grace = self.viewer_grace;
-            if let Some((_, wait_fut)) = start_action_notification(
-                self.config.clone(),
-                summary,
-                body,
-                replaces,
-                actions,
-                false,
-                self.action_timeout,
-                cancel_rx,
-                move |chosen, cfg| {
-                    let answers_dir = answers_dir.clone();
-                    let socket = socket.clone();
-                    let prewritten_file = prewritten_file.clone();
-                    let text_owned = text_owned.clone();
-                    let denied_owned = denied_owned.clone();
-                    async move {
-                        dispatch_complete_action(
-                            &chosen,
-                            &cfg,
-                            &answers_dir,
-                            socket.as_deref(),
-                            conversation_id,
-                            turn_id,
-                            prewritten_file.as_deref(),
-                            &text_owned,
-                            &denied_owned,
-                            viewer_grace,
-                        )
-                        .await;
-                    }
-                },
-            )
-            .await
-            {
-                self.spawn_action_waiter(wait_fut);
-            }
-            return;
+        };
+        if !wanted {
+            return Opened::No(Some(file));
         }
-
-        // Case B: voice turn with widgets -> auto-open viewer when configured.
-        // Case C: non-voice rich/long/widget answer within fast-return window -> auto-open viewer.
-        let auto_open = !self.config.viewer.is_empty()
-            && ((is_voice && !widgets.is_empty())
-                || (!is_voice
-                    && fast_return_secs > 0.0
-                    && elapsed.as_secs_f64() <= fast_return_secs));
-
-        if auto_open && let Some(file) = prewritten_file {
-            tracing::info!(
-                "answer turn {turn_id} (conv {conversation_id}): {} bytes, opened from {}",
-                document.len(),
-                file.display()
-            );
-            let viewer = match spawn_viewer_with_socket(
-                &self.config.viewer,
-                &file,
-                turn_id,
-                &[],
-                self.socket.as_deref(),
-            ) {
-                Ok(viewer) => viewer,
-                Err(e) => {
-                    report_viewer_failure(&self.config, &file, &format!("{e:#}"), replaces).await;
-                    return;
-                }
-            };
-            let opened_id = if let Some(nid) = replaces {
-                let head = thread_complete_headline(text, widgets, request);
-                let summary = self.with_icons(
-                    &format_thread_base_summary("Answer opened", project_slug, profile),
-                    icons,
-                );
-                self.notify(
-                    &summary,
-                    &escape_markup(&head),
-                    Urgency::Low,
-                    ANSWER_OPENED_EXPIRE_MS,
-                    Some(nid),
-                )
-                .await
-                .or(Some(nid))
-            } else {
-                None
-            };
-            let config = self.config.clone();
-            let grace = self.viewer_grace;
-            self.watchers
-                .spawn(watch_viewer(config, viewer, file, opened_id, grace));
-            return;
-        }
-
-        // Case D: delayed rich/long/widget completion, long plain voice answer without
-        // widgets, or empty viewer -> focus-safe completion notification.
-        if !self.config.notifications || self.config.notifier.is_empty() {
-            return;
-        }
-        let summary = self.with_icons(
-            &format_thread_base_summary("Ask Computer", project_slug, profile),
-            icons,
+        tracing::info!(
+            "answer turn {turn_id} (conv {conversation_id}): {} bytes, opened from {}",
+            document.len(),
+            file.display()
         );
-        let head = thread_complete_headline(text, widgets, request);
-        let mut body = escape_markup(&head);
-        if !refused.is_empty() {
-            body.push_str("\n\n");
-            body.push_str(&escape_markup(&refused));
-        }
-
-        let actions = delayed_complete_actions(&self.config);
-        if actions.is_empty() {
-            self.notify(&summary, &body, Urgency::Normal, 0, replaces)
-                .await;
-            return;
-        }
-
-        let cancel_rx = self.action_cancel.subscribe();
-        let answers_dir = self.answers_dir.clone();
-        let socket = self.socket.clone();
-        let text_owned = text.to_string();
-        let denied_owned = denied.to_vec();
-        let viewer_grace = self.viewer_grace;
-        if let Some((_, wait_fut)) = start_action_notification(
-            self.config.clone(),
-            summary,
-            body,
-            replaces,
-            actions,
-            false,
-            self.action_timeout,
-            cancel_rx,
-            move |chosen, cfg| {
-                let answers_dir = answers_dir.clone();
-                let socket = socket.clone();
-                let prewritten_file = prewritten_file.clone();
-                let text_owned = text_owned.clone();
-                let denied_owned = denied_owned.clone();
-                async move {
-                    dispatch_complete_action(
-                        &chosen,
-                        &cfg,
-                        &answers_dir,
-                        socket.as_deref(),
-                        conversation_id,
-                        turn_id,
-                        prewritten_file.as_deref(),
-                        &text_owned,
-                        &denied_owned,
-                        viewer_grace,
-                    )
-                    .await;
-                }
-            },
-        )
-        .await
-        {
-            self.spawn_action_waiter(wait_fut);
-        }
-    }
-
-    async fn thread_failure(
-        &mut self,
-        conversation_id: u64,
-        turn_id: u64,
-        reason: FailReason,
-        message: &str,
-        profile: Option<&str>,
-        icons: &[String],
-    ) {
-        self.record_terminal_turn(turn_id);
-        let replaces = self.take_slot_for_replacement(conversation_id);
-        if reason == FailReason::Cancelled {
-            if let Some(replaces) = replaces {
-                let _ = self
-                    .notify(
-                        reason.headline(),
-                        "",
-                        Urgency::Low,
-                        CANCELLED_EXPIRE_MS,
-                        Some(replaces),
-                    )
+        let socket = self.socket.as_deref();
+        match spawn_viewer_with_socket(&self.config.viewer, &file, turn_id, &[], socket) {
+            Ok(viewer) => {
+                let headline = thread_complete_headline(text, widgets, request);
+                let opened = compose::opened(&headline, conversation_id, turn_id);
+                let popup = self.notify(opened).await;
+                self.watchers.spawn(watch_viewer(
+                    self.config.clone(),
+                    viewer,
+                    file,
+                    popup,
+                    self.viewer_grace,
+                ));
+            }
+            Err(e) => {
+                tracing::warn!("the viewer did not start");
+                tracing::debug!("the viewer: {e:#}");
+                let detail = format!("{e:#}\n{}", file.display());
+                self.notify(failure("Cannot open the viewer", &detail))
                     .await;
             }
-            return;
         }
-        let summary = self.with_icons(&with_profile(reason.headline(), profile), icons);
-        self.notify_error(
-            &summary,
-            &escape_markup(message),
-            Urgency::Normal,
-            FAILURE_EXPIRE_MS,
-            replaces,
-        )
-        .await;
+        Opened::Yes
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    async fn draft_ready(
-        &mut self,
-        _id: u64,
-        turn_id: Option<u64>,
-        token: &str,
-        channel: &str,
-        sender: &str,
-        context_note: &str,
-        draft_text: &str,
-    ) {
-        if !self.config.notifications || self.config.notifier.is_empty() {
-            return;
-        }
-        let summary = draft_ready_summary(&self.config.tool_icons, channel, sender);
-        let mut body = String::new();
-        let ctx = context_note.trim();
-        let draft = draft_text.trim();
-        if !ctx.is_empty() {
-            body.push_str(&format!("✦ {}", escape_markup(ctx)));
-            if !draft.is_empty() {
-                body.push('\n');
-            }
-        }
-        if !draft.is_empty() {
-            body.push_str(&escape_markup(draft));
-        }
+enum Opened {
+    /// Nothing is left to show.
+    Yes,
+    /// It is for a notification, with the file to open on a click.
+    No(Option<PathBuf>),
+}
 
-        // Strictly read-only buttons: never expose `Send` on desktop fallback
-        // draft cards (especially WhatsApp/Signal).
-        let mut actions: Vec<(&'static str, &'static str)> = Vec::with_capacity(3);
-        if !draft.is_empty() && !self.config.clipboard.is_empty() {
-            actions.push(("copy", "Copy"));
-        }
-        if turn_id.is_some() {
-            actions.push(("edit", "Edit"));
-        }
-        actions.push(("dismiss", "Dismiss"));
-
-        let mut cancel_rx = self.action_cancel.subscribe();
-        let config = self.config.clone();
-        let socket = self.socket.clone();
-        let action_timeout = self.action_timeout;
-        let token_owned = token.to_string();
-        let draft_owned = draft.to_string();
-        let command =
-            build_action_notifier_command(&config, &summary, &body, None, &actions, false);
-        let Some((guard, stdout)) = ActionChildGuard::spawn(command, &config.notifier[0]) else {
-            return;
-        };
-        let wait_fut = async move {
-            let mut lines = BufReader::new(stdout).lines();
-            let deadline = tokio::time::Instant::now() + action_timeout;
-            let mut chosen: Option<String> = None;
-            for _ in 0..2 {
-                let next = tokio::select! {
-                    res = lines.next_line() => match res {
-                        Ok(Some(line)) => line,
-                        Ok(None) | Err(_) => break,
-                    },
-                    () = tokio::time::sleep_until(deadline) => return,
-                    _ = cancel_rx.changed() => return,
-                };
-                let trimmed = next.trim();
-                if matches!(trimmed, "copy" | "edit" | "dismiss") {
-                    chosen = Some(trimmed.to_string());
-                    break;
+/// Opens the viewer on this machine when a notification is clicked.
+fn viewer_opener(
+    config: &PresentConfig,
+    answers_dir: &Path,
+    socket: Option<&Path>,
+    grace: Duration,
+) -> actions::Opener {
+    let config = config.clone();
+    let answers_dir = answers_dir.to_path_buf();
+    let socket = socket.map(Path::to_path_buf);
+    Arc::new(move |open: actions::Open| {
+        let (config, answers_dir, socket) = (config.clone(), answers_dir.clone(), socket.clone());
+        Box::pin(async move {
+            let item = &open.notification.item;
+            let turn_id = item.turn_id.unwrap_or_default();
+            let socket = socket.as_deref();
+            match item.kind {
+                NodePresentationKind::Question => {
+                    open_question_in_viewer(&config, &answers_dir, socket, turn_id, &item.body)
+                        .await;
                 }
-            }
-            guard.finish_cleanly().await;
-            let Some(action) = chosen else {
-                return;
-            };
-            let draft_action = match action.as_str() {
-                "copy" => crate::protocol::DraftAction::Copy,
-                "edit" => crate::protocol::DraftAction::Edit,
-                "dismiss" => crate::protocol::DraftAction::Dismiss,
-                _ => return,
-            };
-            if let Some(sock) = socket.clone().or_else(|| ipc::socket_path(None).ok())
-                && ipc::request(
-                    &sock,
-                    &crate::protocol::Request::DraftResume {
-                        token: token_owned,
-                        action: draft_action,
-                    },
-                )
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            // Fallback when socket path isn't reachable:
-            match draft_action {
-                crate::protocol::DraftAction::Copy | crate::protocol::DraftAction::Paste => {
-                    let _ = copy_to_clipboard(&config, &draft_owned).await;
+                NodePresentationKind::Draft => {
+                    let draft = item.full_text();
+                    let _ =
+                        open_draft_editor_with_socket(&config, item.turn_id, draft, socket).await;
                 }
-                crate::protocol::DraftAction::Edit => {
-                    if !draft_owned.is_empty() {
-                        let _ = copy_to_clipboard(&config, &draft_owned).await;
-                    }
-                    let _ = open_draft_editor_with_socket(
+                NodePresentationKind::Completion | NodePresentationKind::Notification => {
+                    let focus = open.focus_composer
+                        && is_own_viewer(&config.viewer)
+                        && !config.viewer.iter().any(|a| a == "--focus-composer");
+                    open_disarmed_in_viewer(
                         &config,
+                        &answers_dir,
+                        socket,
                         turn_id,
-                        &draft_owned,
-                        socket.as_deref(),
+                        open.notification.document.as_deref(),
+                        item.full_text(),
+                        if focus { &["--focus-composer"] } else { &[] },
+                        grace,
                     )
                     .await;
                 }
-                crate::protocol::DraftAction::Dismiss => {}
             }
-        };
-        self.spawn_action_waiter(wait_fut);
-    }
-
-    /// Show one popup; returns its id so the next one can replace it.
-    /// `expire_ms` zero leaves the expiry to the notification server.
-    async fn notify(
-        &self,
-        summary: &str,
-        body: &str,
-        urgency: Urgency,
-        expire_ms: u32,
-        replaces: Option<u32>,
-    ) -> Option<u32> {
-        notify(&self.config, summary, body, urgency, expire_ms, replaces).await
-    }
-
-    /// Show one persistent error popup (omits `--hint=boolean:transient:true`
-    /// and tags `--category=x-hey-computer.error`).
-    async fn notify_error(
-        &self,
-        summary: &str,
-        body: &str,
-        urgency: Urgency,
-        expire_ms: u32,
-        replaces: Option<u32>,
-    ) -> Option<u32> {
-        notify_error(&self.config, summary, body, urgency, expire_ms, replaces).await
-    }
+        })
+    })
 }
 
-fn is_notify_send(program: &str) -> bool {
-    Path::new(program).file_name().and_then(|n| n.to_str()) == Some("notify-send")
+/// Whether the configured viewer knows the arguments of `hey-computer-viewer`.
+fn is_own_viewer(viewer: &[String]) -> bool {
+    viewer.iter().any(|a| a.contains("hey-computer-viewer"))
+        || (viewer.first().is_some_and(|p| p.ends_with("hey-computer"))
+            && viewer.get(1).is_some_and(|s| s == "view"))
 }
 
-/// Notification category attached to persistent `hey-computer` error alerts.
-pub const ERROR_NOTIFICATION_CATEGORY: &str = "x-hey-computer.error";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NotifyPersistence {
-    ConfigTransient,
-    ForceTransient,
-    Persistent,
-    PersistentError,
-}
-
-/// Run the notifier once. `body` is Pango markup and must be escaped.
-/// Returns the notification's id, so a later one can replace it.
-pub async fn notify(
-    config: &PresentConfig,
-    summary: &str,
-    body: &str,
-    urgency: Urgency,
-    expire_ms: u32,
-    replaces: Option<u32>,
-) -> Option<u32> {
-    notify_with_options(
-        config,
-        summary,
-        body,
-        urgency,
-        expire_ms,
-        replaces,
-        NotifyPersistence::ConfigTransient,
-    )
-    .await
-}
-
-/// Run the notifier for an error alert that persists in the desktop
-/// notification center (omits `--hint=boolean:transient:true` and attaches
-/// `--category=x-hey-computer.error`).
-pub async fn notify_error(
-    config: &PresentConfig,
-    summary: &str,
-    body: &str,
-    urgency: Urgency,
-    expire_ms: u32,
-    replaces: Option<u32>,
-) -> Option<u32> {
-    notify_with_options(
-        config,
-        summary,
-        body,
-        urgency,
-        expire_ms,
-        replaces,
-        NotifyPersistence::PersistentError,
-    )
-    .await
-}
-
-async fn notify_with_options(
-    config: &PresentConfig,
-    summary: &str,
-    body: &str,
-    urgency: Urgency,
-    expire_ms: u32,
-    replaces: Option<u32>,
-    persistence: NotifyPersistence,
-) -> Option<u32> {
-    {
-        if !config.notifications || config.notifier.is_empty() {
-            return None;
-        }
-        let build_cmd = || {
-            let mut command = Command::new(&config.notifier[0]);
-            command
-                .args(&config.notifier[1..])
-                .arg(format!("--app-name={APP_NAME}"))
-                .arg(match urgency {
-                    Urgency::Low => "--urgency=low",
-                    Urgency::Normal => "--urgency=normal",
-                })
-                .arg("--print-id");
-            if is_notify_send(&config.notifier[0]) {
-                command.arg("--hint=boolean:x-hey-computer:true");
-                match persistence {
-                    NotifyPersistence::PersistentError => {
-                        command.arg(format!("--category={ERROR_NOTIFICATION_CATEGORY}"));
-                    }
-                    NotifyPersistence::Persistent => {}
-                    NotifyPersistence::ForceTransient => {
-                        command.arg("--hint=boolean:transient:true");
-                    }
-                    NotifyPersistence::ConfigTransient => {
-                        if config.transient {
-                            command.arg("--hint=boolean:transient:true");
-                        }
-                    }
-                }
-            }
-            if expire_ms > 0 {
-                command.arg(format!("--expire-time={expire_ms}"));
-            }
-            if let Some(id) = replaces {
-                command.arg(format!("--replace-id={id}"));
-            }
-            command
-                .arg("--")
-                .arg(summary)
-                .arg(body)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            command
-        };
-
-        let mut attempts = 0u8;
-        let output = loop {
-            let mut command = build_cmd();
-            match tokio::time::timeout(NOTIFIER_TIMEOUT, command.output()).await {
-                Ok(Ok(output)) => break output,
-                Ok(Err(e))
-                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 =>
-                {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!("cannot run the notifier {}: {e}", config.notifier[0]);
-                    return None;
-                }
-                Err(_) => {
-                    tracing::warn!("the notifier took longer than {NOTIFIER_TIMEOUT:?}");
-                    return None;
-                }
-            }
-        };
-        if !output.status.success() {
-            tracing::warn!(
-                "the notifier failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            return None;
-        }
-        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
-    }
-}
-
-fn short_answer_actions(config: &PresentConfig) -> Vec<(&'static str, &'static str)> {
-    let mut actions = Vec::with_capacity(3);
-    if !config.reply_command.is_empty() || !config.viewer.is_empty() {
-        actions.push(("reply", "Reply"));
-    }
-    if !config.clipboard.is_empty() {
-        actions.push(("copy", "Copy"));
-    }
-    if !config.viewer.is_empty() {
-        actions.push(("open", "Open"));
-    }
-    actions
-}
-
-fn delayed_complete_actions(config: &PresentConfig) -> Vec<(&'static str, &'static str)> {
-    let mut actions = Vec::with_capacity(3);
-    if !config.viewer.is_empty() {
-        actions.push(("open", "Open"));
-    }
-    if !config.reply_command.is_empty() || !config.viewer.is_empty() {
-        actions.push(("reply", "Reply"));
-    }
-    if !config.clipboard.is_empty() {
-        actions.push(("copy", "Copy"));
-    }
-    actions
-}
-
-struct ActionChildGuard {
-    child: Option<tokio::process::Child>,
-    pgid: Option<i32>,
-}
-
-impl ActionChildGuard {
-    fn spawn(
-        mut command: Command,
-        program_name: &str,
-    ) -> Option<(Self, tokio::process::ChildStdout)> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        let mut attempts = 0u8;
-        let mut child = loop {
-            match command.spawn() {
-                Ok(child) => break child,
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 20 => {
-                    attempts += 1;
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(e) => {
-                    tracing::warn!("cannot run the notifier {program_name}: {e}");
-                    return None;
-                }
-            }
-        };
-        let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
-        let stdout = child.stdout.take()?;
-        Some((
-            Self {
-                child: Some(child),
-                pgid,
-            },
-            stdout,
-        ))
-    }
-
-    async fn finish_cleanly(mut self) {
-        self.pgid = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait().await;
-        }
-    }
-}
-
-impl Drop for ActionChildGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
-        }
-    }
-}
-
-fn build_action_notifier_command(
-    config: &PresentConfig,
-    summary: &str,
-    body: &str,
-    replaces: Option<u32>,
-    actions: &[(&str, &str)],
-    persistent: bool,
-) -> Command {
-    let mut command = Command::new(&config.notifier[0]);
-    command
-        .args(&config.notifier[1..])
-        .arg(format!("--app-name={APP_NAME}"))
-        .arg("--urgency=normal")
-        .arg("--print-id");
-    if is_notify_send(&config.notifier[0]) {
-        command.arg("--hint=boolean:x-hey-computer:true");
-        if !persistent && config.transient {
-            command.arg("--hint=boolean:transient:true");
-        }
-    }
-    for (key, label) in actions {
-        command.arg(format!("--action={key}={label}"));
-    }
-    if let Some(id) = replaces {
-        command.arg(format!("--replace-id={id}"));
-    }
-    command.arg("--").arg(summary).arg(body);
-    command
-}
-
-/// Spawn an interactive `notify-send -A …` notification, read line 1 (`--print-id`)
-/// up to [`NOTIFIER_TIMEOUT`] so `slot.notif_id` updates at once, and return
-/// `(notif_id, waiter_future)` for line 2 (the selected action).
-#[allow(clippy::too_many_arguments)]
-async fn start_action_notification<F, Fut>(
-    config: PresentConfig,
-    summary: String,
-    body: String,
-    replaces: Option<u32>,
-    actions: Vec<(&'static str, &'static str)>,
-    persistent: bool,
-    action_timeout: Duration,
-    mut cancel_rx: watch::Receiver<bool>,
-    on_action: F,
-) -> Option<(
-    Option<u32>,
-    impl std::future::Future<Output = ()> + Send + 'static,
-)>
-where
-    F: FnOnce(String, PresentConfig) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let command =
-        build_action_notifier_command(&config, &summary, &body, replaces, &actions, persistent);
-    let (guard, stdout) = ActionChildGuard::spawn(command, &config.notifier[0])?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    let first_line = tokio::select! {
-        res = tokio::time::timeout(NOTIFIER_TIMEOUT, lines.next_line()) => match res {
-            Ok(Ok(line)) => line,
-            Ok(Err(e)) => {
-                tracing::warn!("reading notifier output failed: {e}");
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!("the notifier took longer than {NOTIFIER_TIMEOUT:?}");
-                return None;
-            }
-        },
-        _ = cancel_rx.changed() => return None,
-    };
-
-    let Some(first) = first_line else {
-        guard.finish_cleanly().await;
-        return None;
-    };
-
-    let first_trimmed = first.trim();
-    let notif_id = first_trimmed.parse::<u32>().ok();
-    let preselected = if notif_id.is_none() && actions.iter().any(|(k, _)| *k == first_trimmed) {
-        Some(first_trimmed.to_string())
-    } else {
-        None
-    };
-
-    let wait_fut = async move {
-        let chosen = if let Some(action) = preselected {
-            guard.finish_cleanly().await;
-            Some(action)
-        } else {
-            let deadline = tokio::time::Instant::now() + action_timeout;
-            let mut found = None;
-            loop {
-                let next = tokio::select! {
-                    res = lines.next_line() => match res {
-                        Ok(Some(line)) => line,
-                        Ok(None) | Err(_) => break,
-                    },
-                    () = tokio::time::sleep_until(deadline) => return,
-                    _ = cancel_rx.changed() => return,
-                };
-                let trimmed = next.trim();
-                if actions.iter().any(|(k, _)| *k == trimmed) {
-                    found = Some(trimmed.to_string());
-                    break;
-                }
-            }
-            guard.finish_cleanly().await;
-            found
-        };
-        if let Some(action) = chosen {
-            on_action(action, config).await;
-        }
-    };
-
-    Some((notif_id, wait_fut))
-}
-
-fn spawn_reply_command(
+pub(crate) fn spawn_reply_command(
     config: &PresentConfig,
     conversation_id: u64,
     prompt_prefix: Option<&str>,
@@ -3264,65 +1877,6 @@ fn spawn_reply_command(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_question_action(
-    action: &str,
-    config: &PresentConfig,
-    answers_dir: &Path,
-    socket: Option<&Path>,
-    conversation_id: u64,
-    turn_id: u64,
-    question: &str,
-    _viewer_grace: Duration,
-) {
-    match action {
-        "yes" | "no" => {
-            let answer = if action == "yes" { "Yes" } else { "No" };
-            let target_sock = socket
-                .map(Path::to_path_buf)
-                .or_else(|| ipc::socket_path(None).ok());
-            if let Some(sock) = target_sock {
-                if let Err(e) = ipc::request(
-                    &sock,
-                    &crate::protocol::Request::AnswerQuestion {
-                        conversation_id,
-                        answer: answer.to_string(),
-                    },
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "sending {answer} answer for conversation {conversation_id} failed: {e:#}"
-                    );
-                }
-            } else {
-                tracing::warn!(
-                    "cannot resolve daemon socket for conversation {conversation_id} question answer"
-                );
-            }
-        }
-        "details" => {
-            if !config.reply_command.is_empty() {
-                let prefix = format!("Details for #{conversation_id}...");
-                spawn_reply_command(config, conversation_id, Some(&prefix), socket);
-            } else if !config.viewer.is_empty() {
-                open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
-            }
-        }
-        "reply" => {
-            if !config.reply_command.is_empty() {
-                spawn_reply_command(config, conversation_id, None, socket);
-            } else if !config.viewer.is_empty() {
-                open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
-            }
-        }
-        "open" if !config.viewer.is_empty() => {
-            open_question_in_viewer(config, answers_dir, socket, turn_id, question).await;
-        }
-        _ => {}
-    }
-}
-
 async fn open_question_in_viewer(
     config: &PresentConfig,
     answers_dir: &Path,
@@ -3349,74 +1903,6 @@ async fn open_question_in_viewer(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_complete_action(
-    action: &str,
-    config: &PresentConfig,
-    answers_dir: &Path,
-    socket: Option<&Path>,
-    conversation_id: u64,
-    turn_id: u64,
-    prewritten_file: Option<&Path>,
-    text: &str,
-    denied: &[String],
-    viewer_grace: Duration,
-) {
-    match action {
-        "copy" => {
-            let _ = copy_to_clipboard(config, text).await;
-        }
-        "reply" => {
-            if !config.reply_command.is_empty() {
-                spawn_reply_command(config, conversation_id, None, socket);
-            } else if !config.viewer.is_empty() {
-                let is_hc_viewer = config
-                    .viewer
-                    .iter()
-                    .any(|a| a.contains("hey-computer-viewer"))
-                    || (config
-                        .viewer
-                        .first()
-                        .is_some_and(|p| p.ends_with("hey-computer"))
-                        && config.viewer.get(1).is_some_and(|s| s == "view"));
-                let extra: &[&str] =
-                    if is_hc_viewer && !config.viewer.iter().any(|a| a == "--focus-composer") {
-                        &["--focus-composer"]
-                    } else {
-                        &[]
-                    };
-                open_disarmed_in_viewer(
-                    config,
-                    answers_dir,
-                    socket,
-                    turn_id,
-                    prewritten_file,
-                    text,
-                    denied,
-                    extra,
-                    viewer_grace,
-                )
-                .await;
-            }
-        }
-        "open" if !config.viewer.is_empty() => {
-            open_disarmed_in_viewer(
-                config,
-                answers_dir,
-                socket,
-                turn_id,
-                prewritten_file,
-                text,
-                denied,
-                &[],
-                viewer_grace,
-            )
-            .await;
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn open_disarmed_in_viewer(
     config: &PresentConfig,
     answers_dir: &Path,
@@ -3424,14 +1910,13 @@ async fn open_disarmed_in_viewer(
     turn_id: u64,
     prewritten_file: Option<&Path>,
     text: &str,
-    denied: &[String],
     extra_args: &[&str],
     viewer_grace: Duration,
 ) {
     let file = match prewritten_file.filter(|p| p.exists()) {
         Some(existing) => existing.to_path_buf(),
         None => {
-            let document = format_document(text, denied);
+            let document = format_document(text, &[]);
             match write_answer(answers_dir, turn_id, &document, config.keep_answers) {
                 Ok(file) => file,
                 Err(e) => {
@@ -3928,15 +2413,8 @@ async fn open_answer_with_grace(
     grace: Duration,
 ) -> anyhow::Result<()> {
     if config.viewer.is_empty() {
-        notify(
-            config,
-            "Cannot open the viewer",
-            &escape_markup("No viewer is configured (set present.viewer)."),
-            Urgency::Normal,
-            FAILURE_EXPIRE_MS,
-            None,
-        )
-        .await;
+        let detail = "No viewer is configured (set present.viewer).";
+        show(config, &compose::error("Cannot open the viewer", detail)).await;
         anyhow::bail!("no viewer is configured; set present.viewer in config.toml");
     }
 
@@ -3944,15 +2422,8 @@ async fn open_answer_with_grace(
     let file = match write_answer(answers_dir, id, &document, config.keep_answers) {
         Ok(file) => file,
         Err(e) => {
-            notify(
-                config,
-                "Cannot show the answer",
-                &escape_markup(&format!("{e:#}")),
-                Urgency::Normal,
-                FAILURE_EXPIRE_MS,
-                None,
-            )
-            .await;
+            let detail = format!("{e:#}");
+            show(config, &compose::error("Cannot show the answer", &detail)).await;
             return Err(e);
         }
     };
@@ -3964,15 +2435,8 @@ async fn open_answer_with_grace(
             return Err(e);
         }
     };
-    let opened_id = notify(
-        config,
-        "Answer opened",
-        &escape_markup(&headline(text, 120)),
-        Urgency::Low,
-        0,
-        None,
-    )
-    .await;
+    let opened = compose::notice("Answer opened", &headline(text, 120), Urgency::Low);
+    let opened_id = show(config, &opened).await;
 
     let remaining = grace.saturating_sub(viewer.started.elapsed());
     let waited = if remaining.is_zero() {
@@ -4016,15 +2480,8 @@ async fn copy_to_clipboard_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     if config.clipboard.is_empty() {
-        notify(
-            config,
-            "Cannot copy the answer",
-            &escape_markup("No clipboard program is configured (set present.clipboard)."),
-            Urgency::Normal,
-            FAILURE_EXPIRE_MS,
-            None,
-        )
-        .await;
+        let detail = "No clipboard program is configured (set present.clipboard).";
+        show(config, &compose::error("Cannot copy", detail)).await;
         anyhow::bail!("no clipboard program is configured; set present.clipboard in config.toml");
     }
 
@@ -4070,15 +2527,8 @@ async fn copy_to_clipboard_with_timeout(
     match tokio::time::timeout(timeout, run).await {
         Ok(Ok(status)) if status.success() => {
             drop(log);
-            notify(
-                config,
-                "Copied last answer",
-                &escape_markup(&headline(text, 120)),
-                Urgency::Low,
-                CANCELLED_EXPIRE_MS,
-                None,
-            )
-            .await;
+            let copied = compose::notice("Copied", &headline(text, 120), Urgency::Low);
+            show(config, &copied).await;
             Ok(())
         }
         Ok(Ok(status)) => {
@@ -4104,18 +2554,19 @@ async fn copy_to_clipboard_with_timeout(
     }
 }
 
+/// Show a notification of the viewer or the clipboard, whose own result matters
+/// more than whether this one appears.
+async fn show(config: &PresentConfig, notification: &Notification) -> Option<u32> {
+    linux::show_once(config, notification, None)
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn report_clipboard_failure(config: &PresentConfig, detail: &str) {
     tracing::warn!("the clipboard program failed");
     tracing::debug!("clipboard: {detail}");
-    notify(
-        config,
-        "Cannot copy the answer",
-        &escape_markup(detail),
-        Urgency::Normal,
-        FAILURE_EXPIRE_MS,
-        None,
-    )
-    .await;
+    show(config, &compose::error("Cannot copy", detail)).await;
 }
 
 fn child_failure_detail(
@@ -4149,15 +2600,8 @@ async fn report_viewer_failure(
     tracing::warn!("the viewer did not start");
     tracing::debug!("the viewer: {detail}");
     let body = format!("{detail}\n{}", file.display());
-    notify_error(
-        config,
-        "Cannot open the viewer",
-        &escape_markup(&body),
-        Urgency::Normal,
-        FAILURE_EXPIRE_MS,
-        replaces,
-    )
-    .await;
+    let error = compose::error("Cannot open the viewer", &body);
+    let _ = linux::show_once(config, &error, replaces).await;
 }
 
 /// Detect whether a spoken sentence is German (`"de"`) or English (`"en"`).
@@ -6207,6 +4651,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::QuestionKind;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
 
     const LIMITS: Limits = Limits {
         max_chars: 230,
@@ -6498,6 +4946,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -6515,7 +4964,7 @@ mod tests {
         .await;
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines.len(), 4, "{calls}");
-        assert!(lines[0].contains("Ask Computer"), "{calls}");
+        assert!(lines[0].contains("Hey Computer"), "{calls}");
         assert!(lines[1].contains("Answer opened"), "{calls}");
         assert!(lines[1].contains("--replace-id=7"), "{calls}");
         assert!(lines[2].contains("Cannot open the viewer"), "{calls}");
@@ -6568,6 +5017,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -6575,7 +5025,7 @@ mod tests {
 
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 3, "{recorded}");
-        assert!(lines[0].contains("Ask Computer"), "{recorded}");
+        assert!(lines[0].contains("Hey Computer"), "{recorded}");
         assert!(lines[1].contains("Cannot open the viewer"), "{recorded}");
         assert!(lines[1].contains("--replace-id=7"), "{recorded}");
         assert!(lines[2].ends_with(".md"), "{recorded}");
@@ -6612,6 +5062,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.present(Presentation::ThreadStatus {
             conversation_id: 2,
@@ -6639,11 +5090,11 @@ mod tests {
         );
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 3, "{recorded}");
-        assert!(lines[0].contains("Ask Computer"), "{recorded}");
+        assert!(lines[0].contains("Hey Computer"), "{recorded}");
         assert!(lines[1].contains("Answer opened"), "{recorded}");
         assert!(lines[1].contains("--expire-time=1500"), "{recorded}");
         assert!(lines[1].contains("--replace-id=7"), "{recorded}");
-        assert!(lines[2].contains("Ask Computer"), "{recorded}");
+        assert!(lines[2].contains("Hey Computer"), "{recorded}");
         assert!(!lines[2].contains("--replace-id="), "{recorded}");
 
         desktop.finish().await;
@@ -6694,6 +5145,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.finish().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -6981,6 +5433,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         // Profile-only tag when project_slug is None.
         desktop.present(Presentation::ThreadStatus {
@@ -6998,14 +5451,11 @@ mod tests {
         assert!(recorded.contains("--urgency=low"), "{recorded}");
         assert!(recorded.contains("--expire-time=120000"), "{recorded}");
         assert!(recorded.contains("--replace-id=7"), "{recorded}");
-        assert!(recorded.contains("Ask Computer · meetovo"), "{recorded}");
+        assert!(recorded.contains("Hey Computer · meetovo"), "{recorded}");
         assert!(recorded.contains("Check &lt;a&amp;b&gt;"), "{recorded}");
+        assert!(recorded.contains("-- Done. meetovo"), "{recorded}");
         assert!(
-            recorded.contains("Ask Computer · meetovo Done."),
-            "{recorded}"
-        );
-        assert!(
-            recorded.contains("Ask Computer · deep Inspecting…"),
+            recorded.contains("Hey Computer · deep Inspecting…"),
             "{recorded}"
         );
     }
@@ -7166,6 +5616,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.present(Presentation::ThreadStatus {
             conversation_id: 1,
@@ -7272,12 +5723,13 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.finish().await;
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         assert!(!recorded.contains("Reading file…"), "{recorded}");
         assert!(recorded.contains("Starting…"), "{recorded}");
-        assert!(recorded.contains("Ask Computer ok"), "{recorded}");
+        assert!(recorded.contains("-- ok"), "{recorded}");
 
         // A transient notifier failure on status update must keep notif_id for ThreadComplete.
         let calls2 = dir.join("notify2.log");
@@ -7351,12 +5803,13 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop2.finish().await;
         let recorded2 = std::fs::read_to_string(&calls2).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
         let last = recorded2.lines().last().unwrap_or("");
-        assert!(last.contains("Ask Computer ok"), "{recorded2}");
+        assert!(last.contains("-- ok"), "{recorded2}");
         assert!(last.contains("--replace-id=7"), "{recorded2}");
     }
 
@@ -7455,7 +5908,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&captured).unwrap(), "echo <raw>");
         let notified = std::fs::read_to_string(&calls).unwrap();
-        assert!(notified.contains("Copied last answer"), "{notified}");
+        assert!(notified.contains("Copied echo"), "{notified}");
 
         // Non-zero exit captures stderr and notifies.
         config.clipboard = vec![
@@ -7545,6 +5998,7 @@ mod tests {
             elapsed: Duration::from_secs(20),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.present(Presentation::ThreadComplete {
             conversation_id: 1,
@@ -7559,6 +6013,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -7605,6 +6060,7 @@ mod tests {
             elapsed: Duration::from_secs(20),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         let t0 = Instant::now();
         desktop2.finish().await;
@@ -7617,15 +6073,14 @@ mod tests {
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
-            recorded.contains("--action=open=Open --action=reply=Reply --action=copy=Copy"),
+            recorded.contains(
+                "--action=reply=Reply --action=copy=Copy --action=default=Open --action=open=Open"
+            ),
             "{recorded}"
         );
+        assert!(recorded.contains("-- Report"), "{recorded}");
         assert!(
-            recorded.contains("Ask Computer · deep Report"),
-            "{recorded}"
-        );
-        assert!(
-            recorded.contains("--replace-id=7 -- Ask Computer Quick reply."),
+            recorded.contains("--replace-id=7 -- Quick reply."),
             "{recorded}"
         );
     }
@@ -7742,6 +6197,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -7769,11 +6225,13 @@ mod tests {
 
         let log = std::fs::read_to_string(&calls).unwrap();
         assert!(
-            log.contains("--action=reply=Reply --action=copy=Copy --action=open=Open"),
+            log.contains(
+                "--action=reply=Reply --action=copy=Copy --action=default=Open --action=open=Open"
+            ),
             "{log}"
         );
         assert!(
-            log.contains("--replace-id=7 -- Ask Computer Short &lt;raw&gt; reply."),
+            log.contains("--replace-id=7 -- Short <raw> reply."),
             "{log}"
         );
 
@@ -7792,6 +6250,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -7831,6 +6290,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -7861,6 +6321,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
@@ -7941,6 +6402,7 @@ mod tests {
                 elapsed: Duration::from_secs(1),
                 is_voice: false,
                 fast_return_secs: 8.0,
+                schedule: None,
             });
         }
 
@@ -8048,6 +6510,7 @@ mod tests {
             elapsed: Duration::from_secs(3),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         // 2. Case D: Non-voice rich/widget answer outside fast_return_secs (9s > 8s) does NOT
         //    steal focus; emits `#conv · headline` and `open, reply, copy`.
@@ -8064,6 +6527,7 @@ mod tests {
             elapsed: Duration::from_secs(9),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         // 3. Case B: Voice turn with widgets auto-opens viewer even when elapsed > fast_return_secs!
         desktop.present(Presentation::ThreadComplete {
@@ -8079,6 +6543,7 @@ mod tests {
             elapsed: Duration::from_secs(25),
             is_voice: true,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         // 4. Case D: Voice long plain answer WITHOUT widgets does NOT auto-open viewer!
         desktop.present(Presentation::ThreadComplete {
@@ -8094,6 +6559,7 @@ mod tests {
             elapsed: Duration::from_secs(2),
             is_voice: true,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         // 5. Case D: fast_return_secs == 0.0 disables auto-open for non-voice rich turns.
         desktop.present(Presentation::ThreadComplete {
@@ -8109,6 +6575,7 @@ mod tests {
             elapsed: Duration::from_millis(100),
             is_voice: false,
             fast_return_secs: 0.0,
+            schedule: None,
         });
         desktop.finish().await;
 
@@ -8130,7 +6597,7 @@ mod tests {
         assert!(!notified.contains("Answer opened"), "{notified}");
         assert!(
             notified.contains(
-                "--action=open=Open --action=reply=Reply --action=copy=Copy -- Ask Computer · work Weekly Review"
+                "--action=copy=Copy --action=default=Open --action=open=Open -- Intro prose. Weekly Review More details. work"
             ),
             "{notified}"
         );
@@ -8910,6 +7377,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.present(Presentation::ThreadComplete {
             conversation_id: 2,
@@ -8924,6 +7392,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.present(Presentation::Failure {
             conversation_id: 3,
@@ -8939,19 +7408,19 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
-            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} linear: issues"),
+            recorded.contains("Hey Computer · alpha  \u{e8a4} \u{f145} linear: issues"),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Ask Computer · alpha  \u{e8a4} \u{f145} … Done."),
+            recorded.contains("-- Done. alpha  \u{e8a4} \u{f145} …"),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Ask Computer · deep  \u{f455} \u{f42f} Ready."),
+            recorded.contains("-- Ready. deep  \u{f455} \u{f42f}"),
             "{recorded}"
         );
         assert!(
-            recorded.contains("Request timed out (deep)  \u{e8a4} timed out"),
+            recorded.contains("Request timed out · deep  \u{e8a4} timed out"),
             "{recorded}"
         );
     }
@@ -8978,7 +7447,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             clipboard: vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()],
             ..PresentConfig::default()
         };
-        let id = notify(&config, "Title", "Body", Urgency::Normal, 0, None).await;
+        let id = show(&config, &compose::notice("Title", "Body", Urgency::Normal)).await;
         assert_eq!(id, Some(11));
 
         // Action notifier path also passes the hint when basename is `notify-send`.
@@ -8996,6 +7465,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 8.0,
+            schedule: None,
         });
         desktop.finish().await;
 
@@ -9033,7 +7503,11 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         let mut persist_cfg = config.clone();
         persist_cfg.notifier = vec![fake_notify_send_persist.to_string_lossy().into_owned()];
         persist_cfg.transient = false;
-        let _ = notify(&persist_cfg, "Title", "Body", Urgency::Normal, 0, None).await;
+        let _ = show(
+            &persist_cfg,
+            &compose::notice("Title", "Body", Urgency::Normal),
+        )
+        .await;
         let recorded_persist = std::fs::read_to_string(&calls_persist).unwrap();
         assert!(recorded_persist.contains("--hint=boolean:x-hey-computer:true"));
         assert!(!recorded_persist.contains("--hint=boolean:transient:true"));
@@ -9041,7 +7515,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         // Non-notify-send recording script does NOT get the hint.
         let calls2 = dir.join("notify2.log");
         config = recording_config(&calls2, &[]);
-        let _ = notify(&config, "Title", "Body", Urgency::Normal, 0, None).await;
+        let _ = show(&config, &compose::notice("Title", "Body", Urgency::Normal)).await;
         let recorded2 = std::fs::read_to_string(&calls2).unwrap();
         assert!(
             !recorded2.contains("--hint=boolean:x-hey-computer:true"),
@@ -9049,42 +7523,6 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn draft_ready_summary_uses_platform_glyph_when_enabled_and_falls_back_cleanly() {
-        let mut icons = crate::config::ToolIcons::default();
-        assert_eq!(
-            draft_ready_summary(&icons, "whatsapp", "Alice"),
-            "Draft reply (whatsapp) · Alice"
-        );
-
-        icons.enabled = true;
-        assert_eq!(
-            draft_ready_summary(&icons, "whatsapp", "Alice"),
-            "Draft reply  \u{f232} · Alice"
-        );
-        assert_eq!(
-            draft_ready_summary(&icons, "Signal", "Carol"),
-            "Draft reply  \u{f0b7b} · Carol"
-        );
-        assert_eq!(
-            draft_ready_summary(&icons, "slack", "Dave"),
-            "Draft reply (slack) · Dave"
-        );
-
-        icons
-            .commands
-            .insert("whatsapp".to_string(), "W".to_string());
-        icons.commands.insert("signal".to_string(), String::new());
-        assert_eq!(
-            draft_ready_summary(&icons, "whatsapp", "Alice"),
-            "Draft reply  W · Alice"
-        );
-        assert_eq!(
-            draft_ready_summary(&icons, "signal", "Carol"),
-            "Draft reply (signal) · Carol"
-        );
     }
 
     #[tokio::test]
@@ -9432,7 +7870,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 2, "{recorded}");
         assert!(
-            lines[0].contains("--action=reply=Reply --action=open=Open"),
+            lines[0].contains("--action=reply=Reply --action=default=Open --action=open=Open"),
             "{}",
             lines[0]
         );
@@ -9449,11 +7887,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         );
         assert!(lines[1].contains("--expire-time=1000"), "{}", lines[1]);
         assert!(lines[1].contains("--replace-id=303"), "{}", lines[1]);
-        assert!(
-            lines[1].contains("-- Ask Computer Reply received"),
-            "{}",
-            lines[1]
-        );
+        assert!(lines[1].contains("-- Reply received"), "{}", lines[1]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -9575,7 +8009,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             "{recorded}"
         );
         assert!(
-            lines[3].contains("--replace-id=102 -- Ask Computer · beta B2"),
+            lines[3].contains("--replace-id=102 -- Hey Computer · beta B2"),
             "{recorded}"
         );
         let last = lines.last().unwrap();
@@ -9703,30 +8137,30 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             assert!(!line.contains("#30"), "must not expose thread id: {line}");
         }
         assert!(
-            lines[0].contains("Ask Computer · fast Step A1") && !lines[0].contains("--replace-id="),
+            lines[0].contains("Hey Computer · fast Step A1") && !lines[0].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
-            lines[1].contains("Ask Computer · fast Step B1") && !lines[1].contains("--replace-id="),
+            lines[1].contains("Hey Computer · fast Step B1") && !lines[1].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
-            lines[2].contains("Ask Computer · fast Step C1") && !lines[2].contains("--replace-id="),
+            lines[2].contains("Hey Computer · fast Step C1") && !lines[2].contains("--replace-id="),
             "{recorded}"
         );
         assert!(
             lines[3].contains("--replace-id=202")
-                && lines[3].contains("Ask Computer · fast Step B2"),
+                && lines[3].contains("Hey Computer · fast Step B2"),
             "{recorded}"
         );
         assert!(
             lines[4].contains("--replace-id=201")
-                && lines[4].contains("Ask Computer · fast Step A2"),
+                && lines[4].contains("Hey Computer · fast Step A2"),
             "{recorded}"
         );
         assert!(
             lines[5].contains("--replace-id=203")
-                && lines[5].contains("Ask Computer · fast Step C2"),
+                && lines[5].contains("Hey Computer · fast Step C2"),
             "{recorded}"
         );
 
@@ -9946,7 +8380,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
             lines[1].contains("--replace-id=401")
                 && lines[1].contains("--urgency=low")
                 && lines[1].contains("--hint=boolean:transient:true")
-                && lines[1].contains("--expire-time=500")
+                && lines[1].contains("--expire-time=1000")
                 && lines[1].contains("-- Done "),
             "dismissal toast should replace slot 401 transiently: {recorded}"
         );

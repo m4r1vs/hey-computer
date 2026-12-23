@@ -111,6 +111,7 @@ pub async fn present(config: &Config, text: String) -> Result<()> {
         elapsed: std::time::Duration::from_secs(1),
         is_voice: false,
         fast_return_secs: config.threads.fast_return_secs,
+        schedule: None,
     });
     desktop.finish().await;
     Ok(())

@@ -988,7 +988,11 @@ fn is_self_origin(notif: &IncomingNotification) -> bool {
 fn is_self_app_id(id: &str) -> bool {
     matches!(
         id,
-        "hey-computer" | "hey-computer-viewer" | "hey-computer.answer" | "npu-dictate"
+        "hey computer"
+            | "hey-computer"
+            | "hey-computer-viewer"
+            | "hey-computer.answer"
+            | "npu-dictate"
     ) || id.starts_with("hey-computer.")
         || id.starts_with("hey_computer.")
 }

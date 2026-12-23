@@ -1908,8 +1908,14 @@
       },
       "NodePresentation": {
         "additionalProperties": false,
-        "description": "Serializable presentation payload sent to remote host nodes.",
+        "description": "A finished notification: `crate::notify::compose` decides its wording and\nbuttons, a device only displays it and leaves out what it cannot offer.\n\nHost nodes refuse unknown fields, so a node older than a new field drops the\nwhole frame. Update the nodes before the server.",
         "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/NotificationAction"
+            },
+            "type": "array"
+          },
           "body": {
             "default": "",
             "type": "string"
@@ -1922,13 +1928,26 @@
               "null"
             ]
           },
+          "expire_ms": {
+            "description": "Take the popup off the screen after this long. Zero leaves it to the desktop.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "kind": {
             "$ref": "#/components/schemas/NodePresentationKind",
             "default": "notification"
           },
+          "persistence": {
+            "$ref": "#/components/schemas/NotificationPersistence"
+          },
           "speak": {
             "default": false,
             "type": "boolean"
+          },
+          "text": {
+            "description": "The whole text behind a shortened `title` or `body`, for copying and\nreading aloud. Empty if `body` already is the whole text.",
+            "type": "string"
           },
           "title": {
             "default": "",
@@ -2976,6 +2995,53 @@
           "normal"
         ],
         "type": "string"
+      },
+      "NotificationAction": {
+        "additionalProperties": false,
+        "description": "One button of a [`NodePresentation`], in display order.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/NotificationActionId"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "NotificationActionId": {
+        "description": "What a notification button does. The device it is clicked on carries it out.",
+        "enum": [
+          "yes",
+          "no",
+          "details",
+          "reply",
+          "copy",
+          "open",
+          "edit",
+          "dismiss"
+        ],
+        "type": "string"
+      },
+      "NotificationPersistence": {
+        "description": "How long a notification matters after it was shown.\n\n- `default`: As the desktop is configured (`present.transient`).\n- `brief`: Never kept in the notification center.\n- `persistent`: Kept until the person deals with it.\n- `error`: Kept, and marked as an error.",
+        "enum": [
+          "default",
+          "brief",
+          "persistent",
+          "error"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "As the desktop is configured (`present.transient`).",
+          "Never kept in the notification center.",
+          "Kept until the person deals with it.",
+          "Kept, and marked as an error."
+        ]
       },
       "NotifyKind": {
         "description": "Notification mode for `mcp-threads` `notify_user`.",

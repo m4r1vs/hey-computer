@@ -2370,8 +2370,8 @@ async fn scheduler_runs_no_agent_pre_collector_and_split_failure_routing() {
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::Notice { summary, body, .. }
-                        if summary.contains("remind-me") && body == "Standup in 5 minutes"
+                    Presentation::ScheduleNotice { name, body, failed: false }
+                        if name == "Remind Me" && body == "Standup in 5 minutes"
                 )
             })
         })
@@ -2447,7 +2447,8 @@ async fn scheduler_runs_no_agent_pre_collector_and_split_failure_routing() {
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::ThreadComplete { text, .. } if text == "Alert: build failed"
+                    Presentation::ThreadComplete { text, schedule, .. }
+                        if text == "Alert: build failed" && schedule.as_deref() == Some("Noisy Check")
                 )
             })
         })
@@ -2487,8 +2488,8 @@ async fn scheduler_runs_no_agent_pre_collector_and_split_failure_routing() {
             items.iter().any(|i| {
                 matches!(
                     i,
-                    Presentation::Error { summary, body, .. }
-                        if summary.contains("broken-check") && body.contains("auth expired")
+                    Presentation::ScheduleNotice { name, body, failed: true }
+                        if name == "Broken Check" && body.contains("auth expired")
                 )
             })
         })

@@ -1,48 +1,44 @@
-//! `B2-1` Active-Host Smart Routing and bounded offline notification queue.
+//! `B2-1` Active-Host Smart Routing: decides which device gets a notification.
+//! What it says is up to [`crate::notify::compose`].
 //!
-//! Wraps a local fallback [`Presenter`] and a live [`NodeRegistry`]:
-//! - When no remote nodes are connected and no remote origin is recorded, all
-//!   events pass straight through to the local fallback presenter (keeping
-//!   single-host daemon mode and existing tests unchanged).
-//! - Fast/voice answers and live status updates route to the originating
-//!   `device_id` when connected.
-//! - Long-horizon completions, `ThreadQuestion` (`ask_user`), proactive briefs,
-//!   and drafts route to the most active unlocked desktop node.
-//! - If no eligible node is online, payloads enqueue into a bounded
-//!   `offline_queue` (cap 64, dropping oldest on overflow); nothing delivers it
-//!   yet, it is only exposed through [`MultiHostPresenter::drain_offline_queue`].
-//! - `DismissThreadQuestion` broadcasts [`PushEvent::Dismiss`] to all connected
-//!   nodes and forwards to the local fallback presenter.
+//! Wraps a local [`Presenter`] and a live [`NodeRegistry`]:
+//! - A daemon on a desktop of its own shows everything there while no host node
+//!   is connected. A server has no desktop, so nothing goes to its local
+//!   presenter but speech.
+//! - Status, fast and spoken answers, and failures go to the device that asked.
+//! - Everything else goes to the most active unlocked desktop.
+//! - If no desktop shows it, it waits in a bounded queue in memory until one
+//!   can. Restarting the server empties the queue.
+//!
+//! Desktops are served by one task, in order. A dismissal must not overtake the
+//! question it takes down, which would then stay on the screen. Everything but
+//! status and dismissals is confirmed by the node ([`NodeRpc::Present`]), so a
+//! desktop that cannot show it does not swallow it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::config::ToolIcons;
+use crate::notify::compose::{self, Target};
 use crate::present::{Presentation, Presenter, Urgency};
-use crate::protocol::{NodePresentation, NodePresentationKind, NodeUrgency, PushEvent};
+use crate::protocol::{
+    FailReason, HostSummary, NodeErrorCode, NodePresentation, NodeRpc, NodeRpcResult, PushEvent,
+};
 use crate::server::nodes::NodeRegistry;
 use crate::store;
 
-/// Maximum buffered offline push notifications before dropping the oldest.
+/// Notifications waiting for a desktop. The oldest goes when there are more.
 pub const MAX_OFFLINE_QUEUE_LEN: usize = 64;
+/// Older than this, a notification is no longer worth showing.
+const OFFLINE_TTL_MS: i64 = 24 * 3_600_000;
+/// A node gives its notifier 5 seconds.
+const PRESENT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Maximum cached `(turn_id / conversation_id) -> origin_device_id` mappings.
 const MAX_ORIGIN_ENTRIES: usize = 256;
-/// Default fast-return threshold separating immediate origin replies from
-/// long-horizon completions routed to the active unlocked desktop.
-pub const DEFAULT_FAST_RETURN_SECS: f64 = 30.0;
-
-/// A presentation payload buffered when no eligible remote host node is online.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueuedPush {
-    pub event_id: String,
-    pub conversation_id: Option<u64>,
-    pub turn_id: Option<u64>,
-    pub item: NodePresentation,
-    pub created_at_ms: i64,
-}
-
 #[derive(Default)]
 struct OriginMap {
     by_turn: HashMap<u64, Option<String>>,
@@ -94,118 +90,48 @@ impl OriginMap {
     }
 }
 
-#[derive(Default)]
-struct ScheduleTitleMap {
-    by_turn: HashMap<u64, String>,
-    turn_order: VecDeque<u64>,
-    by_conv: HashMap<u64, String>,
-    conv_order: VecDeque<u64>,
+/// What the router has to know about the machine it runs on.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub tool_icons: ToolIcons,
+    /// Whether the local presenter reaches a person. Not so on a server.
+    pub has_own_desktop: bool,
 }
 
-impl ScheduleTitleMap {
-    fn record(&mut self, conversation_id: u64, turn_id: u64, name: String) {
-        if self.by_turn.insert(turn_id, name.clone()).is_none() {
-            self.turn_order.push_back(turn_id);
-            while self.turn_order.len() > MAX_ORIGIN_ENTRIES {
-                if let Some(old) = self.turn_order.pop_front() {
-                    self.by_turn.remove(&old);
-                }
-            }
-        }
-        if self.by_conv.insert(conversation_id, name).is_none() {
-            self.conv_order.push_back(conversation_id);
-            while self.conv_order.len() > MAX_ORIGIN_ENTRIES {
-                if let Some(old) = self.conv_order.pop_front() {
-                    self.by_conv.remove(&old);
-                }
-            }
-        }
-    }
-
-    fn lookup(&self, conversation_id: Option<u64>, turn_id: Option<u64>) -> Option<String> {
-        if let Some(tid) = turn_id
-            && let Some(title) = self.by_turn.get(&tid)
-        {
-            return Some(title.clone());
-        }
-        if let Some(cid) = conversation_id
-            && let Some(title) = self.by_conv.get(&cid)
-        {
-            return Some(title.clone());
-        }
-        None
-    }
-}
-
-fn compact_prompt_title(request: &str) -> String {
-    const MAX_TITLE_CHARS: usize = 60;
-    let compact = request.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        return "Hey Computer".to_string();
-    }
-    if compact.chars().count() <= MAX_TITLE_CHARS {
-        compact
-    } else {
-        let mut out: String = compact.chars().take(MAX_TITLE_CHARS - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// Smart-routing [`Presenter`] implementing `B2-1` across connected host nodes
-/// with local fallback and a bounded offline queue.
+/// Smart-routing [`Presenter`] implementing `B2-1`, see the module header.
 pub struct MultiHostPresenter {
     local: Arc<dyn Presenter>,
     nodes: Arc<NodeRegistry>,
-    offline_queue: Mutex<VecDeque<QueuedPush>>,
+    options: Options,
     origins: Mutex<OriginMap>,
-    schedules: Mutex<ScheduleTitleMap>,
-    fast_return_secs_override: Option<f64>,
+    desktops: mpsc::UnboundedSender<Job>,
+    waiting: Waiting,
 }
 
 impl MultiHostPresenter {
-    pub fn new(local: Arc<dyn Presenter>, nodes: Arc<NodeRegistry>) -> Self {
+    /// Must be called inside a tokio runtime, for the task that serves the desktops.
+    pub fn new(local: Arc<dyn Presenter>, nodes: Arc<NodeRegistry>, options: Options) -> Self {
+        let (desktops, jobs) = mpsc::unbounded_channel();
+        let waiting = Waiting::default();
+        let delivery = Delivery {
+            nodes: Arc::clone(&nodes),
+            tool_icons: options.tool_icons.clone(),
+            waiting: Arc::clone(&waiting),
+        };
+        tokio::spawn(delivery.run(jobs));
         Self {
             local,
             nodes,
-            offline_queue: Mutex::new(VecDeque::new()),
+            options,
             origins: Mutex::new(OriginMap::default()),
-            schedules: Mutex::new(ScheduleTitleMap::default()),
-            fast_return_secs_override: None,
+            desktops,
+            waiting,
         }
     }
 
-    /// Override the fast-return threshold used to classify `ThreadComplete`
-    /// as fast origin return vs. long-horizon completion (ignored when a
-    /// completion explicitly sets `fast_return_secs <= 0.0`).
-    pub fn with_fast_return_secs(mut self, secs: f64) -> Self {
-        self.fast_return_secs_override = Some(secs.max(0.0));
-        self
-    }
-
-    fn prune_offline_queue(&self, conversation_id: u64, turn_id: Option<u64>) {
-        let mut q = self
-            .offline_queue
-            .lock()
-            .expect("offline queue mutex poisoned");
-        q.retain(|entry| {
-            entry.conversation_id != Some(conversation_id)
-                || turn_id.is_some_and(|tid| entry.turn_id != Some(tid))
-        });
-    }
-
-    /// Drain all queued offline push notifications in FIFO order.
-    pub fn drain_offline_queue(&self) -> Vec<QueuedPush> {
-        self.offline_queue
-            .lock()
-            .expect("offline queue mutex poisoned")
-            .drain(..)
-            .collect()
-    }
-
-    /// Number of currently queued offline push notifications.
+    /// Number of notifications waiting for a desktop.
     pub fn offline_queue_len(&self) -> usize {
-        self.offline_queue
+        self.waiting
             .lock()
             .expect("offline queue mutex poisoned")
             .len()
@@ -219,85 +145,48 @@ impl MultiHostPresenter {
             .flatten()
     }
 
-    fn schedule_for(&self, conversation_id: Option<u64>, turn_id: Option<u64>) -> Option<String> {
-        self.schedules
-            .lock()
-            .expect("schedule title map mutex poisoned")
-            .lookup(conversation_id, turn_id)
+    fn queue(&self, job: Job) {
+        if self.desktops.send(job).is_err() {
+            tracing::warn!("the notification delivery task has stopped");
+        }
     }
 
-    fn enqueue_offline(
-        &self,
-        conversation_id: Option<u64>,
-        turn_id: Option<u64>,
-        item: NodePresentation,
-    ) {
-        let event_id = Uuid::new_v4().to_string();
-        let kind = item.kind;
-        let queued = QueuedPush {
-            event_id: event_id.clone(),
-            conversation_id,
-            turn_id,
+    /// `None` for an event that shows nothing on a phone.
+    fn for_phone(event: &Presentation) -> Option<PushEvent> {
+        let item = compose::compose(event, Target::Phone)?.item;
+        Some(PushEvent::Present {
+            event_id: Uuid::new_v4().to_string(),
+            conversation_id: item.conversation_id,
+            turn_id: item.turn_id,
             item,
-            created_at_ms: store::unix_timestamp_ms(),
-        };
-        let mut q = self
-            .offline_queue
-            .lock()
-            .expect("offline queue mutex poisoned");
-        let dropped = if q.len() >= MAX_OFFLINE_QUEUE_LEN {
-            q.pop_front();
-            true
-        } else {
-            false
-        };
-        q.push_back(queued);
-        let len = q.len();
-        drop(q);
-        tracing::info!(
-            event_id = %event_id,
-            conversation_id,
-            turn_id,
-            ?kind,
-            queue_len = len,
-            dropped_oldest = dropped,
-            "queued notification for offline delivery (no eligible desktop node)"
-        );
+        })
     }
 
-    fn push_to_device(
-        &self,
-        device_id: &str,
-        conversation_id: Option<u64>,
-        turn_id: Option<u64>,
-        item: NodePresentation,
-    ) -> bool {
-        let event_id = Uuid::new_v4().to_string();
-        let event = PushEvent::Present {
-            event_id,
-            conversation_id,
-            turn_id,
-            item,
-        };
-        self.nodes.push_event(device_id, event)
-    }
-
-    fn route_to_active_desktop_or_queue(
-        &self,
-        conversation_id: Option<u64>,
-        turn_id: Option<u64>,
-        item: NodePresentation,
-    ) {
-        if let Some(desktop) = self.nodes.active_unlocked_desktop(None)
-            && self.push_to_device(&desktop.device_id, conversation_id, turn_id, item.clone())
-        {
+    /// Notify everywhere but on the phone that asked: on the desktop of this
+    /// daemon if that is the only one, else on a host node.
+    fn to_a_desktop(&self, event: Presentation, origin: Option<String>, prefer_origin: bool) {
+        if self.options.has_own_desktop && origin.is_none() && self.nodes.list_hosts().is_empty() {
+            self.local.present(event);
             return;
         }
-        self.enqueue_offline(conversation_id, turn_id, item);
+        self.queue(Job::Present {
+            event: Box::new(event),
+            prefer: origin.filter(|_| prefer_origin),
+        });
     }
 
-    fn should_passthrough_local(&self, origin: Option<&str>) -> bool {
-        origin.is_none() && self.nodes.list_hosts().is_empty()
+    fn dismiss(&self, conversation_id: u64, turn_id: Option<u64>, reason: &'static str) {
+        if let Some(device) = self.origin_for(Some(conversation_id), turn_id)
+            && self.nodes.is_known_mobile(&device)
+        {
+            self.nodes
+                .dismiss_on_mobile(&device, conversation_id, turn_id, reason);
+        }
+        self.queue(Job::Dismiss {
+            conversation_id,
+            turn_id,
+            reason,
+        });
     }
 }
 
@@ -316,372 +205,88 @@ impl Presenter for MultiHostPresenter {
             .record_turn_origin(conversation_id, turn_id, origin_device_id);
     }
 
-    fn record_schedule_turn(&self, conversation_id: u64, turn_id: u64, schedule_name: String) {
-        self.schedules
-            .lock()
-            .expect("schedule title map mutex poisoned")
-            .record(conversation_id, turn_id, schedule_name.clone());
-        self.local
-            .record_schedule_turn(conversation_id, turn_id, schedule_name);
-    }
-
-    fn notify_schedule_event(&self, title: String, body: String, urgency: Urgency) {
-        let node_urgency = match urgency {
-            Urgency::Low => NodeUrgency::Low,
-            Urgency::Normal => NodeUrgency::Normal,
-        };
-        self.nodes.deliver_schedule_to_mobile(PushEvent::Present {
-            event_id: Uuid::new_v4().to_string(),
-            conversation_id: None,
-            turn_id: None,
-            item: NodePresentation {
-                title,
-                body,
-                urgency: node_urgency,
-                conversation_id: None,
-                turn_id: None,
-                kind: NodePresentationKind::Notification,
-                speak: false,
-            },
-        });
-    }
-
-    fn present(&self, item: Presentation) {
-        match &item {
+    fn present(&self, event: Presentation) {
+        let (conversation_id, turn_id) = ids(&event);
+        match &event {
+            Presentation::SpeechStart { .. }
+            | Presentation::SpeechChunk { .. }
+            | Presentation::SpeechFinish { .. } => self.local.present(event),
             Presentation::DismissThreadQuestion { conversation_id } => {
-                if let Some(dev_id) = self.origin_for(Some(*conversation_id), None)
-                    && self.nodes.is_known_mobile(&dev_id)
-                {
-                    self.nodes
-                        .dismiss_on_mobile(&dev_id, *conversation_id, None, "answered");
-                }
-                self.prune_offline_queue(*conversation_id, None);
-                self.nodes
-                    .broadcast_dismiss(*conversation_id, None, "answered", None);
-                self.local.present(item);
+                self.dismiss(*conversation_id, None, "answered");
+                self.local.present(event);
             }
             Presentation::ThreadSilentComplete {
                 conversation_id,
                 turn_id,
             } => {
-                if let Some(dev_id) = self.origin_for(Some(*conversation_id), Some(*turn_id))
-                    && self.nodes.is_known_mobile(&dev_id)
-                {
-                    self.nodes.dismiss_on_mobile(
-                        &dev_id,
-                        *conversation_id,
-                        Some(*turn_id),
-                        "silent_complete",
-                    );
-                }
-                self.prune_offline_queue(*conversation_id, Some(*turn_id));
-                self.nodes.broadcast_dismiss(
-                    *conversation_id,
-                    Some(*turn_id),
-                    "silent_complete",
-                    None,
-                );
-                self.local.present(item);
+                self.dismiss(*conversation_id, Some(*turn_id), "silent_complete");
+                self.local.present(event);
             }
-            Presentation::SpeechStart { .. }
-            | Presentation::SpeechChunk { .. }
-            | Presentation::SpeechFinish { .. } => {
-                self.local.present(item);
-            }
-            Presentation::ThreadStatus {
-                conversation_id,
-                turn_id,
-                status,
-                ..
-            } => {
-                let origin = self.origin_for(Some(*conversation_id), Some(*turn_id));
-                if let Some(dev_id) = origin.as_deref() {
-                    let payload = NodePresentation {
-                        title: "Working…".to_string(),
-                        body: status.clone(),
-                        urgency: NodeUrgency::Low,
-                        conversation_id: Some(*conversation_id),
-                        turn_id: Some(*turn_id),
-                        kind: NodePresentationKind::Notification,
-                        speak: false,
-                    };
-                    if self.push_to_device(dev_id, Some(*conversation_id), Some(*turn_id), payload)
-                    {
-                        return;
-                    }
-                    // Origin is offline; do not spam other desktops with transient status.
-                    return;
-                }
-                self.local.present(item);
-            }
-            Presentation::ThreadComplete {
-                conversation_id,
-                turn_id,
-                request,
-                text,
-                elapsed,
-                is_voice,
-                fast_return_secs,
-                ..
-            } => {
-                let origin = self.origin_for(Some(*conversation_id), Some(*turn_id));
-                let schedule_title = self.schedule_for(Some(*conversation_id), Some(*turn_id));
-                if let Some(title) = schedule_title {
-                    let mobile_payload = NodePresentation {
-                        title,
-                        body: text.clone(),
-                        urgency: NodeUrgency::Normal,
-                        conversation_id: Some(*conversation_id),
-                        turn_id: Some(*turn_id),
-                        kind: NodePresentationKind::Completion,
-                        speak: false,
-                    };
-                    self.nodes.deliver_schedule_to_mobile(PushEvent::Present {
-                        event_id: Uuid::new_v4().to_string(),
-                        conversation_id: Some(*conversation_id),
-                        turn_id: Some(*turn_id),
-                        item: mobile_payload,
-                    });
-                } else if let Some(dev_id) = origin.as_deref()
-                    && self.nodes.is_known_mobile(dev_id)
-                {
-                    let mobile_payload = NodePresentation {
-                        title: compact_prompt_title(request),
-                        body: text.clone(),
-                        urgency: NodeUrgency::Normal,
-                        conversation_id: Some(*conversation_id),
-                        turn_id: Some(*turn_id),
-                        kind: NodePresentationKind::Completion,
-                        speak: false,
-                    };
-                    self.nodes.deliver_to_mobile(
-                        dev_id,
-                        PushEvent::Present {
-                            event_id: Uuid::new_v4().to_string(),
-                            conversation_id: Some(*conversation_id),
-                            turn_id: Some(*turn_id),
-                            item: mobile_payload,
-                        },
-                    );
-                    return;
-                }
-                if self.should_passthrough_local(origin.as_deref()) {
-                    self.local.present(item);
-                    return;
-                }
-                // `fast_return_secs <= 0.0` explicitly disables fast-return
-                // (scheduled/automated briefs & detached streams); never replace
-                // zero with a positive default.
-                let threshold = if *fast_return_secs <= 0.0 {
-                    0.0
-                } else {
-                    self.fast_return_secs_override.unwrap_or(*fast_return_secs)
-                };
-                let is_fast_or_voice =
-                    threshold > 0.0 && (*is_voice || elapsed.as_secs_f64() <= threshold);
-                let payload = NodePresentation {
-                    title: String::new(),
-                    body: text.clone(),
-                    urgency: NodeUrgency::Normal,
-                    conversation_id: Some(*conversation_id),
-                    turn_id: Some(*turn_id),
-                    kind: NodePresentationKind::Completion,
-                    speak: *is_voice,
-                };
-                if is_fast_or_voice && let Some(dev_id) = origin.as_deref() {
-                    if self.push_to_device(
-                        dev_id,
-                        Some(*conversation_id),
-                        Some(*turn_id),
-                        payload.clone(),
-                    ) {
-                        return;
-                    }
-                    self.route_to_active_desktop_or_queue(
-                        Some(*conversation_id),
-                        Some(*turn_id),
-                        payload,
-                    );
-                    return;
-                }
-                // Long-horizon completion, proactive brief (`fast_return_secs <= 0.0`),
-                // or origin-less turn -> active unlocked desktop, else offline queue.
-                self.route_to_active_desktop_or_queue(
-                    Some(*conversation_id),
-                    Some(*turn_id),
-                    payload,
-                );
-            }
-            Presentation::ThreadQuestion {
-                conversation_id,
-                turn_id,
-                question,
-                ..
-            } => {
-                let origin = self.origin_for(Some(*conversation_id), Some(*turn_id));
-                if let Some(dev_id) = origin.as_deref()
-                    && self.nodes.is_known_mobile(dev_id)
-                {
-                    self.nodes.deliver_to_mobile(
-                        dev_id,
-                        PushEvent::Present {
-                            event_id: Uuid::new_v4().to_string(),
-                            conversation_id: Some(*conversation_id),
-                            turn_id: Some(*turn_id),
-                            item: NodePresentation {
-                                title: "Question".to_string(),
-                                body: question.clone(),
-                                urgency: NodeUrgency::Normal,
-                                conversation_id: Some(*conversation_id),
-                                turn_id: Some(*turn_id),
-                                kind: NodePresentationKind::Question,
-                                speak: false,
-                            },
-                        },
-                    );
-                    return;
-                }
-                if self.should_passthrough_local(origin.as_deref()) {
-                    self.local.present(item);
-                    return;
-                }
-                let payload = NodePresentation {
-                    title: "Question".to_string(),
-                    body: question.clone(),
-                    urgency: NodeUrgency::Normal,
-                    conversation_id: Some(*conversation_id),
-                    turn_id: Some(*turn_id),
-                    kind: NodePresentationKind::Question,
-                    speak: false,
-                };
-                self.route_to_active_desktop_or_queue(
-                    Some(*conversation_id),
-                    Some(*turn_id),
-                    payload,
-                );
-            }
-            Presentation::DraftReady {
-                turn_id,
-                channel,
-                sender,
-                draft_text,
-                ..
-            } => {
-                let origin = self.origin_for(None, *turn_id);
-                if self.should_passthrough_local(origin.as_deref()) {
-                    self.local.present(item);
-                    return;
-                }
-                let title = format!("Draft ({channel}): {sender}");
-                let payload = NodePresentation {
-                    title,
-                    body: draft_text.clone(),
-                    urgency: NodeUrgency::Normal,
-                    conversation_id: None,
-                    turn_id: *turn_id,
-                    kind: NodePresentationKind::Draft,
-                    speak: false,
-                };
-                self.route_to_active_desktop_or_queue(None, *turn_id, payload);
-            }
-            Presentation::Notice {
-                summary,
-                body,
-                urgency,
-                ..
-            } => {
-                if self.nodes.list_hosts().is_empty() {
-                    self.local.present(item);
-                    return;
-                }
-                let node_urgency = match urgency {
-                    Urgency::Low => NodeUrgency::Low,
-                    Urgency::Normal => NodeUrgency::Normal,
-                };
-                let payload = NodePresentation {
-                    title: summary.clone(),
-                    body: body.clone(),
-                    urgency: node_urgency,
-                    conversation_id: None,
-                    turn_id: None,
-                    kind: NodePresentationKind::Notification,
-                    speak: false,
-                };
-                self.route_to_active_desktop_or_queue(None, None, payload);
-            }
-            Presentation::Error { summary, body, .. } => {
-                if self.nodes.list_hosts().is_empty() {
-                    self.local.present(item);
-                    return;
-                }
-                let payload = NodePresentation {
-                    title: summary.clone(),
-                    body: body.clone(),
-                    urgency: NodeUrgency::Normal,
-                    conversation_id: None,
-                    turn_id: None,
-                    kind: NodePresentationKind::Notification,
-                    speak: false,
-                };
-                self.route_to_active_desktop_or_queue(None, None, payload);
-            }
+            // Whoever cancelled it knows. Only what is still up has to go.
             Presentation::Failure {
                 conversation_id,
                 turn_id,
-                message,
+                reason: FailReason::Cancelled,
                 ..
             } => {
-                let origin = self.origin_for(Some(*conversation_id), Some(*turn_id));
-                if let Some(dev_id) = origin.as_deref()
-                    && self.nodes.is_known_mobile(dev_id)
-                {
-                    self.nodes.deliver_to_mobile(
-                        dev_id,
-                        PushEvent::Present {
-                            event_id: Uuid::new_v4().to_string(),
-                            conversation_id: Some(*conversation_id),
-                            turn_id: Some(*turn_id),
-                            item: NodePresentation {
-                                title: "Request failed".to_string(),
-                                body: message.clone(),
-                                urgency: NodeUrgency::Normal,
-                                conversation_id: Some(*conversation_id),
-                                turn_id: Some(*turn_id),
-                                kind: NodePresentationKind::Notification,
-                                speak: false,
-                            },
-                        },
-                    );
+                self.dismiss(*conversation_id, Some(*turn_id), "cancelled");
+                self.local.present(event);
+            }
+            Presentation::ThreadStatus { .. } => {
+                match self.origin_for(conversation_id, turn_id) {
+                    // If that device is offline, status is of no use to another.
+                    Some(device) => self.queue(Job::Status {
+                        event: Box::new(event),
+                        device,
+                    }),
+                    None if self.options.has_own_desktop => self.local.present(event),
+                    None => {}
+                }
+            }
+            Presentation::ThreadComplete {
+                elapsed,
+                is_voice,
+                fast_return_secs,
+                schedule,
+                ..
+            } => {
+                let origin = self.origin_for(conversation_id, turn_id);
+                if schedule.is_some() {
+                    if let Some(push) = Self::for_phone(&event) {
+                        self.nodes.deliver_schedule_to_mobile(push);
+                    }
+                } else if self.to_the_phone_that_asked(&event, origin.as_deref()) {
                     return;
                 }
-                if self.should_passthrough_local(origin.as_deref()) {
-                    self.local.present(item);
-                    return;
+                // Zero turns this off, for briefs and detached requests.
+                let still_there = *fast_return_secs > 0.0
+                    && (*is_voice || elapsed.as_secs_f64() <= *fast_return_secs);
+                self.to_a_desktop(event, origin, still_there);
+            }
+            Presentation::ThreadQuestion { .. } => {
+                let origin = self.origin_for(conversation_id, turn_id);
+                if !self.to_the_phone_that_asked(&event, origin.as_deref()) {
+                    self.to_a_desktop(event, origin, false);
                 }
-                let payload = NodePresentation {
-                    title: "Request failed".to_string(),
-                    body: message.clone(),
-                    urgency: NodeUrgency::Normal,
-                    conversation_id: Some(*conversation_id),
-                    turn_id: Some(*turn_id),
-                    kind: NodePresentationKind::Notification,
-                    speak: false,
-                };
-                if let Some(dev_id) = origin.as_deref()
-                    && self.push_to_device(
-                        dev_id,
-                        Some(*conversation_id),
-                        Some(*turn_id),
-                        payload.clone(),
-                    )
-                {
-                    return;
+            }
+            Presentation::Failure { .. } => {
+                let origin = self.origin_for(conversation_id, turn_id);
+                if !self.to_the_phone_that_asked(&event, origin.as_deref()) {
+                    self.to_a_desktop(event, origin, true);
                 }
-                self.route_to_active_desktop_or_queue(
-                    Some(*conversation_id),
-                    Some(*turn_id),
-                    payload,
-                );
+            }
+            Presentation::DraftReady { .. } => {
+                let origin = self.origin_for(None, turn_id);
+                self.to_a_desktop(event, origin, false);
+            }
+            Presentation::ScheduleNotice { .. } => {
+                if let Some(push) = Self::for_phone(&event) {
+                    self.nodes.deliver_schedule_to_mobile(push);
+                }
+                self.to_a_desktop(event, None, false);
+            }
+            Presentation::Notice { .. } | Presentation::Error { .. } => {
+                self.to_a_desktop(event, None, false);
             }
         }
     }
@@ -710,15 +315,255 @@ impl Presenter for MultiHostPresenter {
     }
 }
 
+impl MultiHostPresenter {
+    /// Returns whether a phone asked, in which case it is the only one to know.
+    fn to_the_phone_that_asked(&self, event: &Presentation, origin: Option<&str>) -> bool {
+        let Some(device) = origin.filter(|id| self.nodes.is_known_mobile(id)) else {
+            return false;
+        };
+        if let Some(push) = Self::for_phone(event) {
+            self.nodes.deliver_to_mobile(device, push);
+        }
+        true
+    }
+}
+
+/// The conversation and turn an event belongs to.
+fn ids(event: &Presentation) -> (Option<u64>, Option<u64>) {
+    match event {
+        Presentation::ThreadStatus {
+            conversation_id,
+            turn_id,
+            ..
+        }
+        | Presentation::ThreadQuestion {
+            conversation_id,
+            turn_id,
+            ..
+        }
+        | Presentation::ThreadSilentComplete {
+            conversation_id,
+            turn_id,
+        }
+        | Presentation::ThreadComplete {
+            conversation_id,
+            turn_id,
+            ..
+        }
+        | Presentation::Failure {
+            conversation_id,
+            turn_id,
+            ..
+        } => (Some(*conversation_id), Some(*turn_id)),
+        Presentation::DismissThreadQuestion { conversation_id } => (Some(*conversation_id), None),
+        Presentation::DraftReady { turn_id, .. } => (None, *turn_id),
+        Presentation::ScheduleNotice { .. }
+        | Presentation::SpeechStart { .. }
+        | Presentation::SpeechChunk { .. }
+        | Presentation::SpeechFinish { .. }
+        | Presentation::Notice { .. }
+        | Presentation::Error { .. } => (None, None),
+    }
+}
+
+/// Work for the task that serves the desktops.
+enum Job {
+    Present {
+        event: Box<Presentation>,
+        /// The device that asked, if it should get this before the active desktop.
+        prefer: Option<String>,
+    },
+    Status {
+        event: Box<Presentation>,
+        device: String,
+    },
+    Dismiss {
+        conversation_id: u64,
+        turn_id: Option<u64>,
+        reason: &'static str,
+    },
+    #[cfg(test)]
+    Settled(oneshot::Sender<()>),
+}
+
+/// An event no desktop could show yet. Composed only when one can, because the
+/// result depends on the desktop.
+struct Queued {
+    event: Box<Presentation>,
+    created_at_ms: i64,
+}
+
+type Waiting = Arc<Mutex<VecDeque<Queued>>>;
+
+struct Delivery {
+    nodes: Arc<NodeRegistry>,
+    tool_icons: ToolIcons,
+    waiting: Waiting,
+}
+
+impl Delivery {
+    async fn run(self, mut jobs: mpsc::UnboundedReceiver<Job>) {
+        loop {
+            tokio::select! {
+                biased;
+                job = jobs.recv() => match job {
+                    Some(job) => self.work(job).await,
+                    None => return,
+                },
+                () = self.nodes.desktop_ready() => self.catch_up().await,
+            }
+        }
+    }
+
+    async fn work(&self, job: Job) {
+        match job {
+            Job::Present { event, prefer } => {
+                if !self.present(&event, prefer).await {
+                    self.wait_for_a_desktop(event);
+                }
+            }
+            Job::Status { event, device } => {
+                let platform = self.nodes.resolve_host(&device).map(|host| host.platform);
+                if let Ok(platform) = platform
+                    && let Some(item) = self.compose(&event, &platform)
+                {
+                    let push = PushEvent::Present {
+                        event_id: Uuid::new_v4().to_string(),
+                        conversation_id: item.conversation_id,
+                        turn_id: item.turn_id,
+                        item,
+                    };
+                    self.nodes.push_event(&device, push);
+                }
+            }
+            Job::Dismiss {
+                conversation_id,
+                turn_id,
+                reason,
+            } => {
+                self.queued().retain(|queued| {
+                    let (conversation, turn) = ids(&queued.event);
+                    conversation != Some(conversation_id) || (turn_id.is_some() && turn != turn_id)
+                });
+                self.nodes
+                    .broadcast_dismiss(conversation_id, turn_id, reason, None);
+            }
+            #[cfg(test)]
+            Job::Settled(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    fn compose(&self, event: &Presentation, platform: &str) -> Option<NodePresentation> {
+        let target = Target::for_platform(platform, &self.tool_icons);
+        compose::compose(event, target).map(|notification| notification.item)
+    }
+
+    /// Try the desktops one after the other. Returns whether one showed it.
+    async fn present(&self, event: &Presentation, prefer: Option<String>) -> bool {
+        let mut tried: Vec<String> = Vec::new();
+        let mut next: Option<HostSummary> =
+            prefer.and_then(|device| self.nodes.resolve_host(&device).ok());
+        loop {
+            let Some(host) = next
+                .take()
+                .or_else(|| self.nodes.active_unlocked_desktop(&tried))
+            else {
+                return false;
+            };
+            let Some(item) = self.compose(event, &host.platform) else {
+                return true;
+            };
+            let rpc = NodeRpc::Present { item };
+            let call = self
+                .nodes
+                .call_rpc(&host.device_id, rpc, None, PRESENT_TIMEOUT);
+            // The timeout of the call starts only once the frame is sent, which a
+            // stalled connection can hold up.
+            let result = tokio::time::timeout(2 * PRESENT_TIMEOUT, call).await;
+            let error = match result.unwrap_or(Err(NodeErrorCode::Timeout)) {
+                Ok(NodeRpcResult::Ok) => return true,
+                Ok(NodeRpcResult::Error { code, .. }) | Err(code) => Some(code),
+                Ok(_) => None,
+            };
+            tracing::warn!(device_id = %host.device_id, ?error, "a desktop did not show a notification");
+            tried.push(host.device_id);
+        }
+    }
+
+    fn queued(&self) -> std::sync::MutexGuard<'_, VecDeque<Queued>> {
+        self.waiting.lock().expect("offline queue mutex poisoned")
+    }
+
+    fn wait_for_a_desktop(&self, event: Box<Presentation>) {
+        if let Presentation::Notice {
+            urgency: Urgency::Low,
+            ..
+        } = *event
+        {
+            return;
+        }
+        let (conversation_id, turn_id) = ids(&event);
+        let mut queue = self.queued();
+        // Only the latest of a conversation still matters.
+        if conversation_id.is_some() {
+            queue.retain(|queued| ids(&queued.event).0 != conversation_id);
+        }
+        let dropped_oldest = queue.len() >= MAX_OFFLINE_QUEUE_LEN;
+        if dropped_oldest {
+            queue.pop_front();
+        }
+        queue.push_back(Queued {
+            event,
+            created_at_ms: store::unix_timestamp_ms(),
+        });
+        tracing::info!(
+            conversation_id,
+            turn_id,
+            queue_len = queue.len(),
+            dropped_oldest,
+            "a notification waits for a desktop"
+        );
+    }
+
+    /// A desktop can show notifications again: deliver what is still worth it.
+    async fn catch_up(&self) {
+        let mut queue = std::mem::take(&mut *self.queued());
+        if queue.is_empty() {
+            return;
+        }
+        let now_ms = store::unix_timestamp_ms();
+        queue.retain(|queued| now_ms.saturating_sub(queued.created_at_ms) <= OFFLINE_TTL_MS);
+        let mut delivered = 0usize;
+        while let Some(queued) = queue.pop_front() {
+            if self.present(&queued.event, None).await {
+                delivered += 1;
+            } else {
+                queue.push_front(queued);
+                break;
+            }
+        }
+        tracing::info!(
+            delivered,
+            still_waiting = queue.len(),
+            "delivered waiting notifications"
+        );
+        // Only this task adds to the queue, so nothing came in meanwhile.
+        *self.queued() = queue;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::config::History;
     use crate::policy::Policy;
-    use crate::protocol::{NodeCapabilities, NodePresence, QuestionKind, WsServerFrame};
+    use crate::protocol::{
+        NodeCapabilities, NodePresence, NodePresentationKind, QuestionKind, WsServerFrame,
+    };
     use crate::server::auth::AuthenticatedDevice;
     use crate::store::{DeviceRole, NewDevice, Store};
 
@@ -754,61 +599,181 @@ mod tests {
         (dir, reg, store)
     }
 
-    async fn register_node(
-        reg: &NodeRegistry,
-        store: &Store,
-        id: &str,
-        locked: bool,
-        idle_secs: u64,
-    ) -> (u64, mpsc::Receiver<WsServerFrame>) {
-        let dev = AuthenticatedDevice {
-            id: id.to_string(),
-            name: id.to_string(),
-            role: DeviceRole::HostNode,
-            platform: "linux".to_string(),
-            capabilities: vec!["present".into(), "dismiss".into()],
-            cert_serial: format!("ser-{id}"),
-            cert_fingerprint: format!("fp-{id}"),
-        };
-        store
-            .upsert_device(NewDevice {
-                id: dev.id.clone(),
-                name: dev.name.clone(),
-                role: dev.role,
-                platform: dev.platform.clone(),
-                cert_serial: Some(dev.cert_serial.clone()),
-                cert_fingerprint: Some(dev.cert_fingerprint.clone()),
-                capabilities: dev.capabilities.clone(),
-                created_at: store::unix_timestamp_ms(),
-            })
-            .await
-            .unwrap();
-        let (tx, rx) = mpsc::channel(16);
-        let (conn_id, _) = reg.register(&dev, tx).await;
-        reg.update_presence(
-            id,
-            conn_id,
-            NodePresence {
+    /// What a desktop was sent, in order.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Seen {
+        Shown(NodePresentation),
+        /// Sent without asking whether it arrived.
+        Status(NodePresentation),
+        Dismissed(u64, Option<u64>),
+    }
+
+    /// A connected host node that answers, or refuses to show anything.
+    struct FakeDesktop {
+        id: String,
+        conn_id: u64,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        works: Arc<AtomicBool>,
+    }
+
+    impl FakeDesktop {
+        async fn connect(reg: &Arc<NodeRegistry>, store: &Store, id: &str, locked: bool) -> Self {
+            let dev = AuthenticatedDevice {
+                id: id.to_string(),
+                name: id.to_string(),
+                role: DeviceRole::HostNode,
+                platform: "linux".to_string(),
+                capabilities: vec!["present".into(), "dismiss".into()],
+                cert_serial: format!("ser-{id}"),
+                cert_fingerprint: format!("fp-{id}"),
+            };
+            store
+                .upsert_device(NewDevice {
+                    id: dev.id.clone(),
+                    name: dev.name.clone(),
+                    role: dev.role,
+                    platform: dev.platform.clone(),
+                    cert_serial: Some(dev.cert_serial.clone()),
+                    cert_fingerprint: Some(dev.cert_fingerprint.clone()),
+                    capabilities: dev.capabilities.clone(),
+                    created_at: store::unix_timestamp_ms(),
+                })
+                .await
+                .unwrap();
+            let (tx, mut frames) = mpsc::channel(128);
+            let (conn_id, _) = reg.register(&dev, tx).await;
+            let desktop = Self {
+                id: id.to_string(),
+                conn_id,
+                seen: Arc::default(),
+                works: Arc::new(AtomicBool::new(true)),
+            };
+            let (seen, works) = (Arc::clone(&desktop.seen), Arc::clone(&desktop.works));
+            let registry = Arc::clone(reg);
+            let id = id.to_string();
+            tokio::spawn(async move {
+                while let Some(frame) = frames.recv().await {
+                    let saw = match frame {
+                        WsServerFrame::NodeRpcRequest { rpc_id, rpc } => {
+                            let NodeRpc::Present { item } = *rpc else {
+                                panic!("unexpected {rpc:?}");
+                            };
+                            let works = works.load(Ordering::SeqCst);
+                            // Before the reply, so that a test never sees it late.
+                            if works {
+                                seen.lock().unwrap().push(Seen::Shown(item));
+                            }
+                            let result = if works {
+                                NodeRpcResult::Ok
+                            } else {
+                                NodeRpcResult::Error {
+                                    code: NodeErrorCode::Failed,
+                                    message: "no notifier".to_string(),
+                                }
+                            };
+                            registry.resolve_rpc(&id, conn_id, &rpc_id, result);
+                            continue;
+                        }
+                        WsServerFrame::PushEvent { event } => match *event {
+                            PushEvent::Present { item, .. } => Seen::Status(item),
+                            PushEvent::Dismiss {
+                                conversation_id,
+                                turn_id,
+                                ..
+                            } => Seen::Dismissed(conversation_id, turn_id),
+                            other => panic!("unexpected {other:?}"),
+                        },
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    seen.lock().unwrap().push(saw);
+                }
+            });
+            desktop.report(reg, locked).await;
+            desktop
+        }
+
+        async fn report(&self, reg: &NodeRegistry, locked: bool) {
+            let presence = NodePresence {
                 locked,
-                idle_secs,
                 capabilities: NodeCapabilities {
                     present: true,
                     dismiss: true,
                     ..Default::default()
                 },
                 ..Default::default()
-            },
-        )
-        .await;
-        (conn_id, rx)
+            };
+            reg.update_presence(&self.id, self.conn_id, presence).await;
+        }
+
+        async fn disconnect(self, reg: &NodeRegistry) {
+            reg.unregister(&self.id, self.conn_id).await;
+        }
+
+        /// The titles of what it shows, once that are `count`.
+        async fn titles(&self, count: usize) -> Vec<String> {
+            let shown = || -> Vec<String> {
+                let seen = self.seen.lock().unwrap();
+                seen.iter()
+                    .filter_map(|seen| match seen {
+                        Seen::Shown(item) => Some(item.title.clone()),
+                        Seen::Status(_) | Seen::Dismissed(..) => None,
+                    })
+                    .collect()
+            };
+            wait_until(|| shown().len() >= count).await;
+            shown()
+        }
     }
 
+    async fn wait_until(condition: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("waited too long");
+    }
+
+    /// Wait until everything handed to the router so far has been dealt with.
+    async fn settle(router: &MultiHostPresenter) {
+        let (done, wait) = oneshot::channel();
+        router.queue(Job::Settled(done));
+        wait.await.unwrap();
+    }
+
+    fn server(local: &Arc<LocalRecorder>, reg: &Arc<NodeRegistry>) -> MultiHostPresenter {
+        let local = Arc::clone(local) as Arc<dyn Presenter>;
+        MultiHostPresenter::new(local, Arc::clone(reg), Options::default())
+    }
+
+    fn notice(summary: &str, urgency: Urgency) -> Presentation {
+        Presentation::Notice {
+            summary: summary.to_string(),
+            body: String::new(),
+            urgency,
+            replaces_id: None,
+        }
+    }
+
+    fn question(cid: u64, tid: u64) -> Presentation {
+        Presentation::ThreadQuestion {
+            conversation_id: cid,
+            turn_id: tid,
+            profile: None,
+            project_slug: None,
+            question: "Continue?".to_string(),
+            kind: QuestionKind::YesNo,
+        }
+    }
+
+    /// Titled `answer <tid>` on a desktop.
     fn completion(cid: u64, tid: u64, elapsed_secs: u64, is_voice: bool) -> Presentation {
         Presentation::ThreadComplete {
             conversation_id: cid,
             turn_id: tid,
             request: "hi".to_string(),
-            text: "answer".to_string(),
+            text: format!("answer {tid}"),
             denied: Vec::new(),
             profile: None,
             project_slug: None,
@@ -817,220 +782,242 @@ mod tests {
             elapsed: Duration::from_secs(elapsed_secs),
             is_voice,
             fast_return_secs: 30.0,
+            schedule: None,
         }
     }
 
     #[tokio::test]
-    async fn b2_1_origin_fast_return_and_long_horizon_desktop_routing() {
+    async fn quick_and_spoken_answers_go_back_and_the_rest_to_the_active_desktop() {
         let (dir, reg, store) = setup_registry().await;
         let local = LocalRecorder::new();
-        let router = MultiHostPresenter::new(local.clone(), Arc::clone(&reg));
+        let router = server(&local, &reg);
+        let asked = FakeDesktop::connect(&reg, &store, "node-a", true).await;
+        let active = FakeDesktop::connect(&reg, &store, "node-b", false).await;
+        for turn in 1..=4 {
+            router.record_turn_origin(turn, turn, Some("node-a".to_string()));
+        }
 
-        let (_ca, mut rx_a) = register_node(&reg, &store, "node-a", true, 0).await;
-        let (_cb, mut rx_b) = register_node(&reg, &store, "node-b", false, 5).await;
+        router.present(completion(1, 1, 4, false));
+        router.present(completion(2, 2, 90, true));
+        router.present(completion(3, 3, 90, false));
+        // A detached request turns the way back off.
+        let mut detached = completion(4, 4, 1, false);
+        if let Presentation::ThreadComplete {
+            fast_return_secs, ..
+        } = &mut detached
+        {
+            *fast_return_secs = 0.0;
+        }
+        router.present(detached);
+        router.present(question(3, 5));
+        router.present(notice("Brief", Urgency::Normal));
+        settle(&router).await;
 
-        // Fast voice return -> routes back to origin node-a even though locked.
+        assert_eq!(asked.titles(2).await, ["answer 1", "answer 2"]);
+        assert_eq!(
+            active.titles(4).await,
+            ["answer 3", "answer 4", "Needs your reply", "Brief"]
+        );
+        let speaks = |item: &Seen| matches!(item, Seen::Shown(item) if item.speak);
+        assert!(speaks(&asked.seen.lock().unwrap()[1]));
+        assert!(
+            local.take().is_empty(),
+            "a server has no desktop of its own"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_goes_only_to_the_desktop_that_asked() {
+        let (dir, reg, store) = setup_registry().await;
+        let router = server(&LocalRecorder::new(), &reg);
+        let asked = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        let other = FakeDesktop::connect(&reg, &store, "node-b", false).await;
         router.record_turn_origin(1, 10, Some("node-a".to_string()));
-        router.present(completion(1, 10, 4, true));
-        assert!(matches!(
-            rx_a.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(10), ref item, .. } if item.speak && item.title.is_empty())
-        ));
-        assert!(rx_b.try_recv().is_err());
+        for turn_id in [10, 11] {
+            router.present(Presentation::ThreadStatus {
+                conversation_id: turn_id,
+                turn_id,
+                profile: None,
+                project_slug: None,
+                status: "Reading".to_string(),
+                icons: Vec::new(),
+            });
+        }
+        settle(&router).await;
+        wait_until(|| !asked.seen.lock().unwrap().is_empty()).await;
+        let seen = asked.seen.lock().unwrap().clone();
+        assert!(matches!(&seen[..], [Seen::Status(item)] if item.turn_id == Some(10)));
+        assert!(other.seen.lock().unwrap().is_empty());
+        assert_eq!(router.offline_queue_len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Long-horizon completion -> active unlocked desktop (node-b), titleless.
-        router.record_turn_origin(2, 20, Some("node-a".to_string()));
+    #[tokio::test]
+    async fn a_missed_notification_is_delivered_once_when_a_desktop_connects() {
+        let (dir, reg, store) = setup_registry().await;
+        let local = LocalRecorder::new();
+        let router = server(&local, &reg);
+        router.present(completion(1, 10, 90, false));
         router.present(completion(2, 20, 90, false));
-        assert!(matches!(
-            rx_b.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(20), ref item, .. } if item.title.is_empty())
-        ));
-        assert!(rx_a.try_recv().is_err());
-
-        // Runtime question -> active unlocked desktop (node-b).
-        router.present(Presentation::ThreadQuestion {
-            conversation_id: 2,
-            turn_id: 21,
-            profile: None,
-            project_slug: None,
-            question: "Continue?".to_string(),
-            kind: QuestionKind::YesNo,
-        });
-        assert!(matches!(
-            rx_b.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(21), ref item, .. } if item.kind == NodePresentationKind::Question)
-        ));
-
-        // Proactive notice -> active unlocked desktop (node-b).
-        router.present(Presentation::Notice {
-            summary: "Brief".to_string(),
-            body: "Daily summary".to_string(),
-            urgency: Urgency::Normal,
-            replaces_id: None,
-        });
-        assert!(matches!(
-            rx_b.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { ref item, .. } if item.title == "Brief")
-        ));
+        // The newer answer of a conversation is the one that matters.
+        router.present(completion(1, 11, 90, false));
+        router.present(notice("Unimportant", Urgency::Low));
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 2);
         assert!(local.take().is_empty());
 
+        let desktop = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        assert_eq!(desktop.titles(2).await, ["answer 20", "answer 11"]);
+        desktop.report(&reg, false).await;
+        router.present(notice("Later", Urgency::Normal));
+        assert_eq!(desktop.titles(3).await.last().unwrap(), "Later");
+        assert_eq!(desktop.titles(3).await.len(), 3);
+        assert_eq!(router.offline_queue_len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn b2_1_cross_device_dismiss_and_all_offline_queue() {
+    async fn a_locked_desktop_gets_it_when_unlocked() {
         let (dir, reg, store) = setup_registry().await;
-        let local = LocalRecorder::new();
-        let router = MultiHostPresenter::new(local.clone(), Arc::clone(&reg));
+        let router = server(&LocalRecorder::new(), &reg);
+        let desktop = FakeDesktop::connect(&reg, &store, "node-a", true).await;
+        router.present(completion(1, 10, 90, false));
+        desktop.report(&reg, true).await;
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 1);
+        assert!(desktop.seen.lock().unwrap().is_empty());
 
-        let (conn_a, mut rx_a) = register_node(&reg, &store, "node-a", true, 0).await;
-        let (conn_b, mut rx_b) = register_node(&reg, &store, "node-b", true, 0).await;
+        desktop.report(&reg, false).await;
+        assert_eq!(desktop.titles(1).await, ["answer 10"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // Cross-device dismiss reaches all nodes and local fallback.
-        router.present(Presentation::DismissThreadQuestion {
-            conversation_id: 77,
-        });
-        for rx in [&mut rx_a, &mut rx_b] {
-            assert!(matches!(
-                rx.try_recv().unwrap(),
-                WsServerFrame::PushEvent { event }
-                    if matches!(*event, PushEvent::Dismiss { conversation_id: 77, .. })
-            ));
-        }
-        assert_eq!(local.take().len(), 1);
-
-        // Both nodes are locked -> long-horizon completion queues into offline_queue.
-        router.record_turn_origin(3, 30, Some("node-a".to_string()));
-        router.present(completion(3, 30, 120, false));
+    #[tokio::test]
+    async fn an_answered_question_is_not_delivered_later() {
+        let (dir, reg, store) = setup_registry().await;
+        let router = server(&LocalRecorder::new(), &reg);
+        router.present(question(1, 10));
+        router.present(question(2, 20));
+        router.present(Presentation::DismissThreadQuestion { conversation_id: 1 });
+        settle(&router).await;
         assert_eq!(router.offline_queue_len(), 1);
 
-        // Unregister both -> fast return from remote origin also queues instead of dropping.
-        reg.unregister("node-a", conn_a).await;
-        reg.unregister("node-b", conn_b).await;
-        router.present(completion(3, 31, 2, false));
-        assert_eq!(router.offline_queue_len(), 2);
-
-        // Queue caps at MAX_OFFLINE_QUEUE_LEN, dropping oldest.
-        for i in 0..MAX_OFFLINE_QUEUE_LEN {
-            router.record_turn_origin(100, 1000 + i as u64, Some("node-a".to_string()));
-            router.present(completion(100, 1000 + i as u64, 90, false));
-        }
-        assert_eq!(router.offline_queue_len(), MAX_OFFLINE_QUEUE_LEN);
-        let drained = router.drain_offline_queue();
-        assert_eq!(drained.len(), MAX_OFFLINE_QUEUE_LEN);
-        assert_eq!(drained.first().unwrap().turn_id, Some(1000));
-        assert_eq!(router.offline_queue_len(), 0);
-
+        let desktop = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        desktop.titles(1).await;
+        settle(&router).await;
+        let seen = desktop.seen.lock().unwrap().clone();
+        assert!(matches!(&seen[..], [Seen::Shown(item)] if item.turn_id == Some(20)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn passthrough_to_local_when_no_nodes_and_no_remote_origin() {
+    async fn a_dismissal_reaches_every_desktop_after_its_question() {
+        let (dir, reg, store) = setup_registry().await;
+        let local = LocalRecorder::new();
+        let router = server(&local, &reg);
+        let active = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        let locked = FakeDesktop::connect(&reg, &store, "node-b", true).await;
+        router.present(question(1, 10));
+        router.present(Presentation::DismissThreadQuestion { conversation_id: 1 });
+        wait_until(|| active.seen.lock().unwrap().len() == 2).await;
+        wait_until(|| locked.seen.lock().unwrap().len() == 1).await;
+        let seen = active.seen.lock().unwrap().clone();
+        assert!(matches!(
+            &seen[..],
+            [Seen::Shown(_), Seen::Dismissed(1, None)]
+        ));
+        assert_eq!(*locked.seen.lock().unwrap(), [Seen::Dismissed(1, None)]);
+        assert_eq!(local.take().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_only_takes_down_what_is_up() {
+        let (dir, reg, store) = setup_registry().await;
+        let router = server(&LocalRecorder::new(), &reg);
+        let desktop = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        router.present(Presentation::Failure {
+            conversation_id: 1,
+            turn_id: 10,
+            reason: FailReason::Cancelled,
+            message: String::new(),
+            profile: None,
+            icons: Vec::new(),
+        });
+        wait_until(|| !desktop.seen.lock().unwrap().is_empty()).await;
+        let seen = desktop.seen.lock().unwrap().clone();
+        assert_eq!(seen, [Seen::Dismissed(1, Some(10))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_desktop_that_cannot_show_it_does_not_swallow_it() {
+        let (dir, reg, store) = setup_registry().await;
+        let router = server(&LocalRecorder::new(), &reg);
+        let broken = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        broken.works.store(false, Ordering::SeqCst);
+        router.present(completion(1, 10, 90, false));
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 1);
+
+        // Another one gets it, although the broken one asked.
+        let other = FakeDesktop::connect(&reg, &store, "node-b", false).await;
+        assert_eq!(other.titles(1).await, ["answer 10"]);
+        router.record_turn_origin(2, 20, Some("node-a".to_string()));
+        router.present(completion(2, 20, 1, false));
+        assert_eq!(other.titles(2).await, ["answer 10", "answer 20"]);
+
+        // Gone for good: the next one waits, and the broken one works again.
+        other.disconnect(&reg).await;
+        router.present(completion(3, 30, 90, false));
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 1);
+        broken.works.store(true, Ordering::SeqCst);
+        broken.report(&reg, false).await;
+        assert_eq!(broken.titles(1).await, ["answer 30"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_so_many_wait_and_not_for_ever() {
+        let (dir, reg, store) = setup_registry().await;
+        let router = server(&LocalRecorder::new(), &reg);
+        let count = MAX_OFFLINE_QUEUE_LEN as u64 + 2;
+        for turn in 1..=count {
+            router.present(completion(turn, turn, 90, false));
+        }
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), MAX_OFFLINE_QUEUE_LEN);
+
+        for queued in router.waiting.lock().unwrap().iter_mut().skip(1) {
+            queued.created_at_ms -= OFFLINE_TTL_MS + 1;
+        }
+        let desktop = FakeDesktop::connect(&reg, &store, "node-a", false).await;
+        assert_eq!(desktop.titles(1).await, ["answer 3"], "the two oldest went");
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 0);
+        assert_eq!(desktop.titles(1).await.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_with_a_desktop_shows_everything_there_without_nodes() {
         let (dir, reg, _store) = setup_registry().await;
         let local = LocalRecorder::new();
-        let router = MultiHostPresenter::new(local.clone(), reg);
-
+        let options = Options {
+            has_own_desktop: true,
+            ..Options::default()
+        };
+        let router =
+            MultiHostPresenter::new(Arc::clone(&local) as Arc<dyn Presenter>, reg, options);
         router.record_turn_origin(9, 90, None);
         router.present(completion(9, 90, 120, false));
-        router.present(Presentation::Notice {
-            summary: "Local".to_string(),
-            body: "Hi".to_string(),
-            urgency: Urgency::Normal,
-            replaces_id: None,
-        });
-        assert_eq!(local.take().len(), 2);
+        router.present(question(9, 91));
+        router.present(notice("Local", Urgency::Normal));
+        assert_eq!(local.take().len(), 3);
+        settle(&router).await;
         assert_eq!(router.offline_queue_len(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn b2_1_proactive_brief_zero_fast_return_and_dismiss_prunes_offline_queue() {
-        let (dir, reg, store) = setup_registry().await;
-        let local = LocalRecorder::new();
-        let router = MultiHostPresenter::new(local.clone(), Arc::clone(&reg));
-
-        let (conn_a, mut rx_a) = register_node(&reg, &store, "node-a", true, 0).await;
-        let (conn_b, mut rx_b) = register_node(&reg, &store, "node-b", false, 3).await;
-
-        // Proactive brief (`fast_return_secs = 0.0`, `origin = None`, completing in 1s)
-        // must route to active unlocked remote desktop `node-b`, NEVER to `local`.
-        router.present(Presentation::ThreadComplete {
-            conversation_id: 50,
-            turn_id: 500,
-            request: "morning brief".to_string(),
-            text: "brief body".to_string(),
-            denied: Vec::new(),
-            profile: None,
-            project_slug: None,
-            widgets: Vec::new(),
-            icons: Vec::new(),
-            elapsed: Duration::from_secs(1),
-            is_voice: false,
-            fast_return_secs: 0.0,
-        });
-        assert!(matches!(
-            rx_b.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(500), ref item, .. } if item.body == "brief body")
-        ));
-        assert!(rx_a.try_recv().is_err());
-        assert!(local.take().is_empty());
-
-        // Detached stream from locked origin `node-a` (`fast_return_secs = 0.0`, `elapsed = 1s`)
-        // also routes to active unlocked desktop `node-b`, not back to locked `node-a`.
-        router.record_turn_origin(51, 501, Some("node-a".to_string()));
-        router.present(Presentation::ThreadComplete {
-            conversation_id: 51,
-            turn_id: 501,
-            request: "detached".to_string(),
-            text: "detached body".to_string(),
-            denied: Vec::new(),
-            profile: None,
-            project_slug: None,
-            widgets: Vec::new(),
-            icons: Vec::new(),
-            elapsed: Duration::from_secs(1),
-            is_voice: false,
-            fast_return_secs: 0.0,
-        });
-        assert!(matches!(
-            rx_b.try_recv().unwrap(),
-            WsServerFrame::PushEvent { event }
-                if matches!(*event, PushEvent::Present { turn_id: Some(501), .. })
-        ));
-        assert!(rx_a.try_recv().is_err());
-
-        // With `node-b` disconnected and only locked `node-a` online, another proactive
-        // brief enters `offline_queue` (NOT `local`), and `DismissThreadQuestion` prunes it.
-        reg.unregister("node-b", conn_b).await;
-        router.present(Presentation::ThreadComplete {
-            conversation_id: 52,
-            turn_id: 502,
-            request: "brief2".to_string(),
-            text: "queued brief".to_string(),
-            denied: Vec::new(),
-            profile: None,
-            project_slug: None,
-            widgets: Vec::new(),
-            icons: Vec::new(),
-            elapsed: Duration::from_secs(1),
-            is_voice: false,
-            fast_return_secs: 0.0,
-        });
-        assert!(local.take().is_empty());
-        assert_eq!(router.offline_queue_len(), 1);
-
-        router.present(Presentation::DismissThreadQuestion {
-            conversation_id: 52,
-        });
-        assert_eq!(router.offline_queue_len(), 0);
-        reg.unregister("node-a", conn_a).await;
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1083,13 +1070,12 @@ mod tests {
     async fn scheduled_and_mobile_origin_push_routing_and_reconnect_replay() {
         let (dir, reg, store) = setup_registry().await;
         let local = LocalRecorder::new();
-        let router = MultiHostPresenter::new(local.clone(), Arc::clone(&reg));
+        let router = server(&local, &reg);
 
         // Online mobile with phone_notify, zero desktop hosts online.
         let (conn_m, mut rx_m) = register_mobile(&reg, &store, "mob-1", true).await;
 
-        // Scheduled ThreadComplete delivers to mobile AND still passes through locally.
-        router.record_schedule_turn(10, 100, "Morning Brief".to_string());
+        // An answer of a schedule goes to the phone and also waits for a desktop.
         router.present(Presentation::ThreadComplete {
             conversation_id: 10,
             turn_id: 100,
@@ -1103,6 +1089,7 @@ mod tests {
             elapsed: Duration::from_secs(1),
             is_voice: false,
             fast_return_secs: 0.0,
+            schedule: Some("Morning Brief".to_string()),
         });
         assert!(matches!(
             rx_m.try_recv().unwrap(),
@@ -1113,14 +1100,15 @@ mod tests {
                         && item.kind == NodePresentationKind::Completion
                         && !item.speak)
         ));
-        assert_eq!(local.take().len(), 1);
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 1);
 
         // Non-turn schedule event (e.g. reminder) delivers to mobile.
-        router.notify_schedule_event(
-            "Reminder: timer-5m".to_string(),
-            "Tea is ready".to_string(),
-            Urgency::Normal,
-        );
+        router.present(Presentation::ScheduleNotice {
+            name: "Reminder: timer-5m".to_string(),
+            body: "Tea is ready".to_string(),
+            failed: false,
+        });
         assert!(matches!(
             rx_m.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
@@ -1146,6 +1134,7 @@ mod tests {
             elapsed: Duration::from_secs(45),
             is_voice: false,
             fast_return_secs: 0.0,
+            schedule: None,
         });
         match rx_m.try_recv().unwrap() {
             WsServerFrame::PushEvent { event } => match *event {
@@ -1181,7 +1170,7 @@ mod tests {
             rx_m.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
                 if matches!(*event, PushEvent::Present { conversation_id: Some(21), turn_id: Some(201), ref item, .. }
-                    if item.title == "Question" && item.body == "Confirm booking?" && item.kind == NodePresentationKind::Question)
+                    if item.title == "Needs your reply" && item.actions.len() == 3 && item.body == "Confirm booking?" && item.kind == NodePresentationKind::Question)
         ));
         assert!(local.take().is_empty());
 
@@ -1208,7 +1197,7 @@ mod tests {
             rx_m.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
                 if matches!(*event, PushEvent::Present { conversation_id: Some(22), turn_id: Some(202), ref item, .. }
-                    if item.title == "Request failed" && item.body == "timed out")
+                    if item.title == "The assistant refused the request" && item.body == "timed out")
         ));
         assert!(local.take().is_empty());
 
@@ -1244,14 +1233,15 @@ mod tests {
             elapsed: Duration::from_secs(10),
             is_voice: false,
             fast_return_secs: 0.0,
+            schedule: None,
         });
 
         // Scheduled event emitted while offline replays on reconnect (earlier ones do NOT duplicate).
-        router.notify_schedule_event(
-            "Reminder: stretch".to_string(),
-            "Stand up!".to_string(),
-            Urgency::Normal,
-        );
+        router.present(Presentation::ScheduleNotice {
+            name: "Reminder: stretch".to_string(),
+            body: "Stand up!".to_string(),
+            failed: false,
+        });
 
         let (_conn_m2, mut rx_m2) = register_mobile(&reg, &store, "mob-1", true).await;
         match rx_m2.try_recv().unwrap() {

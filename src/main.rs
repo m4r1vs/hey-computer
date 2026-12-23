@@ -24,10 +24,11 @@ use hey_computer::browser::{self, BrowserCommand};
 use hey_computer::config::Config;
 use hey_computer::distill::{self, DistillOptions};
 use hey_computer::ipc::{self, NotRunning};
-use hey_computer::present::{self, Urgency};
+use hey_computer::notify::{self, compose};
+use hey_computer::present;
 use hey_computer::protocol::{
     self, Attachment, AttachmentKind, CallerKind, DraftAction, InputSource, MAX_PROMPT_TEXT_BYTES,
-    MAX_REQUEST_LINE, NotifyReleaseAction, Reply, Request, SpeakAction,
+    MAX_REQUEST_LINE, NodeUrgency, NotifyReleaseAction, Reply, Request, SpeakAction,
 };
 use hey_computer::{
     coding, daemon, debug, mcp, memory, mock, node, projects, scheduler, store, transport,
@@ -360,6 +361,19 @@ enum Command {
         #[arg(long, conflicts_with_all = ["copy", "open"])]
         json: bool,
     },
+    /// Show a notification on this machine, for scripts around the assistant.
+    /// Does not ask the daemon.
+    Notify {
+        title: String,
+        #[arg(default_value = "")]
+        body: String,
+        /// How much it should stand out.
+        #[arg(long, value_enum, default_value_t = UrgencyArg::Normal)]
+        urgency: UrgencyArg,
+        /// Icon theme name or path instead of the assistant's icon (Linux only).
+        #[arg(long, value_name = "ICON")]
+        icon: Option<String>,
+    },
     /// Enroll this client with a remote server using a single-use bootstrap token.
     Enroll {
         /// Dashboard/enrollment base URL (defaults to [client].dashboard_url).
@@ -515,6 +529,21 @@ impl SpeakCliAction {
 enum CallerKindArg {
     Claude,
     Agy,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum UrgencyArg {
+    Low,
+    Normal,
+}
+
+impl UrgencyArg {
+    fn into_urgency(self) -> NodeUrgency {
+        match self {
+            Self::Low => NodeUrgency::Low,
+            Self::Normal => NodeUrgency::Normal,
+        }
+    }
 }
 
 impl CallerKindArg {
@@ -1761,6 +1790,22 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 transport::Transport::resolve(&config, cli.socket.as_deref(), cli.remote)?;
             last(&config, &transport, copy, open, lane.into_lane(), json).await
         }
+        Command::Notify {
+            title,
+            body,
+            urgency,
+            icon,
+        } => {
+            let mut notice = compose::notice(&title, &body, urgency.into_urgency());
+            if let Some(icon) = icon {
+                notice.icon = icon;
+            }
+            if let Err(e) = notify::show_once(&config.present, &notice).await {
+                eprintln!("hey-computer: {e}");
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Browser { action } => {
             browser::run_command(&config, action).await?;
             Ok(ExitCode::SUCCESS)
@@ -2358,15 +2403,12 @@ async fn last(
     let Some(answer) = fetched else {
         eprintln!("hey-computer: no answer recorded yet");
         if copy || open {
-            present::notify(
-                &config.present,
+            let notice = compose::notice(
                 "No previous answer",
-                &present::escape_markup("Ask the assistant something first."),
-                Urgency::Normal,
-                5_000,
-                None,
-            )
-            .await;
+                "Ask the assistant something first.",
+                NodeUrgency::Normal,
+            );
+            let _ = notify::show_once(&config.present, &notice).await;
         }
         return Ok(ExitCode::FAILURE);
     };
@@ -4546,15 +4588,8 @@ async fn ask(
                 } else {
                     ("The assistant did not take the request", format!("{e:#}"))
                 };
-                present::notify_error(
-                    &config.present,
-                    summary,
-                    &present::escape_markup(&body),
-                    Urgency::Normal,
-                    8_000,
-                    None,
-                )
-                .await;
+                let error = compose::error(summary, &body);
+                let _ = notify::show_once(&config.present, &error).await;
             }
             return Err(e);
         }

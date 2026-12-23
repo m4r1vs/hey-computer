@@ -27,7 +27,7 @@ use hey_computer::protocol::{
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::generate_self_signed_server_cert;
-use hey_computer::server::routing::MultiHostPresenter;
+use hey_computer::server::routing::{MultiHostPresenter, Options};
 use hey_computer::store::{self, AuditOutcome, DeviceRole, Lane};
 use hey_computer::transport::{self, RemoteClient};
 use tokio::sync::oneshot;
@@ -384,6 +384,16 @@ async fn wait_connected(handle: &mut NodeHandle, target: bool) {
     .expect("timed out waiting for node connection state");
 }
 
+async fn wait_for_queue(router: &MultiHostPresenter, len: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while router.offline_queue_len() != len {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the notification queue");
+}
+
 async fn wait_host_present(srv: &ServerHarness, device_id: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -469,6 +479,7 @@ async fn node_connects_reports_presence_and_replaces_stale_conn() {
                 turn_id: Some(2),
                 kind: NodePresentationKind::Notification,
                 speak: false,
+                ..Default::default()
             },
         },
     ));
@@ -803,6 +814,7 @@ async fn server_to_node_typed_rpcs_and_offline_failure() {
         turn_id: Some(42),
         kind: NodePresentationKind::Notification,
         speak: true,
+        ..Default::default()
     };
     assert!(matches!(
         reg.call_rpc(
@@ -1347,7 +1359,11 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
     .expect("timed out waiting for lock states");
 
     let local = Recorder::new();
-    let router = MultiHostPresenter::new(local.clone(), srv.handles.node_registry());
+    let router = MultiHostPresenter::new(
+        local.clone(),
+        srv.handles.node_registry(),
+        Options::default(),
+    );
 
     // Fast voice return -> routes back to locked origin node-a.
     router.record_turn_origin(1, 10, Some(dev_a.clone()));
@@ -1364,6 +1380,7 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
         elapsed: Duration::from_secs(3),
         is_voice: true,
         fast_return_secs: 30.0,
+        schedule: None,
     });
 
     // Long-horizon completion & runtime question -> unlocked desktop node-b.
@@ -1381,6 +1398,7 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
         elapsed: Duration::from_secs(120),
         is_voice: false,
         fast_return_secs: 30.0,
+        schedule: None,
     });
     router.present(Presentation::ThreadQuestion {
         conversation_id: 2,
@@ -1402,12 +1420,10 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
         }
     })
     .await
-    .expect("timed out waiting for smart-routed PushEvents");
+    .expect("timed out waiting for the notifications");
 
-    assert!(plat_a.presented.lock().unwrap()[0].title.is_empty());
-    assert_eq!(plat_a.presented.lock().unwrap()[0].body, "noon");
-    assert!(plat_b.presented.lock().unwrap()[0].title.is_empty());
-    assert_eq!(plat_b.presented.lock().unwrap()[0].body, "done");
+    assert_eq!(plat_a.presented.lock().unwrap()[0].title, "noon");
+    assert_eq!(plat_b.presented.lock().unwrap()[0].title, "done");
     assert_eq!(
         plat_b.presented.lock().unwrap()[1].kind,
         NodePresentationKind::Question
@@ -1459,11 +1475,9 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
         elapsed: Duration::from_secs(90),
         is_voice: false,
         fast_return_secs: 30.0,
+        schedule: None,
     });
-    assert_eq!(router.offline_queue_len(), 1);
-    let drained = router.drain_offline_queue();
-    assert!(drained[0].item.title.is_empty());
-    assert_eq!(drained[0].item.body, "queued");
+    wait_for_queue(&router, 1).await;
 
     srv.stop().await;
 }
@@ -1982,7 +1996,11 @@ async fn b2_1_proactive_brief_zero_fast_return_routes_to_remote_desktop_or_queue
     .unwrap();
 
     let local = Recorder::new();
-    let router = MultiHostPresenter::new(local.clone(), srv.handles.node_registry());
+    let router = MultiHostPresenter::new(
+        local.clone(),
+        srv.handles.node_registry(),
+        Options::default(),
+    );
 
     // Proactive brief: `fast_return_secs = 0.0`, `origin = None`, completes in 1s.
     // Must route to active unlocked remote desktop `node-b`, NOT `local`.
@@ -1999,6 +2017,7 @@ async fn b2_1_proactive_brief_zero_fast_return_routes_to_remote_desktop_or_queue
         elapsed: Duration::from_secs(1),
         is_voice: false,
         fast_return_secs: 0.0,
+        schedule: None,
     });
 
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2008,7 +2027,7 @@ async fn b2_1_proactive_brief_zero_fast_return_routes_to_remote_desktop_or_queue
     })
     .await
     .expect("proactive brief did not reach active unlocked remote desktop");
-    assert_eq!(plat_b.presented.lock().unwrap()[0].body, "brief summary");
+    assert_eq!(plat_b.presented.lock().unwrap()[0].title, "brief summary");
     assert!(plat_a.presented.lock().unwrap().is_empty());
     assert!(local.items().is_empty());
 
@@ -2036,9 +2055,10 @@ async fn b2_1_proactive_brief_zero_fast_return_routes_to_remote_desktop_or_queue
         elapsed: Duration::from_secs(1),
         is_voice: false,
         fast_return_secs: 0.0,
+        schedule: None,
     });
     assert!(local.items().is_empty());
-    assert_eq!(router.offline_queue_len(), 1);
+    wait_for_queue(&router, 1).await;
 
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();
@@ -2608,7 +2628,7 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
     assert!(reg.list_hosts().is_empty());
     assert_eq!(reg.resolve_host("pixel"), Err(NodeErrorCode::Offline));
     assert_eq!(reg.resolve_host(&mob_id), Err(NodeErrorCode::Offline));
-    assert!(reg.active_unlocked_desktop(None).is_none());
+    assert!(reg.active_unlocked_desktop(&[]).is_none());
     assert!(reg.active_unlocked_coding_desktop(None).is_none());
 
     let mobile = reg.resolve_device(&mob_id).unwrap();
@@ -2669,10 +2689,13 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
         );
     }
 
-    // MultiHostPresenter must pass through locally and never push desktop events to Mobile.
+    // Without a desktop these wait for one. They must never go to a phone that did not ask.
     let local_rec = Arc::new(Recorder::default());
-    let presenter =
-        MultiHostPresenter::new(Arc::clone(&local_rec) as Arc<dyn Presenter>, reg.clone());
+    let presenter = MultiHostPresenter::new(
+        Arc::clone(&local_rec) as Arc<dyn Presenter>,
+        reg.clone(),
+        Options::default(),
+    );
     presenter.present(Presentation::Notice {
         summary: "Desk note".to_string(),
         body: "desktop only".to_string(),
@@ -2690,7 +2713,7 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
     presenter.present(Presentation::DismissThreadQuestion {
         conversation_id: 10,
     });
-    assert_eq!(local_rec.items().len(), 3);
+    wait_for_queue(&presenter, 1).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(200), ws.next())
             .await
@@ -3030,11 +3053,13 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
     .expect("timed out waiting for phone_notify presence");
 
     let local_rec = Arc::new(Recorder::default());
-    let presenter =
-        MultiHostPresenter::new(Arc::clone(&local_rec) as Arc<dyn Presenter>, reg.clone());
+    let presenter = MultiHostPresenter::new(
+        Arc::clone(&local_rec) as Arc<dyn Presenter>,
+        reg.clone(),
+        Options::default(),
+    );
 
     // 1. Online scheduled ThreadComplete + reminder deliver over /v1/ws with zero desktop hosts online.
-    presenter.record_schedule_turn(10, 100, "Morning Brief".to_string());
     presenter.present(Presentation::ThreadComplete {
         conversation_id: 10,
         turn_id: 100,
@@ -3048,6 +3073,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         elapsed: Duration::from_secs(2),
         is_voice: false,
         fast_return_secs: 0.0,
+        schedule: Some("Morning Brief".to_string()),
     });
     let frame1 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -3065,11 +3091,11 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
                 if item.title == "Morning Brief" && item.body == "Today's brief")
     ));
 
-    presenter.notify_schedule_event(
-        "Reminder: timer-5m".to_string(),
-        "Check oven".to_string(),
-        hey_computer::present::Urgency::Normal,
-    );
+    presenter.present(Presentation::ScheduleNotice {
+        name: "Reminder: timer-5m".to_string(),
+        body: "Check oven".to_string(),
+        failed: false,
+    });
     let frame2 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
         .unwrap()
@@ -3101,6 +3127,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         elapsed: Duration::from_secs(12),
         is_voice: false,
         fast_return_secs: 0.0,
+        schedule: None,
     });
     let frame3 = match tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -3140,7 +3167,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         frame4,
         WsServerFrame::PushEvent { event }
             if matches!(*event, PushEvent::Present { conversation_id: Some(21), turn_id: Some(201), ref item, .. }
-                if item.title == "Question" && item.body == "Deploy?")
+                if item.title == "Needs your reply" && item.body == "Deploy?")
     ));
 
     presenter.present(Presentation::DismissThreadQuestion {
@@ -3196,11 +3223,11 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         profile: None,
         icons: Vec::new(),
     });
-    presenter.notify_schedule_event(
-        "Reminder: hydrate".to_string(),
-        "Drink water".to_string(),
-        hey_computer::present::Urgency::Normal,
-    );
+    presenter.present(Presentation::ScheduleNotice {
+        name: "Reminder: hydrate".to_string(),
+        body: "Drink water".to_string(),
+        failed: false,
+    });
 
     let mut ws2 = connect_mobile_ws(&srv, &cert_m).await;
     ws2.send(WsMessage::Text(
@@ -3222,7 +3249,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         replayed1,
         WsServerFrame::PushEvent { event }
             if matches!(*event, PushEvent::Present { conversation_id: Some(31), turn_id: Some(301), ref item, .. }
-                if item.title == "Request failed" && item.body == "Offline boom")
+                if item.title == "The assistant refused the request" && item.body == "Offline boom")
     ));
 
     let replayed2 = match tokio::time::timeout(Duration::from_secs(5), ws2.next())

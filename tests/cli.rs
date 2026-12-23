@@ -2,7 +2,7 @@
 //! refusal of an `ask` must also be a notification.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn scratch(name: &str) -> PathBuf {
@@ -202,6 +202,25 @@ fn last_reports_missing_answer_and_notifies_only_for_copy_and_open() {
         );
     }
 
+    // `notify` shows its arguments, and fails if the notifier does.
+    let _ = std::fs::remove_file(&calls);
+    let notify = |config: &Path| {
+        hc_command()
+            .arg("--config")
+            .arg(config)
+            .args(["notify", "--urgency", "low", "Wake word", "<on>"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .output()
+            .unwrap()
+    };
+    assert!(notify(&config).status.success());
+    let notified = std::fs::read_to_string(&calls).unwrap();
+    assert!(notified.contains("--app-name=Hey Computer --urgency=low"));
+    assert!(notified.trim_end().ends_with("-- Wake word &lt;on&gt;"));
+    let broken = dir.join("broken.toml");
+    std::fs::write(&broken, "[present]\nnotifier = [\"/nonexistent/notify\"]\n").unwrap();
+    assert_eq!(notify(&broken).status.code(), Some(1));
+
     // `--copy` and `--open` together are refused by clap (exit 2).
     let out = hc_command()
         .arg("--config")
@@ -347,7 +366,7 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
     assert!(
         std::fs::read_to_string(&calls)
             .unwrap()
-            .contains("Copied last answer")
+            .contains("Copied hi")
     );
 
     // `--open` disarms HTML and opens the viewer even for a short answer.

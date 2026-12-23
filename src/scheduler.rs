@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::conductor::{AskParams, Handle as ConductorHandle, Sink};
 use crate::config::Config;
 use crate::policy::Policy;
-use crate::present::{Presentation, Presenter, Urgency};
+use crate::present::{Presentation, Presenter};
 use crate::protocol::{Actor, InputSource, Reply};
 use crate::store::{self, FailureDeliver, ScheduleRecord};
 
@@ -941,16 +941,10 @@ async fn execute_job(
                 Ok(stdout) if job.no_agent => {
                     let body = stdout.trim().to_string();
                     if !body.is_empty() {
-                        presenter.notify_schedule_event(
-                            format!("Schedule: {}", job.name),
-                            body.clone(),
-                            Urgency::Normal,
-                        );
-                        presenter.present(Presentation::Notice {
-                            summary: format!("Schedule: {}", job.name),
+                        presenter.present(Presentation::ScheduleNotice {
+                            name: humanize_schedule_name(&job.name),
                             body,
-                            urgency: Urgency::Normal,
-                            replaces_id: None,
+                            failed: false,
                         });
                     }
                     JobOutcome::Ok
@@ -983,16 +977,10 @@ async fn execute_job(
         } else {
             job.prompt.trim().to_string()
         };
-        presenter.notify_schedule_event(
-            format!("Reminder: {}", job.name),
-            body.clone(),
-            Urgency::Normal,
-        );
-        presenter.present(Presentation::Notice {
-            summary: format!("Reminder: {}", job.name),
+        presenter.present(Presentation::ScheduleNotice {
+            name: humanize_schedule_name(&job.name),
             body,
-            urgency: Urgency::Normal,
-            replaces_id: None,
+            failed: false,
         });
         JobOutcome::Ok
     } else {
@@ -1128,11 +1116,6 @@ async fn run_agent_job(
             project_slug,
             ..
         }) => {
-            presenter.record_schedule_turn(
-                conversation_id.unwrap_or(id),
-                id,
-                humanize_schedule_name(&job.name),
-            );
             presenter.present(Presentation::ThreadComplete {
                 conversation_id: conversation_id.unwrap_or(id),
                 turn_id: id,
@@ -1146,6 +1129,7 @@ async fn run_agent_job(
                 elapsed: started.elapsed(),
                 is_voice: false,
                 fast_return_secs: 0.0,
+                schedule: Some(humanize_schedule_name(&job.name)),
             });
             AgentJobResult::Ok
         }
@@ -1187,17 +1171,15 @@ fn route_failure(
             );
             tracing::debug!("schedule #{} failure detail: {message}", job.id);
             if should_notify_failure(consecutive_failures) {
-                let summary = format!("Schedule failed: {}", job.name);
                 let body = if consecutive_failures > 1 {
                     format!("{message} (failure #{consecutive_failures})")
                 } else {
                     message.to_string()
                 };
-                presenter.notify_schedule_event(summary.clone(), body.clone(), Urgency::Normal);
-                presenter.present(Presentation::Error {
-                    summary,
+                presenter.present(Presentation::ScheduleNotice {
+                    name: humanize_schedule_name(&job.name),
                     body,
-                    replaces_id: None,
+                    failed: true,
                 });
             }
         }

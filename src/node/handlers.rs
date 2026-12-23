@@ -2,31 +2,27 @@
 //! metadata-only local audit logging.
 
 use std::collections::BTreeMap;
-#[cfg(not(target_os = "macos"))]
-use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-#[cfg(not(target_os = "macos"))]
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-#[cfg(not(target_os = "macos"))]
-use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::coding::{CodingCli, DiscoveredCodingSession, TakeoverWindowTarget, discovery, jump};
 use crate::config::{
     ClientConfig, CodingConfig, Config, Context as ContextConfig, NodeCapabilitiesConfig,
-    NodeConfig, Speak as SpeakConfig,
+    NodeConfig, Present as PresentConfig, Speak as SpeakConfig,
 };
 use crate::context;
 use crate::node::coding::{NodeCodingPool, discover_node_sessions_blocking};
 use crate::node::{exec, presence};
+use crate::notify::linux::{Display, Timing};
+use crate::notify::{actions, compose, macos};
 use crate::policy::Policy;
 use crate::present;
 use crate::protocol::{
@@ -37,20 +33,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_URL_BYTES: usize = 4096;
 const PLATFORM_CMD_TIMEOUT: Duration = Duration::from_secs(5);
-const COMPLETION_TITLE_TARGET_CHARS: usize = 120;
-const COMPLETION_TITLE_WIGGLE_CHARS: usize = 40;
-const COMPLETION_TITLE_MIN_OMITTED_WORDS: usize = 5;
-const COMPLETION_CLICK_TO_OPEN_BODY: &str = "Click to open";
-#[cfg(not(target_os = "macos"))]
 const SPEAK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(not(target_os = "macos"))]
-const MAX_NOTIFICATION_SLOTS: usize = 64;
-#[cfg(not(target_os = "macos"))]
-const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) const VIEWER_CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const MAX_VIEWER_CONTROL_REPLY_LINE: usize = 64 * 1024;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_VIEWER_VERIFY_GRACE: Duration = Duration::from_millis(150);
 
@@ -599,424 +582,9 @@ fn ok_or_failed(res: Result<(), String>) -> NodeRpcResult {
     }
 }
 
-fn strip_atx_heading(line: &str) -> &str {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len() - trimmed.len();
-    if indent > 3 {
-        return line;
-    }
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return line;
-    }
-    let after = &trimmed[hashes..];
-    if after.is_empty() {
-        return "";
-    }
-    if !after.starts_with([' ', '\t']) {
-        return line;
-    }
-    let inner = after.trim();
-    let without_trailing_hashes = inner.trim_end_matches('#');
-    if without_trailing_hashes.is_empty() {
-        ""
-    } else if without_trailing_hashes.len() < inner.len()
-        && without_trailing_hashes.ends_with([' ', '\t'])
-    {
-        without_trailing_hashes.trim_end()
-    } else {
-        inner
-    }
-}
-
-fn parse_fence_delimiter(line: &str) -> Option<(u8, usize, bool)> {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len() - trimmed.len();
-    if indent > 3 {
-        return None;
-    }
-    let first = match trimmed.as_bytes().first() {
-        Some(&b'`') => b'`',
-        Some(&b'~') => b'~',
-        _ => return None,
-    };
-    let run = trimmed.bytes().take_while(|&b| b == first).count();
-    if run < 3 {
-        return None;
-    }
-    let rest = &trimmed[run..];
-    // CommonMark §4.5: backtick code fences cannot contain backticks in the info string.
-    if first == b'`' && rest.contains('`') {
-        return None;
-    }
-    Some((first, run, rest.trim().is_empty()))
-}
-
-fn normalize_completion_text(raw_text: &str) -> String {
-    let mut flattened = String::with_capacity(raw_text.len());
-    let mut open_fence: Option<(u8, usize)> = None;
-
-    for raw_line in raw_text.lines() {
-        if let Some((marker, run, empty_info)) = parse_fence_delimiter(raw_line) {
-            match open_fence {
-                Some((open_marker, open_run)) => {
-                    if marker == open_marker && run >= open_run && empty_info {
-                        open_fence = None;
-                        continue;
-                    }
-                }
-                None => {
-                    open_fence = Some((marker, run));
-                    continue;
-                }
-            }
-        }
-        let cleaned = if open_fence.is_some() {
-            raw_line
-        } else {
-            strip_atx_heading(raw_line)
-        };
-        if cleaned.trim().is_empty() {
-            continue;
-        }
-        if !flattened.is_empty() {
-            flattened.push(' ');
-        }
-        for ch in cleaned.chars() {
-            if !ch.is_control() || ch.is_whitespace() {
-                flattened.push(ch);
-            }
-        }
-    }
-
-    present::strip_speech_markdown(&flattened)
-}
-
-/// Format an untitled answer completion for desktop notifications:
-///
-/// - Normalizes inline Markdown clutter (bold, italic, backticks, headings,
-///   links) and collapses runs of whitespace/newlines into single spaces.
-/// - Returns `(full_text, None)` (title-only, no body) when the normalized text
-///   fits within `COMPLETION_TITLE_TARGET_CHARS + COMPLETION_TITLE_WIGGLE_CHARS`
-///   or when cutting on a word boundary at `COMPLETION_TITLE_TARGET_CHARS` would
-///   omit fewer than `COMPLETION_TITLE_MIN_OMITTED_WORDS` words or at most
-///   `COMPLETION_TITLE_WIGGLE_CHARS` characters.
-/// - Otherwise trims trailing `,`, `;`, `:`, `.` from the prefix, appends
-///   `"..."`, and returns `(summary, Some("Click to open".to_string()))`.
-pub(crate) fn format_completion_notification(raw_text: &str) -> (String, Option<String>) {
-    let normalized = normalize_completion_text(raw_text);
-    let total_chars = normalized.chars().count();
-    if total_chars <= COMPLETION_TITLE_TARGET_CHARS + COMPLETION_TITLE_WIGGLE_CHARS {
-        return (normalized, None);
-    }
-
-    let words: Vec<&str> = normalized.split_whitespace().collect();
-    let mut prefix = String::new();
-    let mut prefix_chars = 0usize;
-    let mut included_words = 0usize;
-
-    for word in &words {
-        let word_chars = word.chars().count();
-        let sep_chars = usize::from(included_words > 0);
-        if prefix_chars + sep_chars + word_chars <= COMPLETION_TITLE_TARGET_CHARS {
-            if included_words > 0 {
-                prefix.push(' ');
-            }
-            prefix.push_str(word);
-            prefix_chars += sep_chars + word_chars;
-            included_words += 1;
-        } else {
-            break;
-        }
-    }
-
-    if included_words == 0 {
-        let first_word = words.first().copied().unwrap_or("");
-        prefix = first_word
-            .chars()
-            .take(COMPLETION_TITLE_TARGET_CHARS.saturating_sub(3))
-            .collect();
-        let omitted_chars = total_chars.saturating_sub(prefix.chars().count());
-        if omitted_chars <= COMPLETION_TITLE_WIGGLE_CHARS {
-            return (normalized, None);
-        }
-    } else {
-        let omitted_words = words.len().saturating_sub(included_words);
-        let omitted_chars = total_chars.saturating_sub(prefix_chars).saturating_sub(1);
-        if omitted_words < COMPLETION_TITLE_MIN_OMITTED_WORDS
-            || omitted_chars <= COMPLETION_TITLE_WIGGLE_CHARS
-        {
-            return (normalized, None);
-        }
-    }
-
-    let trimmed_prefix =
-        prefix.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '.') || c.is_whitespace());
-    (
-        format!("{trimmed_prefix}..."),
-        Some(COMPLETION_CLICK_TO_OPEN_BODY.to_string()),
-    )
-}
-
-fn resolve_notification_content(item: &NodePresentation) -> (String, Option<String>) {
-    if item.kind == crate::protocol::NodePresentationKind::Completion
-        && item.title.trim().is_empty()
-    {
-        return format_completion_notification(&item.body);
-    }
-    let summary = if item.title.trim().is_empty() {
-        String::new()
-    } else {
-        item.title.clone()
-    };
-    let body = (!item.body.trim().is_empty()).then(|| item.body.clone());
-    (summary, body)
-}
-
-/// Resolve the macOS native viewer control socket path (`<runtime_dir>/viewer.sock`,
-/// e.g. `/tmp/hey-computer-<uid>/viewer.sock` inside the `0700`-verified runtime dir).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn viewer_control_socket_path() -> anyhow::Result<PathBuf> {
-    Ok(crate::ipc::runtime_dir()?.join("viewer.sock"))
-}
-
-/// NDJSON control frame sent from the Host Node to the running native macOS viewer
-/// over `viewer.sock`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ViewerControlRequest {
-    PresentNotification {
-        title: String,
-        body: String,
-        urgency: crate::protocol::NodeUrgency,
-        kind: crate::protocol::NodePresentationKind,
-        conversation_id: Option<u64>,
-        turn_id: Option<u64>,
-    },
-    DismissNotification {
-        conversation_id: Option<u64>,
-        turn_id: Option<u64>,
-    },
-}
-
-/// Single-line JSON reply returned by the viewer control socket (`{"ok":true}`
-/// or `{"ok":false,"error":"..."}`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub(crate) struct ViewerControlReply {
-    pub ok: bool,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// Send one NDJSON control frame to `socket_path` and read one JSON reply line
-/// within `timeout`, refusing symlinked sockets or non-private parent directories.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) async fn send_viewer_control_frame(
-    socket_path: &Path,
-    frame: &ViewerControlRequest,
-    timeout: Duration,
-) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use tokio::io::BufReader;
-    use tokio::net::UnixStream;
-
-    // SAFETY: geteuid cannot fail and touches no memory.
-    let uid = unsafe { libc::geteuid() };
-    if let Some(parent) = socket_path.parent() {
-        let parent_meta = std::fs::symlink_metadata(parent)
-            .map_err(|e| format!("stat viewer control dir {}: {e}", parent.display()))?;
-        if parent_meta.file_type().is_symlink()
-            || !parent_meta.file_type().is_dir()
-            || parent_meta.uid() != uid
-            || (parent_meta.mode() & 0o077) != 0
-        {
-            return Err(format!(
-                "refusing unsafe viewer control directory {}",
-                parent.display()
-            ));
-        }
-    }
-    let sock_meta = std::fs::symlink_metadata(socket_path)
-        .map_err(|e| format!("stat viewer control socket {}: {e}", socket_path.display()))?;
-    if sock_meta.file_type().is_symlink()
-        || !sock_meta.file_type().is_socket()
-        || sock_meta.uid() != uid
-        || (sock_meta.mode() & 0o077) != 0
-    {
-        return Err(format!(
-            "refusing unsafe viewer control socket {}",
-            socket_path.display()
-        ));
-    }
-
-    let mut payload =
-        serde_json::to_vec(frame).map_err(|e| format!("encoding viewer control frame: {e}"))?;
-    payload.push(b'\n');
-
-    let exchange = async {
-        let stream = UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| format!("connecting to {}: {e}", socket_path.display()))?;
-        let (read_half, mut write_half) = stream.into_split();
-        write_half
-            .write_all(&payload)
-            .await
-            .map_err(|e| format!("writing viewer control frame: {e}"))?;
-        write_half
-            .flush()
-            .await
-            .map_err(|e| format!("flushing viewer control frame: {e}"))?;
-
-        let mut reader = BufReader::new(read_half);
-        match crate::lines::read(&mut reader, MAX_VIEWER_CONTROL_REPLY_LINE)
-            .await
-            .map_err(|e| format!("reading viewer control reply: {e}"))?
-        {
-            crate::lines::Line::Text(line) => {
-                let reply: ViewerControlReply = serde_json::from_str(line.trim())
-                    .map_err(|e| format!("decoding viewer control reply: {e}"))?;
-                if reply.ok {
-                    Ok(())
-                } else {
-                    Err(reply
-                        .error
-                        .unwrap_or_else(|| "viewer control rejected request".to_string()))
-                }
-            }
-            crate::lines::Line::Eof => {
-                Err("viewer control socket closed without reply".to_string())
-            }
-            crate::lines::Line::TooLong(n) => {
-                Err(format!("viewer control reply too long ({n} bytes)"))
-            }
-            crate::lines::Line::NotUtf8 => Err("viewer control reply was not UTF-8".to_string()),
-        }
-    };
-
-    tokio::time::timeout(timeout, exchange).await.map_err(|_| {
-        format!(
-            "viewer control socket timed out after {}ms",
-            timeout.as_millis()
-        )
-    })?
-}
-
-/// Try delivering a macOS notification over `viewer.sock` first; if unavailable,
-/// timed out, or rejected, fall back to running `fallback` with safe `osascript` argv.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-async fn present_macos_with_fallback<F, Fut>(
-    item: &NodePresentation,
-    socket_path: Option<&Path>,
-    timeout: Duration,
-    fallback: F,
-) -> Result<(), String>
-where
-    F: FnOnce(Vec<String>) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-{
-    let (summary, body_opt) = resolve_notification_content(item);
-    if let Some(sock) = socket_path {
-        let frame = ViewerControlRequest::PresentNotification {
-            title: summary.clone(),
-            body: body_opt.clone().unwrap_or_default(),
-            urgency: item.urgency,
-            kind: item.kind,
-            conversation_id: item.conversation_id,
-            turn_id: item.turn_id,
-        };
-        match send_viewer_control_frame(sock, &frame, timeout).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                tracing::debug!(
-                    "viewer control socket present handoff unavailable ({err}); falling back to osascript"
-                );
-            }
-        }
-    }
-    let args = build_macos_osascript_notification_args(&summary, body_opt.as_deref());
-    fallback(args).await
-}
-
-/// Best-effort macOS notification dismiss over `viewer.sock` (ignores missing
-/// socket, timeout, or rejection and always returns `Ok(())`).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-async fn dismiss_macos_notification(
-    socket_path: Option<&Path>,
-    conversation_id: u64,
-    turn_id: Option<u64>,
-    timeout: Duration,
-) -> Result<(), String> {
-    if let Some(sock) = socket_path {
-        let frame = ViewerControlRequest::DismissNotification {
-            conversation_id: Some(conversation_id),
-            turn_id,
-        };
-        if let Err(err) = send_viewer_control_frame(sock, &frame, timeout).await {
-            tracing::debug!("viewer control socket dismiss ignored ({err})");
-        }
-    }
-    Ok(())
-}
-
-/// Build `/usr/bin/osascript` argv for a macOS notification passing `summary`
-/// and optional `body` strictly via AppleScript `on run argv` arguments (zero
-/// AppleScript string interpolation).
-///
-/// - When `body` is `Some(body)` and `summary` is non-empty:
-///   `display notification (item 2 of argv) with title (item 1 of argv)` with `[summary, body]`.
-/// - When `body` is `Some(body)` and `summary` is empty/whitespace:
-///   `display notification (item 1 of argv)` with `[body]`.
-/// - When `body` is `None`:
-///   `display notification (item 1 of argv)` with `[summary]` (macOS Notification
-///   Center requires a message string).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn build_macos_osascript_notification_args(
-    summary: &str,
-    body: Option<&str>,
-) -> Vec<String> {
-    let clean_summary: String = summary.chars().filter(|&c| c != '\0').collect();
-    let clean_body: Option<String> = body.map(|b| b.chars().filter(|&c| c != '\0').collect());
-    match clean_body {
-        Some(b) if clean_summary.trim().is_empty() => vec![
-            "-e".to_string(),
-            "on run argv".to_string(),
-            "-e".to_string(),
-            "display notification (item 1 of argv)".to_string(),
-            "-e".to_string(),
-            "end run".to_string(),
-            "--".to_string(),
-            b,
-        ],
-        Some(b) => vec![
-            "-e".to_string(),
-            "on run argv".to_string(),
-            "-e".to_string(),
-            "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
-            "-e".to_string(),
-            "end run".to_string(),
-            "--".to_string(),
-            clean_summary,
-            b,
-        ],
-        None => vec![
-            "-e".to_string(),
-            "on run argv".to_string(),
-            "-e".to_string(),
-            "display notification (item 1 of argv)".to_string(),
-            "-e".to_string(),
-            "end run".to_string(),
-            "--".to_string(),
-            clean_summary,
-        ],
-    }
-}
-
 /// Sanitize `body` using `present`'s speech pipeline and pipe it to the
 /// configured TTS command (`argv`, `{lang}` replaced without shell
 /// interpolation) with a bounded wall-clock timeout.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) async fn run_speak_command(
     argv: &[String],
     body: &str,
@@ -1208,7 +776,6 @@ fn prune_viewer_markdown_files(dir: &Path, keep_path: &Path, max_files: usize) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 async fn spawn_linux_viewer(
     viewer_bin: &Path,
     turn_id: Option<u64>,
@@ -1283,7 +850,6 @@ async fn spawn_linux_viewer(
     Ok(written_file)
 }
 
-#[cfg(not(target_os = "macos"))]
 fn find_systemd_run() -> Option<PathBuf> {
     let has_user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
         || std::env::var_os("XDG_RUNTIME_DIR")
@@ -1309,271 +875,6 @@ fn find_systemd_run() -> Option<PathBuf> {
         }
     }
     None
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum NotificationKey {
-    Conversation(u64),
-    Turn(u64),
-}
-
-#[cfg(not(target_os = "macos"))]
-fn kill_active_pgid(slot: &std::sync::Mutex<Option<i32>>) {
-    if let Ok(mut guard) = slot.lock()
-        && let Some(pgid) = guard.take()
-        && pgid > 1
-        && pgid != unsafe { libc::getpgrp() }
-    {
-        // SAFETY: `process_group(0)` placed the child in its own process group
-        // equal to its PID. Holding `guard` blocks `finish_cleanly` from
-        // reaping the child until `kill` returns, preventing PID-reuse races.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug)]
-struct NotifyWaiterChild {
-    active_pgid: Arc<std::sync::Mutex<Option<i32>>>,
-    child: Option<tokio::process::Child>,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl NotifyWaiterChild {
-    fn new(child: tokio::process::Child) -> Self {
-        let pgid = child
-            .id()
-            .and_then(|pid| i32::try_from(pid).ok())
-            .filter(|&p| p > 1);
-        Self {
-            active_pgid: Arc::new(std::sync::Mutex::new(pgid)),
-            child: Some(child),
-        }
-    }
-
-    async fn finish_cleanly(mut self) -> Option<std::process::ExitStatus> {
-        if let Ok(mut guard) = self.active_pgid.lock() {
-            guard.take();
-        }
-        if let Some(mut child) = self.child.take() {
-            child.wait().await.ok()
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Drop for NotifyWaiterChild {
-    fn drop(&mut self) {
-        kill_active_pgid(&self.active_pgid);
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = child.wait().await;
-                });
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug)]
-struct NotifyWaiterHandle {
-    abort_handle: AbortHandle,
-    active_pgid: Arc<std::sync::Mutex<Option<i32>>>,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl NotifyWaiterHandle {
-    fn cancel(self) {
-        kill_active_pgid(&self.active_pgid);
-        self.abort_handle.abort();
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug)]
-struct NotificationSlot {
-    notif_id: Option<u32>,
-    waiter: Option<NotifyWaiterHandle>,
-    generation: u64,
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug, Default)]
-struct NotificationSlotMap {
-    slots: HashMap<NotificationKey, NotificationSlot>,
-    order: VecDeque<NotificationKey>,
-    next_generation: u64,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl NotificationSlotMap {
-    fn take_for_replacement(&mut self, key: NotificationKey) -> Option<u32> {
-        self.remove_and_cancel(key)
-    }
-
-    fn insert(
-        &mut self,
-        key: NotificationKey,
-        notif_id: Option<u32>,
-        waiter: Option<NotifyWaiterHandle>,
-    ) -> u64 {
-        if let Some(old) = self.slots.remove(&key) {
-            if let Some(w) = old.waiter {
-                w.cancel();
-            }
-            self.order.retain(|k| *k != key);
-        }
-        while self.slots.len() >= MAX_NOTIFICATION_SLOTS {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.slots.remove(&oldest)
-                && let Some(w) = evicted.waiter
-            {
-                w.cancel();
-            }
-        }
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let generation = self.next_generation;
-        self.slots.insert(
-            key,
-            NotificationSlot {
-                notif_id,
-                waiter,
-                generation,
-            },
-        );
-        self.order.push_back(key);
-        generation
-    }
-
-    /// Attach a waiter handle strictly if `key` is still occupied by `expected_gen`.
-    /// If another notification already replaced `key` with a newer generation,
-    /// cancels the superseded waiter immediately; if the waiter already exited
-    /// naturally and removed its own slot, leaves the map untouched.
-    fn set_waiter_if_generation(
-        &mut self,
-        key: NotificationKey,
-        expected_gen: u64,
-        waiter: NotifyWaiterHandle,
-    ) {
-        match self.slots.get_mut(&key) {
-            Some(slot) if slot.generation == expected_gen => {
-                if let Some(old) = slot.waiter.replace(waiter) {
-                    old.cancel();
-                }
-            }
-            Some(_) => {
-                waiter.cancel();
-            }
-            None => {}
-        }
-    }
-
-    /// Remove a slot on natural waiter exit strictly if its generation still
-    /// matches `expected_gen`, so a later notification does not send a stale
-    /// `--replace-id` while never clobbering a newer replacement notification.
-    fn remove_if_generation(&mut self, key: NotificationKey, expected_gen: u64) {
-        if self
-            .slots
-            .get(&key)
-            .is_some_and(|slot| slot.generation == expected_gen)
-        {
-            self.slots.remove(&key);
-            self.order.retain(|k| *k != key);
-        }
-    }
-
-    fn remove_and_cancel(&mut self, key: NotificationKey) -> Option<u32> {
-        self.order.retain(|k| *k != key);
-        let slot = self.slots.remove(&key)?;
-        if let Some(w) = slot.waiter {
-            w.cancel();
-        }
-        slot.notif_id.filter(|&id| id > 0)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-struct NotificationSlotExitGuard {
-    notifications: Arc<std::sync::Mutex<NotificationSlotMap>>,
-    key: NotificationKey,
-    generation: u64,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Drop for NotificationSlotExitGuard {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.notifications.lock() {
-            map.remove_if_generation(self.key, self.generation);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl Drop for NotificationSlotMap {
-    fn drop(&mut self) {
-        for (_, slot) in self.slots.drain() {
-            if let Some(w) = slot.waiter {
-                w.cancel();
-            }
-        }
-        self.order.clear();
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn build_linux_notify_args(
-    item: &NodePresentation,
-    replaces: Option<u32>,
-    with_open_action: bool,
-) -> Vec<String> {
-    let urgency = match item.urgency {
-        crate::protocol::NodeUrgency::Low => "--urgency=low",
-        crate::protocol::NodeUrgency::Normal => "--urgency=normal",
-    };
-    let (summary, body_opt) = resolve_notification_content(item);
-
-    let mut args = vec![
-        "--app-name=Hey Computer".to_string(),
-        urgency.to_string(),
-        "--hint=boolean:x-hey-computer:true".to_string(),
-        "--print-id".to_string(),
-    ];
-    if let Some(id) = replaces.filter(|&id| id > 0) {
-        args.push(format!("--replace-id={id}"));
-    }
-    if with_open_action {
-        args.push("--action=default=Open".to_string());
-    }
-    args.push("--".to_string());
-    args.push(summary);
-    if let Some(body) = body_opt {
-        args.push(present::escape_markup(&body));
-    }
-    args
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn build_linux_dismiss_args(notif_id: u32) -> Vec<String> {
-    vec![
-        "--app-name=Hey Computer".to_string(),
-        format!("--replace-id={notif_id}"),
-        "--urgency=low".to_string(),
-        "--expire-time=1".to_string(),
-        "--hint=boolean:x-hey-computer:true".to_string(),
-        "--hint=boolean:transient:true".to_string(),
-        "--".to_string(),
-        String::new(),
-        String::new(),
-    ]
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1719,26 +1020,19 @@ async fn open_macos_viewer_with(
 /// Default workstation platform implementation using standard desktop tools.
 #[derive(Debug, Clone)]
 pub struct SystemNodePlatform {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     speak_cmd: Vec<String>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     speak_config: Option<SpeakConfig>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     present_viewer_cmd: Vec<String>,
+    /// How this machine shows notifications, copies and replies.
+    present_config: PresentConfig,
     allow_present: bool,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     allow_tts: bool,
-    #[cfg(not(target_os = "macos"))]
     allow_open_viewer: bool,
-    #[cfg(not(target_os = "macos"))]
-    notify_bin: PathBuf,
-    #[cfg(not(target_os = "macos"))]
     viewer_bin_override: Option<PathBuf>,
-    #[cfg(not(target_os = "macos"))]
     use_systemd_run: bool,
-    #[cfg(not(target_os = "macos"))]
-    notifications: Arc<std::sync::Mutex<NotificationSlotMap>>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    /// Started with the first notification, because it needs a running runtime.
+    display: Arc<OnceLock<Display>>,
     tts_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1755,18 +1049,13 @@ impl SystemNodePlatform {
             speak_cmd,
             speak_config: None,
             present_viewer_cmd: Vec::new(),
+            present_config: PresentConfig::default(),
             allow_present: true,
             allow_tts: true,
-            #[cfg(not(target_os = "macos"))]
             allow_open_viewer: true,
-            #[cfg(not(target_os = "macos"))]
-            notify_bin: PathBuf::from("notify-send"),
-            #[cfg(not(target_os = "macos"))]
             viewer_bin_override: None,
-            #[cfg(not(target_os = "macos"))]
             use_systemd_run: true,
-            #[cfg(not(target_os = "macos"))]
-            notifications: Arc::new(std::sync::Mutex::new(NotificationSlotMap::default())),
+            display: Arc::new(OnceLock::new()),
             tts_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -1788,22 +1077,19 @@ impl SystemNodePlatform {
         plat.present_viewer_cmd = config.present.viewer.clone();
         plat.allow_present = config.node.capabilities.present;
         plat.allow_tts = config.node.capabilities.tts;
-        #[cfg(not(target_os = "macos"))]
-        {
-            plat.allow_open_viewer = config.node.capabilities.open_viewer;
-        }
+        plat.allow_open_viewer = config.node.capabilities.open_viewer;
+        plat.present_config = config.present.clone();
         plat
     }
 
-    #[cfg(all(test, not(target_os = "macos")))]
+    #[cfg(test)]
     fn with_test_bins(mut self, notify_bin: PathBuf, viewer_bin: PathBuf) -> Self {
-        self.notify_bin = notify_bin;
+        self.present_config.notifier = vec![notify_bin.to_string_lossy().into_owned()];
         self.viewer_bin_override = Some(viewer_bin);
         self.use_systemd_run = false;
         self
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn resolve_linux_viewer_bin(&self) -> PathBuf {
         if let Some(ref custom) = self.viewer_bin_override {
             return custom.clone();
@@ -1815,7 +1101,71 @@ impl SystemNodePlatform {
             .unwrap_or_else(|| PathBuf::from("hey-computer-viewer"))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    fn display(&self) -> &Display {
+        self.display.get_or_init(|| {
+            let opener = self.allow_open_viewer.then(|| self.linux_viewer_opener());
+            let context = actions::Context {
+                config: self.present_config.clone(),
+                // The host node's own socket, which passes answers on to the server.
+                socket: None,
+                opener,
+            };
+            Display::spawn(context, Timing::default())
+        })
+    }
+
+    fn linux_viewer_opener(&self) -> actions::Opener {
+        let viewer = self.resolve_linux_viewer_bin();
+        let use_systemd_run = self.use_systemd_run;
+        Arc::new(move |open: actions::Open| {
+            let viewer = viewer.clone();
+            Box::pin(async move {
+                let item = &open.notification.item;
+                let systemd_run = use_systemd_run.then(find_systemd_run).flatten();
+                let opened = spawn_linux_viewer(
+                    &viewer,
+                    item.turn_id,
+                    item.full_text(),
+                    open.focus_composer,
+                    None,
+                    systemd_run.as_deref(),
+                );
+                if let Err(e) = opened.await {
+                    tracing::warn!(
+                        turn_id = item.turn_id,
+                        "opening the viewer from a notification failed: {e}"
+                    );
+                }
+            })
+        })
+    }
+
+    async fn present_linux(&self, item: NodePresentation) -> Result<(), String> {
+        let item = compose::complete_legacy(item);
+        let speech = (item.speak && self.allow_tts).then(|| item.full_text().to_string());
+        self.display().show(item.into()).await?;
+        if let Some(text) = speech {
+            self.speak_in_background(text);
+        }
+        Ok(())
+    }
+
+    fn speak_in_background(&self, text: String) {
+        let (argv, pronunciations) = self.resolve_speak_argv_for_body(&text);
+        if argv.is_empty() {
+            return;
+        }
+        let tts_lock = Arc::clone(&self.tts_lock);
+        tokio::spawn(async move {
+            let _guard = tts_lock.lock().await;
+            if let Err(e) =
+                run_speak_command(&argv, &text, &pronunciations, SPEAK_CMD_TIMEOUT).await
+            {
+                tracing::debug!("host node async TTS failed: {e}");
+            }
+        });
+    }
+
     fn resolve_speak_argv_for_body(&self, body: &str) -> (Vec<String>, BTreeMap<String, String>) {
         if let Some(ref sc) = self.speak_config {
             let sentences = present::prepare_document_for_speech(body);
@@ -1836,7 +1186,15 @@ impl NodePlatform for SystemNodePlatform {
         cfg: &'a NodeConfig,
         client_cfg: &'a ClientConfig,
     ) -> BoxFuture<'a, NodePresence> {
-        Box::pin(presence::collect_presence(cfg, client_cfg))
+        Box::pin(async move {
+            let mut presence = presence::collect_presence(cfg, client_cfg).await;
+            // Without the app nothing would show here, so let the server pick
+            // another device.
+            if cfg!(target_os = "macos") && presence.capabilities.present {
+                presence.capabilities.present = macos::available().await;
+            }
+            presence
+        })
     }
 
     fn gather_context<'a>(
@@ -1858,263 +1216,13 @@ impl NodePlatform for SystemNodePlatform {
             });
         }
 
-        #[cfg(target_os = "macos")]
-        {
-            Box::pin(async move {
-                let sock = viewer_control_socket_path().ok();
-                present_macos_with_fallback(
-                    &item,
-                    sock.as_deref(),
-                    VIEWER_CONTROL_TIMEOUT,
-                    |args| async move {
-                        let mut child = Command::new("/usr/bin/osascript")
-                            .args(&args)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true)
-                            .spawn()
-                            .map_err(|e| format!("osascript failed to spawn: {e}"))?;
-                        let status = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, child.wait())
-                            .await
-                            .map_err(|_| "osascript timed out after 5s".to_string())?
-                            .map_err(|e| format!("osascript failed: {e}"))?;
-                        if status.success() {
-                            Ok(())
-                        } else {
-                            Err(format!("osascript exited with {status}"))
-                        }
-                    },
-                )
-                .await
-            })
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let speak_task = if item.speak && self.allow_tts {
-                let (argv, pronunciations) = self.resolve_speak_argv_for_body(&item.body);
-                if !argv.is_empty() {
-                    Some((argv, pronunciations, item.body.clone()))
-                } else {
-                    None
-                }
+        Box::pin(async move {
+            if cfg!(target_os = "macos") {
+                macos::show(&item).await
             } else {
-                None
-            };
-            let open_turn_id = item.turn_id.filter(|_| self.allow_open_viewer);
-            let slot_key = item
-                .conversation_id
-                .map(NotificationKey::Conversation)
-                .or_else(|| open_turn_id.map(NotificationKey::Turn));
-            let notify_bin = self.notify_bin.clone();
-            let viewer_bin = self.resolve_linux_viewer_bin();
-            let use_systemd_run = self.use_systemd_run;
-            let notifications = Arc::clone(&self.notifications);
-            let tts_lock = Arc::clone(&self.tts_lock);
-
-            Box::pin(async move {
-                let replaces = slot_key.and_then(|key| {
-                    let prev = notifications
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.take_for_replacement(key));
-                    matches!(key, NotificationKey::Conversation(_))
-                        .then_some(prev)
-                        .flatten()
-                });
-                let args = build_linux_notify_args(&item, replaces, open_turn_id.is_some());
-
-                if let Some(tid) = open_turn_id {
-                    let mut child = Command::new(&notify_bin)
-                        .args(&args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .process_group(0)
-                        .kill_on_drop(true)
-                        .spawn()
-                        .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
-                    let stdout = child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| "notify-send stdout unavailable".to_string())?;
-                    let waiter_child = NotifyWaiterChild::new(child);
-                    let mut lines = BufReader::new(stdout).lines();
-
-                    let first_line =
-                        match tokio::time::timeout(PLATFORM_CMD_TIMEOUT, lines.next_line()).await {
-                            Ok(Ok(line)) => line,
-                            Ok(Err(e)) => {
-                                return Err(format!("reading notify-send output failed: {e}"));
-                            }
-                            Err(_) => {
-                                return Err("notify-send timed out after 5s".to_string());
-                            }
-                        };
-
-                    match first_line {
-                        None => {
-                            let status = tokio::time::timeout(
-                                PLATFORM_CMD_TIMEOUT,
-                                waiter_child.finish_cleanly(),
-                            )
-                            .await
-                            .map_err(|_| "notify-send timed out after 5s".to_string())?;
-                            if let Some(st) = status
-                                && !st.success()
-                            {
-                                return Err(format!("notify-send exited with {st}"));
-                            }
-                        }
-                        Some(first) => {
-                            let first_trimmed = first.trim();
-                            let notif_id = first_trimmed.parse::<u32>().ok().filter(|&id| id > 0);
-                            let preselected =
-                                notif_id.is_none() && matches!(first_trimmed, "default" | "open");
-                            let active_pgid = Arc::clone(&waiter_child.active_pgid);
-                            let registered_slot = slot_key.and_then(|key| {
-                                notifications
-                                    .lock()
-                                    .ok()
-                                    .map(|mut map| (key, map.insert(key, notif_id, None)))
-                            });
-                            let exit_guard = registered_slot.map(|(key, generation)| {
-                                NotificationSlotExitGuard {
-                                    notifications: Arc::clone(&notifications),
-                                    key,
-                                    generation,
-                                }
-                            });
-
-                            let handle = tokio::spawn(async move {
-                                let _slot_exit_guard = exit_guard;
-                                let clicked = if preselected {
-                                    let _ = waiter_child.finish_cleanly().await;
-                                    true
-                                } else {
-                                    let deadline =
-                                        tokio::time::Instant::now() + ACTION_WAIT_TIMEOUT;
-                                    let mut matched = false;
-                                    loop {
-                                        let next = tokio::select! {
-                                            res = lines.next_line() => match res {
-                                                Ok(Some(line)) => line,
-                                                Ok(None) | Err(_) => break,
-                                            },
-                                            () = tokio::time::sleep_until(deadline) => {
-                                                // Dropping waiter_child kills the hanging notify-send process group.
-                                                return;
-                                            }
-                                        };
-                                        let trimmed = next.trim();
-                                        if trimmed == "default" || trimmed == "open" {
-                                            matched = true;
-                                            break;
-                                        }
-                                    }
-                                    let _ = waiter_child.finish_cleanly().await;
-                                    matched
-                                };
-
-                                if clicked {
-                                    let sd_run = if use_systemd_run {
-                                        find_systemd_run()
-                                    } else {
-                                        None
-                                    };
-                                    if let Err(e) = spawn_linux_viewer(
-                                        &viewer_bin,
-                                        Some(tid),
-                                        "",
-                                        false,
-                                        None,
-                                        sd_run.as_deref(),
-                                    )
-                                    .await
-                                    {
-                                        tracing::debug!(
-                                            turn_id = tid,
-                                            "opening viewer from notification click failed: {e}"
-                                        );
-                                    }
-                                }
-                            });
-
-                            if let Some((key, generation)) = registered_slot
-                                && let Ok(mut map) = notifications.lock()
-                            {
-                                map.set_waiter_if_generation(
-                                    key,
-                                    generation,
-                                    NotifyWaiterHandle {
-                                        abort_handle: handle.abort_handle(),
-                                        active_pgid,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    let mut child = Command::new(&notify_bin)
-                        .args(&args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .process_group(0)
-                        .kill_on_drop(true)
-                        .spawn()
-                        .map_err(|e| format!("notify-send failed to spawn: {e}"))?;
-                    let stdout = child.stdout.take();
-                    let waiter_child = NotifyWaiterChild::new(child);
-
-                    let (first_line, status) = tokio::time::timeout(PLATFORM_CMD_TIMEOUT, async {
-                        let line = match stdout {
-                            Some(out) => {
-                                BufReader::new(out).lines().next_line().await.ok().flatten()
-                            }
-                            None => None,
-                        };
-                        let st = waiter_child.finish_cleanly().await;
-                        (line, st)
-                    })
-                    .await
-                    .map_err(|_| "notify-send timed out after 5s".to_string())?;
-
-                    match status {
-                        Some(st) if st.success() => {}
-                        Some(st) => return Err(format!("notify-send exited with {st}")),
-                        None => return Err("notify-send wait failed".to_string()),
-                    }
-                    let notif_id = first_line
-                        .as_deref()
-                        .and_then(|l| l.trim().parse::<u32>().ok())
-                        .filter(|&id| id > 0);
-                    if let (Some(key), Some(id)) = (slot_key, notif_id)
-                        && let Ok(mut map) = notifications.lock()
-                    {
-                        map.insert(key, Some(id), None);
-                    }
-                }
-
-                if let Some((argv, pronunciations, spoken_body)) = speak_task {
-                    tokio::spawn(async move {
-                        let _guard = tts_lock.lock().await;
-                        if let Err(e) = run_speak_command(
-                            &argv,
-                            &spoken_body,
-                            &pronunciations,
-                            SPEAK_CMD_TIMEOUT,
-                        )
-                        .await
-                        {
-                            tracing::debug!("host node async TTS failed: {e}");
-                        }
-                    });
-                }
-                Ok(())
-            })
-        }
+                self.present_linux(item).await
+            }
+        })
     }
 
     fn dismiss_notification<'a>(
@@ -2123,57 +1231,15 @@ impl NodePlatform for SystemNodePlatform {
         turn_id: Option<u64>,
         _reason: String,
     ) -> BoxFuture<'a, Result<(), String>> {
-        #[cfg(target_os = "macos")]
-        {
-            Box::pin(async move {
-                let sock = viewer_control_socket_path().ok();
-                dismiss_macos_notification(
-                    sock.as_deref(),
-                    conversation_id,
-                    turn_id,
-                    VIEWER_CONTROL_TIMEOUT,
-                )
-                .await
-            })
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let notify_bin = self.notify_bin.clone();
-            let notifications = Arc::clone(&self.notifications);
-            Box::pin(async move {
-                let notif_id = notifications.lock().ok().and_then(|mut map| {
-                    let conv_id =
-                        map.remove_and_cancel(NotificationKey::Conversation(conversation_id));
-                    let turn_nid =
-                        turn_id.and_then(|tid| map.remove_and_cancel(NotificationKey::Turn(tid)));
-                    conv_id.or(turn_nid)
-                });
-                let Some(id) = notif_id else {
-                    return Ok(());
-                };
-                let args = build_linux_dismiss_args(id);
-                let child = Command::new(&notify_bin)
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| format!("notify-send dismiss failed to spawn: {e}"))?;
-                let waiter_child = NotifyWaiterChild::new(child);
-                let status =
-                    tokio::time::timeout(PLATFORM_CMD_TIMEOUT, waiter_child.finish_cleanly())
-                        .await
-                        .map_err(|_| "notify-send dismiss timed out after 5s".to_string())?;
-                match status {
-                    Some(st) if st.success() => Ok(()),
-                    Some(st) => Err(format!("notify-send dismiss exited with {st}")),
-                    None => Err("notify-send dismiss wait failed".to_string()),
-                }
-            })
-        }
+        Box::pin(async move {
+            if cfg!(target_os = "macos") {
+                macos::dismiss(conversation_id, turn_id).await;
+                Ok(())
+            } else {
+                let dismissal = compose::dismissal(conversation_id, turn_id);
+                self.display().show(dismissal).await.map(|_| ())
+            }
+        })
     }
 
     fn clipboard_copy<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), String>> {
@@ -2389,187 +1455,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn macos_osascript_notification_passes_strings_via_argv_without_interpolation() {
-        let evil_title = "Alert\" & (do shell script \"id\") & \"";
-        let evil_body = "Line1\0Line2 \"quoted\" \\backslash\\";
-        let args = build_macos_osascript_notification_args(evil_title, Some(evil_body));
-        assert_eq!(
-            &args[..7],
-            &[
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-            ]
-        );
-        assert_eq!(args[7], evil_title);
-        assert_eq!(args[8], "Line1Line2 \"quoted\" \\backslash\\");
-
-        // Empty or whitespace-only title with body omits `with title` and passes 1 argv item.
-        for empty_title in ["", "   \t "] {
-            let titleless = build_macos_osascript_notification_args(empty_title, Some(evil_body));
-            assert_eq!(
-                titleless,
-                vec![
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    "Line1Line2 \"quoted\" \\backslash\\",
-                ]
-            );
-        }
-
-        // Title-only completion (`body = None`) passes `[summary]` via 1 argv item.
-        let short_only =
-            build_macos_osascript_notification_args("Paused Spotify on workstation.", None);
-        assert_eq!(
-            short_only,
-            vec![
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                "Paused Spotify on workstation.",
-            ]
-        );
-
-        // Long completion (`body = Some("Click to open")`) passes `[summary, "Click to open"]`.
-        let long_summary = "Finished deploying all staged services across the cluster...";
-        let long_args =
-            build_macos_osascript_notification_args(long_summary, Some("Click to open"));
-        assert_eq!(
-            long_args,
-            vec![
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                long_summary,
-                "Click to open",
-            ]
-        );
-    }
-
-    #[test]
-    fn format_completion_notification_handles_short_wiggle_long_and_markdown() {
-        // 1. Short plain answer -> title-only, no body.
-        assert_eq!(
-            format_completion_notification("Paused Spotify on workstation."),
-            ("Paused Spotify on workstation.".to_string(), None)
-        );
-
-        // 2. Markdown clutter is flattened, raw `<` / `&` stay unescaped, `#42` & `# C#` preserved.
-        let md = "# Status Update ##\n\nAll **unit tests** & *checks* passed for `foo_bar` in #42 — see [docs](https://example.com/docs).\n```sh\necho <ok>\n```\n";
-        assert_eq!(
-            format_completion_notification(md),
-            (
-                "Status Update All unit tests & checks passed for foo_bar in #42 — see docs. echo <ok>"
-                    .to_string(),
-                None
-            )
-        );
-        assert_eq!(
-            format_completion_notification("# C#\nReady."),
-            ("C# Ready.".to_string(), None)
-        );
-
-        // 3. Wiggle room: 135-char and 150-char answers where cutting at 120 would chop 3-4 words
-        // stay intact as title-only (NOT cut off).
-        let borderline_135 = "Completed the background cache refresh across all primary storage nodes and verified checksum consistency for every active partition now.";
-        assert!((130..=145).contains(&borderline_135.chars().count()));
-        assert_eq!(
-            format_completion_notification(borderline_135),
-            (borderline_135.to_string(), None)
-        );
-
-        let borderline_150 = "Finished syncing the project repositories, rebuilt the local search index from scratch, and verified that all scheduled jobs remain healthy and ready.";
-        assert!((145..=160).contains(&borderline_150.chars().count()));
-        assert_eq!(
-            format_completion_notification(borderline_150),
-            (borderline_150.to_string(), None)
-        );
-
-        // 4. Wiggle room: > 160 chars total, but cutting at 120 omits fewer than 5 words (< MIN_OMITTED_WORDS).
-        let four_long_trailing_words = format!(
-            "{} configuration synchronization verification observability",
-            "word ".repeat(23).trim()
-        );
-        assert!(four_long_trailing_words.chars().count() > 160);
-        assert_eq!(
-            format_completion_notification(&four_long_trailing_words),
-            (four_long_trailing_words, None)
-        );
-
-        // 5. Wiggle room: 161 chars with exact 120-char prefix and 40-char remaining tail
-        // (`omitted_chars == 40 <= COMPLETION_TITLE_WIGGLE_CHARS`).
-        let exact_wiggle = format!(
-            "{} a1 b2 c3 d4 e5 f6 g7 h8 i9 j0 k1 l2 m345",
-            "a".repeat(120)
-        );
-        assert_eq!(exact_wiggle.chars().count(), 161);
-        assert_eq!(
-            format_completion_notification(&exact_wiggle),
-            (exact_wiggle, None)
-        );
-
-        // 6. Long answer (> 250 chars, 40+ words) with punctuation right at the cut boundary
-        // -> clean word-boundary prefix without trailing `....` or `,...`, plus `Click to open`.
-        let long_answer = "The overnight backup pipeline finished processing every database snapshot across the primary cluster, and every integrity check succeeded cleanly. \
-After verifying the manifest hashes against the archive store, the cleanup job pruned fourteen expired daily snapshots to reclaim forty gigabytes of disk space while preserving all weekly and monthly retention points for audit compliance.";
-        assert!(long_answer.chars().count() > 250);
-        assert!(long_answer.split_whitespace().count() >= 40);
-        let (summary, body) = format_completion_notification(long_answer);
-        assert_eq!(body.as_deref(), Some("Click to open"));
-        assert!(summary.ends_with("..."), "got summary: {summary:?}");
-        assert!(
-            !summary.ends_with("....")
-                && !summary.ends_with(",...")
-                && !summary.ends_with(";...")
-                && !summary.ends_with(":..."),
-            "trailing punctuation must be trimmed before ellipsis: {summary:?}"
-        );
-        let stem = summary.strip_suffix("...").unwrap();
-        assert!(stem.chars().count() <= COMPLETION_TITLE_TARGET_CHARS);
-        assert!(
-            long_answer.starts_with(stem),
-            "summary stem must be a clean prefix of normalized text: {stem:?}"
-        );
-
-        // Explicit punctuation trim check right at 120 chars.
-        let punct_at_cut = format!(
-            "{} trailing, {}",
-            "alpha ".repeat(18).trim(),
-            "more words follow here to push well past the wiggle room threshold easily today"
-        );
-        let (punct_summary, punct_body) = format_completion_notification(&punct_at_cut);
-        assert_eq!(punct_body.as_deref(), Some("Click to open"));
-        assert!(
-            punct_summary.ends_with("trailing..."),
-            "got {punct_summary:?}"
-        );
-
-        // 7. Single giant multi-byte UTF-8 first word (> 160 chars) truncates on char boundary.
-        let giant_utf8 = format!("{}…", "ä".repeat(175));
-        let (utf8_summary, utf8_body) = format_completion_notification(&giant_utf8);
-        assert_eq!(utf8_body.as_deref(), Some("Click to open"));
-        assert!(utf8_summary.ends_with("..."));
-        assert_eq!(utf8_summary.chars().count(), COMPLETION_TITLE_TARGET_CHARS);
-    }
-
     #[tokio::test]
     async fn run_speak_command_pipes_sanitized_text_and_substitutes_lang() {
         let dir = std::env::temp_dir().join(format!("hc-node-speak-{}", std::process::id()));
@@ -2728,6 +1613,7 @@ After verifying the manifest hashes against the archive store, the cleanup job p
             turn_id: Some(2),
             kind: crate::protocol::NodePresentationKind::Completion,
             speak: true,
+            ..Default::default()
         }
     }
 
@@ -2939,7 +1825,6 @@ After verifying the manifest hashes against the archive store, the cleanup job p
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn linux_present_short_completion_passes_title_only_raw_summary_and_click_opens_viewer() {
         use std::os::unix::fs::PermissionsExt;
@@ -2996,10 +1881,11 @@ printf 'default\n'
             turn_id: Some(77),
             kind: crate::protocol::NodePresentationKind::Completion,
             speak: false,
+            ..Default::default()
         };
 
         let started = std::time::Instant::now();
-        platform.present(item).await.unwrap();
+        platform.present_linux(item).await.unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "present() must return promptly after reading notif_id without blocking on click"
@@ -3013,11 +1899,14 @@ printf 'default\n'
             vec![
                 "ARG:--app-name=Hey Computer",
                 "ARG:--urgency=normal",
-                "ARG:--hint=boolean:x-hey-computer:true",
                 "ARG:--print-id",
+                "ARG:--action=reply=Reply",
+                "ARG:--action=copy=Copy",
                 "ARG:--action=default=Open",
+                "ARG:--action=open=Open",
                 "ARG:--",
                 "ARG:Check <b> & done",
+                "ARG:",
             ]
         );
         assert!(
@@ -3042,248 +1931,6 @@ printf 'default\n'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp_private_socket_dir(tag: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let name = format!("hc-{tag}-{:08x}", rand::random::<u32>());
-        let tmp = std::env::temp_dir();
-        let dir = if tmp.as_os_str().len() + name.len() + 24 > 96 {
-            let short = PathBuf::from("/tmp").join(&name);
-            if std::fs::create_dir_all(&short).is_ok() {
-                short
-            } else {
-                let fallback = tmp.join(&name);
-                let _ = std::fs::remove_dir_all(&fallback);
-                std::fs::create_dir_all(&fallback).unwrap();
-                fallback
-            }
-        } else {
-            let candidate = tmp.join(&name);
-            let _ = std::fs::remove_dir_all(&candidate);
-            std::fs::create_dir_all(&candidate).unwrap();
-            candidate
-        };
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
-
-    fn bind_private_unix_listener(path: &Path) -> tokio::net::UnixListener {
-        use std::os::unix::fs::PermissionsExt;
-        let listener = tokio::net::UnixListener::bind(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        listener
-    }
-
-    #[tokio::test]
-    async fn viewer_control_socket_present_handoff_skips_osascript_and_validates_payload() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::BufReader;
-
-        let dir = temp_private_socket_dir("vc-ok");
-        let sock = dir.join("viewer.sock");
-        let listener = bind_private_unix_listener(&sock);
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            let crate::lines::Line::Text(line) =
-                crate::lines::read(&mut reader, 64 * 1024).await.unwrap()
-            else {
-                panic!("expected NDJSON line");
-            };
-            let val: serde_json::Value = serde_json::from_str(&line).unwrap();
-            write.write_all(b"{\"ok\":true}\n").await.unwrap();
-            write.flush().await.unwrap();
-            val
-        });
-
-        let item = NodePresentation {
-            title: "Build Complete".to_string(),
-            body: "All checks passed.".to_string(),
-            urgency: crate::protocol::NodeUrgency::Low,
-            conversation_id: Some(11),
-            turn_id: None,
-            kind: crate::protocol::NodePresentationKind::Completion,
-            speak: false,
-        };
-        let fallback_called = Arc::new(AtomicBool::new(false));
-        let fb_flag = Arc::clone(&fallback_called);
-
-        present_macos_with_fallback(&item, Some(&sock), VIEWER_CONTROL_TIMEOUT, move |_args| {
-            fb_flag.store(true, Ordering::SeqCst);
-            async { Ok(()) }
-        })
-        .await
-        .expect("viewer.sock handoff should succeed");
-
-        assert!(
-            !fallback_called.load(Ordering::SeqCst),
-            "osascript fallback must not run when viewer.sock accepts notification"
-        );
-        let received = server.await.unwrap();
-        assert_eq!(received["type"], "present_notification");
-        assert_eq!(received["title"], "Build Complete");
-        assert_eq!(received["body"], "All checks passed.");
-        assert_eq!(received["urgency"], "low");
-        assert_eq!(received["kind"], "completion");
-        assert_eq!(received["conversation_id"], 11);
-        assert!(
-            received
-                .get("turn_id")
-                .is_some_and(serde_json::Value::is_null),
-            "turn_id should serialize explicitly as null: {received}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn viewer_control_socket_present_falls_back_on_missing_timeout_rejection_and_symlink() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::BufReader;
-        use tokio::net::UnixListener;
-
-        let dir = temp_private_socket_dir("vc-fb");
-        let item = sample_spoken_item();
-        let fallback_runs = Arc::new(AtomicUsize::new(0));
-
-        // 1. Missing socket -> falls back cleanly to osascript argv.
-        let missing = dir.join("missing.sock");
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&missing),
-            Duration::from_millis(200),
-            move |args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    assert_eq!(args[7], "Done");
-                    Ok(())
-                }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 1);
-
-        // 2. Rejected (`{"ok":false,"error":"..."}`) -> falls back cleanly.
-        let reject_sock = dir.join("reject.sock");
-        let reject_listener = bind_private_unix_listener(&reject_sock);
-        let reject_server = tokio::spawn(async move {
-            let (stream, _) = reject_listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            let _ = crate::lines::read(&mut reader, 64 * 1024).await;
-            write
-                .write_all(b"{\"ok\":false,\"error\":\"notifications paused\"}\n")
-                .await
-                .unwrap();
-            write.flush().await.unwrap();
-        });
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&reject_sock),
-            Duration::from_millis(500),
-            move |_args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
-            },
-        )
-        .await
-        .unwrap();
-        reject_server.await.unwrap();
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 2);
-
-        // 3. Hung viewer socket -> times out cleanly and falls back.
-        let hang_sock = dir.join("hang.sock");
-        let hang_listener = bind_private_unix_listener(&hang_sock);
-        let hang_server = tokio::spawn(async move {
-            let (_stream, _) = hang_listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
-        let started = std::time::Instant::now();
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&hang_sock),
-            Duration::from_millis(120),
-            move |_args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "hung viewer.sock must fail fast within timeout"
-        );
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 3);
-        hang_server.abort();
-
-        // 4. Symlinked socket path -> rejected before connecting, falls back cleanly.
-        let real_sock = dir.join("real.sock");
-        let _real_listener = bind_private_unix_listener(&real_sock);
-        let link_sock = dir.join("link.sock");
-        std::os::unix::fs::symlink(&real_sock, &link_sock).unwrap();
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&link_sock),
-            Duration::from_millis(200),
-            move |_args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 4);
-
-        // 5. Non-0700 parent dir -> rejected before connecting, falls back cleanly.
-        let unsafe_dir = dir.join("unsafe");
-        std::fs::create_dir_all(&unsafe_dir).unwrap();
-        std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let unsafe_sock = unsafe_dir.join("viewer.sock");
-        let _unsafe_listener = bind_private_unix_listener(&unsafe_sock);
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&unsafe_sock),
-            Duration::from_millis(200),
-            move |_args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 5);
-
-        // 6. Group/world-accessible socket mode (non-0600) inside 0700 dir -> rejected before connecting.
-        let loose_sock = dir.join("loose.sock");
-        let _loose_listener = UnixListener::bind(&loose_sock).unwrap();
-        std::fs::set_permissions(&loose_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let runs = Arc::clone(&fallback_runs);
-        present_macos_with_fallback(
-            &item,
-            Some(&loose_sock),
-            Duration::from_millis(200),
-            move |_args| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(fallback_runs.load(Ordering::SeqCst), 6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn linux_present_long_completion_clicks_to_open_and_speaks_full_unsummarized_body() {
         use std::os::unix::fs::PermissionsExt;
@@ -3351,28 +1998,20 @@ Trailing verification sentinel phrase omega ninety nine confirmed.";
             turn_id: Some(404),
             kind: crate::protocol::NodePresentationKind::Completion,
             speak: true,
+            ..Default::default()
         };
 
-        platform.present(item).await.unwrap();
+        platform.present_linux(item).await.unwrap();
 
         let recorded_notify = std::fs::read_to_string(&notify_args_log).unwrap();
         let argv_lines: Vec<&str> = recorded_notify.lines().collect();
-        let (expected_summary, expected_body) = format_completion_notification(full_body);
-        assert_eq!(expected_body.as_deref(), Some("Click to open"));
-        assert_eq!(
-            argv_lines,
-            vec![
-                "ARG:--app-name=Hey Computer".to_string(),
-                "ARG:--urgency=normal".to_string(),
-                "ARG:--hint=boolean:x-hey-computer:true".to_string(),
-                "ARG:--print-id".to_string(),
-                "ARG:--action=default=Open".to_string(),
-                "ARG:--".to_string(),
-                format!("ARG:{expected_summary}"),
-                "ARG:Click to open".to_string(),
-            ]
+        let [.., title, body] = argv_lines[..] else {
+            panic!("no title and body in {argv_lines:?}");
+        };
+        assert!(
+            title.starts_with("ARG:Finished auditing every workspace") && title.ends_with("...")
         );
-        assert!(!expected_summary.contains("omega ninety nine"));
+        assert_eq!(body, "ARG:");
 
         // Clicking `default` still launches viewer with `--turn-id 404`.
         let mut recorded_viewer = String::new();
@@ -3414,92 +2053,6 @@ Trailing verification sentinel phrase omega ninety nine confirmed.";
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn linux_notify_args_preserve_non_completion_and_explicit_titles() {
-        // Short completion -> 1 positional arg after `--`.
-        let short_completion = NodePresentation {
-            title: String::new(),
-            body: "Paused Spotify on workstation.".to_string(),
-            urgency: crate::protocol::NodeUrgency::Normal,
-            conversation_id: Some(1),
-            turn_id: Some(2),
-            kind: crate::protocol::NodePresentationKind::Completion,
-            speak: false,
-        };
-        let short_args = build_linux_notify_args(&short_completion, None, true);
-        let dash = short_args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(&short_args[dash + 1..], &["Paused Spotify on workstation."]);
-
-        // Question keeps its explicit title and Pango-escaped body unchanged.
-        let question = NodePresentation {
-            title: "Question".to_string(),
-            body: "Deploy <staging> & notify?".to_string(),
-            urgency: crate::protocol::NodeUrgency::Normal,
-            conversation_id: Some(3),
-            turn_id: Some(4),
-            kind: crate::protocol::NodePresentationKind::Question,
-            speak: false,
-        };
-        let q_args = build_linux_notify_args(&question, None, true);
-        let q_dash = q_args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(
-            &q_args[q_dash + 1..],
-            &["Question", "Deploy &lt;staging&gt; &amp; notify?"]
-        );
-
-        // Explicit-title Notification keeps its title and Pango-escaped body unchanged.
-        let notif = NodePresentation {
-            title: "Build alert".to_string(),
-            body: "2 checks <failed> & need review".to_string(),
-            urgency: crate::protocol::NodeUrgency::Low,
-            conversation_id: Some(5),
-            turn_id: None,
-            kind: crate::protocol::NodePresentationKind::Notification,
-            speak: false,
-        };
-        let n_args = build_linux_notify_args(&notif, Some(19), false);
-        assert!(n_args.iter().any(|a| a == "--replace-id=19"));
-        assert!(!n_args.iter().any(|a| a.starts_with("--action=")));
-        let n_dash = n_args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(
-            &n_args[n_dash + 1..],
-            &["Build alert", "2 checks &lt;failed&gt; &amp; need review"]
-        );
-
-        // Explicit-title Completion is NOT reformatted as titleless completion.
-        let titled_completion = NodePresentation {
-            title: "Daily Digest".to_string(),
-            body: "All tasks completed.".to_string(),
-            urgency: crate::protocol::NodeUrgency::Normal,
-            conversation_id: Some(6),
-            turn_id: Some(7),
-            kind: crate::protocol::NodePresentationKind::Completion,
-            speak: false,
-        };
-        let tc_args = build_linux_notify_args(&titled_completion, None, true);
-        let tc_dash = tc_args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(
-            &tc_args[tc_dash + 1..],
-            &["Daily Digest", "All tasks completed."]
-        );
-
-        // Non-completion notification with empty/whitespace body passes ONLY 1 positional arg.
-        let empty_body_notif = NodePresentation {
-            title: "Working…".to_string(),
-            body: "   ".to_string(),
-            urgency: crate::protocol::NodeUrgency::Low,
-            conversation_id: Some(8),
-            turn_id: None,
-            kind: crate::protocol::NodePresentationKind::Notification,
-            speak: false,
-        };
-        let eb_args = build_linux_notify_args(&empty_body_notif, None, false);
-        let eb_dash = eb_args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(&eb_args[eb_dash + 1..], &["Working…"]);
-    }
-
-    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn linux_present_replaces_id_and_dismiss_aborts_hanging_waiter() {
         use std::os::unix::fs::PermissionsExt;
@@ -3518,14 +2071,14 @@ Trailing verification sentinel phrase omega ninety nine confirmed.";
         let mock_notify = dir.join("mock-notify-send");
         let mock_viewer = dir.join("mock-viewer");
 
-        // Distinguish dismissal calls (`--expire-time=1`) from normal action waiters.
+        // Distinguish dismissal calls (`--expire-time=1000`) from normal action waiters.
         std::fs::write(
             &mock_notify,
             format!(
                 r#"#!/bin/sh
 is_dismiss=0
 for a in "$@"; do
-    if [ "$a" = "--expire-time=1" ]; then
+    if [ "$a" = "--expire-time=1000" ]; then
         is_dismiss=1
     fi
 done
@@ -3557,18 +2110,19 @@ wait
 
         let platform = SystemNodePlatform::default().with_test_bins(mock_notify, mock_viewer);
         let item1 = NodePresentation {
-            title: "Working…".to_string(),
-            body: "Step 1".to_string(),
-            urgency: crate::protocol::NodeUrgency::Low,
+            title: "Question".to_string(),
+            body: "First?".to_string(),
+            urgency: crate::protocol::NodeUrgency::Normal,
             conversation_id: Some(55),
             turn_id: Some(901),
-            kind: crate::protocol::NodePresentationKind::Notification,
+            kind: crate::protocol::NodePresentationKind::Question,
             speak: false,
+            ..Default::default()
         };
 
         // 1. First present returns promptly while waiter stays alive.
         let t0 = std::time::Instant::now();
-        platform.present(item1).await.unwrap();
+        platform.present_linux(item1).await.unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1));
 
         let first_grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
@@ -3581,14 +2135,15 @@ wait
         // 2. Second present on the same conversation_id replaces ID 108 and kills first waiter.
         let item2 = NodePresentation {
             title: String::new(),
-            body: "Final answer".to_string(),
+            body: "Second?".to_string(),
             urgency: crate::protocol::NodeUrgency::Normal,
             conversation_id: Some(55),
             turn_id: Some(901),
-            kind: crate::protocol::NodePresentationKind::Completion,
+            kind: crate::protocol::NodePresentationKind::Question,
             speak: false,
+            ..Default::default()
         };
-        platform.present(item2).await.unwrap();
+        platform.present_linux(item2).await.unwrap();
 
         let mut first_dead = false;
         for _ in 0..50 {
@@ -3623,7 +2178,8 @@ wait
 
         // 3. dismiss_notification aborts/kills the hanging waiter and dismisses ID 108.
         platform
-            .dismiss_notification(55, Some(901), "answered".to_string())
+            .display()
+            .show(compose::dismissal(55, Some(901)))
             .await
             .unwrap();
 
@@ -3657,13 +2213,12 @@ wait
             dismiss_lines,
             vec![
                 "ARG:--app-name=Hey Computer",
-                "ARG:--replace-id=108",
                 "ARG:--urgency=low",
-                "ARG:--expire-time=1",
-                "ARG:--hint=boolean:x-hey-computer:true",
-                "ARG:--hint=boolean:transient:true",
+                "ARG:--print-id",
+                "ARG:--expire-time=1000",
+                "ARG:--replace-id=108",
                 "ARG:--",
-                "ARG:",
+                "ARG:Done",
                 "ARG:",
             ]
         );
@@ -3672,105 +2227,11 @@ wait
     }
 
     #[tokio::test]
-    async fn viewer_control_socket_dismiss_sends_frame_and_ignores_missing_or_timeout() {
-        use tokio::io::BufReader;
-
-        let dir = temp_private_socket_dir("vc-dis");
-        let sock = dir.join("viewer.sock");
-        let listener = bind_private_unix_listener(&sock);
-
-        let server = tokio::spawn(async move {
-            let mut frames = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (read, mut write) = stream.into_split();
-                let mut reader = BufReader::new(read);
-                let crate::lines::Line::Text(line) =
-                    crate::lines::read(&mut reader, 64 * 1024).await.unwrap()
-                else {
-                    panic!("expected dismiss line");
-                };
-                frames.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
-                write.write_all(b"{\"ok\":true}\n").await.unwrap();
-                write.flush().await.unwrap();
-            }
-            frames
-        });
-
-        dismiss_macos_notification(Some(&sock), 42, Some(7), VIEWER_CONTROL_TIMEOUT)
-            .await
-            .unwrap();
-        dismiss_macos_notification(Some(&sock), 99, None, VIEWER_CONTROL_TIMEOUT)
-            .await
-            .unwrap();
-
-        let frames = server.await.unwrap();
-        assert_eq!(frames[0]["type"], "dismiss_notification");
-        assert_eq!(frames[0]["conversation_id"], 42);
-        assert_eq!(frames[0]["turn_id"], 7);
-        assert_eq!(frames[1]["type"], "dismiss_notification");
-        assert_eq!(frames[1]["conversation_id"], 99);
-        assert!(frames[1]["turn_id"].is_null());
-
-        // Missing socket still succeeds cleanly.
-        dismiss_macos_notification(
-            Some(&dir.join("absent.sock")),
-            42,
-            Some(7),
-            Duration::from_millis(100),
-        )
-        .await
-        .unwrap();
-
-        // Hung socket times out cleanly and still returns Ok(()).
-        let hang_sock = dir.join("hang.sock");
-        let hang_listener = bind_private_unix_listener(&hang_sock);
-        let hang_server = tokio::spawn(async move {
-            let (_stream, _) = hang_listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
-        dismiss_macos_notification(Some(&hang_sock), 42, None, Duration::from_millis(100))
-            .await
-            .unwrap();
-        hang_server.abort();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn notification_slot_map_caps_entries_at_max_slots() {
-        let mut map = NotificationSlotMap::default();
-        for i in 1..=(MAX_NOTIFICATION_SLOTS as u64 + 10) {
-            map.insert(NotificationKey::Conversation(i), Some(i as u32), None);
-        }
-        assert_eq!(map.slots.len(), MAX_NOTIFICATION_SLOTS);
-        assert_eq!(map.order.len(), MAX_NOTIFICATION_SLOTS);
-        // Oldest 10 evicted; newest entry retained.
-        assert!(!map.slots.contains_key(&NotificationKey::Conversation(1)));
-        assert!(!map.slots.contains_key(&NotificationKey::Conversation(10)));
-        assert!(map.slots.contains_key(&NotificationKey::Conversation(11)));
-        assert!(map.slots.contains_key(&NotificationKey::Conversation(
-            MAX_NOTIFICATION_SLOTS as u64 + 10
-        )));
-
-        // Generation-guarded natural waiter exit removes matching generation
-        // without clobbering a newer replacement notification.
-        let key = NotificationKey::Conversation(999);
-        let gen1 = map.insert(key, Some(42), None);
-        let gen2 = map.insert(key, Some(43), None);
-        assert_ne!(gen1, gen2);
-        map.remove_if_generation(key, gen1);
-        assert_eq!(map.slots.get(&key).and_then(|s| s.notif_id), Some(43));
-        map.remove_if_generation(key, gen2);
-        assert!(!map.slots.contains_key(&key));
-    }
-
-    #[tokio::test]
     async fn macos_open_viewer_prefers_native_viewer_and_refuses_without_one() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = temp_private_socket_dir("mac-v");
+        let dir = std::env::temp_dir().join(format!("hc-mac-v-{:08x}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
         let rt_dir = dir.join("rt");
         std::fs::create_dir_all(&rt_dir).unwrap();
         std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();

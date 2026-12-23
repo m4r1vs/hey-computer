@@ -8,7 +8,7 @@
 //! to the agent, `environment` the agent's private directory, `mcp` its MCP
 //! configuration and the internal stdio MCP servers, `context` opt-in ambient
 //! time/desktop headers, `store` persistent SQLite state (`history.db`),
-//! `present` notifications, TTS and the viewer, `viewer_core` the
+//! `present` TTS and the viewer, `viewer_core` the
 //! toolkit-agnostic viewer logic shared by the GTK viewer and `viewer_bridge`
 //! (the macOS viewer's stdio sidecar), `render` and `highlight` pure-Rust
 //! Markdown/MathML/Flexoki rendering, `policy` the deny list and lane policies,
@@ -19,7 +19,8 @@
 //! sessions (discovery, orchestration, sandboxes, PTYs), `scheduler` scheduled
 //! jobs, `projects` vault-backed projects, `memory` and `distill` durable
 //! memory, `browser` the browser bridge client, `bridge` and `messenger` the
-//! read-only messenger context, `notify_filter` notification triage,
+//! read-only messenger context, `notify` every notification that is shown,
+//! `notify_filter` triage of other programs' notifications,
 //! `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
 //! `--file`/`--image` loading, `lines` bounded line reading, `debug` the hidden
 //! check commands, `config` the TOML configuration, `mock` a scripted agent
@@ -47,6 +48,7 @@ pub mod memory;
 pub mod messenger;
 pub mod mock;
 pub mod node;
+pub mod notify;
 pub mod notify_filter;
 pub mod policy;
 pub mod present;

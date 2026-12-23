@@ -176,6 +176,7 @@ pub struct NodeRegistry {
     store: Store,
     deny_policy: Arc<Policy>,
     coding_event_sink: Arc<Mutex<Option<CodingEventSink>>>,
+    desktop_ready: Arc<tokio::sync::Notify>,
 }
 
 impl NodeRegistry {
@@ -185,7 +186,14 @@ impl NodeRegistry {
             store,
             deny_policy: Arc::new(deny_policy.with_mandatory_node_exec_deny()),
             coding_event_sink: Arc::new(Mutex::new(None)),
+            desktop_ready: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Resolves when a desktop reports that it is unlocked and shows
+    /// notifications. Desktops report that regularly, not only when it changes.
+    pub async fn desktop_ready(&self) {
+        self.desktop_ready.notified().await;
     }
 
     /// Register the server-side sink that consumes authenticated Host Node
@@ -353,6 +361,11 @@ impl NodeRegistry {
                 capabilities: effective_caps,
             };
             node.last_seen_at_ms = now_ms;
+            let desktop_ready =
+                node.role == DeviceRole::HostNode && !presence.locked && effective_caps.present;
+            if desktop_ready {
+                self.desktop_ready.notify_one();
+            }
             let flush_tx = (node.role == DeviceRole::Mobile && effective_caps.phone_notify)
                 .then(|| node.tx.clone());
             if let Some(tx) = flush_tx {
@@ -947,7 +960,7 @@ impl NodeRegistry {
 
     /// Select the most active unlocked connected desktop (`DeviceRole::HostNode`) capable of `present`
     /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
-    pub fn active_unlocked_desktop(&self, exclude_device_id: Option<&str>) -> Option<HostSummary> {
+    pub fn active_unlocked_desktop(&self, exclude: &[String]) -> Option<HostSummary> {
         let guard = self.inner.lock().expect("node registry mutex poisoned");
         guard
             .by_id
@@ -956,7 +969,7 @@ impl NodeRegistry {
                 n.role == DeviceRole::HostNode
                     && !n.presence.locked
                     && n.presence.capabilities.present
-                    && exclude_device_id.is_none_or(|ex| n.device_id != ex)
+                    && !exclude.contains(&n.device_id)
             })
             .min_by(|a, b| {
                 a.presence
@@ -1813,9 +1826,11 @@ mod tests {
         )
         .await;
 
-        assert_eq!(reg.active_unlocked_desktop(None).unwrap().device_id, "d3");
+        assert_eq!(reg.active_unlocked_desktop(&[]).unwrap().device_id, "d3");
         assert_eq!(
-            reg.active_unlocked_desktop(Some("d3")).unwrap().device_id,
+            reg.active_unlocked_desktop(&["d3".to_string()])
+                .unwrap()
+                .device_id,
             "d2"
         );
 
@@ -1945,7 +1960,7 @@ mod tests {
         assert_eq!(reg.list_all_devices().len(), 1);
         assert_eq!(reg.resolve_host("Pixel"), Err(NodeErrorCode::Offline));
         assert_eq!(reg.resolve_host("mob-a"), Err(NodeErrorCode::Offline));
-        assert!(reg.active_unlocked_desktop(None).is_none());
+        assert!(reg.active_unlocked_desktop(&[]).is_none());
         assert!(reg.active_unlocked_coding_desktop(None).is_none());
         assert!(!reg.push_event(
             "mob-a",

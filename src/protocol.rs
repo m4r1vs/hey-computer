@@ -1656,12 +1656,64 @@ pub enum NodePresentationKind {
     Draft,
 }
 
-/// Serializable presentation payload sent to remote host nodes.
+/// How long a notification matters after it was shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationPersistence {
+    /// As the desktop is configured (`present.transient`).
+    #[default]
+    Default,
+    /// Never kept in the notification center.
+    Brief,
+    /// Kept until the person deals with it.
+    Persistent,
+    /// Kept, and marked as an error.
+    Error,
+}
+
+/// What a notification button does. The device it is clicked on carries it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationActionId {
+    Yes,
+    No,
+    Details,
+    Reply,
+    Copy,
+    Open,
+    Edit,
+    Dismiss,
+}
+
+/// One button of a [`NodePresentation`], in display order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationAction {
+    pub id: NotificationActionId,
+    pub label: String,
+}
+
+/// A finished notification: `crate::notify::compose` decides its wording and
+/// buttons, a device only displays it and leaves out what it cannot offer.
+///
+/// Host nodes refuse unknown fields, so a node older than a new field drops the
+/// whole frame. Update the nodes before the server.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodePresentation {
     pub title: String,
     pub body: String,
+    /// The whole text behind a shortened `title` or `body`, for copying and
+    /// reading aloud. Empty if `body` already is the whole text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<NotificationAction>,
+    #[serde(default, skip_serializing_if = "is_default_persistence")]
+    pub persistence: NotificationPersistence,
+    /// Take the popup off the screen after this long. Zero leaves it to the desktop.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub expire_ms: u32,
     pub urgency: NodeUrgency,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<u64>,
@@ -1669,6 +1721,38 @@ pub struct NodePresentation {
     pub turn_id: Option<u64>,
     pub kind: NodePresentationKind,
     pub speak: bool,
+}
+
+fn is_default_persistence(value: &NotificationPersistence) -> bool {
+    *value == NotificationPersistence::Default
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+impl NodePresentation {
+    /// The whole text of the notification, for copying and reading aloud.
+    pub fn full_text(&self) -> &str {
+        if self.text.is_empty() {
+            &self.body
+        } else {
+            &self.text
+        }
+    }
+
+    /// Whether this is live status of a running turn, which a later one replaces.
+    pub fn is_progress(&self) -> bool {
+        self.kind == NodePresentationKind::Notification
+            && self.urgency == NodeUrgency::Low
+            && self.persistence == NotificationPersistence::Default
+            && self.conversation_id.is_some()
+            && self.turn_id.is_some()
+    }
+
+    pub fn has_action(&self, id: NotificationActionId) -> bool {
+        self.actions.iter().any(|a| a.id == id)
+    }
 }
 
 /// Structured error codes returned by [`NodeRpcResult::Error`] and
@@ -3422,7 +3506,22 @@ mod tests {
             turn_id: Some(11),
             kind: NodePresentationKind::Completion,
             speak: true,
+            ..Default::default()
         };
+        // A node from before the buttons drops a frame with a field it does not
+        // know, so nothing may be sent that is not used.
+        assert_eq!(
+            serde_json::to_value(&pres).unwrap(),
+            serde_json::json!({
+                "title": "Build finished",
+                "body": "All checks passed.",
+                "urgency": "normal",
+                "conversation_id": 7,
+                "turn_id": 11,
+                "kind": "completion",
+                "speak": true,
+            })
+        );
 
         let rpcs = [
             NodeRpc::GatherContext {
