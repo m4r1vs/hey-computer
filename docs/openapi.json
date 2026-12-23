@@ -1184,6 +1184,111 @@
         ],
         "type": "object"
       },
+      "HostAskOutcome": {
+        "description": "What `host_ask` knows of its task when it returns.",
+        "discriminator": {
+          "mapping": {
+            "cancelled": "#/components/schemas/HostAskOutcomeCancelled",
+            "completed": "#/components/schemas/HostAskOutcomeCompleted",
+            "failed": "#/components/schemas/HostAskOutcomeFailed",
+            "running": "#/components/schemas/HostAskOutcomeRunning"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/HostAskOutcomeCompleted"
+          },
+          {
+            "$ref": "#/components/schemas/HostAskOutcomeFailed"
+          },
+          {
+            "$ref": "#/components/schemas/HostAskOutcomeCancelled"
+          },
+          {
+            "$ref": "#/components/schemas/HostAskOutcomeRunning"
+          }
+        ]
+      },
+      "HostAskOutcomeCancelled": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "cancelled",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "HostAskOutcomeCompleted": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_path": {
+            "description": "A file on the server with the whole message, when that is too\nlong to return.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "completed",
+            "type": "string"
+          },
+          "text": {
+            "description": "The last message of the host's agent, or only its beginning when\n`artifact_path` is set.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The host cut the message at [`MAX_HOST_AGENT_RESULT_BYTES`].",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "HostAskOutcomeFailed": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "failed",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "HostAskOutcomeRunning": {
+        "additionalProperties": false,
+        "description": "Still at work when the wait ended. The turn is armed to yield for it.",
+        "properties": {
+          "kind": {
+            "const": "running",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "HostSummary": {
         "additionalProperties": false,
         "description": "Read-only view of a connected host or mobile node's presence and capabilities.",
@@ -5271,6 +5376,7 @@
             "error": "#/components/schemas/ReplyError",
             "failed": "#/components/schemas/ReplyFailed",
             "history_feed": "#/components/schemas/ReplyHistoryFeed",
+            "host_ask_result": "#/components/schemas/ReplyHostAskResult",
             "host_context": "#/components/schemas/ReplyHostContext",
             "host_exec_result": "#/components/schemas/ReplyHostExecResult",
             "host_file_data": "#/components/schemas/ReplyHostFileData",
@@ -5475,6 +5581,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyHostFileWritten"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyHostAskResult"
           },
           {
             "$ref": "#/components/schemas/ReplyPhoneResult"
@@ -5957,6 +6066,40 @@
           "now_ms",
           "items",
           "active_threads"
+        ],
+        "type": "object"
+      },
+      "ReplyHostAskResult": {
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/HostAskOutcome"
+          },
+          "reused_session": {
+            "description": "Whether the host's agent still knows the earlier tasks of this\nconversation.",
+            "type": "boolean"
+          },
+          "task_id": {
+            "description": "Names the task in the continuation of a turn that yielded for it.",
+            "type": "string"
+          },
+          "type": {
+            "const": "host_ask_result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "device_id",
+          "task_id",
+          "reused_session",
+          "outcome"
         ],
         "type": "object"
       },
@@ -7008,6 +7151,7 @@
             "draft_list": "#/components/schemas/RequestDraftList",
             "draft_resume": "#/components/schemas/RequestDraftResume",
             "history_feed": "#/components/schemas/RequestHistoryFeed",
+            "host_ask": "#/components/schemas/RequestHostAsk",
             "host_clipboard_copy": "#/components/schemas/RequestHostClipboardCopy",
             "host_exec": "#/components/schemas/RequestHostExec",
             "host_list": "#/components/schemas/RequestHostList",
@@ -7240,6 +7384,9 @@
           },
           {
             "$ref": "#/components/schemas/RequestHostPushFile"
+          },
+          {
+            "$ref": "#/components/schemas/RequestHostAsk"
           },
           {
             "$ref": "#/components/schemas/RequestHostPresent"
@@ -8038,6 +8185,63 @@
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      "RequestHostAsk": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: give a task to the agent of a connected host node\nand wait for its result (`SEC-4`).",
+        "properties": {
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cwd": {
+            "description": "Absolute or `~/` directory on the host for the agent to work in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "max_wait_secs": {
+            "description": "How long to wait for the result before the turn is asked to yield;\nat most and by default [`MAX_HOST_ASK_WAIT_SECS`].",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "new_session": {
+            "description": "Start over instead of continuing the conversation's session there.",
+            "type": "boolean"
+          },
+          "profile": {
+            "description": "One of the host's own profiles.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "type": {
+            "const": "host_ask",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "host",
+          "prompt"
         ],
         "type": "object"
       },

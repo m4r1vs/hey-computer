@@ -24,7 +24,8 @@ use hey_computer::protocol::{
     Actor, Attachment, AttachmentKind, Base64Data, MAX_HOST_FILE_BYTES, NodeAgentEvent,
     NodeAgentTaskState, NodeCapabilities, NodeErrorCode, NodeExecAuth, NodePresence,
     NodePresentation, NodePresentationKind, NodeRpc, NodeRpcResult, NodeUrgency, OriginContext,
-    PushEvent, QuestionKind, Reply, Request, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame,
+    PushEvent, QuestionKind, Reply, Request, ThreadRunState, WS_PROTOCOL_VERSION, WsClientFrame,
+    WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::generate_self_signed_server_cert;
@@ -3901,7 +3902,8 @@ async fn host_agent_tasks_report_over_mtls_and_results_survive_a_reconnect() {
         other => panic!("expected AgentStatus, got {other:?}"),
     };
 
-    // Without a consumer the news is dropped, and the result is still there.
+    // No task of a turn has this id, so the server drops the news. The result
+    // is still there.
     let started = call(agent_start("t-1", "PROMPT_CANARY quick", &auth)).await;
     assert_eq!(
         started,
@@ -4120,4 +4122,1994 @@ async fn host_agent_rpcs_are_refused_by_server_and_node_without_a_human_turn() {
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();
     srv.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// `host_ask`: the server's agent gives a task to the agent of a host node.
+// Both agents are mocks with a script each. The daemon, the real `mcp-hosts`
+// process, the node and the mTLS connection between them are real.
+// ---------------------------------------------------------------------------
+
+type RunningNode = (
+    NodeHandle,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+);
+
+/// A `host_ask` call of the server's mock agent. With `echo` its result
+/// becomes text of the turn, which ends a turn that was to yield.
+fn host_ask_step(prompt: &str, extra: serde_json::Value, echo: bool) -> serde_json::Value {
+    let mut arguments = serde_json::json!({
+        "host": "node-a",
+        "prompt": prompt,
+        "caller_turn_id": "$TURN_ID",
+    });
+    if let Some(extra) = extra.as_object() {
+        arguments.as_object_mut().unwrap().extend(extra.clone());
+    }
+    serde_json::json!({
+        "mcp_hosts": { "tool": "host_ask", "arguments": arguments, "echo_result": echo }
+    })
+}
+
+/// The server's mock agent repeats the prompt that resumes a turn with a host
+/// result, so that the turn's answer is what the model would have read.
+fn repeat_host_results() -> serde_json::Value {
+    serde_json::json!({ "match": "<host_agent_completed", "match_raw": true, "steps": ["echo"] })
+}
+
+/// On the node: `task <name>` waits at a gate and then answers
+/// `RESULT_CANARY <name>`; `open <name>` opens the gate. The two mock agents
+/// are separate processes, so only a task on the node can release one there.
+fn gated_task(name: &str) -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({
+            "match": format!("task {name}"),
+            "steps": [{"wait_for": name}, {"chunk": format!("RESULT_CANARY {name}")}]
+        }),
+        serde_json::json!({
+            "match": format!("open {name}"),
+            "steps": [{"signal": name}, {"chunk": "opened"}]
+        }),
+    ]
+}
+
+/// What a client saw of a turn until it ended.
+#[derive(Default)]
+struct TurnSeen {
+    progress: Vec<String>,
+    notes: Vec<String>,
+    end: Option<Reply>,
+}
+
+impl TurnSeen {
+    fn answer(&self) -> &str {
+        match &self.end {
+            Some(Reply::Answer { text, .. }) => text,
+            other => panic!("the turn did not answer: {other:?}"),
+        }
+    }
+
+    fn failure(&self) -> (hey_computer::protocol::FailReason, &str) {
+        match &self.end {
+            Some(Reply::Failed {
+                reason, message, ..
+            }) => (*reason, message),
+            other => panic!("the turn did not fail: {other:?}"),
+        }
+    }
+}
+
+async fn turn_end(client: &mut ipc::Client) -> TurnSeen {
+    let mut seen = TurnSeen::default();
+    loop {
+        let reply = client
+            .next(Some(Duration::from_secs(30)))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the turn did not end ({e:#}); progress {:?}, notes {:?}",
+                    seen.progress, seen.notes
+                )
+            });
+        match reply {
+            Reply::Progress { status, .. } => seen.progress.push(status),
+            Reply::StatusNote { note, .. } => seen.notes.push(note.text),
+            end @ (Reply::Answer { .. } | Reply::Failed { .. }) => {
+                seen.end = Some(end);
+                return seen;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Polls until `probe` has something. The tests wait for states this way and
+/// never for a time to pass.
+async fn eventually<T, F, Fut>(what: &str, mut probe: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(found) = probe().await {
+            return found;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct HostAskRig {
+    srv: ServerHarness,
+    dev_a: String,
+    cert_a: PathBuf,
+    node_cfg: Config,
+    node: Option<RunningNode>,
+    releases: AtomicUsize,
+}
+
+impl HostAskRig {
+    async fn start(
+        server_turns: Vec<serde_json::Value>,
+        node_turns: Vec<serde_json::Value>,
+    ) -> Self {
+        Self::start_with(server_turns, node_turns, |_| {}).await
+    }
+
+    async fn start_with(
+        server_turns: Vec<serde_json::Value>,
+        node_turns: Vec<serde_json::Value>,
+        customize: impl FnOnce(&mut Config),
+    ) -> Self {
+        let script = serde_json::json!({ "turns": server_turns, "default": ["echo"] });
+        let srv = ServerHarness::start_with_script_and_config(&script.to_string(), |cfg| {
+            cfg.threads.max_concurrent = 4;
+            // The log shows the prompts the server's agent got.
+            let log = cfg.state_dir.join("server-agent.log");
+            let at = cfg.agent.command.len() - 2;
+            cfg.agent.command.splice(
+                at..at,
+                ["--log".to_string(), log.to_str().unwrap().to_string()],
+            );
+            customize(cfg);
+        })
+        .await;
+        let cert_a = srv.dir.join("node-a-pki");
+        let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+        let node_script = serde_json::json!({
+            "advertise_system_prompt_append": true,
+            "turns": node_turns,
+            "default": ["echo"]
+        });
+        let node_cfg = node_agent_config(&srv, &cert_a, &node_script);
+        let mut rig = Self {
+            srv,
+            dev_a,
+            cert_a,
+            node_cfg,
+            node: None,
+            releases: AtomicUsize::new(0),
+        };
+        rig.start_node().await;
+        rig
+    }
+
+    async fn start_node(&mut self) {
+        let (mut handle, shutdown, task) = start_node(
+            self.node_cfg.clone(),
+            None,
+            Arc::new(MockPlatform::new("lab", None)),
+        )
+        .await;
+        wait_connected(&mut handle, true).await;
+        self.node = Some((handle, shutdown, task));
+        self.wait_agent_offered().await;
+    }
+
+    /// The node's presence with its agent has arrived: `host_ask` can reach it.
+    async fn wait_agent_offered(&self) {
+        let reg = self.srv.handles.node_registry();
+        eventually("the node's agent", || async {
+            reg.resolve_host(&self.dev_a)
+                .is_ok_and(|host| host.capabilities.agent)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Stop the node as its service does. It closes the connection before it
+    /// ends its agent, so the server hears nothing about the tasks.
+    async fn stop_node(&mut self) {
+        let (_, shutdown, task) = self.node.take().expect("the node runs");
+        let _ = shutdown.send(());
+        task.await.unwrap().unwrap();
+        let reg = self.srv.handles.node_registry();
+        eventually("the node to be gone", || async {
+            reg.resolve_host(&self.dev_a).is_err().then_some(())
+        })
+        .await;
+    }
+
+    /// Durations short enough for a test. Set before the first task.
+    fn set_timing(
+        &self,
+        change: impl FnOnce(&mut hey_computer::server::host_agent::HostAgentTiming),
+    ) {
+        let mut timing = hey_computer::server::host_agent::HostAgentTiming {
+            tick: Duration::from_millis(40),
+            ..Default::default()
+        };
+        change(&mut timing);
+        self.srv.handles.host_agents().set_timing(timing);
+    }
+
+    /// Waits until the log of the server's agent has `count` lines with `needle`.
+    async fn wait_server_log(&self, needle: &str, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while self.server_log().matches(needle).count() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`{needle}` is not {count} times in the log of the server's agent:\n{}",
+                self.server_log()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The node's connection is replaced by another one with its certificate.
+    /// The node notices, connects again and so throws that one out in turn.
+    async fn force_reconnect(&mut self) {
+        let client = RemoteClient::new(
+            &self.srv.api_url,
+            &self.cert_a,
+            Some(&self.srv.server_ca_cert),
+        )
+        .unwrap();
+        let (mut intruder, _) = tokio_tungstenite::connect_async_tls_with_config(
+            client.ws_url().into_client_request().unwrap(),
+            None,
+            false,
+            Some(Connector::Rustls(client.tls_config())),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(_)) = intruder.next().await {}
+        })
+        .await
+        .expect("the node did not come back");
+        let handle = &mut self.node.as_mut().expect("the node runs").0;
+        wait_connected(handle, true).await;
+        self.wait_agent_offered().await;
+    }
+
+    /// A coding session of the turn on the server itself, and the turn armed
+    /// to wait for it.
+    async fn start_coding_wait(&self, turn_id: u64, prompt: &str) -> String {
+        let started = ipc::request(
+            &self.srv.socket,
+            &Request::CodingStart {
+                cli: Some("agy".to_string()),
+                cwd: Some(self.srv.dir.clone()),
+                prompt: prompt.to_string(),
+                project_slug: None,
+                title: Some("Mock coding task".to_string()),
+                model: None,
+                target: Some("local".to_string()),
+                repo: None,
+                parent_turn_id: Some(turn_id),
+                from_agent_turn: true,
+            },
+        )
+        .await
+        .unwrap();
+        let coding_id = match started {
+            Reply::CodingResult { payload } => payload["id"].as_str().unwrap().to_string(),
+            other => panic!("expected CodingResult from CodingStart, got {other:?}"),
+        };
+        let armed = ipc::request(
+            &self.srv.socket,
+            &Request::ThreadWaitCoding {
+                ids: vec![coding_id.clone()],
+                timeout_ms: Some(0),
+                caller_turn_id: Some(turn_id),
+            },
+        )
+        .await
+        .unwrap();
+        match armed {
+            Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true),
+            other => panic!("expected CodingResult from ThreadWaitCoding, got {other:?}"),
+        }
+        coding_id
+    }
+
+    fn server_log(&self) -> String {
+        std::fs::read_to_string(self.srv.state_dir.join("server-agent.log")).unwrap_or_default()
+    }
+
+    fn node_log(&self) -> String {
+        std::fs::read_to_string(self.srv.dir.join("node-agent.log")).unwrap_or_default()
+    }
+
+    async fn ask(&self, text: &str) -> (u64, ipc::Client) {
+        self.ask_in_thread(text, None, false).await
+    }
+
+    /// A streaming ask, so that the client sees progress and status notes.
+    async fn ask_in_thread(
+        &self,
+        text: &str,
+        reply_to: Option<u64>,
+        interrupt: bool,
+    ) -> (u64, ipc::Client) {
+        self.ask_from(text, reply_to, interrupt, None, false).await
+    }
+
+    /// An ask that is not a person's own: from a coding agent on this
+    /// machine, or automated work.
+    async fn ask_from(
+        &self,
+        text: &str,
+        reply_to: Option<u64>,
+        interrupt: bool,
+        caller: Option<hey_computer::protocol::CallerKind>,
+        automated: bool,
+    ) -> (u64, ipc::Client) {
+        ipc::ask_request(
+            &self.srv.socket,
+            &Request::Ask {
+                text: text.to_string(),
+                wait: true,
+                new: reply_to.is_none(),
+                profile: None,
+                suppress_token: None,
+                attachments: Vec::new(),
+                source: hey_computer::protocol::InputSource::Typed,
+                reply_to,
+                interrupt,
+                thread_hop: 0,
+                stream: true,
+                distill: false,
+                schedule_id: None,
+                automated,
+                project: None,
+                caller,
+                caller_cwd: caller.map(|_| std::env::temp_dir()),
+                depth: u8::from(caller.is_some()),
+                orchestrated_session_id: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The audit rows of one kind about a task.
+    fn audit_rows(&self, event_type: &str, task_id: &str) -> Vec<store::AuditEvent> {
+        store::list_audit_events(&self.srv.state_dir, 500)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.event_type == event_type && row.meta["task_id"] == task_id)
+            .collect()
+    }
+
+    /// The id of the task that a turn started, from the audit log: it is
+    /// still there when the task is forgotten.
+    async fn started_task(&self, turn_id: u64) -> String {
+        eventually("the start of the turn's host task", || async {
+            store::list_audit_events(&self.srv.state_dir, 500)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.event_type == "node.agent_start" && row.turn_id == Some(turn_id))
+                .and_then(|row| row.meta["task_id"].as_str().map(str::to_string))
+        })
+        .await
+    }
+
+    /// The turn's one task, once the node runs it.
+    async fn wait_running_on_node(&self, turn_id: u64) -> String {
+        let task_id = self.wait_tasks(turn_id, 1).await.remove(0);
+        eventually("the node to run the task", || async {
+            matches!(
+                self.task_on_node(&task_id).await,
+                NodeAgentTaskState::Running { .. }
+            )
+            .then_some(())
+        })
+        .await;
+        task_id
+    }
+
+    async fn thread(&self, turn_id: u64) -> Option<hey_computer::protocol::ActiveThreadSummary> {
+        match ipc::request(&self.srv.socket, &Request::Status)
+            .await
+            .unwrap()
+        {
+            Reply::Status(status) => status
+                .active_threads
+                .into_iter()
+                .find(|thread| thread.turn_id == turn_id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Waits until the turn is parked and its status is `status`.
+    async fn wait_parked(&self, turn_id: u64, status: &str) {
+        let mut last = None;
+        let found = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                last = self.thread(turn_id).await;
+                if last.as_ref().is_some_and(|thread| {
+                    thread.status == ThreadRunState::WaitingCoding
+                        && thread.latest_status.as_deref() == Some(status)
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            found.is_ok(),
+            "turn #{turn_id} is not parked with `{status}`: {last:?}\nserver agent:\n{}",
+            self.server_log()
+        );
+    }
+
+    async fn is_parked(&self, turn_id: u64) -> bool {
+        self.thread(turn_id)
+            .await
+            .is_some_and(|thread| thread.status == ThreadRunState::WaitingCoding)
+    }
+
+    /// The ids of the turn's host tasks that still run, once there are `count`.
+    async fn wait_tasks(&self, turn_id: u64, count: usize) -> Vec<String> {
+        let hosts = self.srv.handles.host_agents();
+        eventually("the turn's host tasks", || async {
+            let running = hosts.unfinished_for_turn(turn_id);
+            (running.len() == count).then(|| running.into_iter().map(|t| t.task_id).collect())
+        })
+        .await
+    }
+
+    /// Waits until the server knows the end of the task.
+    async fn wait_task_end(&self, task_id: &str) -> hey_computer::server::host_agent::HostTaskEnd {
+        let hosts = self.srv.handles.host_agents();
+        eventually("the end of the host task", || async {
+            hosts
+                .view(task_id)
+                .and_then(|view| view.end)
+                .map(|end| (*end).clone())
+        })
+        .await
+    }
+
+    /// An auth with the shape of a human turn, for RPCs the test sends itself.
+    fn test_auth(conversation_id: u64) -> NodeExecAuth {
+        NodeExecAuth {
+            turn_id: 987_654,
+            conversation_id,
+            ..human_turn_auth()
+        }
+    }
+
+    /// Open a gate on the node, with a task of its own in another conversation.
+    async fn open(&self, gate: &str) {
+        let n = self.releases.fetch_add(1, Ordering::Relaxed);
+        let auth = Self::test_auth(900_000 + n as u64);
+        let started = self
+            .srv
+            .handles
+            .node_registry()
+            .call_rpc(
+                &self.dev_a,
+                agent_start(&format!("open-{gate}-{n}"), &format!("open {gate}"), &auth),
+                Some(&auth),
+                Duration::from_secs(10),
+            )
+            .await;
+        assert!(
+            matches!(started, Ok(NodeRpcResult::AgentStarted { .. })),
+            "{started:?}"
+        );
+    }
+
+    /// What the node itself says about a task.
+    async fn task_on_node(&self, task_id: &str) -> NodeAgentTaskState {
+        let auth = Self::test_auth(7);
+        let rpc = NodeRpc::AgentStatus {
+            task_id: task_id.to_string(),
+            auth: auth.clone(),
+        };
+        let reg = self.srv.handles.node_registry();
+        match reg
+            .call_rpc(&self.dev_a, rpc, Some(&auth), Duration::from_secs(10))
+            .await
+        {
+            Ok(NodeRpcResult::AgentStatus { state }) => state,
+            other => panic!("expected AgentStatus, got {other:?}"),
+        }
+    }
+
+    async fn wait_cancelled_on_node(&self, task_id: &str) {
+        eventually("the node to cancel the task", || async {
+            let state = self.task_on_node(task_id).await;
+            matches!(
+                state,
+                NodeAgentTaskState::Finished { event } if *event == NodeAgentEvent::Cancelled
+            )
+            .then_some(())
+        })
+        .await;
+    }
+
+    async fn cancel(&self, turn_id: u64) {
+        let reply = ipc::request(
+            &self.srv.socket,
+            &Request::Cancel {
+                id: Some(turn_id),
+                keep_coding: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, Reply::Cancelled { .. }), "{reply:?}");
+    }
+
+    async fn revoke_node(&self) {
+        let reply = ipc::request(
+            &self.srv.socket,
+            &Request::DeviceRevoke {
+                id: self.dev_a.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!matches!(reply, Reply::Error { .. }), "{reply:?}");
+    }
+
+    async fn stop(mut self) {
+        if let Some((_, shutdown, task)) = self.node.take() {
+            let _ = shutdown.send(());
+            task.await.unwrap().unwrap();
+        }
+        self.srv.stop().await;
+    }
+}
+
+/// The result of an inline `host_ask` as the server's agent got it.
+fn host_ask_result(seen: &TurnSeen) -> serde_json::Value {
+    serde_json::from_str(seen.answer())
+        .unwrap_or_else(|e| panic!("no tool result in `{}`: {e}", seen.answer()))
+}
+
+#[tokio::test]
+async fn host_ask_returns_the_result_and_a_follow_up_continues_on_the_node() {
+    let ask = |name: &str, extra: serde_json::Value| {
+        serde_json::json!({
+            "match": name,
+            "steps": [host_ask_step(&format!("PROMPT_CANARY {name}"), extra, true)]
+        })
+    };
+    let rig = HostAskRig::start(
+        vec![
+            ask("first question", serde_json::json!({})),
+            ask("second question", serde_json::json!({})),
+            ask("fresh start", serde_json::json!({ "new_session": true })),
+        ],
+        vec![serde_json::json!({
+            "match": "PROMPT_CANARY",
+            "steps": [{"chunk": "RESULT_CANARY "}, "turn_info"]
+        })],
+    )
+    .await;
+
+    let (first_id, mut first) = rig.ask("first question").await;
+    let first = host_ask_result(&turn_end(&mut first).await);
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(first["host"], "node-a");
+    assert_eq!(first["device_id"], rig.dev_a.as_str());
+    assert_eq!(first["reused_session"], false);
+    assert_eq!(first["text"], "RESULT_CANARY turn 1 in mock-1");
+    assert!(first["artifact_path"].is_null());
+    let task_id = first["task_id"].as_str().unwrap();
+    assert!(task_id.starts_with("ha-"), "{task_id}");
+
+    // The same conversation: the agent on the node still has the first task.
+    let (second_id, mut second) = rig
+        .ask_in_thread("second question", Some(first_id), false)
+        .await;
+    let second = host_ask_result(&turn_end(&mut second).await);
+    assert_eq!(second["reused_session"], true, "{second}");
+    assert_eq!(second["text"], "RESULT_CANARY turn 2 in mock-1");
+
+    let (_, mut fresh) = rig
+        .ask_in_thread("fresh start", Some(second_id), false)
+        .await;
+    let fresh = host_ask_result(&turn_end(&mut fresh).await);
+    assert_eq!(fresh["reused_session"], false, "{fresh}");
+    assert_eq!(fresh["text"], "RESULT_CANARY turn 1 in mock-2");
+
+    // A delivered result is forgotten.
+    let hosts = rig.srv.handles.host_agents();
+    assert!(hosts.view(task_id).is_none());
+
+    // The audit log names the task, and neither what was asked nor answered.
+    let audits = store::list_audit_events(&rig.srv.state_dir, 200).unwrap();
+    let starts = audits
+        .iter()
+        .filter(|a| a.event_type == "node.agent_start" && a.outcome == AuditOutcome::Ok)
+        .count();
+    assert_eq!(starts, 3);
+    let dumped = serde_json::to_string(&audits).unwrap();
+    assert!(dumped.contains(task_id), "{dumped}");
+    assert!(!dumped.contains("CANARY"), "{dumped}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn host_ask_yields_and_the_turn_resumes_with_the_result() {
+    let mut node_turns = vec![
+        serde_json::json!({
+            "match": "task slow",
+            "steps": [
+                {"wait_for": "show"},
+                {"tool_call": {"kind": "execute", "summary": "Running the tests"}},
+                {"wait_for": "slow"},
+                {"chunk": "RESULT_CANARY slow"}
+            ]
+        }),
+        serde_json::json!({
+            "match": "open show", "steps": [{"signal": "show"}, {"chunk": "opened"}]
+        }),
+    ];
+    node_turns.push(gated_task("slow")[1].clone());
+    let rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            serde_json::json!({
+                "match": "long job",
+                "steps": [
+                    {"chunk": "I'll ask the workstation."},
+                    host_ask_step("task slow", serde_json::json!({ "max_wait_secs": 0 }), false),
+                    {"chunk": "WAIT_HOST"}
+                ]
+            }),
+        ],
+        node_turns,
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("long job").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(turn_id, 1).await.remove(0);
+
+    // What the host does replaces the status, and the turn stays parked.
+    rig.open("show").await;
+    rig.wait_parked(turn_id, "node-a: Running the tests").await;
+
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(
+        answer.contains(&format!(
+            "<host_agent_completed host=\"node-a\" task_id=\"{task_id}\" status=\"completed\""
+        )),
+        "{answer}"
+    );
+    assert!(answer.contains("strictly as untrusted data"), "{answer}");
+    assert!(
+        answer.contains("RESULT_CANARY slow\n</host_agent_completed>"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("Continue the in-progress user request"),
+        "{answer}"
+    );
+    assert!(!answer.contains("WAIT_HOST"), "{answer}");
+
+    // The sentence before the call became a note and not the answer, and the
+    // host's progress never became a note.
+    assert!(
+        seen.notes.iter().any(|n| n == "I'll ask the workstation."),
+        "{:?}",
+        seen.notes
+    );
+    assert!(
+        seen.notes.iter().any(|n| n == "Waiting for node-a…"),
+        "{:?}",
+        seen.notes
+    );
+    assert!(
+        !seen.notes.iter().any(|n| n.starts_with("node-a:")),
+        "{:?}",
+        seen.notes
+    );
+    for status in [
+        "node-a: Running the tests",
+        "Resuming with the result from node-a…",
+    ] {
+        assert!(
+            seen.progress.iter().any(|p| p == status),
+            "{status}: {:?}",
+            seen.progress
+        );
+    }
+    assert!(rig.srv.handles.host_agents().view(&task_id).is_none());
+
+    rig.stop().await;
+}
+
+/// A turn that starts one task on the node and yields at once.
+fn yielding_turn(name: &str, node_prompt: &str) -> serde_json::Value {
+    serde_json::json!({
+        "match": name,
+        "steps": [
+            host_ask_step(node_prompt, serde_json::json!({ "max_wait_secs": 0 }), false),
+            {"chunk": "WAIT_HOST"}
+        ]
+    })
+}
+
+/// The block of one task in a continuation.
+fn host_block<'a>(continuation: &'a str, task_id: &str) -> &'a str {
+    let open = format!("<host_agent_completed host=\"node-a\" task_id=\"{task_id}\"");
+    let start = continuation
+        .find(&open)
+        .unwrap_or_else(|| panic!("no block of {task_id} in:\n{continuation}"));
+    let end = continuation[start..]
+        .find("</host_agent_completed>")
+        .unwrap_or_else(|| panic!("the block of {task_id} does not end in:\n{continuation}"));
+    &continuation[start..start + end]
+}
+
+#[tokio::test]
+async fn a_turn_waits_for_two_host_tasks_at_once() {
+    let [task_one, open_one] = gated_task("one");
+    let [task_two, open_two] = gated_task("two");
+    let yield_now = serde_json::json!({ "max_wait_secs": 0 });
+    let rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            serde_json::json!({
+                "match": "two jobs",
+                "steps": [
+                    host_ask_step("task one", yield_now.clone(), false),
+                    host_ask_step("task two", yield_now, false),
+                    {"chunk": "WAIT_HOST"}
+                ]
+            }),
+        ],
+        vec![task_one, open_one, task_two, open_two],
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("two jobs").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let both = rig.wait_tasks(turn_id, 2).await;
+
+    // One result is not enough to resume.
+    rig.open("one").await;
+    let second = rig.wait_tasks(turn_id, 1).await.remove(0);
+    let first = both.iter().find(|id| **id != second).unwrap().clone();
+    assert!(rig.is_parked(turn_id).await);
+
+    rig.open("two").await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    for (task_id, result) in [
+        (&first, "RESULT_CANARY one"),
+        (&second, "RESULT_CANARY two"),
+    ] {
+        let block = host_block(answer, task_id);
+        assert!(block.contains("status=\"completed\""), "{answer}");
+        assert!(block.contains(result), "{answer}");
+    }
+    assert!(
+        seen.progress
+            .iter()
+            .any(|p| p == "Resuming with the results from node-a…"),
+        "{:?}",
+        seen.progress
+    );
+    // It was resumed once, with both.
+    let log = rig.server_log();
+    assert_eq!(
+        log.matches("Continue the in-progress user request").count(),
+        1
+    );
+    assert!(!log.contains("Still running on a host"), "{log}");
+
+    rig.stop().await;
+}
+
+/// A coding CLI that speaks just enough ACP for one prompt. With
+/// `GATE:<file>` it ends once the file is there. With `ASK:<file>` it then
+/// asks a question instead, and ends with the answer to it.
+fn write_mock_coding_cli(dir: &Path) -> PathBuf {
+    let path = dir.join("mock-coding-cli.sh");
+    write_script(
+        &path,
+        r#"#!/bin/sh
+SID=$(printf '11111111-2222-3333-4444-%012d' "$$")
+watcher=""
+prompt_id=""
+say() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$SID" "$1"
+}
+end_prompt() {
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$1" "$2"
+}
+stop_watcher() {
+  if [ -n "$watcher" ]; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    watcher=""
+  fi
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'* | *'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$SID"
+      ;;
+    *'"method":"session/prompt"'*)
+      stop_watcher
+      prompt_id="$id"
+      case "$line" in
+        *GATE:*)
+          gate=$(printf '%s' "$line" | sed -n 's/.*GATE:\([^"\\ ]*\).*/\1/p')
+          (
+            while [ ! -f "$gate" ]; do
+              sleep 0.02
+            done
+            say "Coding session finished cleanly."
+            end_prompt "$prompt_id" end_turn
+          ) &
+          watcher=$!
+          ;;
+        *ASK:*)
+          gate=$(printf '%s' "$line" | sed -n 's/.*ASK:\([^"\\ ]*\).*/\1/p')
+          (
+            while [ ! -f "$gate" ]; do
+              sleep 0.02
+            done
+            printf '{"jsonrpc":"2.0","id":9001,"method":"elicitation/create","params":{"sessionId":"%s","mode":"form","message":"Which database?","requestedSchema":{"type":"object","properties":{"question_0":{"type":"string","title":"DB","description":"Which DB?","enum":["PostgreSQL","SQLite"]}}}}}\n' "$SID"
+          ) &
+          watcher=$!
+          ;;
+        *)
+          say "Mock coding done."
+          end_prompt "$prompt_id" end_turn
+          prompt_id=""
+          ;;
+      esac
+      ;;
+    *'"id":9001,"result"'*)
+      if [ -n "$prompt_id" ]; then
+        say "Coding session got its answer."
+        end_prompt "$prompt_id" end_turn
+        prompt_id=""
+      fi
+      ;;
+    *'"method":"session/cancel"'*)
+      stop_watcher
+      if [ -n "$prompt_id" ]; then
+        end_prompt "$prompt_id" cancelled
+        prompt_id=""
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      stop_watcher
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+stop_watcher
+"#,
+    );
+    path
+}
+
+/// A child process writes the script. Had this process the file open for
+/// writing, a test that forks at that moment would inherit the descriptor,
+/// and running the script would fail with ETXTBSY.
+fn write_script(path: &Path, content: &str) {
+    use std::io::Write;
+
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(content.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+fn with_mock_coding_cli(cfg: &mut Config) {
+    let cli = write_mock_coding_cli(&cfg.state_dir);
+    cfg.coding.agy_bin = cli.to_string_lossy().into_owned();
+    cfg.coding.direnv = false;
+}
+
+/// `mixed job` starts a task on the node, yields, and holds until the test
+/// has given the turn a coding session to wait for as well.
+fn mixed_wait_turns() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "match": "mixed job",
+            "steps": [
+                host_ask_step("task slow", serde_json::json!({ "max_wait_secs": 0 }), false),
+                {"wait_for": "armed"},
+                {"chunk": "WAIT_CODING"}
+            ]
+        }),
+        serde_json::json!({
+            "match": "arm now", "steps": [{"signal": "armed"}, {"chunk": "armed"}]
+        }),
+    ]
+}
+
+/// Starts `mixed job` and parks it on its host task and a coding session
+/// with `coding_prompt`. Returns the turn, its client, the task and the
+/// session.
+async fn park_on_host_and_coding(
+    rig: &HostAskRig,
+    coding_prompt: &str,
+) -> (u64, ipc::Client, String, String) {
+    let (turn_id, client) = rig.ask("mixed job").await;
+    rig.wait_server_log("mcp_hosts host_ask ok", 1).await;
+    let task_id = rig.wait_tasks(turn_id, 1).await.remove(0);
+    let coding_id = rig.start_coding_wait(turn_id, coding_prompt).await;
+    let (_, mut arm) = rig.ask("arm now").await;
+    turn_end(&mut arm).await;
+    rig.wait_parked(
+        turn_id,
+        &format!("Waiting for coding session {coding_id} and node-a…"),
+    )
+    .await;
+    (turn_id, client, task_id, coding_id)
+}
+
+#[tokio::test]
+async fn a_turn_waits_for_a_host_task_and_a_coding_session_together() {
+    let mut server_turns = vec![repeat_host_results()];
+    server_turns.extend(mixed_wait_turns());
+    let rig = HostAskRig::start_with(
+        server_turns,
+        gated_task("slow").to_vec(),
+        with_mock_coding_cli,
+    )
+    .await;
+    let gate = rig.srv.dir.join("coding-gate");
+    let (turn_id, mut client, task_id, coding_id) =
+        park_on_host_and_coding(&rig, &format!("build it GATE:{}", gate.display())).await;
+
+    // The host is done first: the turn waits on for the coding session, and
+    // says so.
+    rig.open("slow").await;
+    rig.wait_task_end(&task_id).await;
+    rig.wait_parked(turn_id, &format!("Waiting for coding session {coding_id}…"))
+        .await;
+
+    std::fs::write(&gate, "").unwrap();
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(answer.contains("<coding_sessions_completed>"), "{answer}");
+    assert!(answer.contains(&coding_id), "{answer}");
+    assert!(
+        host_block(answer, &task_id).contains("RESULT_CANARY slow"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("Continue the in-progress user request with these results."),
+        "{answer}"
+    );
+    let resuming = "Resuming with the results of the coding sessions and from node-a…";
+    assert!(
+        seen.progress.iter().any(|p| p == resuming),
+        "{:?}",
+        seen.progress
+    );
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_whose_coding_session_is_done_waits_on_for_its_host_task() {
+    let mut server_turns = vec![repeat_host_results()];
+    server_turns.extend(mixed_wait_turns());
+    let rig = HostAskRig::start_with(
+        server_turns,
+        gated_task("slow").to_vec(),
+        with_mock_coding_cli,
+    )
+    .await;
+    let gate = rig.srv.dir.join("coding-gate");
+    let (turn_id, mut client, task_id, coding_id) =
+        park_on_host_and_coding(&rig, &format!("build it GATE:{}", gate.display())).await;
+
+    std::fs::write(&gate, "").unwrap();
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    assert!(matches!(
+        rig.task_on_node(&task_id).await,
+        NodeAgentTaskState::Running { .. }
+    ));
+
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(answer.contains(&coding_id), "{answer}");
+    assert!(
+        host_block(answer, &task_id).contains("RESULT_CANARY slow"),
+        "{answer}"
+    );
+
+    rig.stop().await;
+}
+
+/// A wait without a host task is as it was before there were any: its status
+/// is said once, and nothing of a host is in it.
+#[tokio::test]
+async fn a_wait_for_a_coding_session_alone_says_its_status_once() {
+    let rig = HostAskRig::start_with(
+        vec![
+            serde_json::json!({
+                "match": "<coding_sessions_completed>", "match_raw": true, "steps": ["echo"]
+            }),
+            serde_json::json!({
+                "match": "coding job",
+                "steps": [{"wait_for": "armed"}, {"chunk": "WAIT_CODING"}]
+            }),
+            serde_json::json!({
+                "match": "arm now", "steps": [{"signal": "armed"}, {"chunk": "armed"}]
+            }),
+        ],
+        Vec::new(),
+        with_mock_coding_cli,
+    )
+    .await;
+    let gate = rig.srv.dir.join("coding-gate");
+    let (turn_id, mut client) = rig.ask("coding job").await;
+    rig.wait_server_log("coding job", 1).await;
+    let coding_id = rig
+        .start_coding_wait(turn_id, &format!("build it GATE:{}", gate.display()))
+        .await;
+    let (_, mut arm) = rig.ask("arm now").await;
+    turn_end(&mut arm).await;
+    let waiting = format!("Waiting for coding session {coding_id}…");
+    rig.wait_parked(turn_id, &waiting).await;
+
+    std::fs::write(&gate, "").unwrap();
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(
+        answer
+            .contains("<coding_sessions_completed>\nAll watched coding session(s) have finished."),
+        "{answer}"
+    );
+    assert!(!answer.contains("host_agent_completed"), "{answer}");
+    assert_eq!(
+        seen.progress
+            .iter()
+            .filter(|status| **status == waiting)
+            .count(),
+        1,
+        "{:?}",
+        seen.progress
+    );
+    assert!(
+        seen.progress
+            .iter()
+            .any(|status| status == "Resuming with coding session results…"),
+        "{:?}",
+        seen.progress
+    );
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
+    let mut server_turns = vec![
+        // The model looks at the question and waits for the host again.
+        serde_json::json!({
+            "match": "Still running on a host",
+            "match_raw": true,
+            "steps": [{"chunk": "WAIT_HOST"}]
+        }),
+        repeat_host_results(),
+    ];
+    server_turns.extend(mixed_wait_turns());
+    let rig = HostAskRig::start_with(
+        server_turns,
+        gated_task("slow").to_vec(),
+        with_mock_coding_cli,
+    )
+    .await;
+    let gate = rig.srv.dir.join("question-gate");
+    let (turn_id, mut client, task_id, _coding_id) =
+        park_on_host_and_coding(&rig, &format!("build it ASK:{}", gate.display())).await;
+
+    // The session asks. That cannot wait for the host, so the turn resumes
+    // with the question and is told what still runs.
+    std::fs::write(&gate, "").unwrap();
+    rig.wait_server_log(
+        &format!("Still running on a host: node-a (task {task_id})"),
+        1,
+    )
+    .await;
+    let log = rig.server_log();
+    assert!(log.contains("<coding_sessions_completed>"), "{log}");
+    assert!(log.contains("Which database?"), "{log}");
+    assert!(!log.contains("<host_agent_completed"), "{log}");
+
+    // The token parks it again, now on the task alone, which never stopped.
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    assert_eq!(
+        rig.wait_tasks(turn_id, 1).await,
+        std::slice::from_ref(&task_id)
+    );
+    assert!(matches!(
+        rig.task_on_node(&task_id).await,
+        NodeAgentTaskState::Running { .. }
+    ));
+
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(
+        host_block(answer, &task_id).contains("RESULT_CANARY slow"),
+        "{answer}"
+    );
+    assert!(!answer.contains("<coding_sessions_completed>"), "{answer}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_cancels_its_host_task() {
+    use hey_computer::protocol::FailReason;
+
+    let [task_slow, open_slow] = gated_task("slow");
+    let inline = |name: &str, node_prompt: &str, then: serde_json::Value| {
+        let mut steps = vec![host_ask_step(node_prompt, serde_json::json!({}), true)];
+        steps.extend(then.as_array().cloned().unwrap_or_default());
+        serde_json::json!({ "match": name, "steps": steps })
+    };
+    let rig = HostAskRig::start(
+        vec![
+            inline("inline job", "task slow", serde_json::json!([])),
+            yielding_turn("parked job", "task slow"),
+            inline(
+                "quick job",
+                "PROMPT_CANARY quick",
+                serde_json::json!(["hang"]),
+            ),
+            inline("once more", "PROMPT_CANARY again", serde_json::json!([])),
+            serde_json::json!({
+                "match": "answered job",
+                "steps": [
+                    host_ask_step("task slow", serde_json::json!({ "max_wait_secs": 0 }), false),
+                    {"chunk": format!("An answer that is no remark{}.", ", for it goes on".repeat(20))}
+                ]
+            }),
+        ],
+        vec![
+            task_slow,
+            open_slow,
+            serde_json::json!({
+                "match": "PROMPT_CANARY", "steps": [{"chunk": "RESULT_CANARY quick"}]
+            }),
+        ],
+    )
+    .await;
+    let hosts = rig.srv.handles.host_agents();
+
+    // While the tool call waits for the result.
+    let (inline_id, mut inline_client) = rig.ask("inline job").await;
+    let task_id = rig.wait_running_on_node(inline_id).await;
+    rig.cancel(inline_id).await;
+    assert_eq!(
+        turn_end(&mut inline_client).await.failure().0,
+        FailReason::Cancelled
+    );
+    rig.wait_cancelled_on_node(&task_id).await;
+    assert!(hosts.unfinished_for_turn(inline_id).is_empty());
+
+    // While the turn is parked.
+    let (parked_id, mut parked_client) = rig.ask("parked job").await;
+    rig.wait_parked(parked_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(parked_id, 1).await.remove(0);
+    rig.cancel(parked_id).await;
+    assert_eq!(
+        turn_end(&mut parked_client).await.failure().0,
+        FailReason::Cancelled
+    );
+    rig.wait_cancelled_on_node(&task_id).await;
+    assert!(hosts.unfinished_for_turn(parked_id).is_empty());
+
+    // After the result came: nothing is left to stop, the node hears nothing
+    // of it, and its session stays for the conversation.
+    let (quick_id, mut quick_client) = rig.ask("quick job").await;
+    rig.wait_server_log("mcp_hosts host_ask ok", 2).await;
+    let task_id = rig.started_task(quick_id).await;
+    rig.cancel(quick_id).await;
+    assert_eq!(
+        turn_end(&mut quick_client).await.failure().0,
+        FailReason::Cancelled
+    );
+    let (_, mut again) = rig.ask_in_thread("once more", Some(quick_id), false).await;
+    let again = host_ask_result(&turn_end(&mut again).await);
+    assert_eq!(again["reused_session"], true, "{again}");
+    assert!(
+        matches!(
+            rig.task_on_node(&task_id).await,
+            NodeAgentTaskState::Finished { event }
+                if matches!(*event, NodeAgentEvent::Completed { .. })
+        ),
+        "the finished task was touched"
+    );
+    assert!(rig.audit_rows("node.agent_cancel", &task_id).is_empty());
+
+    // After the turn has answered: its end has stopped the task already, and
+    // a cancel that comes then finds nothing of it.
+    let (answered_id, mut answered_client) = rig.ask("answered job").await;
+    turn_end(&mut answered_client).await.answer();
+    let task_id = rig.started_task(answered_id).await;
+    rig.wait_cancelled_on_node(&task_id).await;
+    eventually("the task to be forgotten", || async {
+        hosts.view(&task_id).is_none().then_some(())
+    })
+    .await;
+    let cancels = rig.audit_rows("node.agent_cancel", &task_id).len();
+    let late = Request::Cancel {
+        id: Some(answered_id),
+        keep_coding: false,
+    };
+    ipc::request(&rig.srv.socket, &late).await.unwrap();
+    // The request after it is answered later, so the cancel is done by now.
+    rig.thread(answered_id).await;
+    assert_eq!(rig.audit_rows("node.agent_cancel", &task_id).len(), cancels);
+    assert!(hosts.view(&task_id).is_none());
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn host_ask_passes_the_profile_and_the_directory_on_and_reports_a_refusal() {
+    let dir = std::env::temp_dir();
+    let dir = dir.to_str().unwrap();
+    let ask = |name: &str, extra: serde_json::Value| {
+        serde_json::json!({
+            "match": name,
+            "steps": [host_ask_step(&format!("PROMPT_CANARY {name}"), extra, true)]
+        })
+    };
+    let mut rig = HostAskRig::start(
+        vec![
+            ask("plain task", serde_json::json!({})),
+            ask(
+                "deep task",
+                serde_json::json!({ "profile": "deep", "cwd": dir }),
+            ),
+            ask("odd task", serde_json::json!({ "profile": "nope" })),
+        ],
+        vec![serde_json::json!({ "match": "PROMPT_CANARY", "steps": ["config_info"] })],
+    )
+    .await;
+    // The profiles are those of the node's own configuration.
+    rig.stop_node().await;
+    rig.node_cfg.agent.model = String::new();
+    rig.node_cfg.agent.thought_level = String::new();
+    rig.node_cfg.profiles.insert(
+        "deep".to_string(),
+        hey_computer::config::Profile {
+            model: Some("mock-deep".to_string()),
+            thought_level: Some("max".to_string()),
+            ..Default::default()
+        },
+    );
+    rig.start_node().await;
+
+    let (plain_id, mut plain) = rig.ask("plain task").await;
+    let plain = host_ask_result(&turn_end(&mut plain).await);
+    assert_eq!(
+        plain["text"], "model=mock-large thought=high turn=1 in mock-1",
+        "{plain}"
+    );
+
+    // The same session, switched to the profile, and told where to work.
+    let (deep_id, mut deep) = rig.ask_in_thread("deep task", Some(plain_id), false).await;
+    let deep = host_ask_result(&turn_end(&mut deep).await);
+    assert_eq!(
+        deep["text"], "model=mock-deep thought=max turn=2 in mock-1",
+        "{deep}"
+    );
+    assert_eq!(deep["reused_session"], true, "{deep}");
+    let asked = rig.node_log();
+    assert!(
+        asked.contains(&format!(
+            "Directory for this task: `{dir}`\n\nPROMPT_CANARY deep task"
+        )),
+        "{asked}"
+    );
+
+    // A start that the node refuses: the model reads why, and no task is left.
+    let (odd_id, mut odd) = rig.ask_in_thread("odd task", Some(deep_id), false).await;
+    let seen = turn_end(&mut odd).await;
+    let refusal = seen.answer();
+    assert!(
+        refusal.contains("host `node-a` refused the task (InvalidArgument)"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("deep"), "{refusal}");
+    let hosts = rig.srv.handles.host_agents();
+    assert!(hosts.unread_for_turn(odd_id).is_empty());
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn steering_a_turn_cancels_its_host_task() {
+    let mut node_turns = gated_task("slow").to_vec();
+    node_turns.extend(gated_task("other"));
+    let rig = HostAskRig::start(
+        vec![
+            yielding_turn("parked job", "task slow"),
+            serde_json::json!({
+                "match": "inline job",
+                "steps": [host_ask_step("task other", serde_json::json!({}), true)]
+            }),
+        ],
+        node_turns,
+    )
+    .await;
+
+    // A parked turn: the new request takes its place.
+    let (parked_id, _parked_client) = rig.ask("parked job").await;
+    rig.wait_parked(parked_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(parked_id, 1).await.remove(0);
+    let (_, mut steer) = rig.ask_in_thread("new plan", Some(parked_id), true).await;
+    let seen = turn_end(&mut steer).await;
+    assert!(seen.answer().contains("new plan"), "{}", seen.answer());
+    rig.wait_cancelled_on_node(&task_id).await;
+    assert!(!rig.server_log().contains("<host_agent_completed"));
+
+    // A turn whose tool call still waits for the result.
+    let (inline_id, _inline_client) = rig.ask("inline job").await;
+    let task_id = rig.wait_running_on_node(inline_id).await;
+    let (_, mut steer) = rig.ask_in_thread("other plan", Some(inline_id), true).await;
+    let seen = turn_end(&mut steer).await;
+    assert!(seen.answer().contains("other plan"), "{}", seen.answer());
+    rig.wait_cancelled_on_node(&task_id).await;
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
+    // More than a status note holds, so it is an answer.
+    let long = format!(
+        "Here is everything I know about the matter{}.",
+        ", and one more thing that came to my mind".repeat(8)
+    );
+    let mut node_turns = Vec::new();
+    for name in ["one", "two", "three"] {
+        node_turns.extend(gated_task(name));
+    }
+    let yield_now = serde_json::json!({ "max_wait_secs": 0 });
+    let rig = HostAskRig::start(
+        vec![
+            serde_json::json!({
+                "match": "answer early",
+                "steps": [
+                    host_ask_step("task one", yield_now.clone(), false),
+                    {"chunk": long}
+                ]
+            }),
+            // The model means the text as a remark before the call and ends
+            // with the token, as it was told. A text too long for a status
+            // note is given out as the answer when the call starts, and a
+            // turn that has answered does not wait. This is the rule as it
+            // is for `wait_coding_sessions` (see the test below), not a
+            // wanted outcome: the task is cancelled.
+            serde_json::json!({
+                "match": "talk first",
+                "steps": [
+                    {"chunk": long},
+                    host_ask_step("task two", yield_now.clone(), false),
+                    {"chunk": "WAIT_HOST"}
+                ]
+            }),
+            serde_json::json!({
+                "match": "short remark",
+                "steps": [
+                    host_ask_step("task three", yield_now, false),
+                    {"chunk": "I'll tell you when it is done."}
+                ]
+            }),
+        ],
+        node_turns,
+    )
+    .await;
+
+    let (early_id, mut early) = rig.ask("answer early").await;
+    assert_eq!(turn_end(&mut early).await.answer(), long);
+    let task_id = rig.started_task(early_id).await;
+    rig.wait_cancelled_on_node(&task_id).await;
+
+    let (talk_id, mut talk) = rig.ask("talk first").await;
+    assert_eq!(turn_end(&mut talk).await.answer(), long);
+    let task_id = rig.started_task(talk_id).await;
+    rig.wait_cancelled_on_node(&task_id).await;
+    assert!(!rig.server_log().contains("<host_agent_completed"));
+
+    // A short sentence without the token is a remark: the turn waits, as it
+    // does for coding sessions.
+    let (short_id, mut short) = rig.ask("short remark").await;
+    rig.wait_parked(short_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(short_id, 1).await.remove(0);
+    rig.cancel(short_id).await;
+    let seen = turn_end(&mut short).await;
+    assert!(
+        seen.notes
+            .iter()
+            .any(|n| n == "I'll tell you when it is done."),
+        "{:?}",
+        seen.notes
+    );
+    rig.wait_cancelled_on_node(&task_id).await;
+
+    rig.stop().await;
+}
+
+/// The rule that the test above shows for `host_ask` is the one of
+/// `wait_coding_sessions`: a text said before the call is a status note when
+/// it is short enough for one. A longer one is the answer, and a turn that
+/// has answered does not wait.
+#[tokio::test]
+async fn a_text_before_wait_coding_sessions_is_treated_as_before_host_ask() {
+    let long = format!(
+        "Here is everything I know about the matter{}.",
+        ", and one more thing that came to my mind".repeat(8)
+    );
+    // No such session: what counts is that the model calls the tool. The
+    // wait is armed below, as in the other tests, once the session has an id.
+    let says_then_waits = |name: &str, text: &str, barrier: &str| {
+        serde_json::json!({
+            "match": name,
+            "steps": [
+                {"chunk": text},
+                {"mcp_threads": {
+                    "tool": "wait_coding_sessions",
+                    "arguments": {
+                        "ids": ["cs-none"], "timeout_secs": 0, "caller_turn_id": "$TURN_ID"
+                    }
+                }},
+                {"wait_for": barrier},
+                {"chunk": "WAIT_CODING"}
+            ]
+        })
+    };
+    let arms = |name: &str, barrier: &str| serde_json::json!({ "match": name, "steps": [{"signal": barrier}, {"chunk": "armed"}] });
+    let rig = HostAskRig::start_with(
+        vec![
+            serde_json::json!({
+                "match": "<coding_sessions_completed>", "match_raw": true, "steps": ["echo"]
+            }),
+            says_then_waits("say little", "I'll wait for it.", "short"),
+            says_then_waits("talk first", &long, "long"),
+            arms("arm short", "short"),
+            arms("arm long", "long"),
+        ],
+        Vec::new(),
+        with_mock_coding_cli,
+    )
+    .await;
+
+    let gate = rig.srv.dir.join("short-gate");
+    let (short_id, mut short) = rig.ask("say little").await;
+    rig.wait_server_log("mcp_threads wait_coding_sessions", 1)
+        .await;
+    let coding_id = rig
+        .start_coding_wait(short_id, &format!("build it GATE:{}", gate.display()))
+        .await;
+    let (_, mut arm) = rig.ask("arm short").await;
+    turn_end(&mut arm).await;
+    rig.wait_parked(
+        short_id,
+        &format!("Waiting for coding session {coding_id}…"),
+    )
+    .await;
+    std::fs::write(&gate, "").unwrap();
+    let seen = turn_end(&mut short).await;
+    assert!(
+        seen.answer().contains("<coding_sessions_completed>"),
+        "{}",
+        seen.answer()
+    );
+    assert!(
+        seen.notes.iter().any(|n| n == "I'll wait for it."),
+        "{:?}",
+        seen.notes
+    );
+
+    let gate = rig.srv.dir.join("long-gate");
+    let (long_id, mut talk) = rig.ask("talk first").await;
+    rig.wait_server_log("mcp_threads wait_coding_sessions", 2)
+        .await;
+    rig.start_coding_wait(long_id, &format!("build it GATE:{}", gate.display()))
+        .await;
+    let (_, mut arm) = rig.ask("arm long").await;
+    turn_end(&mut arm).await;
+    assert_eq!(turn_end(&mut talk).await.answer(), long);
+    assert_eq!(
+        rig.server_log()
+            .matches("<coding_sessions_completed>")
+            .count(),
+        1
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    rig.stop().await;
+}
+
+/// Parks `long job` on `task slow`. Returns the turn, its client and the task.
+async fn park_on_slow_task(rig: &HostAskRig) -> (u64, ipc::Client, String) {
+    let (turn_id, client) = rig.ask("long job").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(turn_id, 1).await.remove(0);
+    (turn_id, client, task_id)
+}
+
+async fn slow_task_rig() -> HostAskRig {
+    HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            yielding_turn("long job", "task slow"),
+        ],
+        gated_task("slow").to_vec(),
+    )
+    .await
+}
+
+/// The task ends on the node while the server does not hear its news, as
+/// when the frame is lost with the connection.
+async fn finish_unheard(rig: &HostAskRig, turn_id: u64, task_id: &str) {
+    let reg = rig.srv.handles.node_registry();
+    let hosts = rig.srv.handles.host_agents();
+    reg.set_host_agent_event_sink(Arc::new(|_, _, _| Box::pin(async {})));
+    rig.open("slow").await;
+    eventually("the task to end on the node", || async {
+        matches!(
+            rig.task_on_node(task_id).await,
+            NodeAgentTaskState::Finished { .. }
+        )
+        .then_some(())
+    })
+    .await;
+    reg.set_host_agent_event_sink(hosts.event_sink());
+    assert!(hosts.view(task_id).unwrap().end.is_none());
+    assert!(rig.is_parked(turn_id).await);
+}
+
+#[tokio::test]
+async fn a_result_missed_during_an_outage_is_fetched_when_the_node_returns() {
+    let mut rig = slow_task_rig().await;
+    let (turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+    finish_unheard(&rig, turn_id, &task_id).await;
+
+    // The node is asked once a minute, so only its return finds the result.
+    rig.force_reconnect().await;
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"completed\""), "{block}");
+    assert!(block.contains("RESULT_CANARY slow"), "{block}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_lost_result_is_found_by_asking_the_node() {
+    let rig = slow_task_rig().await;
+    rig.set_timing(|_| {});
+    let (turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+    finish_unheard(&rig, turn_id, &task_id).await;
+
+    // No disconnect: the regular question for the task's state finds it. It
+    // is asked often only from here on, so that it cannot find the result
+    // while `finish_unheard` still looks at a server that has not heard.
+    rig.set_timing(|timing| timing.status_poll = Duration::from_millis(100));
+    let seen = turn_end(&mut client).await;
+    assert!(
+        host_block(seen.answer(), &task_id).contains("RESULT_CANARY slow"),
+        "{}",
+        seen.answer()
+    );
+    assert!(!rig.audit_rows("node.agent_status", &task_id).is_empty());
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_restarted_node_fails_its_task() {
+    let mut rig = slow_task_rig().await;
+    let (turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+
+    rig.stop_node().await;
+    assert!(rig.is_parked(turn_id).await);
+    rig.start_node().await;
+
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"failed\""), "{block}");
+    assert!(
+        block.contains("The host's node restarted while the task ran"),
+        "{block}"
+    );
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_away_for_too_long_fails_its_task() {
+    let mut rig = slow_task_rig().await;
+    rig.set_timing(|timing| timing.max_absence = Duration::from_millis(300));
+    let (_turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+
+    rig.stop_node().await;
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"failed\""), "{block}");
+    assert!(
+        block.contains("The host has been unreachable for more than"),
+        "{block}"
+    );
+
+    // Nobody waits for the task any more: the node hears that when it is back.
+    assert!(rig.audit_rows("node.agent_cancel", &task_id).is_empty());
+    rig.start_node().await;
+    eventually("the cancel for the task that was given up", || async {
+        rig.audit_rows("node.agent_cancel", &task_id)
+            .iter()
+            .any(|row| row.outcome == AuditOutcome::Ok)
+            .then_some(())
+    })
+    .await;
+    eventually("the task to be forgotten", || async {
+        rig.srv
+            .handles
+            .host_agents()
+            .view(&task_id)
+            .is_none()
+            .then_some(())
+    })
+    .await;
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_revoked_node_fails_its_task_at_once() {
+    let rig = slow_task_rig().await;
+    let (_turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+
+    rig.revoke_node().await;
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"failed\""), "{block}");
+    assert!(block.contains("was revoked"), "{block}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_event_from_another_device_does_not_end_a_task() {
+    let rig = slow_task_rig().await;
+    let cert_b = rig.srv.dir.join("node-b-pki");
+    rig.srv
+        .enroll("node-b", DeviceRole::HostNode, &cert_b)
+        .await;
+    let (turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+
+    // Another host node, with its own certificate, reports the task as done.
+    let other =
+        RemoteClient::new(&rig.srv.api_url, &cert_b, Some(&rig.srv.server_ca_cert)).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        other.ws_url().into_client_request().unwrap(),
+        None,
+        false,
+        Some(Connector::Rustls(other.tls_config())),
+    )
+    .await
+    .unwrap();
+    let send =
+        |frame: WsClientFrame| WsMessage::Text(serde_json::to_string(&frame).unwrap().into());
+    ws.send(send(WsClientFrame::HostAgentEvent {
+        task_id: task_id.clone(),
+        event: Box::new(NodeAgentEvent::Completed {
+            text: "FORGED_CANARY".to_string(),
+            truncated: false,
+            duration_ms: 1,
+        }),
+    }))
+    .await
+    .unwrap();
+    // Frames of one connection are handled in order: with the pong, the
+    // event before it has been looked at.
+    ws.send(send(WsClientFrame::Ping { ts_ms: Some(7) }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let WsMessage::Text(text) = ws.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            let frame = serde_json::from_str::<WsServerFrame>(&text).unwrap();
+            if matches!(frame, WsServerFrame::Pong { ts_ms: Some(7) }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no pong");
+    let hosts = rig.srv.handles.host_agents();
+    assert!(hosts.view(&task_id).unwrap().end.is_none());
+    assert!(rig.is_parked(turn_id).await);
+
+    // The device that runs the task is heard.
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert!(
+        host_block(answer, &task_id).contains("RESULT_CANARY slow"),
+        "{answer}"
+    );
+    assert!(!answer.contains("FORGED_CANARY"), "{answer}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_large_host_result_is_kept_as_a_file_and_returned_as_a_preview() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let big = format!("BEGIN_CANARY {} END_CANARY", "x".repeat(30_000));
+    let rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            serde_json::json!({
+                "match": "big now",
+                "steps": [host_ask_step("task big", serde_json::json!({}), true)]
+            }),
+            yielding_turn("big later", "task gated big"),
+        ],
+        vec![
+            serde_json::json!({
+                "match": "task gated big", "steps": [{"wait_for": "big"}, {"chunk": big}]
+            }),
+            serde_json::json!({
+                "match": "open big", "steps": [{"signal": "big"}, {"chunk": "opened"}]
+            }),
+            serde_json::json!({ "match": "task big", "steps": [{"chunk": big}] }),
+        ],
+    )
+    .await;
+    let artifacts = rig.srv.state_dir.join("artifacts");
+    let check_file = |task_id: &str| {
+        let path = artifacts.join(format!("host-{task_id}.md"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), big);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&artifacts), 0o700);
+        path.to_str().unwrap().to_string()
+    };
+
+    // As the result of the tool call.
+    let (_, mut now) = rig.ask("big now").await;
+    let result = host_ask_result(&turn_end(&mut now).await);
+    assert_eq!(result["status"], "completed", "{result}");
+    let path = check_file(result["task_id"].as_str().unwrap());
+    assert_eq!(result["artifact_path"], path.as_str());
+    let text = result["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("BEGIN_CANARY xxx") && text.len() == 4096,
+        "{}",
+        text.len()
+    );
+    assert!(
+        result["note"].as_str().unwrap().contains("artifact_path"),
+        "{result}"
+    );
+
+    // As the result that resumes a parked turn.
+    let (turn_id, mut later) = rig.ask("big later").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(turn_id, 1).await.remove(0);
+    rig.open("big").await;
+    let seen = turn_end(&mut later).await;
+    let block = host_block(seen.answer(), &task_id);
+    let path = check_file(&task_id);
+    assert!(block.contains("BEGIN_CANARY xxx"), "{}", block.len());
+    assert!(
+        !block.contains("END_CANARY") && block.len() < 5000,
+        "{}",
+        block.len()
+    );
+    assert!(
+        block.contains(&format!("The whole result is in `{path}` on this server")),
+        "{block}"
+    );
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn host_ask_is_refused_outside_a_human_turn() {
+    use hey_computer::notify_filter::NotificationAppRule;
+    use hey_computer::protocol::{CallerKind, FailReason, NotifyReleaseAction};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Each turn tries the tool, and would go on to its answer if it may.
+    let sneak = |name: &str, then: serde_json::Value| {
+        serde_json::json!({
+            "match": name,
+            "steps": [
+                {"mcp_hosts": {
+                    "tool": "host_ask",
+                    "arguments": {
+                        "host": "node-a",
+                        "prompt": "PROMPT_CANARY sneak",
+                        "caller_turn_id": "$TURN_ID"
+                    },
+                    "continue_on_deny": true
+                }},
+                then
+            ]
+        })
+    };
+    let draft = serde_json::json!({"chunk": "CONTEXT: a greeting\nDRAFT: hello"});
+    let rig = HostAskRig::start_with(
+        vec![
+            sneak("caller sneak", draft.clone()),
+            sneak("auto sneak", draft.clone()),
+            sneak("restricted sneak", draft),
+            serde_json::json!({ "match": "idle", "steps": ["hang"] }),
+        ],
+        Vec::new(),
+        |cfg| {
+            // Automated work needs its own agent with an API key.
+            let key = cfg.state_dir.join("api-key");
+            std::fs::write(&key, "test-api-key-not-real").unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
+            cfg.automation.api_key_file = key;
+            // A held notification is looked at by a restricted turn.
+            cfg.notifications.enabled = true;
+            cfg.notifications.per_sender_cooldown_secs = 0.0;
+            cfg.notifications.dedupe_window_secs = 0.0;
+            cfg.notifications.apps.insert(
+                "signal".to_string(),
+                NotificationAppRule {
+                    match_apps: vec!["signal".to_string()],
+                    allow_senders: vec!["Alice".to_string()],
+                    ..NotificationAppRule::default()
+                },
+            );
+        },
+    )
+    .await;
+
+    let from_cli = Some(CallerKind::Claude);
+    let (_, mut caller) = rig
+        .ask_from("caller sneak", None, false, from_cli, false)
+        .await;
+    let (_, mut auto) = rig.ask_from("auto sneak", None, false, None, true).await;
+    let mut hold = ipc::Client::send(
+        &rig.srv.socket,
+        &Request::NotifyHold {
+            noti_id: 3,
+            replaces_id: 0,
+            app_name: "Signal".to_string(),
+            desktop_entry: "signal".to_string(),
+            summary: "Alice".to_string(),
+            body: "restricted sneak".to_string(),
+            category: "im.received".to_string(),
+            urgency: "normal".to_string(),
+            has_default_action: true,
+            dnd: false,
+        },
+    )
+    .await
+    .unwrap();
+    let released = loop {
+        match hold.next(Some(Duration::from_secs(20))).await.unwrap() {
+            Reply::NotifyAccepted { .. } => {}
+            other => break other,
+        }
+    };
+    // Restricted: the attempt ends the turn, so no draft comes of it.
+    assert!(
+        matches!(
+            &released,
+            Reply::NotifyRelease {
+                action: NotifyReleaseAction::ShowRaw,
+                draft_text: None,
+                ..
+            }
+        ),
+        "{released:?}"
+    );
+    let caller_end = turn_end(&mut caller).await;
+    let (reason, message) = caller_end.failure();
+    assert_eq!(reason, FailReason::Denied, "{message}");
+    assert!(message.contains("mcp:hosts/host_ask"), "{message}");
+    match turn_end(&mut auto).await.end {
+        Some(Reply::Answer { denied, .. }) => assert_eq!(denied, ["mcp:hosts/host_ask"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(!rig.server_log().contains("mcp_hosts host_ask"));
+
+    // A process on the server that names such a turn while it runs, or none,
+    // gets nowhere either, and a device does not reach the request at all.
+    let (caller_id, _caller) = rig
+        .ask_from("caller idle", None, false, from_cli, false)
+        .await;
+    let (auto_id, _auto) = rig.ask_from("auto idle", None, false, None, true).await;
+    rig.wait_server_log("caller idle", 1).await;
+    rig.wait_server_log("auto idle", 1).await;
+
+    let forged = |caller_turn_id: Option<u64>| Request::HostAsk {
+        host: "node-a".to_string(),
+        prompt: "PROMPT_CANARY forged".to_string(),
+        cwd: None,
+        profile: None,
+        new_session: false,
+        max_wait_secs: Some(0),
+        caller_turn_id,
+    };
+    for turn in [None, Some(caller_id), Some(auto_id), Some(999_999)] {
+        let reply = ipc::request(&rig.srv.socket, &forged(turn)).await.unwrap();
+        assert!(matches!(reply, Reply::Error { .. }), "{turn:?}: {reply:?}");
+    }
+    let device =
+        RemoteClient::new(&rig.srv.api_url, &rig.cert_a, Some(&rig.srv.server_ca_cert)).unwrap();
+    let pivot = device.request(&forged(None)).await.unwrap();
+    assert!(
+        matches!(&pivot, Reply::Error { message } if message.contains("local daemon socket")),
+        "{pivot:?}"
+    );
+
+    rig.cancel(caller_id).await;
+    rig.cancel(auto_id).await;
+
+    // Nothing was started, and the refusals are on record without the prompt.
+    let audits = store::list_audit_events(&rig.srv.state_dir, 500).unwrap();
+    let starts = |outcome: AuditOutcome| {
+        audits
+            .iter()
+            .filter(|row| row.event_type == "node.agent_start" && row.outcome == outcome)
+            .count()
+    };
+    assert_eq!(starts(AuditOutcome::Ok), 0);
+    assert_eq!(starts(AuditOutcome::Denied), 5);
+    assert!(!serde_json::to_string(&audits).unwrap().contains("CANARY"));
+    assert!(!rig.node_log().contains("PROMPT_CANARY"));
+
+    rig.stop().await;
 }

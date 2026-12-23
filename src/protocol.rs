@@ -74,6 +74,10 @@ pub const MAX_HOST_FILE_BYTES: usize = 10 * 1024 * 1024;
 /// Largest final message of a node's agent ([`NodeAgentEvent::Completed`]).
 pub const MAX_HOST_AGENT_RESULT_BYTES: usize = 1024 * 1024;
 
+/// How long `host_ask` waits for its task before it returns and the turn
+/// yields. agy cuts an MCP call off after 180 s.
+pub const MAX_HOST_ASK_WAIT_SECS: u64 = 120;
+
 // A file travels as base64 in one line or frame, next to a path and its auth.
 const _: () = assert!(base64_len(MAX_HOST_FILE_BYTES) + 64 * 1024 < MAX_REQUEST_LINE);
 
@@ -1068,6 +1072,27 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
+    /// Internal `mcp-hosts`: give a task to the agent of a connected host node
+    /// and wait for its result (`SEC-4`).
+    HostAsk {
+        host: String,
+        prompt: String,
+        /// Absolute or `~/` directory on the host for the agent to work in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// One of the host's own profiles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// Start over instead of continuing the conversation's session there.
+        #[serde(default, skip_serializing_if = "is_false")]
+        new_session: bool,
+        /// How long to wait for the result before the turn is asked to yield;
+        /// at most and by default [`MAX_HOST_ASK_WAIT_SECS`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_wait_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
     /// Internal `mcp-hosts`: present a notification (optionally spoken) on a host node.
     HostPresent {
         host: String,
@@ -1202,6 +1227,7 @@ impl Request {
             Self::HostExec { .. } => "host_exec",
             Self::HostReadFile { .. } => "host_read_file",
             Self::HostPushFile { .. } => "host_push_file",
+            Self::HostAsk { .. } => "host_ask",
             Self::HostPresent { .. } => "host_present",
             Self::HostClipboardCopy { .. } => "host_clipboard_copy",
             Self::HostOpenUrl { .. } => "host_open_url",
@@ -1521,6 +1547,16 @@ pub enum Reply {
         path: String,
         size: u64,
         sha256: String,
+    },
+    HostAskResult {
+        host: String,
+        device_id: String,
+        /// Names the task in the continuation of a turn that yielded for it.
+        task_id: String,
+        /// Whether the host's agent still knows the earlier tasks of this
+        /// conversation.
+        reused_session: bool,
+        outcome: HostAskOutcome,
     },
     PhoneResult {
         device_id: String,
@@ -2451,6 +2487,31 @@ pub enum NodeAgentTaskState {
     /// Never started here, older than the node keeps results, or lost when the
     /// node restarted.
     Unknown,
+}
+
+/// What `host_ask` knows of its task when it returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HostAskOutcome {
+    Completed {
+        /// The last message of the host's agent, or only its beginning when
+        /// `artifact_path` is set.
+        text: String,
+        /// A file on the server with the whole message, when that is too
+        /// long to return.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_path: Option<String>,
+        /// The host cut the message at [`MAX_HOST_AGENT_RESULT_BYTES`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+        duration_ms: u64,
+    },
+    Failed {
+        message: String,
+    },
+    Cancelled,
+    /// Still at work when the wait ended. The turn is armed to yield for it.
+    Running,
 }
 
 /// Asynchronous lifecycle event emitted by a Host Node's coding driver pool
@@ -3956,6 +4017,15 @@ mod tests {
                 mode: Some(0o755),
                 caller_turn_id: None,
             },
+            Request::HostAsk {
+                host: "desk-node".to_string(),
+                prompt: "run the tests".to_string(),
+                cwd: Some("~/src/app".to_string()),
+                profile: Some("deep".to_string()),
+                new_session: true,
+                max_wait_secs: Some(30),
+                caller_turn_id: Some(7),
+            },
             Request::HostPresent {
                 host: "desk-node".to_string(),
                 title: "Notice".to_string(),
@@ -4011,6 +4081,25 @@ mod tests {
                 path: "/tmp/out.bin".to_string(),
                 size: 2,
                 sha256: "ab".to_string(),
+            },
+            Reply::HostAskResult {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                task_id: "ha-1".to_string(),
+                reused_session: true,
+                outcome: HostAskOutcome::Completed {
+                    text: "all green".to_string(),
+                    artifact_path: Some("/state/artifacts/host-ha-1.md".to_string()),
+                    truncated: true,
+                    duration_ms: 42,
+                },
+            },
+            Reply::HostAskResult {
+                host: "desk-node".to_string(),
+                device_id: "dev-1".to_string(),
+                task_id: "ha-2".to_string(),
+                reused_session: false,
+                outcome: HostAskOutcome::Running,
             },
         ];
         for rep in &host_replies {

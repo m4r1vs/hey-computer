@@ -775,9 +775,9 @@ mod tests {
     use super::*;
     use crate::protocol::{
         ActiveThreadSummary, AgentState, Attachment, AttachmentKind, Base64Data, CallerKind,
-        FailReason, HostSummary, InputSource, NodeAgentEvent, NodeAgentTaskState, NodeCapabilities,
-        NodeCodingEvent, NodeExecAuth, NodePresence, NodePresentation, NodeRpc, NodeRpcResult,
-        OriginContext, PendingQuestion, PushEvent, QuestionKind, Status, StatusNote,
+        FailReason, HostAskOutcome, HostSummary, InputSource, NodeAgentEvent, NodeAgentTaskState,
+        NodeCapabilities, NodeCodingEvent, NodeExecAuth, NodePresence, NodePresentation, NodeRpc,
+        NodeRpcResult, OriginContext, PendingQuestion, PushEvent, QuestionKind, Status, StatusNote,
         StatusNoteKind, ThreadRunState, WidgetSpec,
     };
     use crate::store::{DeviceRole, FailureDeliver, Lane};
@@ -1091,6 +1091,15 @@ mod tests {
                 mode: Some(0o755),
                 caller_turn_id: None,
             },
+            Request::HostAsk {
+                host: "desk".into(),
+                prompt: "run the tests and say what fails".into(),
+                cwd: Some("~/src/app".into()),
+                profile: None,
+                new_session: false,
+                max_wait_secs: Some(60),
+                caller_turn_id: Some(7),
+            },
         ]
     }
 
@@ -1205,6 +1214,25 @@ mod tests {
                 path: "/tmp/run.sh".into(),
                 size: 9,
                 sha256: "00".into(),
+            },
+            Reply::HostAskResult {
+                host: "desk".into(),
+                device_id: "dev-2".into(),
+                task_id: "ha-4f1c".into(),
+                reused_session: true,
+                outcome: HostAskOutcome::Completed {
+                    text: "2 tests fail".into(),
+                    artifact_path: None,
+                    truncated: false,
+                    duration_ms: 41_000,
+                },
+            },
+            Reply::HostAskResult {
+                host: "desk".into(),
+                device_id: "dev-2".into(),
+                task_id: "ha-9a20".into(),
+                reused_session: false,
+                outcome: HostAskOutcome::Running,
             },
             Reply::Error {
                 message: "nope".into(),

@@ -296,7 +296,7 @@ pub struct LanePolicy {
     /// standard turns; `false` on automated, restricted, and caller lanes).
     pub allow_threads: bool,
     /// Whether the internal `hosts` server (`list_hosts`, `probe_host_context`,
-    /// `host_exec`, `host_read_file`, `host_push_file`, `host_present`,
+    /// `host_exec`, `host_read_file`, `host_push_file`, `host_ask`, `host_present`,
     /// `host_clipboard_copy`, `host_open_url`, `phone_*`) is permitted on this
     /// lane. Checked before the internal-server early-allow
     /// (`true` only on visible/human standard turns; `false` on automated,

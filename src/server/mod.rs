@@ -97,6 +97,7 @@ pub struct ServerHandles {
     oauth: Arc<oauth::PendingOAuthStore>,
     pairing: Arc<pairing::PairingManager>,
     health_cache: Arc<health::HealthCache>,
+    host_agents: Arc<host_agent::HostAgentManager>,
 }
 
 impl std::fmt::Debug for ServerHandles {
@@ -137,6 +138,13 @@ impl ServerHandles {
     #[doc(hidden)]
     pub fn health_cache(&self) -> Arc<health::HealthCache> {
         Arc::clone(&self.health_cache)
+    }
+
+    /// Access the owner of the `host_ask` tasks, for tests that shorten its
+    /// durations.
+    #[doc(hidden)]
+    pub fn host_agents(&self) -> Arc<host_agent::HostAgentManager> {
+        Arc::clone(&self.host_agents)
     }
 }
 
@@ -241,6 +249,7 @@ pub(crate) async fn spawn(
             oauth: Arc::clone(&svc.oauth),
             pairing: Arc::clone(&svc.pairing),
             health_cache: Arc::clone(&svc.health_cache),
+            host_agents: Arc::clone(&svc.host_agents),
         },
         supervisor,
     ))

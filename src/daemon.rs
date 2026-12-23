@@ -115,6 +115,7 @@ pub(crate) struct DaemonServices {
     pub(crate) scheduler: SchedulerHandle,
     pub(crate) store: Store,
     pub(crate) coding: Arc<CodingManager>,
+    pub(crate) host_agents: Arc<crate::server::host_agent::HostAgentManager>,
     pub(crate) notify_filter: Arc<NotificationFilter>,
     pub(crate) messenger: MessengerHandle,
     pub(crate) presenter: Arc<dyn Presenter>,
@@ -438,6 +439,14 @@ pub async fn serve_with_full_deps_ready_and_backends(
     }
     handle.set_coding_manager(Arc::clone(&coding));
     handle.set_node_registry(Arc::clone(&nodes));
+    let host_agents = crate::server::host_agent::HostAgentManager::new(
+        Arc::clone(&nodes),
+        paths.state_dir.clone(),
+    );
+    nodes.set_host_agent_event_sink(host_agents.event_sink());
+    nodes.set_host_link_sink(host_agents.link_sink());
+    host_agents.set_progress_sink(handle.host_progress_sink());
+    handle.set_host_agent_manager(Arc::clone(&host_agents));
     let effective_pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>> =
         pty_backend.or_else(|| {
             Some(Arc::clone(&coding) as Arc<dyn crate::server::pty_ws::PtyAttachBackend>)
@@ -451,6 +460,7 @@ pub async fn serve_with_full_deps_ready_and_backends(
         scheduler: sched_handle.clone(),
         store: store.clone(),
         coding: Arc::clone(&coding),
+        host_agents: Arc::clone(&host_agents),
         notify_filter: Arc::new(NotificationFilter::new(config.notifications.clone())),
         messenger: messenger_handle.clone(),
         presenter,
@@ -516,6 +526,7 @@ pub async fn serve_with_full_deps_ready_and_backends(
             // (a panic), the daemon would accept requests and answer none;
             // exiting with an error lets systemd restart it instead.
             ended = &mut conductor => {
+                host_agents.shutdown().await;
                 let _ = server_shutdown_tx.send(true);
                 if let Some(task) = server_task {
                     let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
@@ -538,6 +549,8 @@ pub async fn serve_with_full_deps_ready_and_backends(
     // Closed at once, so a client that comes now is told the daemon is not
     // running instead of waiting on a socket nobody accepts from.
     drop(listener);
+    // Before the server stops: the nodes' connections carry the cancels.
+    host_agents.shutdown().await;
     let _ = server_shutdown_tx.send(true);
     if let Some(task) = server_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
@@ -3031,6 +3044,31 @@ async fn dispatch_request_inner(
             };
             send_reply(&reply_tx, reply).await
         }
+        Request::HostAsk {
+            host,
+            prompt,
+            cwd,
+            profile,
+            new_session,
+            max_wait_secs,
+            caller_turn_id,
+        } => {
+            let ask = HostAsk {
+                host,
+                prompt,
+                cwd,
+                profile,
+                new_session,
+                max_wait_secs,
+                caller_turn_id,
+            };
+            let reply = match handle_host_ask(svc, &trust, &reply_tx, ask).await {
+                Some(reply) => reply,
+                // The caller is gone, and the task is cancelled.
+                None => return Ok(()),
+            };
+            send_reply(&reply_tx, reply).await
+        }
         Request::HostPresent {
             host,
             title,
@@ -3529,6 +3567,149 @@ async fn dispatch_request_inner(
             send_reply(&reply_tx, reply).await
         }
     }
+}
+
+/// The arguments of `Request::HostAsk`.
+struct HostAsk {
+    host: String,
+    prompt: String,
+    cwd: Option<String>,
+    profile: Option<String>,
+    new_session: bool,
+    max_wait_secs: Option<u64>,
+    caller_turn_id: Option<u64>,
+}
+
+/// Cancels a started host task unless the conductor took it over: the
+/// request's future can be dropped at any await.
+struct HostTaskGuard<'a> {
+    hosts: &'a Arc<crate::server::host_agent::HostAgentManager>,
+    task_id: Option<String>,
+}
+
+impl Drop for HostTaskGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(task_id) = self.task_id.take() {
+            self.hosts.cancel(&task_id);
+        }
+    }
+}
+
+/// `host_ask`: start a task on a host's agent and wait for it, at most
+/// `MAX_HOST_ASK_WAIT_SECS` counted from here, because agy gives a tool call
+/// 180 s in all. `None` when the caller left meanwhile.
+async fn handle_host_ask(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    reply_tx: &tokio::sync::mpsc::Sender<Reply>,
+    ask: HostAsk,
+) -> Option<Reply> {
+    const EVENT: &str = "node.agent_start";
+    let received = std::time::Instant::now();
+    let error = |message: String| Some(Reply::Error { message });
+    match trust {
+        CallerTrust::LocalUnix => {}
+        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+            audit_host_denied(svc, trust, ask.caller_turn_id, EVENT, "non_local_caller").await;
+            return error("host_ask is only permitted via local daemon socket".to_string());
+        }
+    }
+    let auth = match svc
+        .handle
+        .authorize_host_rpc("host_ask", ask.caller_turn_id, true)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(reason) => {
+            audit_host_denied(svc, trust, ask.caller_turn_id, EVENT, "unauthorized_lane").await;
+            return error(reason);
+        }
+    };
+    if ask.prompt.trim().is_empty() {
+        return error("the task for the host is empty".to_string());
+    }
+    if ask.prompt.len() > protocol::MAX_PROMPT_TEXT_BYTES {
+        return error(format!(
+            "the task is longer than {} bytes",
+            protocol::MAX_PROMPT_TEXT_BYTES
+        ));
+    }
+    let target = match svc.nodes.resolve_host(&ask.host) {
+        Ok(target) => target,
+        Err(code) => return error(format!("host `{}` unavailable: {code:?}", ask.host)),
+    };
+    let grace = Duration::from_secs(
+        ask.max_wait_secs
+            .unwrap_or(protocol::MAX_HOST_ASK_WAIT_SECS)
+            .min(protocol::MAX_HOST_ASK_WAIT_SECS),
+    );
+
+    let started = match svc
+        .host_agents
+        .start(
+            &target,
+            auth.clone(),
+            ask.prompt,
+            ask.cwd,
+            ask.profile,
+            ask.new_session,
+        )
+        .await
+    {
+        Ok(started) => started,
+        Err(message) => return error(message),
+    };
+    let mut guard = HostTaskGuard {
+        hosts: &svc.host_agents,
+        task_id: Some(started.task_id.clone()),
+    };
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let waited = tokio::select! {
+        waited = svc.handle.host_ask_wait(
+            auth.turn_id,
+            started.task_id.clone(),
+            target.name.clone(),
+            grace.saturating_sub(received.elapsed()),
+            cancel_rx,
+        ) => waited,
+        () = reply_tx.closed() => {
+            let _ = cancel_tx.send(());
+            tracing::debug!("host_ask client disconnected while waiting");
+            return None;
+        }
+    };
+    // From here the conductor has decided what becomes of the task.
+    guard.task_id = None;
+    use crate::server::host_agent::HostTaskEnd;
+    let outcome = match waited {
+        Ok(Some(end)) => match &*end {
+            HostTaskEnd::Completed {
+                text,
+                artifact_path,
+                truncated,
+                duration_ms,
+            } => protocol::HostAskOutcome::Completed {
+                text: text.clone(),
+                artifact_path: artifact_path.clone(),
+                truncated: *truncated,
+                duration_ms: *duration_ms,
+            },
+            HostTaskEnd::Failed { message } => protocol::HostAskOutcome::Failed {
+                message: message.clone(),
+            },
+            HostTaskEnd::Cancelled => protocol::HostAskOutcome::Cancelled,
+        },
+        Ok(None) => protocol::HostAskOutcome::Running,
+        Err(message) => return error(message),
+    };
+    Some(Reply::HostAskResult {
+        host: target.name,
+        device_id: target.device_id,
+        task_id: started.task_id,
+        reused_session: started.reused_session,
+        outcome,
+    })
 }
 
 /// How long a file may take to cross the connection to a host node. agy cuts
