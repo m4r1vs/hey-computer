@@ -138,6 +138,11 @@ body {
   box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
 }
 
+.md-details {
+  background-color: var(--hc-surface-translucent);
+  box-shadow: var(--hc-surface-highlight);
+}
+
 .markdown-content blockquote {
   background-color: var(--hc-surface-translucent);
   box-shadow: var(--hc-surface-highlight);

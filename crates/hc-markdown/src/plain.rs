@@ -33,6 +33,17 @@ fn block_lines(blocks: &[Block]) -> Vec<String> {
             Block::Callout { title, blocks, .. } => {
                 out.extend(prefixed(&format!("{title}: "), "", blocks));
             }
+            Block::Details {
+                open,
+                summary,
+                blocks,
+            } => {
+                let marker = if *open { "▾" } else { "▸" };
+                push_lines(&mut out, &format!("{marker} {}", inline_text(summary)));
+                if *open {
+                    out.extend(block_lines(blocks));
+                }
+            }
             Block::Code { raw, .. } => push_lines(&mut out, raw),
             Block::Table { header, rows, .. } => {
                 for row in std::iter::once(header).chain(rows) {

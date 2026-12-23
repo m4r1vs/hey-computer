@@ -2936,6 +2936,15 @@
     streamRef.refs.streamIndicator.dataset.status = st;
   }
 
+  /* The answer is replaced while it streams: what was unfolded stays so. */
+  function replaceBodyHtml(bodyEl, html) {
+    const open = Array.from(bodyEl.querySelectorAll("details.md-details"), (d) => d.open);
+    bodyEl.innerHTML = html;
+    bodyEl.querySelectorAll("details.md-details").forEach(function (d, i) {
+      if (i < open.length) d.open = open[i];
+    });
+  }
+
   function updateActiveStreamBodyPlaceholder(streamRef, label) {
     if (!streamRef || !streamRef.refs || !streamRef.refs.body) return;
     if (streamRef.rawBuffer || (streamRef.turn && streamRef.turn.markdown)) return;
@@ -5014,7 +5023,7 @@
       activeStreamRef.refs.article.dataset.turnId = String(incomingId);
 
       if (snapTurn.markdown) {
-        activeStreamRef.refs.body.innerHTML = snapTurn.html;
+        replaceBodyHtml(activeStreamRef.refs.body, snapTurn.html);
         hydrateTurnContent(activeStreamRef.refs.body, t.id);
       } else {
         activeStreamRef.refs.body.innerHTML =
@@ -5527,7 +5536,7 @@
         ref.renderRaf = null;
         if (activeStreamRef !== ref) return;
         if (ref.pendingHtml !== null && ref.pendingHtml !== undefined) {
-          ref.refs.body.innerHTML = ref.pendingHtml;
+          replaceBodyHtml(ref.refs.body, ref.pendingHtml);
           ref.pendingHtml = null;
         }
       });
@@ -5560,7 +5569,7 @@
     activeStreamRef.turn.widgets = [];
     activeStreamRef.turn.html =
       '<div class="markdown-content"><p><em>Retrying with deep profile…</em></p></div>';
-    activeStreamRef.refs.body.innerHTML = activeStreamRef.turn.html;
+    replaceBodyHtml(activeStreamRef.refs.body, activeStreamRef.turn.html);
     activeStreamRef.refs.widgetsWrap.innerHTML = "";
     if (activeStreamRef.refs.streamStatusSpan) {
       activeStreamRef.refs.streamStatusSpan.textContent = "Escalating to deep…";
@@ -5644,7 +5653,7 @@
       ? ensureMarkdownWrapper(html, activeStreamRef.turn.markdown)
       : ensureMarkdownWrapper("", activeStreamRef.turn.markdown);
 
-    activeStreamRef.refs.body.innerHTML = activeStreamRef.turn.html;
+    replaceBodyHtml(activeStreamRef.refs.body, activeStreamRef.turn.html);
     if (activeStreamRef.turn.denied.length > 0) {
       appendDeniedNotice(activeStreamRef.refs.body, activeStreamRef.turn.denied);
     }

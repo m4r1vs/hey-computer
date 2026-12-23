@@ -1387,6 +1387,48 @@ pre.shiki-flexoki code {
   margin-bottom: 0;
 }
 
+.md-details {
+  margin: 1.45rem 0;
+  padding: 0 1.1rem;
+  background-color: rgb(var(--secondary-bg-color));
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+.md-details > summary {
+  padding: 0.72rem 0;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.md-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.md-details > summary::before {
+  content: "▸";
+  display: inline-block;
+  width: 1.15rem;
+  color: rgb(var(--muted-text-color));
+}
+
+.md-details[open] > summary::before {
+  content: "▾";
+}
+
+.details-body {
+  padding-bottom: 0.88rem;
+}
+
+.details-body > :first-child {
+  margin-top: 0;
+}
+
+.details-body > :last-child {
+  margin-bottom: 0;
+}
+
 .callout-note { border-left-color: var(--fx-blue); }
 .callout-note .callout-title { color: var(--fx-blue); }
 .callout-tip { border-left-color: var(--fx-green); }

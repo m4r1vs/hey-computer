@@ -9,6 +9,7 @@
 //! that all outputs share (`pieces`), and only then written as HTML (`html`)
 //! or built into a [`Document`] (`tree`).
 
+mod details;
 pub mod disarm;
 mod export_text;
 pub mod highlight;

@@ -231,7 +231,8 @@ pub fn is_rich(text: &str) -> bool {
         let heading = (1..=6).contains(&hashes) && line[hashes..].starts_with([' ', '\t']);
         let fence = line.starts_with("```") || line.starts_with("~~~");
         let table = line.starts_with('|') && line.matches('|').count() >= 2;
-        heading || fence || table
+        let details = line.starts_with("<details>") || line.starts_with("<details open>");
+        heading || fence || table || details
     })
 }
 

@@ -902,6 +902,16 @@ html, body.hc-export-doc {
   background-color: #F7F5EB;
 }
 
+.markdown-content .md-details {
+  margin: 1rem 0;
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--hairline-border);
+  border-radius: 8px;
+}
+
+.markdown-content .md-details > summary { font-weight: 600; }
+.markdown-content .details-body > :last-child { margin-bottom: 0; }
+
 .markdown-content .callout-tip { border-left-color: var(--fx-green); }
 .markdown-content .callout-important { border-left-color: var(--fx-purple); }
 .markdown-content .callout-warning { border-left-color: var(--fx-orange); }
