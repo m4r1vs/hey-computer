@@ -130,6 +130,10 @@ impl Harness {
         harness
             .eventually("the socket", || harness.socket.exists())
             .await;
+        // The socket comes before the store, whose repair of what an earlier
+        // daemon left running would hit rows that a test has just inserted. An
+        // answer means that it is over.
+        harness.status().await;
         harness
     }
 
