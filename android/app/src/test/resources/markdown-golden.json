@@ -117,7 +117,7 @@
     },
     {
       "type": "math",
-      "tex": "a \\lt  b"
+      "tex": "a < b"
     },
     {
       "type": "paragraph",

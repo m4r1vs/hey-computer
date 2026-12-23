@@ -44,7 +44,7 @@ fn block_lines(blocks: &[Block]) -> Vec<String> {
                     push_lines(&mut out, &cells.join(" · "));
                 }
             }
-            Block::Math { tex } => push_lines(&mut out, &math_source(tex)),
+            Block::Math { tex } => push_lines(&mut out, tex),
             Block::Footnote { number, blocks, .. } => {
                 out.extend(prefixed(&format!("[{number}] "), "", blocks));
             }
@@ -80,7 +80,7 @@ pub(crate) fn inline_text(content: &[Inline]) -> String {
     for inline in content {
         match inline {
             Inline::Text { text } | Inline::Code { text } => out.push_str(text),
-            Inline::Math { tex } | Inline::DisplayMath { tex } => out.push_str(&math_source(tex)),
+            Inline::Math { tex } | Inline::DisplayMath { tex } => out.push_str(tex),
             Inline::SoftBreak => out.push(' '),
             Inline::HardBreak => out.push('\n'),
             Inline::Strong { content }
@@ -93,11 +93,6 @@ pub(crate) fn inline_text(content: &[Inline]) -> String {
         }
     }
     out
-}
-
-/// `disarm_html` has spelt every `<` as `\lt `.
-fn math_source(tex: &str) -> String {
-    tex.replace("\\lt ", "<")
 }
 
 #[cfg(test)]

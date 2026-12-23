@@ -123,8 +123,8 @@ pub enum Inline {
         content: Vec<Inline>,
     },
     Image {
-        /// Only for `http(s)`. A local file is on the machine that answered,
-        /// and other schemes are never shown.
+        /// Only for `https`, since the app loads nothing else. A local file is
+        /// on the machine that answered.
         url: Option<String>,
         alt: String,
     },
@@ -317,7 +317,8 @@ impl<'a> Builder<'a> {
                 text: text.into_string(),
             },
             Piece::Math { tex, display } => {
-                let tex = tex.trim().to_string();
+                // `disarm_html` has spelt every `<` as `\lt `, for the web views.
+                let tex = tex.trim().replace("\\lt ", "<");
                 if display {
                     Inline::DisplayMath { tex }
                 } else {
@@ -352,7 +353,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Piece::ImageStart { target, .. } => Inline::Image {
-                url: target.remote.then_some(target.url),
+                url: has_scheme(&target.url, &["https"]).then_some(target.url),
                 alt: inline_text(&self.inlines()),
             },
             Piece::RefusedImage { alt } => Inline::Image { url: None, alt },
@@ -389,16 +390,19 @@ impl<'a> Builder<'a> {
 }
 
 /// `disarm_html` has turned `![alt](javascript:…)` into `[image: alt](…)`, which
-/// the desktop shows as that link. Here it is an image that cannot be shown.
+/// the desktop shows as that link. Here it is an image that cannot be shown,
+/// unless the address is one that opens: then it can be the author's own link.
 fn refused_image_alt(url: &str, content: &[Inline]) -> Option<String> {
-    if ["http://", "https://"]
-        .iter()
-        .any(|web| url.starts_with(web))
-    {
+    if has_scheme(url, &["http", "https", "mailto"]) {
         return None;
     }
     let text = inline_text(content);
     text.strip_prefix("image: ").map(str::to_string)
+}
+
+fn has_scheme(url: &str, schemes: &[&str]) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| schemes.iter().any(|s| scheme.eq_ignore_ascii_case(s)))
 }
 
 fn paragraph(mut content: Vec<Inline>) -> Block {
@@ -487,7 +491,10 @@ mod tests {
             image(&format!("![a *b*]({web})")),
             (Some(web.to_string()), "a b".to_string())
         );
+        let upper = "HTTPS://example.org/a.png";
+        assert_eq!(image(&format!("![a]({upper})")).0, Some(upper.to_string()));
         for refused in [
+            "![a](http://example.org/a.png)",
             "![a](/tmp/a.png)",
             "![a](file:///tmp/a.png)",
             "![a](/etc/passwd)",
@@ -496,6 +503,31 @@ mod tests {
         ] {
             assert_eq!(image(refused), (None, "a".to_string()), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_link_that_opens_is_no_refused_image() {
+        for url in ["mailto:a@example.org", "HTTPS://example.org", "http://a.b"] {
+            let md = format!("[image: x]({url})");
+            match &parse(&md).blocks[..] {
+                [Block::Paragraph { content }] => {
+                    assert!(matches!(&content[..], [Inline::Link { url: u, .. }] if u == url));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn math_is_the_tex_of_the_author() {
+        for (md, tex) in [("$a<b$", "a<b"), ("$a < b$", "a < b")] {
+            let content = vec![Inline::Math { tex: tex.into() }];
+            assert_eq!(parse(md).blocks, [Block::Paragraph { content }]);
+        }
+        let block = Block::Math {
+            tex: "a\\\\ <b".into(),
+        };
+        assert_eq!(parse("$$\na\\\\ <b\n$$").blocks, [block]);
     }
 
     /// An Android thread has about 1 MB, and these are debug builds.

@@ -20,7 +20,7 @@ fn is_runnable_lang(lang: &str) -> bool {
 }
 
 /// Convert raw Markdown into `<div class="markdown-content">…</div>` after
-/// disarming untrusted HTML and remote images.
+/// disarming untrusted HTML and images of any scheme but `http(s)` and `file`.
 pub fn render_markdown(markdown: &str) -> String {
     render_markdown_cached(markdown, None)
 }
