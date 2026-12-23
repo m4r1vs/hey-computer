@@ -1,6 +1,6 @@
 # Viewer Keyboard Shortcuts
 
-Canonical reference for keyboard shortcuts across both the **macOS Liquid Glass Viewer** (`HeyComputerViewer.app`) and the **Linux GTK4 / WebKitGTK Viewer** (`hey-computer-viewer`).
+Canonical reference for keyboard shortcuts across both the **macOS Liquid Glass Viewer** (`Hey Computer.app`) and the **Linux GTK4 / WebKitGTK Viewer** (`hey-computer-viewer`).
 
 > **Normal Mode vs. Input Mode:** Single-letter Vim shortcuts (`j`, `k`, `i`, `h`, `y`, `?`, `q`, …) are active only in **Normal Mode**—when no composer, search input, memory editor, or in-page editable widget has focus. Press `Esc` once to leave any text input and return to Normal Mode.
 

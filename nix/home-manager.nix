@@ -1956,7 +1956,7 @@ in {
         default = isDarwin && cfg.viewer.package != null && (cfg.viewer.package.meta.mainProgram or "") == "hey-computer-viewer";
         defaultText = literalExpression "true on Darwin when viewer.package provides hey-computer-viewer";
         description = ''
-          Run the native macOS `HeyComputerViewer.app` as a resident `launchd`
+          Run the native macOS `Hey Computer.app` as a resident `launchd`
           agent (`--background`) for instant window toggling and native
           `UNUserNotificationCenter` notification delivery.
         '';
@@ -2649,6 +2649,8 @@ in {
 
     home.packages =
       [cfg.package]
+      # The icon theme entry `hey-computer`, which notifications name.
+      ++ lib.optional isLinux self.packages.${system}.icons
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
       ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
       ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth
@@ -3018,7 +3020,7 @@ in {
       config = {
         Label = "org.nix-community.home.hey-computer-viewer";
         ProgramArguments = [
-          "${cfg.viewer.package}/Applications/HeyComputerViewer.app/Contents/MacOS/HeyComputerViewer"
+          "${cfg.viewer.package}/Applications/Hey Computer.app/Contents/MacOS/Hey Computer"
           "--background"
         ];
         RunAtLoad = true;

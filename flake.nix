@@ -347,6 +347,24 @@
         };
       };
 
+    # The icon theme entry and the status bar font, see icons/README.md.
+    mkIcons = pkgs:
+      pkgs.runCommand "hey-computer-icons-0.1.0" {
+        nativeBuildInputs = [(pkgs.python3.withPackages (ps: [ps.fonttools]))];
+        meta = with pkgs.lib; {
+          description = "Icons of hey-computer: icon theme entry, status bar font and menu bar image";
+          homepage = "https://github.com/m4r1vs/hey-computer";
+          license = licenses.mit;
+          platforms = platforms.all;
+        };
+      } ''
+        install -Dm644 ${./icons/hey-computer.png} $out/share/icons/hicolor/512x512/apps/hey-computer.png
+        install -Dm644 ${./icons/menubar.svg} $out/share/hey-computer/menubar.svg
+        install -Dm644 ${./icons/macos/tile.png} $out/share/hey-computer/tile.png
+        mkdir -p $out/share/fonts/opentype
+        python3 ${./icons}/font.py ${./icons} $out/share/fonts/opentype/HeyComputerIcons.otf
+      '';
+
     darwinViewerSrc = pkgs:
       pkgs.lib.fileset.toSource {
         root = ./.;
@@ -355,6 +373,8 @@
           (pkgs.lib.fileset.unions [
             ./macos/HeyComputerViewer
             ./assets
+            ./icons/macos/Assets.car
+            ./icons/macos/AppIcon.icns
           ])
           (pkgs.lib.fileset.unions [
             (pkgs.lib.fileset.maybeMissing ./macos/HeyComputerViewer/.build)
@@ -368,7 +388,7 @@
         version = "0.1.0";
         src = darwinViewerSrc pkgs;
 
-        # Preserve ad-hoc codesign signatures on HeyComputerViewer.app and CLI.
+        # Preserve ad-hoc codesign signatures on the app and CLI.
         dontFixup = true;
 
         buildPhase = ''
@@ -401,12 +421,14 @@
               --show-bin-path
           )"
 
-          APP_DIR="$out/Applications/HeyComputerViewer.app"
+          APP_DIR="$out/Applications/Hey Computer.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/fonts" "$out/bin"
 
-          cp "$BIN_DIR/HeyComputerViewer" "$APP_DIR/Contents/MacOS/HeyComputerViewer"
-          chmod +x "$APP_DIR/Contents/MacOS/HeyComputerViewer"
+          cp "$BIN_DIR/HeyComputerViewer" "$APP_DIR/Contents/MacOS/Hey Computer"
+          chmod +x "$APP_DIR/Contents/MacOS/Hey Computer"
           cp macos/HeyComputerViewer/Info.plist.template "$APP_DIR/Contents/Info.plist"
+
+          cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
           for asset in viewer.css macos-canvas.css widgets.js canvas.js; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
@@ -444,6 +466,7 @@
     overlays.default = final: prev:
       {
         hey-computer = mkPackage final;
+        hey-computer-icons = mkIcons final;
       }
       // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
         hey-computer-server = mkServerPackage final;
@@ -461,6 +484,7 @@
     in
       {
         default = mkPackage pkgs;
+        icons = mkIcons pkgs;
       }
       // pkgs.lib.optionalAttrs isLinux {
         server = mkServerPackage pkgs;

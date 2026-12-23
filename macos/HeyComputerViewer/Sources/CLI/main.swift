@@ -184,7 +184,7 @@ private func resolveAppExecutablePath(environment: [String: String]) -> String? 
         let expanded = (trimmed as NSString).expandingTildeInPath
         if expanded.hasSuffix(".app") {
             let inside = URL(fileURLWithPath: expanded, isDirectory: true)
-                .appendingPathComponent("Contents/MacOS/HeyComputerViewer")
+                .appendingPathComponent("Contents/MacOS/Hey Computer")
                 .path
             return fm.isExecutableFile(atPath: inside) ? inside : nil
         }
@@ -202,12 +202,12 @@ private func resolveAppExecutablePath(environment: [String: String]) -> String? 
         let exeDir = exeURL.deletingLastPathComponent()
         let parentDir = exeDir.deletingLastPathComponent()
 
-        // Nix profile / bundle layout: <prefix>/bin/hey-computer-viewer -> <prefix>/Applications/HeyComputerViewer.app
+        // Nix profile / bundle layout: <prefix>/bin/hey-computer-viewer -> <prefix>/Applications/Hey Computer.app
         candidates.append(
-            parentDir.appendingPathComponent("Applications/HeyComputerViewer.app").path
+            parentDir.appendingPathComponent("Applications/Hey Computer.app").path
         )
         candidates.append(
-            exeDir.appendingPathComponent("HeyComputerViewer.app").path
+            exeDir.appendingPathComponent("Hey Computer.app").path
         )
         // Development SPM layout: .build/{debug,release}/HeyComputerViewer
         candidates.append(
@@ -217,10 +217,10 @@ private func resolveAppExecutablePath(environment: [String: String]) -> String? 
 
     candidates.append(
         URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .appendingPathComponent("Applications/HeyComputerViewer.app")
+            .appendingPathComponent("Applications/Hey Computer.app")
             .path
     )
-    candidates.append("/Applications/HeyComputerViewer.app")
+    candidates.append("/Applications/Hey Computer.app")
 
     for candidate in candidates {
         if let resolved = executableFromCandidate(candidate) {
@@ -300,10 +300,10 @@ private func runCLI() -> Int32 {
         return 1
     }
 
-    // 2. Cold start: spawn HeyComputerViewer --background with inherited env, poll ping up to 3s.
+    // 2. Cold start: spawn the app with --background with inherited env, poll ping up to 3s.
     guard let appExecutable = resolveAppExecutablePath(environment: env) else {
         writeStderr(
-            "hey-computer-viewer: HeyComputerViewer app not found (set HEY_COMPUTER_VIEWER_APP or install HeyComputerViewer.app)"
+            "hey-computer-viewer: Hey Computer app not found (set HEY_COMPUTER_VIEWER_APP or install Hey Computer.app)"
         )
         return 1
     }
@@ -330,7 +330,7 @@ private func runCLI() -> Int32 {
     }
 
     guard ready else {
-        writeStderr("hey-computer-viewer: timed out waiting for HeyComputerViewer control socket at \(socketPath)")
+        writeStderr("hey-computer-viewer: timed out waiting for the control socket of Hey Computer at \(socketPath)")
         return 1
     }
 
