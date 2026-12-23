@@ -11,6 +11,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.intl.LocaleList
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextMotion
@@ -134,6 +135,8 @@ data class MarkdownTheme(
         textMotion = TextMotion.Animated,
         // Fills each line, as a browser does.
         lineBreak = LineBreak.Simple,
+        // The language that `lineBreaks` assumes too.
+        localeList = LocaleList("en-US"),
     )
 
     internal val mono = body.copy(
