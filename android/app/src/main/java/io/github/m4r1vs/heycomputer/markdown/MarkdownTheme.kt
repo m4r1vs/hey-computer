@@ -72,7 +72,6 @@ data class MarkdownTheme(
     internal val subtleSurface = recessed.copy(alpha = 0.52f)
     internal val hairline = text.copy(alpha = if (isDark) 0.09f else 0.08f)
     internal val cardBorder = accent.copy(alpha = 0.18f)
-    internal val strongCardBorder = accent.copy(alpha = if (isDark) 0.36f else 0.34f)
     internal val strongBorder = text.copy(alpha = if (isDark) 0.22f else 0.18f)
     internal val highlight = Color.White.copy(alpha = if (isDark) 0.06f else 0.52f)
     internal val inlineCode = secondaryText.copy(alpha = 0.12f)

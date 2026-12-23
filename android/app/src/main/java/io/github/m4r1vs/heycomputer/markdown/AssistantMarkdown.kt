@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -39,6 +41,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -46,10 +49,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -489,6 +493,8 @@ private fun FootnoteBlock(footnote: Block.Footnote, place: BlockPlace, style: Te
     }
 }
 
+private val COPY_BUTTON_SIZE = 48.dp
+
 @Composable
 private fun CodeBlock(code: Block.Code, style: TextStyle) {
     val theme = LocalMarkdown.current.theme
@@ -498,8 +504,8 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
             code.lines.forEachIndexed { index, line ->
                 if (index > 0) append('\n')
                 for (run in line) withStyle(codeStyle(run.token, theme)) { append(run.text) }
-                // Lets the reader scroll its end out from under the copy button.
-                if (index == 0) append(PAD.toString().repeat(7))
+                // As wide as the copy button, so that the line can be scrolled out from under it.
+                if (index == 0) append(PAD.toString().repeat(6))
             }
         }
     }
@@ -554,19 +560,22 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
 @Composable
 private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     val theme = LocalMarkdown.current.theme
-    val shape = RoundedCornerShape(6.dp)
-    DisableSelection {
-        Box(
-            modifier
-                .clickable(onClickLabel = "Copy code", role = Role.Button, onClick = onClick)
-                // The space around it belongs to it, since it is small for a finger.
-                .padding(start = 0.7f.rem, top = 0.56f.rem, end = 0.7f.rem, bottom = 0.56f.rem)
-                .background(theme.strongSurface.compositeOver(theme.page), shape)
-                .border(1.dp, theme.strongCardBorder, shape)
-                .padding(horizontal = 0.54f.rem, vertical = 0.22f.rem),
-        ) {
-            BasicText("Copy", style = theme.mono.copy(fontSize = 0.76f.remText, lineHeight = 1.2.em))
-        }
+    Box(
+        modifier
+            .size(COPY_BUTTON_SIZE)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Copy code" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            rememberVectorPainter(Icons.Rounded.ContentCopy),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(theme.secondaryText),
+            modifier = Modifier
+                .background(theme.strongSurface.compositeOver(theme.page), RoundedCornerShape(6.dp))
+                .padding(6.dp)
+                .size(16.dp),
+        )
     }
 }
 
