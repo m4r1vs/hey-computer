@@ -80,7 +80,8 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
     }
 
     private fun cancel(context: Context, notificationId: Int) {
-        if (notificationId >= 0) {
+        // The live one goes on until its turn ends.
+        if (notificationId >= 0 && notificationId != LIVE_NOTIFICATION_ID) {
             NotificationManagerCompat.from(context.applicationContext).cancel(notificationId)
         }
     }
