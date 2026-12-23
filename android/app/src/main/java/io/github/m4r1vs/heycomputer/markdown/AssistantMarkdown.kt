@@ -41,6 +41,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -561,9 +562,19 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
 private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     val theme = LocalMarkdown.current.theme
     Box(
+    val ground = theme.strongSurface.compositeOver(theme.page)
         modifier
             .size(COPY_BUTTON_SIZE)
             .clickable(role = Role.Button, onClick = onClick)
+            // Hides the first line up to the edge of the block, or its rest would stand beside the icon.
+            .drawBehind {
+                val height = 28.dp.toPx()
+                drawRect(
+                    Brush.horizontalGradient(0f to ground.copy(alpha = 0f), 0.25f to ground),
+                    Offset(0f, (size.height - height) / 2),
+                    Size(size.width, height),
+                )
+            }
             .semantics { contentDescription = "Copy code" },
         contentAlignment = Alignment.Center,
     ) {
@@ -571,10 +582,7 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
             rememberVectorPainter(Icons.Rounded.ContentCopy),
             contentDescription = null,
             colorFilter = ColorFilter.tint(theme.secondaryText),
-            modifier = Modifier
-                .background(theme.strongSurface.compositeOver(theme.page), RoundedCornerShape(6.dp))
-                .padding(6.dp)
-                .size(16.dp),
+            modifier = Modifier.size(16.dp),
         )
     }
 }
