@@ -423,7 +423,7 @@ fn classify_scope_str(s: &str) -> Option<Token> {
 
 #[cfg(test)]
 mod tests {
-    use super::highlight_code;
+    use super::*;
 
     #[test]
     fn highlights_rust_and_nix_with_flexoki_classes_and_lines() {
@@ -441,6 +441,25 @@ mod tests {
         assert_eq!(nix_html.matches("<span class=\"line\">").count(), 5);
         assert!(nix_html.contains("tk-str"));
         assert!(nix_html.contains("tk-num") || nix_html.contains("tk-kw"));
+    }
+
+    #[test]
+    fn the_line_cache_keeps_no_more_than_its_bytes() {
+        let cached = || {
+            let cache = LINE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.iter().map(|((_, c), _)| c.len()).sum::<usize>()
+        };
+        for i in 0..5 {
+            let code = format!("{i}{}", "x".repeat(LINE_CACHE_BYTES / 3));
+            assert_eq!(highlight_lines_cached(&code, "text")[0][0].text, code);
+            assert!(cached() <= LINE_CACHE_BYTES);
+        }
+        let too_long = "x".repeat(LINE_CACHE_BYTES + 1);
+        assert_eq!(
+            highlight_lines_cached(&too_long, "text")[0][0].text,
+            too_long
+        );
+        assert!(cached() <= LINE_CACHE_BYTES);
     }
 
     #[test]
