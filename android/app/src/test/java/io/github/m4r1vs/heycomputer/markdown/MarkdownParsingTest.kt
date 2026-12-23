@@ -78,6 +78,16 @@ class MarkdownParsingTest {
     }
 
     @Test
+    fun largeImagesAreMadeSmaller() {
+        assertEquals(1, imageSampleSize(1, 1))
+        assertEquals(1, imageSampleSize(2000, 2000))
+        assertEquals(2, imageSampleSize(4000, 4000))
+        assertEquals(2, imageSampleSize(100, 4097))
+        assertTrue(4_000_000 / imageSampleSize(1, 4_000_000) <= 4096)
+        assertTrue(100_000 / imageSampleSize(100_000, 100_000) <= 2000)
+    }
+
+    @Test
     fun aCopyHoldsNoLayoutCharacters() {
         assertEquals("run ls -l now", withoutLayoutCharacters("run ${PAD}ls -l$PAD now"))
         assertEquals("a hyphenated well-known", withoutLayoutCharacters("a hyphen${LAYOUT_HYPHEN}ated well-known"))

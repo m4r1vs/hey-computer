@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -225,9 +226,11 @@ private fun ParagraphBlock(paragraph: Block.Paragraph, place: BlockPlace, style:
 
 @Composable
 private fun rememberImage(url: String): LoadedImage? =
-    produceState(MarkdownImages.cached(url), url) {
-        if (value == null) value = MarkdownImages.load(url)
-    }.value
+    key(url) {
+        produceState(MarkdownImages.cached(url)) {
+            if (value == null) value = MarkdownImages.load(url)
+        }.value
+    }
 
 @Composable
 private fun ImageBlock(image: LoadedImage, alt: String, paragraph: Block.Paragraph, place: BlockPlace) {
