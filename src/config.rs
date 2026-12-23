@@ -74,12 +74,12 @@ pub struct NodeCapabilitiesConfig {
     pub tts: bool,
     pub coding: bool,
     /// Let the server read files on this node (`host_read_file`), with this
-    /// user's rights. Also needs `node.allow_exec`: who turned commands off
-    /// does not expect the server to read private keys instead.
+    /// user's rights. Also needs `exec` and `node.allow_exec`: who turned
+    /// commands off does not expect the server to read private keys instead.
     pub file_read: bool,
     /// Let the server write files on this node (`host_push_file`), with this
-    /// user's rights. Also needs `node.allow_exec`: whoever may write a
-    /// startup file may run commands.
+    /// user's rights. Also needs `exec` and `node.allow_exec`: whoever may
+    /// write a startup file may run commands.
     pub file_write: bool,
 }
 
@@ -104,8 +104,9 @@ impl Default for NodeCapabilitiesConfig {
 impl NodeCapabilitiesConfig {
     /// Convert config flags to wire [`crate::protocol::NodeCapabilities`].
     /// When `allow_exec` is `false`, `exec`, `file_read` and `file_write` are
-    /// forced disabled. `agent` stays off here: it also depends on the agent's
-    /// program being installed, which `node::agent` finds out.
+    /// forced disabled; without `exec` the other two are as well. `agent`
+    /// stays off here: it also depends on the agent's program being
+    /// installed, which `node::agent` finds out.
     pub fn to_wire(&self, allow_exec: bool) -> crate::protocol::NodeCapabilities {
         crate::protocol::NodeCapabilities {
             gather_context: self.gather_context,
@@ -122,8 +123,8 @@ impl NodeCapabilitiesConfig {
             phone_notifications: false,
             phone_ui: false,
             phone_notify: false,
-            file_read: self.file_read && allow_exec,
-            file_write: self.file_write && allow_exec,
+            file_read: self.file_read && self.exec && allow_exec,
+            file_write: self.file_write && self.exec && allow_exec,
             agent: false,
         }
     }

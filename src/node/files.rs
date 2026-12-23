@@ -5,8 +5,8 @@
 //! - A path is absolute or starts with `~/` and has no `..`. That keeps a
 //!   request unambiguous; it is not a boundary, and neither is anything else
 //!   here: the node reads and writes with its user's rights. What decides is
-//!   the human turn, `node.allow_exec` and the `file_read` / `file_write`
-//!   capabilities.
+//!   the human turn, `node.allow_exec` and the capabilities: `file_read` or
+//!   `file_write`, and `exec`, because a file can start a command.
 //! - Files are opened with `O_NONBLOCK`, or a FIFO without a writer would hang
 //!   the request, and the type is checked on the open descriptor.
 //! - The size limit holds for the bytes read, not only for the size `stat`
@@ -90,7 +90,7 @@ pub async fn read_node_file(
         auth,
         path_sha256: path_sha256(&path),
     };
-    if !cfg.allow_exec || !cfg.capabilities.file_read {
+    if !cfg.capabilities.to_wire(cfg.allow_exec).file_read {
         return audit.deny_disabled("file_read");
     }
     if !is_human_thread_turn(auth) {
@@ -127,7 +127,7 @@ pub async fn write_node_file(
         auth,
         path_sha256: path_sha256(&req.path),
     };
-    if !cfg.allow_exec || !cfg.capabilities.file_write {
+    if !cfg.capabilities.to_wire(cfg.allow_exec).file_write {
         return audit.deny_disabled("file_write");
     }
     if !is_human_thread_turn(auth) {
@@ -708,7 +708,9 @@ mod tests {
         let mut off = NodeConfig::default();
         off.capabilities.file_read = false;
         off.capabilities.file_write = false;
-        for cfg in [&no_exec, &off] {
+        let mut no_commands = NodeConfig::default();
+        no_commands.capabilities.exec = false;
+        for cfg in [&no_exec, &no_commands, &off] {
             assert_code(
                 &read_node_file(file.clone(), &human_auth(), cfg, "dev-1").await,
                 NodeErrorCode::UnsupportedCapability,

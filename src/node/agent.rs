@@ -1389,8 +1389,10 @@ fn config_option(session: &Value, id: &str) -> Option<String> {
 fn agent_env(artifacts: &Path) -> AgentEnv {
     AgentEnv {
         set: vec![
-            // One more level, and `hey-computer ask` refuses: this agent must
-            // not ask the assistant that gave it the task.
+            // Marks what this agent starts as one level down. What makes
+            // `hey-computer ask` refuse, so that the agent cannot ask the
+            // assistant that gave it the task, is `HEY_COMPUTER_AGENT_TURN`,
+            // which `acp` sets for every agent, and the deny list.
             ("HEY_COMPUTER_DEPTH", "1".to_string()),
             (
                 "HEY_COMPUTER_ARTIFACTS_DIR",

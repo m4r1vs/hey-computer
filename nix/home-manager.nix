@@ -1298,7 +1298,7 @@ in {
         };
 
         skills = mkOption {
-          type = types.listOf (types.either types.path types.str);
+          type = types.listOf types.path;
           default = nodeAgentSkillDirs;
           defaultText = literalExpression "the bundled skills that work on a workstation and whose tool is enabled";
           description = ''
@@ -1396,13 +1396,13 @@ in {
         fileRead = mkOption {
           type = types.nullOr types.bool;
           default = null;
-          description = "Advertise `file_read` capability: the server may read files with this user's rights. Also needs `node.allow_exec` (`node.capabilities.file_read`).";
+          description = "Advertise `file_read` capability: the server may read files with this user's rights. Also needs `exec` and `node.allow_exec` (`node.capabilities.file_read`).";
         };
 
         fileWrite = mkOption {
           type = types.nullOr types.bool;
           default = null;
-          description = "Advertise `file_write` capability: the server may write files with this user's rights. Also needs `node.allow_exec` (`node.capabilities.file_write`).";
+          description = "Advertise `file_write` capability: the server may write files with this user's rights. Also needs `exec` and `node.allow_exec` (`node.capabilities.file_write`).";
         };
       };
     };
