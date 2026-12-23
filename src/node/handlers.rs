@@ -1761,10 +1761,11 @@ mod tests {
         let args_log = dir.join("viewer-args.txt");
         let mock_viewer = dir.join("mock-viewer");
         // Deliberately NEVER reads stdin — would deadlock if stdin were piped > 64 KiB.
+        // The log appears complete: the shell writes one argument at a time.
         std::fs::write(
             &mock_viewer,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.tmp\"\nmv \"{0}.tmp\" \"{0}\"\n",
                 args_log.display()
             ),
         )
