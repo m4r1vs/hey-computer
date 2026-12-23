@@ -16,13 +16,16 @@ import androidx.core.content.ContextCompat
 import io.github.m4r1vs.heycomputer.MainActivity
 import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.markdown.plainTextOrSource
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.NodePresentation
 import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
 import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,12 +68,25 @@ class TurnNotificationManager(
     private val mainActivityResumed = MutableStateFlow(false)
     private val mainActivityConversationId = MutableStateFlow<Long?>(null)
 
+    /**
+     * What to show and what to take away, in the order it was decided. Markdown takes too long to
+     * read for the main thread, and a dismissal must not overtake the text it is about.
+     */
+    private val changes = Channel<() -> Unit>(Channel.UNLIMITED)
+
+    /** The live update worth showing. Those that a newer one or the end of the turn overtook are not. */
+    @Volatile
+    private var latestLive: Any? = null
+
     private var trackedTurnKey: Any? = null
     private var trackedTurnStartMs: Long = 0L
     private var tickerJob: Job? = null
 
     init {
         ensureChannels()
+        scope.launch(Dispatchers.Default) {
+            for (change in changes) change()
+        }
         scope.launch {
             combine(
                 activeTurn,
@@ -151,7 +167,7 @@ class TurnNotificationManager(
         postMessage(
             notificationId = notificationIdFor(conversationId, turnId, eventId),
             title = item.title,
-            body = item.body,
+            body = { plainTextOrSource(item.body) },
             text = item.text.ifEmpty { item.body },
             actions = item.actions,
             conversationId = conversationId,
@@ -193,7 +209,7 @@ class TurnNotificationManager(
     private fun handleActiveTurnUpdate(snapshot: ActiveTurnSnapshot?) {
         if (snapshot == null) {
             stopTicker()
-            cancelSafely(LIVE_NOTIFICATION_ID)
+            cancelLiveNotification()
             resetTrackedTurn()
             return
         }
@@ -203,19 +219,19 @@ class TurnNotificationManager(
             updateTrackedTurnStart(snapshot)
             if (isUserViewingActiveTurn(snapshot)) {
                 stopTicker()
-                cancelSafely(LIVE_NOTIFICATION_ID)
+                cancelLiveNotification()
             } else if (hasNotificationPermission()) {
                 postLiveNotification(snapshot)
                 startTickerIfNeeded()
             } else {
                 stopTicker()
-                cancelSafely(LIVE_NOTIFICATION_ID)
+                cancelLiveNotification()
             }
             return
         }
 
         stopTicker()
-        cancelSafely(LIVE_NOTIFICATION_ID)
+        cancelLiveNotification()
         resetTrackedTurn()
 
         val viewing = isUserViewingActiveTurn(snapshot)
@@ -297,12 +313,25 @@ class TurnNotificationManager(
 
     private fun postLiveNotification(snapshot: ActiveTurnSnapshot) {
         val elapsedMs = (System.currentTimeMillis() - trackedTurnStartMs).coerceAtLeast(0L)
+        val update = Any()
+        latestLive = update
+        changes.trySend {
+            if (latestLive === update) showLiveNotification(snapshot, elapsedMs)
+        }
+    }
+
+    private fun cancelLiveNotification() {
+        latestLive = null
+        cancelSafely(LIVE_NOTIFICATION_ID)
+    }
+
+    private fun showLiveNotification(snapshot: ActiveTurnSnapshot, elapsedMs: Long) {
         val content = buildLiveContent(
             hasTurnId = snapshot.turnId != null,
             progressStatus = snapshot.progressStatus,
             latestStatusNote = snapshot.statusNotes.lastOrNull()?.text,
-            streamedMarkdown = snapshot.streamedMarkdown,
-            pendingQuestionText = snapshot.pendingQuestion?.question,
+            streamedText = plainTextOrSource(snapshot.streamedMarkdown),
+            pendingQuestionText = snapshot.pendingQuestion?.question?.let { plainTextOrSource(it) },
             elapsedMs = elapsedMs,
         )
 
@@ -354,7 +383,7 @@ class TurnNotificationManager(
         postMessage(
             notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null),
             title = snapshot.promptText,
-            body = answer,
+            body = { plainTextOrSource(answer) },
             text = answer,
             actions = ANSWER_ACTIONS,
             conversationId = snapshot.conversationId,
@@ -367,7 +396,7 @@ class TurnNotificationManager(
         postMessage(
             notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null),
             title = failReasonTitle(snapshot.failReason),
-            body = snapshot.errorMessage.orEmpty(),
+            body = { snapshot.errorMessage.orEmpty() },
             text = "",
             actions = emptyList(),
             conversationId = snapshot.conversationId,
@@ -376,7 +405,27 @@ class TurnNotificationManager(
         )
     }
 
+    /**
+     * The [title] can be the request, which is no Markdown. The [body] is asked for in the background,
+     * and the [text] is what the copy button gives.
+     */
     private fun postMessage(
+        notificationId: Int,
+        title: String,
+        body: () -> String,
+        text: String,
+        actions: List<NotificationAction>,
+        conversationId: Long?,
+        turnId: Long?,
+        isQuestion: Boolean,
+    ) {
+        changes.trySend {
+            val shown = body().trim().ifEmpty { "Tap to open" }
+            showMessage(notificationId, title, shown, text, actions, conversationId, turnId, isQuestion)
+        }
+    }
+
+    private fun showMessage(
         notificationId: Int,
         title: String,
         body: String,
@@ -386,13 +435,12 @@ class TurnNotificationManager(
         turnId: Long?,
         isQuestion: Boolean,
     ) {
-        val fullBody = body.trim().ifEmpty { "Tap to open" }
-        val preview = compactNotificationText(fullBody, MAX_COMPLETED_PREVIEW_CHARS, fullBody)
+        val preview = compactNotificationText(body, MAX_COMPLETED_PREVIEW_CHARS, body)
         val builder = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_hey_computer)
             .setContentTitle(compactNotificationText(title, MAX_COMPLETED_TITLE_CHARS, "Hey Computer"))
             .setContentText(preview)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(fullBody))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setContentIntent(
                 buildOpenAppPendingIntent(
@@ -515,10 +563,12 @@ class TurnNotificationManager(
     }
 
     private fun cancelSafely(id: Int) {
-        try {
-            notificationManagerCompat.cancel(id)
-        } catch (_: Throwable) {
-            // Best-effort cancellation.
+        changes.trySend {
+            try {
+                notificationManagerCompat.cancel(id)
+            } catch (_: Throwable) {
+                // Best-effort cancellation.
+            }
         }
     }
 }

@@ -53,17 +53,20 @@ fun computeLiveProgress(
     else -> 15
 }
 
-/** Worded like the notifications of the server, see `src/notify/compose.rs`. */
+/**
+ * Worded like the notifications of the server, see `src/notify/compose.rs`. The answer and the
+ * question come without markup, which a notification cannot show.
+ */
 fun buildLiveContent(
     hasTurnId: Boolean,
     progressStatus: String?,
     latestStatusNote: String?,
-    streamedMarkdown: String,
+    streamedText: String,
     pendingQuestionText: String?,
     elapsedMs: Long,
 ): LiveNotificationContent {
     val isQuestion = !pendingQuestionText.isNullOrBlank()
-    val streamedPreview = streamedMarkdown
+    val streamedPreview = streamedText
         .lineSequence()
         .map { it.trim() }
         .lastOrNull { it.isNotEmpty() }
@@ -81,7 +84,7 @@ fun buildLiveContent(
         progressPercent = computeLiveProgress(
             hasTurnId = hasTurnId,
             hasStatusOrProgress = !progressStatus.isNullOrBlank() || !latestStatusNote.isNullOrBlank(),
-            hasStreamedText = streamedMarkdown.isNotBlank(),
+            hasStreamedText = streamedText.isNotBlank(),
             hasPendingQuestion = isQuestion,
         ),
         isQuestion = isQuestion,

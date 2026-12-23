@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.notify
 
+import io.github.m4r1vs.heycomputer.markdown.plainTextOrSource
 import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,12 +76,27 @@ class NotificationStatePolicyTest {
     }
 
     @Test
+    fun liveContentShowsTheLastLineWithoutMarkup() {
+        fun preview(markdown: String, render: (String) -> String?) = buildLiveContent(
+            hasTurnId = true,
+            progressStatus = null,
+            latestStatusNote = null,
+            streamedText = plainTextOrSource(markdown, render),
+            pendingQuestionText = null,
+            elapsedMs = 0L,
+        ).text
+
+        assertEquals("• a second item", preview("- one\n- a **second** item") { "• one\n• a second item" })
+        assertEquals("- a **second** item", preview("- one\n- a **second** item") { null })
+    }
+
+    @Test
     fun buildLiveContentHandlesQuestionElapsedTitleTruncationAndLastLine() {
         val streaming = buildLiveContent(
             hasTurnId = true,
             progressStatus = "Working",
             latestStatusNote = "Tool call",
-            streamedMarkdown = "First line\n\nSecond line   \n   \n",
+            streamedText = "First line\n\nSecond line   \n   \n",
             pendingQuestionText = null,
             elapsedMs = 83_000L,
         )
@@ -94,7 +110,7 @@ class NotificationStatePolicyTest {
             hasTurnId = true,
             progressStatus = "Waiting",
             latestStatusNote = null,
-            streamedMarkdown = "Draft answer",
+            streamedText = "Draft answer",
             pendingQuestionText = "Proceed with restart?",
             elapsedMs = 83_000L,
         )
