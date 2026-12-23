@@ -137,6 +137,10 @@ private fun MarkdownDocument.layOutFormulas() {
                 is Block.BulletOrNumberList -> block.items.forEach { visitBlocks(it.blocks) }
                 is Block.Quote -> visitBlocks(block.blocks)
                 is Block.Callout -> visitBlocks(block.blocks)
+                is Block.Details -> {
+                    visit(block.summary)
+                    visitBlocks(block.blocks)
+                }
                 is Block.Footnote -> visitBlocks(block.blocks)
                 is Block.Table -> (block.rows + listOf(block.header)).flatten().forEach(::visit)
                 is Block.Math -> MathLayouts.of(block.tex, display = true)

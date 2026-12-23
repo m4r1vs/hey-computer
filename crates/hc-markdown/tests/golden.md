@@ -26,6 +26,13 @@ Before $$c$$ after.
 > [!WARNING]
 > Careful.
 
+<details open>
+<summary>More *here*</summary>
+
+- Inside
+
+</details>
+
 ```sh
 echo "hi" # greet
 ```

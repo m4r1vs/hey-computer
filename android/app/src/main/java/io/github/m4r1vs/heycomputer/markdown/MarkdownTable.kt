@@ -163,7 +163,6 @@ private fun InlineLayout.oneWordPerLine(): AnnotatedString = buildAnnotatedStrin
         val last = breakable.substring(start, end).trimEnd().length
         if (last == 0) continue
         if (length > 0) append('\n')
-        // A longer word is broken, or it would make the table as wide as itself.
         val shown = if (breakable[start] == OBJECT_REPLACEMENT) last else minOf(last, LONGEST_WORD)
         append(source.subSequence(start, start + shown))
     }

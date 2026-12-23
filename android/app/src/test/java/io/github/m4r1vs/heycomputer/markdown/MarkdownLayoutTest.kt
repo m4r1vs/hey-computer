@@ -47,6 +47,15 @@ class MarkdownLayoutTest {
     }
 
     @Test
+    fun theLastBlockOfDetailsHasNoMarginBelow() {
+        val details = Block.Details(open = true, summary = emptyList(), blocks = listOf(text("a"), text("b")))
+        val inside = BlockPlace().inside(details)
+        assertEquals(1.45f, marginsOf(details, BlockPlace(), isLast = true).bottom)
+        assertEquals(listOf(0f, 1.2f), gapsBetween(details.blocks, inside))
+        assertEquals(0f, bottomOf(details.blocks, inside))
+    }
+
+    @Test
     fun displayMathAndWebImagesStandAlone() {
         val image = Inline.Image("https://a.example/b.png", "b")
         val paragraph = Block.Paragraph(

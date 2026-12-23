@@ -19,6 +19,7 @@ internal data class BlockPlace(
         DOCUMENT,
         QUOTE,
         CALLOUT,
+        DETAILS,
 
         /** An item of a list without blank lines: its text is no `<p>`. */
         TIGHT_ITEM,
@@ -31,6 +32,7 @@ internal data class BlockPlace(
     fun inside(block: Block): BlockPlace = when (block) {
         is Block.Quote -> copy(parent = Parent.QUOTE, inQuote = true)
         is Block.Callout -> copy(parent = Parent.CALLOUT, inCallout = true)
+        is Block.Details -> copy(parent = Parent.DETAILS)
         is Block.BulletOrNumberList -> copy(
             parent = if (block.tight) Parent.TIGHT_ITEM else Parent.LOOSE_ITEM,
             listDepth = listDepth + 1,
@@ -74,12 +76,13 @@ internal fun marginsOf(block: Block, place: BlockPlace, isLast: Boolean): Margin
         }
         is Block.BulletOrNumberList -> if (place.inItem) Margins(0.32f, 0.2f) else Margins(0f, 1.2f)
         is Block.Quote -> Margins(1.4f, 1.4f)
-        is Block.Callout, is Block.Code -> Margins(1.45f, 1.45f)
+        is Block.Callout, is Block.Details, is Block.Code -> Margins(1.45f, 1.45f)
         is Block.Table, is Block.Math -> Margins(1.5f, 1.5f)
         Block.Rule -> Margins(3.4f * BODY_SIZE, 3.4f * BODY_SIZE)
         is Block.Footnote -> Margins(0f, 0f)
     }
-    val bottom = if (place.parent == BlockPlace.Parent.CALLOUT && isLast) 0f else own.bottom
+    val endsItsBox = isLast && (place.parent == BlockPlace.Parent.CALLOUT || place.parent == BlockPlace.Parent.DETAILS)
+    val bottom = if (endsItsBox) 0f else own.bottom
     return when (block) {
         is Block.BulletOrNumberList -> {
             val inside = place.inside(block)

@@ -288,6 +288,48 @@
       ]
     },
     {
+      "type": "details",
+      "open": true,
+      "summary": [
+        {
+          "type": "text",
+          "text": "More "
+        },
+        {
+          "type": "emphasis",
+          "content": [
+            {
+              "type": "text",
+              "text": "here"
+            }
+          ]
+        }
+      ],
+      "blocks": [
+        {
+          "type": "list",
+          "start": null,
+          "tight": true,
+          "items": [
+            {
+              "checked": null,
+              "blocks": [
+                {
+                  "type": "paragraph",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Inside"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
       "type": "code",
       "lang": "sh",
       "raw": "echo \"hi\" # greet",
