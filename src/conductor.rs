@@ -25,6 +25,14 @@
 //! its turn ends, so checking only idle targets lets two busy threads wake each
 //! other forever.
 //!
+//! A turn that yields to wait for something else is parked in
+//! `LiveThread::suspended` and gives its slot back. Everything it waits for is
+//! in one `WaitSet`, which the waiting tools add to while the turn runs, and
+//! the turn resumes once, when all of it is done: the watcher's report takes
+//! the turn out of `suspended`, so a second report for the same turn would be
+//! dropped as stale, together with its results. Clients see a parked turn as
+//! `waiting_coding`, whatever it waits for.
+//!
 //! What agy does, which this code depends on (measured on agy 1.5.13):
 //!
 //! - One process serves concurrent `session/prompt` calls on distinct sessions
@@ -108,7 +116,7 @@ const MAX_RECENT_THREADS: usize = 8;
 /// Maximum entries remembered in `Shared::turn_meta` for fast lock-free `reply_to` checks.
 const MAX_CACHED_TURN_META: usize = 512;
 /// Maximum number of `WaitingCoding` suspend/resume cycles permitted on a single logical turn.
-const MAX_CODING_WAIT_RESUMES: u8 = 16;
+const MAX_WAIT_RESUMES: u8 = 16;
 /// Maximum wake-and-retry network-recovery cycles permitted on a single logical turn.
 const MAX_NETWORK_RECOVERY_ATTEMPTS: u8 = 3;
 /// Upstream host probed via TCP :443 when recovering from an `agy` outage.
@@ -198,6 +206,80 @@ async fn wait_for_connectivity_recovery(
         }
         attempt = attempt.saturating_add(1);
     }
+}
+
+/// The coding half of a suspended turn's watcher: resolves once every session
+/// in `ids` is done. If one of them failed while the network was down, it
+/// reports `WaitNetworkOffline`, waits for connectivity and reads the sessions
+/// again. `None` means that connectivity did not return in time and that
+/// `WaitNetworkTimeout` was sent, which ends the turn: the caller reports
+/// nothing more.
+async fn watch_coding_sessions(
+    coding: &crate::coding::CodingManager,
+    ids: &[String],
+    probe: &dyn ConnectivityProbe,
+    recovery_timeout: Duration,
+    inbox_tx: &mpsc::UnboundedSender<Message>,
+    conversation_id: u64,
+    turn_id: u64,
+) -> Option<std::result::Result<Vec<crate::coding::CodingSessionView>, String>> {
+    let result = coding
+        .wait_sessions(ids, None)
+        .await
+        .map(|(sessions, _)| sessions)
+        .map_err(|e| format!("{e:#}"));
+
+    let result = match result {
+        Ok(sessions) if !recovery_timeout.is_zero() => {
+            let mut has_transient_net_err = false;
+            let mut has_claude_net_err = false;
+            for s in &sessions {
+                if s.record.status == crate::store::CodingSessionStatus::Failed
+                    && s.record
+                        .last_error
+                        .as_deref()
+                        .is_some_and(acp::is_transient_network_error)
+                {
+                    has_transient_net_err = true;
+                    if s.record.cli == "claude" {
+                        has_claude_net_err = true;
+                    }
+                }
+            }
+            if has_transient_net_err {
+                let hosts: Vec<&str> = if has_claude_net_err {
+                    vec![PROBE_HOST_AGY, PROBE_HOST_CLAUDE]
+                } else {
+                    vec![PROBE_HOST_AGY]
+                };
+                if probe.is_online(&hosts).await {
+                    Ok(sessions)
+                } else {
+                    let _ = inbox_tx.send(Message::WaitNetworkOffline {
+                        conversation_id,
+                        turn_id,
+                    });
+                    if wait_for_connectivity_recovery(probe, &hosts, recovery_timeout).await {
+                        coding
+                            .wait_sessions(ids, Some(Duration::ZERO))
+                            .await
+                            .map(|(fresh, _)| fresh)
+                            .map_err(|e| format!("{e:#}"))
+                    } else {
+                        let _ = inbox_tx.send(Message::WaitNetworkTimeout {
+                            conversation_id,
+                            turn_id,
+                        });
+                        return None;
+                    }
+                }
+            } else {
+                Ok(sessions)
+            }
+        }
+        other => other,
+    };
+    Some(result)
 }
 
 /// Item delivered over a streaming `Request::Ask { stream: true, .. }` channel.
@@ -597,17 +679,17 @@ pub struct Ask {
     preserved_snapshot: Option<Arc<Mutex<LiveTurnBuffer>>>,
     /// Original turn start instant preserved across `WaitingCoding` suspension.
     preserved_started: Option<Instant>,
-    /// Number of times this logical turn has suspended and resumed for coding waits.
-    coding_wait_resumes: u8,
+    /// Number of times this logical turn has been suspended for a [`WaitSet`] and resumed.
+    wait_resumes: u8,
     /// Number of network-recovery wake-and-retry cycles consumed by this logical turn
-    /// (distinct from `coding_wait_resumes`).
+    /// (distinct from `wait_resumes`).
     network_recovery_attempts: u8,
     /// Full `<coding_sessions_completed>` payload retained across network retries so a
     /// cold `agy` restart can replay it verbatim.
-    last_coding_continuation: Option<String>,
-    /// Warm ACP session ID that already persisted `last_coding_continuation` in its
+    last_continuation: Option<String>,
+    /// Warm ACP session ID that already persisted `last_continuation` in its
     /// transcript (set only after an `Ok(Ok(_))` soft network banner, never on RPC errors).
-    coding_results_delivered_session: Option<String>,
+    continuation_delivered_session: Option<String>,
     /// True if a failed network-recovery wake executed a side-effect tool before dropping,
     /// so a cold replay reminds the model to verify external state first.
     saw_side_effect_on_failed_wake: bool,
@@ -721,7 +803,8 @@ struct RunningHandles {
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     hosts_inflight_notify: Arc<Notify>,
-    pending_coding_wait: Arc<Mutex<Option<Vec<String>>>>,
+    /// What the turn has armed so far, or `None`. `turn` takes it when the prompt ends.
+    pending_wait: Arc<Mutex<Option<WaitSet>>>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
 }
 
@@ -750,11 +833,53 @@ enum QueuedItem {
     },
 }
 
-struct SuspendedCodingTurn {
+/// What a parked turn waits for. A tool arms it while the turn runs
+/// (`RunningHandles::pending_wait`), `TurnEnd::waiting_for` carries it out of a
+/// turn that yielded, and `SuspendedTurn::waiting_for` keeps it until the
+/// watcher reports. It is one set with a field per kind, not one value per
+/// kind, so that a turn that waits for several things is parked once and
+/// resumes once, when all of them are done.
+///
+/// It is empty for a turn that is parked only until the network is back.
+#[derive(Default)]
+struct WaitSet {
+    /// Coding session ids in the order they were armed, each once. The status
+    /// text lists them in this order.
+    coding: Vec<String>,
+}
+
+impl WaitSet {
+    fn is_empty(&self) -> bool {
+        self.coding.is_empty()
+    }
+
+    /// A turn may call a waiting tool several times before it yields, so
+    /// arming adds to the set and never replaces it.
+    fn add_coding(&mut self, ids: &[String]) {
+        for id in ids {
+            if !self.coding.iter().any(|existing| existing == id) {
+                self.coding.push(id.clone());
+            }
+        }
+    }
+
+    /// The call that saw these sessions finish within its own grace has
+    /// already returned their results, so they need no watch.
+    fn remove_coding(&mut self, done: &[String]) {
+        self.coding
+            .retain(|id| !done.iter().any(|done_id| done_id == id));
+    }
+
+    fn status_text(&self) -> String {
+        format_waiting_coding_status(&self.coding)
+    }
+}
+
+struct SuspendedTurn {
     ask: Ask,
     used_profile: Option<String>,
     started: Instant,
-    watched_ids: Vec<String>,
+    waiting_for: WaitSet,
     accumulated_icons: Vec<String>,
     accumulated_notes: Vec<StatusNote>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
@@ -774,7 +899,7 @@ struct LiveThread {
     turns: u32,
     actor: Actor,
     running: Option<RunningThreadState>,
-    waiting_coding: Option<SuspendedCodingTurn>,
+    suspended: Option<SuspendedTurn>,
     inbox: VecDeque<QueuedItem>,
 }
 
@@ -867,20 +992,21 @@ enum Message {
         cancel_rx: oneshot::Receiver<()>,
         reply: oneshot::Sender<std::result::Result<Value, String>>,
     },
-    CodingWaitReady {
+    /// Everything in the suspended turn's [`WaitSet`] is done: one field per kind.
+    WaitReady {
         conversation_id: u64,
         turn_id: u64,
-        result: std::result::Result<Vec<crate::coding::CodingSessionView>, String>,
+        coding: std::result::Result<Vec<crate::coding::CodingSessionView>, String>,
     },
-    CodingWaitNetworkOffline {
-        conversation_id: u64,
-        turn_id: u64,
-    },
-    CodingWaitNetworkRecovered {
+    WaitNetworkOffline {
         conversation_id: u64,
         turn_id: u64,
     },
-    CodingWaitNetworkTimeout {
+    WaitNetworkRecovered {
+        conversation_id: u64,
+        turn_id: u64,
+    },
+    WaitNetworkTimeout {
         conversation_id: u64,
         turn_id: u64,
     },
@@ -996,8 +1122,8 @@ struct Shared {
     /// conductor for active-work lockfile maintenance.
     human_running_all: usize,
     automated_running_all: usize,
-    human_waiting_coding: usize,
-    automated_waiting_coding: usize,
+    human_suspended: usize,
+    automated_suspended: usize,
     /// Optional active-work lockfile (`<runtime_dir>/active-work.lock` or
     /// `<socket_parent>/active-work.lock`) holding the daemon PID while work is active.
     active_work_lock: Option<PathBuf>,
@@ -1093,8 +1219,8 @@ impl Shared {
             || !self.automated_active_threads.is_empty()
             || self.human_running_all > 0
             || self.automated_running_all > 0
-            || self.human_waiting_coding > 0
-            || self.automated_waiting_coding > 0
+            || self.human_suspended > 0
+            || self.automated_suspended > 0
             || self.human_queued_threads > 0
             || self.automated_queued_threads > 0
             || self.unaccepted_human_asks > 0
@@ -2044,10 +2170,10 @@ impl Handle {
             continuation_prompt: None,
             preserved_snapshot: None,
             preserved_started: None,
-            coding_wait_resumes: 0,
+            wait_resumes: 0,
             network_recovery_attempts: 0,
-            last_coding_continuation: None,
-            coding_results_delivered_session: None,
+            last_continuation: None,
+            continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
         };
@@ -2793,8 +2919,8 @@ pub fn spawn_with_full_deps(
         hosts_inflight_notify: Arc::clone(&hosts_inflight_notify),
         human_running_all: 0,
         automated_running_all: 0,
-        human_waiting_coding: 0,
-        automated_waiting_coding: 0,
+        human_suspended: 0,
+        automated_suspended: 0,
         active_work_lock,
         active_work_lock_held: false,
         on_agent_state_change: None,
@@ -3066,7 +3192,7 @@ struct TurnEnd {
     attach_target: Option<u64>,
     /// Set when the turn cleanly yielded after `wait_coding_sessions` armed a
     /// daemon-side watch barrier, so `handle_finished` suspends the turn.
-    coding_wait_ids: Option<Vec<String>>,
+    waiting_for: Option<WaitSet>,
     /// True if cancellation was a Steer-Now (`--interrupt`) prompt abort.
     steer_cancelled: bool,
     /// False when the agent stdout closed mid-turn.
@@ -3532,7 +3658,7 @@ impl Conductor {
                                             if let Ok(mut snap) = running.handles.snapshot.lock() {
                                                 snap.project_slug = project_slug.clone();
                                             }
-                                        } else if let Some(suspended) = &mut thread.waiting_coding {
+                                        } else if let Some(suspended) = &mut thread.suspended {
                                             suspended.ask.project = project_slug.clone();
                                             if let Ok(mut snap) = suspended.snapshot.lock() {
                                                 snap.project_slug = project_slug.clone();
@@ -3683,32 +3809,32 @@ impl Conductor {
                             reply,
                         );
                     }
-                    Some(Message::CodingWaitReady {
+                    Some(Message::WaitReady {
                         conversation_id,
                         turn_id,
-                        result,
+                        coding,
                     }) => {
-                        self.handle_coding_wait_ready(conversation_id, turn_id, result)
+                        self.handle_wait_ready(conversation_id, turn_id, coding)
                             .await;
                     }
-                    Some(Message::CodingWaitNetworkOffline {
+                    Some(Message::WaitNetworkOffline {
                         conversation_id,
                         turn_id,
                     }) => {
-                        self.handle_coding_wait_network_offline(conversation_id, turn_id);
+                        self.handle_wait_network_offline(conversation_id, turn_id);
                     }
-                    Some(Message::CodingWaitNetworkRecovered {
+                    Some(Message::WaitNetworkRecovered {
                         conversation_id,
                         turn_id,
                     }) => {
-                        self.handle_coding_wait_network_recovered(conversation_id, turn_id)
+                        self.handle_wait_network_recovered(conversation_id, turn_id)
                             .await;
                     }
-                    Some(Message::CodingWaitNetworkTimeout {
+                    Some(Message::WaitNetworkTimeout {
                         conversation_id,
                         turn_id,
                     }) => {
-                        self.handle_coding_wait_network_timeout(conversation_id, turn_id)
+                        self.handle_wait_network_timeout(conversation_id, turn_id)
                             .await;
                     }
                     Some(Message::Wake) => {
@@ -3780,7 +3906,7 @@ impl Conductor {
         let thread_cids: Vec<u64> = self.threads.keys().copied().collect();
         for cid in thread_cids {
             if let Some(mut thread) = self.threads.remove(&cid) {
-                if let Some(suspended) = thread.waiting_coding.take() {
+                if let Some(suspended) = thread.suspended.take() {
                     suspended.watcher_abort.abort();
                     let mut ask = suspended.ask;
                     if let Ok(mut snap) = suspended.snapshot.lock() {
@@ -3882,10 +4008,10 @@ impl Conductor {
                 Message::FinishTriage { .. }
                 | Message::ExpireNeedsAttention { .. }
                 | Message::ClearNeedsAttention { .. }
-                | Message::CodingWaitReady { .. }
-                | Message::CodingWaitNetworkOffline { .. }
-                | Message::CodingWaitNetworkRecovered { .. }
-                | Message::CodingWaitNetworkTimeout { .. }
+                | Message::WaitReady { .. }
+                | Message::WaitNetworkOffline { .. }
+                | Message::WaitNetworkRecovered { .. }
+                | Message::WaitNetworkTimeout { .. }
                 | Message::ReloadMemory(_)
                 | Message::WarmStart(_)
                 | Message::Wake
@@ -3905,7 +4031,7 @@ impl Conductor {
             .iter()
             .filter_map(|(&cid, t)| {
                 if t.running.as_ref().is_some_and(|r| !r.hidden)
-                    || t.waiting_coding.as_ref().is_some_and(|s| !s.ask.hidden)
+                    || t.suspended.as_ref().is_some_and(|s| !s.ask.hidden)
                 {
                     Some(cid)
                 } else {
@@ -3956,8 +4082,8 @@ impl Conductor {
             || self.triage_active > 0
     }
 
-    fn has_waiting_coding_turns(&self) -> bool {
-        self.threads.values().any(|t| t.waiting_coding.is_some())
+    fn has_suspended_turns(&self) -> bool {
+        self.threads.values().any(|t| t.suspended.is_some())
     }
 
     fn has_queued_turn(&self, cid: u64) -> bool {
@@ -3966,7 +4092,7 @@ impl Conductor {
 
     fn can_reload_pending_memory(&self) -> bool {
         !self.has_active_turns()
-            && !self.has_waiting_coding_turns()
+            && !self.has_suspended_turns()
             && !self
                 .thread_queue
                 .iter()
@@ -3981,7 +4107,7 @@ impl Conductor {
             && !self
                 .threads
                 .values()
-                .any(|t| t.waiting_coding.is_some() || !t.inbox.is_empty())
+                .any(|t| t.suspended.is_some() || !t.inbox.is_empty())
     }
 
     fn mark_ask_accepted_from_inbox(&self, ask: &Ask) {
@@ -4095,16 +4221,16 @@ impl Conductor {
             return;
         }
 
-        let is_waiting_coding_target = self
+        let is_suspended_target = self
             .threads
             .get(&conv_id)
-            .is_some_and(|t| t.waiting_coding.is_some());
-        if is_waiting_coding_target {
+            .is_some_and(|t| t.suspended.is_some());
+        if is_suspended_target {
             if ask.interrupt {
                 let suspended = {
                     let thread = self.threads.get_mut(&conv_id).expect("checked above");
                     thread.last_used = Instant::now();
-                    let suspended = thread.waiting_coding.take().expect("checked above");
+                    let suspended = thread.suspended.take().expect("checked above");
                     thread.last_turn_id = Some(suspended.ask.id);
                     suspended
                 };
@@ -4135,7 +4261,7 @@ impl Conductor {
                     text: ask.text.clone(),
                 };
                 let thread = self.threads.get_mut(&conv_id).expect("checked above");
-                if let Some(suspended) = &thread.waiting_coding
+                if let Some(suspended) = &thread.suspended
                     && let Ok(mut snap) = suspended.snapshot.lock()
                 {
                     snap.queued_messages.push(msg.clone());
@@ -4250,13 +4376,13 @@ impl Conductor {
                 .ok()
                 .is_some_and(|s| s.cancelled_convs.contains(&cid));
             let cancelled_suspended = self.threads.get_mut(&cid).and_then(|thread| {
-                let reason = thread.waiting_coding.as_ref().and_then(|s| {
+                let reason = thread.suspended.as_ref().and_then(|s| {
                     s.ask
                         .token
                         .reason()
                         .or_else(|| conv_cancelled.then_some(FailReason::Cancelled))
                 })?;
-                let suspended = thread.waiting_coding.take()?;
+                let suspended = thread.suspended.take()?;
                 Some((suspended, reason))
             });
             if let Some((suspended, reason)) = cancelled_suspended {
@@ -4523,7 +4649,7 @@ impl Conductor {
                 .unwrap_or_default(),
             attach_summary,
             if is_continuation {
-                format!(", coding-wait resume #{}", ask.coding_wait_resumes)
+                format!(", coding-wait resume #{}", ask.wait_resumes)
             } else {
                 String::new()
             },
@@ -4730,7 +4856,7 @@ impl Conductor {
                 inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
                 inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
                 hosts_inflight_notify,
-                pending_coding_wait: Arc::new(Mutex::new(None)),
+                pending_wait: Arc::new(Mutex::new(None)),
                 snapshot,
             };
             let initial_icons = if icon_resolver.is_enabled() {
@@ -4768,7 +4894,7 @@ impl Conductor {
                 turns: 0,
                 actor: ask.actor,
                 running: None,
-                waiting_coding: None,
+                suspended: None,
                 inbox: VecDeque::new(),
             });
             thread.session = Some(session.clone());
@@ -4939,7 +5065,7 @@ impl Conductor {
                 let extra_notes_block = format_drained_notes_block(&extra_notes);
                 let turn_identity = context::format_turn_identity(root_cid, ask.id);
                 if reused_warm && seeded_history.is_none() {
-                    let body = if ask.coding_results_delivered_session.as_deref()
+                    let body = if ask.continuation_delivered_session.as_deref()
                         == Some(session.as_str())
                     {
                         format!(
@@ -5029,7 +5155,7 @@ impl Conductor {
                                         status_notes: Vec::new(),
                                         speech_started: false,
                                         attach_target: None,
-                                        coding_wait_ids: None,
+                                        waiting_for: None,
                                         steer_cancelled: false,
                                         alive: true,
                                         wedged: false,
@@ -5070,7 +5196,7 @@ impl Conductor {
                                             status_notes: Vec::new(),
                                             speech_started: false,
                                             attach_target: None,
-                                            coding_wait_ids: None,
+                                            waiting_for: None,
                                             steer_cancelled: false,
                                             alive: true,
                                             wedged: false,
@@ -5257,7 +5383,7 @@ impl Conductor {
 
         let network_recovery_candidate = !ask.restricted
             && !ask.is_caller()
-            && ask.coding_wait_resumes > 0
+            && ask.wait_resumes > 0
             && ask.network_recovery_attempts < MAX_NETWORK_RECOVERY_ATTEMPTS
             && self.config.threads.network_recovery_timeout_secs > 0.0
             && end.alive
@@ -5287,7 +5413,7 @@ impl Conductor {
                     end.steer_cancelled = true;
                 }
                 saw_side_effect_tool = running.handles.saw_side_effect_tool.load(Ordering::Acquire);
-                if (end.coding_wait_ids.is_some()
+                if (end.waiting_for.is_some()
                     || (network_recovery_candidate && !end.steer_cancelled))
                     && end.attach_target.is_none()
                 {
@@ -5356,7 +5482,7 @@ impl Conductor {
                 .map(|mut s| s.cancelled_convs.remove(&root_cid))
                 .unwrap_or(false);
 
-        if let Some(watched_ids) = end.coding_wait_ids.take() {
+        if let Some(waiting_for) = end.waiting_for.take() {
             let coding_manager = self
                 .shared
                 .lock()
@@ -5371,7 +5497,7 @@ impl Conductor {
                 && !end.steer_cancelled
                 && !conv_cancelled
                 && ask.token.reason().is_none()
-                && ask.coding_wait_resumes < MAX_CODING_WAIT_RESUMES
+                && ask.wait_resumes < MAX_WAIT_RESUMES
                 && coding_manager.is_some()
                 && taken_snapshot.is_some()
                 && self.threads.contains_key(&root_cid);
@@ -5380,7 +5506,7 @@ impl Conductor {
                 let coding = coding_manager.expect("checked above");
                 let snapshot = taken_snapshot.take().expect("checked above");
                 ask.project = effective_project.clone();
-                let status_text = format_waiting_coding_status(&watched_ids);
+                let status_text = waiting_for.status_text();
                 let note = StatusNote {
                     at_ms: store::unix_timestamp_ms(),
                     kind: StatusNoteKind::Status,
@@ -5429,94 +5555,42 @@ impl Conductor {
                     });
                 }
 
-                let watch_ids_for_task = watched_ids.clone();
+                let watched_coding = waiting_for.coding.clone();
                 let inbox_tx = self.inbox_tx.clone();
                 let watch_turn_id = ask.id;
                 let probe = Arc::clone(&self.connectivity);
                 let recovery_timeout =
                     Duration::from_secs_f64(self.config.threads.network_recovery_timeout_secs);
                 let watcher_handle = tokio::spawn(async move {
-                    let result = coding
-                        .wait_sessions(&watch_ids_for_task, None)
-                        .await
-                        .map(|(sessions, _)| sessions)
-                        .map_err(|e| format!("{e:#}"));
-
-                    let result = match result {
-                        Ok(sessions) if !recovery_timeout.is_zero() => {
-                            let mut has_transient_net_err = false;
-                            let mut has_claude_net_err = false;
-                            for s in &sessions {
-                                if s.record.status == crate::store::CodingSessionStatus::Failed
-                                    && s.record
-                                        .last_error
-                                        .as_deref()
-                                        .is_some_and(acp::is_transient_network_error)
-                                {
-                                    has_transient_net_err = true;
-                                    if s.record.cli == "claude" {
-                                        has_claude_net_err = true;
-                                    }
-                                }
-                            }
-                            if has_transient_net_err {
-                                let hosts: Vec<&str> = if has_claude_net_err {
-                                    vec![PROBE_HOST_AGY, PROBE_HOST_CLAUDE]
-                                } else {
-                                    vec![PROBE_HOST_AGY]
-                                };
-                                if probe.is_online(&hosts).await {
-                                    Ok(sessions)
-                                } else {
-                                    let _ = inbox_tx.send(Message::CodingWaitNetworkOffline {
-                                        conversation_id: root_cid,
-                                        turn_id: watch_turn_id,
-                                    });
-                                    if wait_for_connectivity_recovery(
-                                        probe.as_ref(),
-                                        &hosts,
-                                        recovery_timeout,
-                                    )
-                                    .await
-                                    {
-                                        coding
-                                            .wait_sessions(
-                                                &watch_ids_for_task,
-                                                Some(Duration::ZERO),
-                                            )
-                                            .await
-                                            .map(|(fresh, _)| fresh)
-                                            .map_err(|e| format!("{e:#}"))
-                                    } else {
-                                        let _ = inbox_tx.send(Message::CodingWaitNetworkTimeout {
-                                            conversation_id: root_cid,
-                                            turn_id: watch_turn_id,
-                                        });
-                                        return;
-                                    }
-                                }
-                            } else {
-                                Ok(sessions)
-                            }
-                        }
-                        other => other,
+                    let Some(result) = watch_coding_sessions(
+                        &coding,
+                        &watched_coding,
+                        probe.as_ref(),
+                        recovery_timeout,
+                        &inbox_tx,
+                        root_cid,
+                        watch_turn_id,
+                    )
+                    .await
+                    else {
+                        return;
                     };
 
-                    let _ = inbox_tx.send(Message::CodingWaitReady {
+                    let _ = inbox_tx.send(Message::WaitReady {
                         conversation_id: root_cid,
                         turn_id: watch_turn_id,
-                        result,
+                        coding: result,
                     });
                 });
 
                 self.failures = 0;
                 self.last_used = Instant::now();
-                let watched_count = watched_ids.len();
-                let suspended = SuspendedCodingTurn {
+                let watched_count = waiting_for.coding.len();
+                let suspended = SuspendedTurn {
                     ask,
                     used_profile,
                     started,
-                    watched_ids,
+                    waiting_for,
                     accumulated_icons: end.tool_icons,
                     accumulated_notes,
                     snapshot,
@@ -5525,7 +5599,7 @@ impl Conductor {
                 if let Some(thread) = self.threads.get_mut(&root_cid) {
                     thread.session = Some(session);
                     thread.last_used = Instant::now();
-                    thread.waiting_coding = Some(suspended);
+                    thread.suspended = Some(suspended);
                 }
                 tracing::info!(
                     "thread #{root_cid} turn #{watch_turn_id}: suspended in waiting_coding ({watched_count} session(s))"
@@ -5553,11 +5627,11 @@ impl Conductor {
                     (conv_cancelled || end.steer_cancelled).then_some(FailReason::Cancelled)
                 }) {
                     end.outcome = cancelled(reason);
-                } else if ask.coding_wait_resumes >= MAX_CODING_WAIT_RESUMES {
+                } else if ask.wait_resumes >= MAX_WAIT_RESUMES {
                     end.outcome = Outcome::failed(
                         FailReason::LimitReached,
                         format!(
-                            "Exceeded the maximum of {MAX_CODING_WAIT_RESUMES} coding-session wait cycles."
+                            "Exceeded the maximum of {MAX_WAIT_RESUMES} coding-session wait cycles."
                         ),
                     );
                 }
@@ -5578,7 +5652,7 @@ impl Conductor {
             ask.project = effective_project.clone();
             ask.saw_side_effect_on_failed_wake |= saw_side_effect_tool;
             if end.soft_network_banner {
-                ask.coding_results_delivered_session = Some(session.clone());
+                ask.continuation_delivered_session = Some(session.clone());
             }
             let status_text = NETWORK_OFFLINE_STATUS.to_string();
             let note = StatusNote {
@@ -5643,12 +5717,12 @@ impl Conductor {
             let watcher_handle = tokio::spawn(async move {
                 let hosts = [PROBE_HOST_AGY];
                 if wait_for_connectivity_recovery(probe.as_ref(), &hosts, recovery_timeout).await {
-                    let _ = inbox_tx.send(Message::CodingWaitNetworkRecovered {
+                    let _ = inbox_tx.send(Message::WaitNetworkRecovered {
                         conversation_id: root_cid,
                         turn_id: watch_turn_id,
                     });
                 } else {
-                    let _ = inbox_tx.send(Message::CodingWaitNetworkTimeout {
+                    let _ = inbox_tx.send(Message::WaitNetworkTimeout {
                         conversation_id: root_cid,
                         turn_id: watch_turn_id,
                     });
@@ -5657,11 +5731,11 @@ impl Conductor {
 
             self.failures = 0;
             self.last_used = Instant::now();
-            let suspended = SuspendedCodingTurn {
+            let suspended = SuspendedTurn {
                 ask,
                 used_profile,
                 started,
-                watched_ids: Vec::new(),
+                waiting_for: WaitSet::default(),
                 accumulated_icons: end.tool_icons,
                 accumulated_notes,
                 snapshot,
@@ -5670,7 +5744,7 @@ impl Conductor {
             if let Some(thread) = self.threads.get_mut(&root_cid) {
                 thread.session = Some(session);
                 thread.last_used = Instant::now();
-                thread.waiting_coding = Some(suspended);
+                thread.suspended = Some(suspended);
             }
             tracing::info!(
                 "thread #{root_cid} turn #{watch_turn_id}: re-suspended in waiting_coding pending connectivity recovery"
@@ -5821,7 +5895,7 @@ impl Conductor {
                     ..
                 }
             ) && (self.threads.get(&root_cid).is_some_and(|t| t.turns > 0)
-                || ask.coding_wait_resumes > 0
+                || ask.wait_resumes > 0
                 || end.saw_tool_calls
                 || !end.tool_icons.is_empty()
                 || !end.status_notes.is_empty())
@@ -5839,7 +5913,7 @@ impl Conductor {
                     && self.config.routing.escalate_on_failure
                     && ask.auto_routed_fast
                     && !ask.escalated_once
-                    && ask.coding_wait_resumes == 0)
+                    && ask.wait_resumes == 0)
             {
                 if let Some(live) = &self.live {
                     drop(
@@ -5886,7 +5960,7 @@ impl Conductor {
             && self.config.routing.escalate_on_failure
             && ask.auto_routed_fast
             && !ask.escalated_once
-            && ask.coding_wait_resumes == 0
+            && ask.wait_resumes == 0
             && end.alive
             && !end.auth_required
             && !end.wedged
@@ -6081,9 +6155,9 @@ impl Conductor {
                     t.profile_name.clone(),
                     t.actor,
                     t.running.as_ref().is_some_and(|r| r.hidden)
-                        || t.waiting_coding.as_ref().is_some_and(|s| s.ask.hidden),
+                        || t.suspended.as_ref().is_some_and(|s| s.ask.hidden),
                     t.running.as_ref().is_some_and(|r| r.restricted)
-                        || t.waiting_coding.as_ref().is_some_and(|s| s.ask.restricted),
+                        || t.suspended.as_ref().is_some_and(|s| s.ask.restricted),
                 )
             } else if let Some(sd) = &self.state_dir
                 && let Ok(Some(rec)) = store::get_turn(sd, target_cid)
@@ -6255,10 +6329,10 @@ impl Conductor {
             continuation_prompt: None,
             preserved_snapshot: None,
             preserved_started: None,
-            coding_wait_resumes: 0,
+            wait_resumes: 0,
             network_recovery_attempts: 0,
-            last_coding_continuation: None,
-            coding_results_delivered_session: None,
+            last_continuation: None,
+            continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
         })
@@ -6704,7 +6778,7 @@ impl Conductor {
             .iter()
             .filter(|(cid, t)| {
                 t.running.is_none()
-                    && t.waiting_coding.is_none()
+                    && t.suspended.is_none()
                     && t.inbox.is_empty()
                     && t.session.is_some()
                     && !self.has_queued_turn(**cid)
@@ -6723,7 +6797,7 @@ impl Conductor {
             .iter()
             .filter(|(cid, t)| {
                 t.running.is_none()
-                    && t.waiting_coding.is_none()
+                    && t.suspended.is_none()
                     && t.inbox.is_empty()
                     && !self.has_queued_turn(**cid)
             })
@@ -6752,7 +6826,7 @@ impl Conductor {
             .iter()
             .filter(|(cid, t)| {
                 t.running.is_none()
-                    && t.waiting_coding.is_none()
+                    && t.suspended.is_none()
                     && t.inbox.is_empty()
                     && t.session.is_some()
                     && !self.has_queued_turn(**cid)
@@ -6765,7 +6839,7 @@ impl Conductor {
                 .iter()
                 .filter(|(cid, t)| {
                     t.running.is_none()
-                        && t.waiting_coding.is_none()
+                        && t.suspended.is_none()
                         && t.inbox.is_empty()
                         && t.session.is_some()
                         && !self.has_queued_turn(**cid)
@@ -6797,7 +6871,7 @@ impl Conductor {
             || self
                 .threads
                 .values()
-                .any(|t| t.waiting_coding.is_some() || !t.inbox.is_empty())
+                .any(|t| t.suspended.is_some() || !t.inbox.is_empty())
         {
             return None;
         }
@@ -6898,7 +6972,7 @@ impl Conductor {
                     },
                     started_at: running.started,
                 });
-            } else if let Some(suspended) = &thread.waiting_coding {
+            } else if let Some(suspended) = &thread.suspended {
                 if suspended.ask.hidden {
                     continue;
                 }
@@ -6987,10 +7061,10 @@ impl Conductor {
             .values()
             .filter(|t| t.running.is_some())
             .count();
-        let waiting_coding_all = self
+        let suspended_all = self
             .threads
             .values()
-            .filter(|t| t.waiting_coding.is_some())
+            .filter(|t| t.suspended.is_some())
             .count();
 
         let notify = if let Ok(mut shared) = self.shared.lock() {
@@ -7001,7 +7075,7 @@ impl Conductor {
                     shared.human_active_threads = summaries;
                     shared.human_host_auth = host_auth;
                     shared.human_running_all = running_all;
-                    shared.human_waiting_coding = waiting_coding_all;
+                    shared.human_suspended = suspended_all;
                 }
                 Credential::ApiKey => {
                     shared.automated_active_count = active_compute;
@@ -7009,7 +7083,7 @@ impl Conductor {
                     shared.automated_active_threads = summaries;
                     shared.automated_host_auth = host_auth;
                     shared.automated_running_all = running_all;
-                    shared.automated_waiting_coding = waiting_coding_all;
+                    shared.automated_suspended = suspended_all;
                 }
             }
             shared.sync_active_work_lock();
@@ -7181,7 +7255,7 @@ impl Conductor {
                     running.is_caller,
                     &running.handles.snapshot,
                 )
-            } else if let Some(suspended) = thread.waiting_coding.as_ref() {
+            } else if let Some(suspended) = thread.suspended.as_ref() {
                 (
                     suspended.ask.id,
                     suspended.ask.hidden,
@@ -7646,7 +7720,7 @@ impl Conductor {
                     "cannot read hidden/restricted thread #{conversation_id}"
                 ));
             }
-            if let Some(suspended) = &live.waiting_coding
+            if let Some(suspended) = &live.suspended
                 && (suspended.ask.hidden || suspended.ask.restricted)
             {
                 return Err(format!(
@@ -7725,7 +7799,7 @@ impl Conductor {
                         ));
                     }
                 }
-            } else if let Some(suspended) = &thread.waiting_coding
+            } else if let Some(suspended) = &thread.suspended
                 && !seen_turn_ids.contains(&suspended.ask.id)
             {
                 let snap = suspended.snapshot.lock().ok();
@@ -7844,7 +7918,7 @@ impl Conductor {
                 {
                     return Err("target thread visibility/lane mismatch".to_string());
                 }
-                if let Some(s) = &target_thread.waiting_coding
+                if let Some(s) = &target_thread.suspended
                     && (s.ask.hidden || s.ask.restricted || s.ask.is_caller())
                 {
                     return Err("target thread visibility/lane mismatch".to_string());
@@ -7992,13 +8066,13 @@ impl Conductor {
             ));
         }
 
-        let target_is_waiting_coding = self
+        let target_is_suspended = self
             .threads
             .get(&target_conversation_id)
-            .is_some_and(|t| t.waiting_coding.is_some());
-        if target_is_waiting_coding {
+            .is_some_and(|t| t.suspended.is_some());
+        if target_is_suspended {
             let thread = self.threads.get(&target_conversation_id).expect("checked");
-            let suspended = thread.waiting_coding.as_ref().expect("checked");
+            let suspended = thread.suspended.as_ref().expect("checked");
             if suspended.ask.hidden
                 || suspended.ask.restricted
                 || suspended.ask.is_caller()
@@ -8067,7 +8141,7 @@ impl Conductor {
                     turns: 0,
                     actor: Actor::Human,
                     running: None,
-                    waiting_coding: None,
+                    suspended: None,
                     inbox: VecDeque::new(),
                 })
                 .inbox
@@ -8143,7 +8217,7 @@ impl Conductor {
             {
                 return Err("cannot cancel hidden, restricted, or automated thread".to_string());
             }
-            if let Some(s) = &t.waiting_coding
+            if let Some(s) = &t.suspended
                 && (s.ask.hidden
                     || s.ask.restricted
                     || s.ask.is_caller()
@@ -8196,7 +8270,7 @@ impl Conductor {
                     cancelled_turns.push(running.turn_id);
                 }
             }
-            if let Some(suspended) = &thread.waiting_coding
+            if let Some(suspended) = &thread.suspended
                 && suspended.ask.token.cancel(FailReason::Cancelled)
             {
                 matched.get_or_insert(suspended.ask.id);
@@ -8224,7 +8298,7 @@ impl Conductor {
                     return;
                 }
             };
-        let (turn_token, pending_coding_wait) = {
+        let (turn_token, pending_wait) = {
             let Some(thread) = self.threads.get(&conv_id) else {
                 let _ = reply.send(Err(format!("conversation #{conv_id} is not active")));
                 return;
@@ -8248,7 +8322,7 @@ impl Conductor {
             }
             (
                 Arc::clone(&running.token),
-                Arc::clone(&running.handles.pending_coding_wait),
+                Arc::clone(&running.handles.pending_wait),
             )
         };
         let Some(coding) = self
@@ -8311,10 +8385,10 @@ impl Conductor {
             }
             match res {
                 Ok((sessions, false)) => {
-                    if let Ok(mut slot) = pending_coding_wait.lock()
+                    if let Ok(mut slot) = pending_wait.lock()
                         && let Some(armed) = slot.as_mut()
                     {
-                        armed.retain(|id| !ids.iter().any(|done_id| done_id == id));
+                        armed.remove_coding(&ids);
                         if armed.is_empty() {
                             *slot = None;
                         }
@@ -8329,14 +8403,9 @@ impl Conductor {
                 Ok((sessions, true)) => {
                     if turn_token.reason().is_none()
                         && !reply.is_closed()
-                        && let Ok(mut slot) = pending_coding_wait.lock()
+                        && let Ok(mut slot) = pending_wait.lock()
                     {
-                        let target = slot.get_or_insert_with(Vec::new);
-                        for id in &ids {
-                            if !target.iter().any(|existing| existing == id) {
-                                target.push(id.clone());
-                            }
-                        }
+                        slot.get_or_insert_with(WaitSet::default).add_coding(&ids);
                     }
                     let _ = reply.send(Ok(json!({
                         "done": false,
@@ -8353,16 +8422,16 @@ impl Conductor {
         });
     }
 
-    async fn handle_coding_wait_ready(
+    async fn handle_wait_ready(
         &mut self,
         conversation_id: u64,
         turn_id: u64,
-        result: std::result::Result<Vec<crate::coding::CodingSessionView>, String>,
+        coding: std::result::Result<Vec<crate::coding::CodingSessionView>, String>,
     ) {
         let matches = self
             .threads
             .get(&conversation_id)
-            .and_then(|t| t.waiting_coding.as_ref())
+            .and_then(|t| t.suspended.as_ref())
             .is_some_and(|s| s.ask.id == turn_id);
         if !matches {
             tracing::debug!(
@@ -8376,7 +8445,7 @@ impl Conductor {
             .get_mut(&conversation_id)
             .and_then(|t| {
                 t.last_used = Instant::now();
-                t.waiting_coding.take()
+                t.suspended.take()
             })
             .expect("checked above");
 
@@ -8451,7 +8520,7 @@ impl Conductor {
             thread.inbox = kept;
         }
 
-        let continuation_prompt = format_coding_wait_continuation(&result, &drained_notes);
+        let continuation_prompt = format_coding_wait_continuation(&coding, &drained_notes);
         let resume_status = "Resuming with coding session results…".to_string();
         if let Ok(mut snap) = suspended.snapshot.lock() {
             snap.status = ThreadRunState::Running;
@@ -8467,9 +8536,9 @@ impl Conductor {
         }
 
         let mut ask = suspended.ask;
-        ask.last_coding_continuation = Some(continuation_prompt.clone());
+        ask.last_continuation = Some(continuation_prompt.clone());
         ask.continuation_prompt = Some(continuation_prompt);
-        ask.coding_results_delivered_session = None;
+        ask.continuation_delivered_session = None;
         ask.saw_side_effect_on_failed_wake = false;
         ask.pending_network_resume_notes.clear();
         ask.preserved_snapshot = Some(suspended.snapshot);
@@ -8477,12 +8546,12 @@ impl Conductor {
         ask.initial_icons = suspended.accumulated_icons;
         ask.profile = suspended.used_profile;
         ask.profile_explicit = true;
-        ask.coding_wait_resumes = ask.coding_wait_resumes.saturating_add(1);
+        ask.wait_resumes = ask.wait_resumes.saturating_add(1);
 
         tracing::info!(
-            "thread #{conversation_id} turn #{turn_id}: waking from waiting_coding (resume #{}/{MAX_CODING_WAIT_RESUMES}, {} watched session(s))",
-            ask.coding_wait_resumes,
-            suspended.watched_ids.len()
+            "thread #{conversation_id} turn #{turn_id}: waking from waiting_coding (resume #{}/{MAX_WAIT_RESUMES}, {} watched session(s))",
+            ask.wait_resumes,
+            suspended.waiting_for.coding.len()
         );
 
         self.thread_queue.push_front(ask);
@@ -8490,12 +8559,12 @@ impl Conductor {
         self.dispatch_ready().await;
     }
 
-    fn handle_coding_wait_network_offline(&mut self, conversation_id: u64, turn_id: u64) {
+    fn handle_wait_network_offline(&mut self, conversation_id: u64, turn_id: u64) {
         let toast_info = {
             let Some(thread) = self.threads.get_mut(&conversation_id) else {
                 return;
             };
-            let Some(suspended) = thread.waiting_coding.as_mut() else {
+            let Some(suspended) = thread.suspended.as_mut() else {
                 return;
             };
             if suspended.ask.id != turn_id {
@@ -8560,11 +8629,11 @@ impl Conductor {
         );
     }
 
-    async fn handle_coding_wait_network_recovered(&mut self, conversation_id: u64, turn_id: u64) {
+    async fn handle_wait_network_recovered(&mut self, conversation_id: u64, turn_id: u64) {
         let matches = self
             .threads
             .get(&conversation_id)
-            .and_then(|t| t.waiting_coding.as_ref())
+            .and_then(|t| t.suspended.as_ref())
             .is_some_and(|s| s.ask.id == turn_id);
         if !matches {
             tracing::debug!(
@@ -8578,7 +8647,7 @@ impl Conductor {
             .get_mut(&conversation_id)
             .and_then(|t| {
                 t.last_used = Instant::now();
-                t.waiting_coding.take()
+                t.suspended.take()
             })
             .expect("checked above");
 
@@ -8666,7 +8735,7 @@ impl Conductor {
         }
 
         let mut ask = suspended.ask;
-        ask.continuation_prompt = ask.last_coding_continuation.clone();
+        ask.continuation_prompt = ask.last_continuation.clone();
         ask.pending_network_resume_notes.extend(drained_notes);
         ask.preserved_snapshot = Some(suspended.snapshot);
         ask.preserved_started = Some(suspended.started);
@@ -8685,11 +8754,11 @@ impl Conductor {
         self.dispatch_ready().await;
     }
 
-    async fn handle_coding_wait_network_timeout(&mut self, conversation_id: u64, turn_id: u64) {
+    async fn handle_wait_network_timeout(&mut self, conversation_id: u64, turn_id: u64) {
         let matches = self
             .threads
             .get(&conversation_id)
-            .and_then(|t| t.waiting_coding.as_ref())
+            .and_then(|t| t.suspended.as_ref())
             .is_some_and(|s| s.ask.id == turn_id);
         if !matches {
             tracing::debug!(
@@ -8704,7 +8773,7 @@ impl Conductor {
             .and_then(|t| {
                 t.last_used = Instant::now();
                 t.last_turn_id = Some(turn_id);
-                t.waiting_coding.take()
+                t.suspended.take()
             })
             .expect("checked above");
 
@@ -9199,9 +9268,8 @@ impl Conductor {
     }
 
     async fn stop_agent(&mut self) {
-        self.threads.retain(|_, t| {
-            t.running.is_some() || t.waiting_coding.is_some() || !t.inbox.is_empty()
-        });
+        self.threads
+            .retain(|_, t| t.running.is_some() || t.suspended.is_some() || !t.inbox.is_empty());
         for t in self.threads.values_mut() {
             t.session = None;
         }
@@ -9234,9 +9302,8 @@ impl Conductor {
         let ended = live.conn.reap().await;
         tracing::warn!("the agent exited: {}", ended.status);
         tracing::debug!("the agent's last stderr: {}", ended.tail);
-        self.threads.retain(|_, t| {
-            t.running.is_some() || t.waiting_coding.is_some() || !t.inbox.is_empty()
-        });
+        self.threads
+            .retain(|_, t| t.running.is_some() || t.suspended.is_some() || !t.inbox.is_empty());
         for t in self.threads.values_mut() {
             t.session = None;
         }
@@ -11140,7 +11207,7 @@ async fn turn(
                     status_notes: collect_notes(&out),
                     speech_started: out.speech_started,
                     attach_target: None,
-                    coding_wait_ids: None,
+                    waiting_for: None,
                     steer_cancelled: false,
                     alive: false,
                     wedged: false,
@@ -11633,7 +11700,7 @@ async fn turn(
                     status_notes: Vec::new(),
                     speech_started: false,
                     attach_target: Some(target_cid),
-                    coding_wait_ids: None,
+                    waiting_for: None,
                     steer_cancelled: false,
                     alive,
                     wedged,
@@ -11688,7 +11755,7 @@ async fn turn(
                 status_notes: collect_notes(&out),
                 speech_started: out.speech_started,
                 attach_target: None,
-                coding_wait_ids: None,
+                waiting_for: None,
                 steer_cancelled,
                 alive,
                 wedged,
@@ -11710,7 +11777,7 @@ async fn turn(
             status_notes: Vec::new(),
             speech_started: false,
             attach_target: Some(target_cid),
-            coding_wait_ids: None,
+            waiting_for: None,
             steer_cancelled: false,
             alive: true,
             wedged: false,
@@ -11752,7 +11819,7 @@ async fn turn(
                 status_notes,
                 speech_started: out.speech_started,
                 attach_target: None,
-                coding_wait_ids: None,
+                waiting_for: None,
                 steer_cancelled: false,
                 alive: true,
                 wedged: false,
@@ -11781,7 +11848,7 @@ async fn turn(
                 status_notes,
                 speech_started: out.speech_started,
                 attach_target: None,
-                coding_wait_ids: None,
+                waiting_for: None,
                 steer_cancelled: false,
                 alive: false,
                 wedged: false,
@@ -11794,13 +11861,13 @@ async fn turn(
         }
     };
 
-    let pending_coding_wait = ctx
+    let pending_wait = ctx
         .running
-        .and_then(|r| r.pending_coding_wait.lock().ok().and_then(|mut g| g.take()));
+        .and_then(|r| r.pending_wait.lock().ok().and_then(|mut g| g.take()));
     let clean_stop = !matches!(stop.as_str(), "cancelled" | "refusal");
 
-    let mut coding_wait_ids: Option<Vec<String>> = None;
-    if let Some(watched_ids) = pending_coding_wait
+    let mut waiting_for: Option<WaitSet> = None;
+    if let Some(armed) = pending_wait
         && clean_stop
         && widgets.is_empty()
         && denied.is_empty()
@@ -11817,7 +11884,7 @@ async fn turn(
         let trailing = out.current_segment.trim().to_string();
         if trailing.is_empty() {
             out.current_segment.clear();
-            coding_wait_ids = Some(watched_ids);
+            waiting_for = Some(armed);
         } else if let Some(max_chars) = ctx.narration_max_chars
             && trailing.chars().count() <= max_chars
             && !crate::present::is_rich(&trailing)
@@ -11831,11 +11898,11 @@ async fn turn(
                 &mut last_emitted_icons_len,
                 ctx,
             );
-            coding_wait_ids = Some(watched_ids);
+            waiting_for = Some(armed);
         }
     }
 
-    if coding_wait_ids.is_none() {
+    if waiting_for.is_none() {
         out.finalize_with_tools(
             !widgets.is_empty(),
             !denied.is_empty(),
@@ -11905,7 +11972,7 @@ async fn turn(
         status_notes,
         speech_started: out.speech_started,
         attach_target: None,
-        coding_wait_ids,
+        waiting_for,
         steer_cancelled: false,
         alive: true,
         wedged: false,
@@ -12649,8 +12716,8 @@ mod tests {
             hosts_inflight_notify: Arc::new(Notify::new()),
             human_running_all: 0,
             automated_running_all: 0,
-            human_waiting_coding: 0,
-            automated_waiting_coding: 0,
+            human_suspended: 0,
+            automated_suspended: 0,
             active_work_lock: None,
             active_work_lock_held: false,
             on_agent_state_change: None,
@@ -12748,10 +12815,10 @@ mod tests {
             continuation_prompt: None,
             preserved_snapshot: None,
             preserved_started: None,
-            coding_wait_resumes: 0,
+            wait_resumes: 0,
             network_recovery_attempts: 0,
-            last_coding_continuation: None,
-            coding_results_delivered_session: None,
+            last_continuation: None,
+            continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
         }
@@ -12778,7 +12845,7 @@ mod tests {
                 turns: 1,
                 actor: Actor::Human,
                 running: None,
-                waiting_coding: None,
+                suspended: None,
                 inbox: VecDeque::new(),
             },
         );
@@ -12824,7 +12891,7 @@ mod tests {
                 turns: 1,
                 actor: Actor::Human,
                 running: None,
-                waiting_coding: None,
+                suspended: None,
                 inbox: VecDeque::new(),
             },
         );
@@ -14436,6 +14503,30 @@ done
     }
 
     #[test]
+    fn wait_set_arming_adds_up_and_inline_completion_disarms() {
+        let ids = |raw: &[&str]| raw.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let mut set = WaitSet::default();
+        assert!(set.is_empty());
+        assert_eq!(set.status_text(), "Waiting for coding session…");
+
+        // A second arming within the same turn adds to the first, in order, each id once.
+        set.add_coding(&ids(&["cs-b", "cs-a"]));
+        assert_eq!(
+            set.status_text(),
+            "Waiting for 2 coding sessions (cs-b, cs-a)…"
+        );
+        set.add_coding(&ids(&["cs-a", "cs-c"]));
+        assert_eq!(set.coding, ids(&["cs-b", "cs-a", "cs-c"]));
+
+        // Sessions that a later call saw finish inline are no longer watched.
+        set.remove_coding(&ids(&["cs-b", "cs-c", "cs-unknown"]));
+        assert_eq!(set.status_text(), "Waiting for coding session cs-a…");
+        set.remove_coding(&ids(&["cs-a"]));
+        assert!(set.is_empty());
+    }
+
+    #[test]
     fn format_coding_wait_continuation_escapes_xml_tags_and_includes_notes() {
         let malicious_session = crate::coding::CodingSessionView {
             record: store::CodingSessionRecord {
@@ -14664,7 +14755,7 @@ done
         {
             let mut shared = cond.shared.lock().unwrap();
             shared.human_queued_threads = 0;
-            shared.human_waiting_coding = 1;
+            shared.human_suspended = 1;
             shared.sync_active_work_lock();
         }
         assert!(lock_path.exists(), "lock must remain during waiting_coding");
@@ -14672,7 +14763,7 @@ done
         // Returning to 0 removes the lockfile cleanly.
         {
             let mut shared = cond.shared.lock().unwrap();
-            shared.human_waiting_coding = 0;
+            shared.human_suspended = 0;
             shared.sync_active_work_lock();
         }
         assert!(!lock_path.exists(), "lock must be removed when idle again");
@@ -14873,7 +14964,7 @@ done
             inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
             inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
             hosts_inflight_notify,
-            pending_coding_wait: Arc::new(Mutex::new(None)),
+            pending_wait: Arc::new(Mutex::new(None)),
             snapshot,
         }
     }
