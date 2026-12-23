@@ -145,7 +145,10 @@ internal fun splitParagraph(block: Block): List<Block> {
     val parts = mutableListOf<Block>()
     val text = mutableListOf<Inline>()
     fun endText() {
-        if (text.any { it !is Inline.SoftBreak && it !is Inline.HardBreak }) {
+        val isSpace = text.all {
+            it is Inline.SoftBreak || it is Inline.HardBreak || it is Inline.Text && it.text.isBlank()
+        }
+        if (!isSpace) {
             parts += Block.Paragraph(text.toList())
         }
         text.clear()
