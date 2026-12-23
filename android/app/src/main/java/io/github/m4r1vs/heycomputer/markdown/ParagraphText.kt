@@ -128,11 +128,14 @@ private class ParagraphBreaker(
                 val split = hyphenate(word, end, room - widthOf(start, word))
                 if (split != null) {
                     hyphens += split.offset
-                    stretch(start, split.offset, room - split.hyphenWidth)
+                    stretch(start, split.offset, room - widthOf(start, word) - split.width)
                     start = split.offset
                     word = split.offset
+                    room = width - split.restExcess
+                    if (word < end) continue
                 } else if (word > start) {
-                    stretch(start, endWithoutSpace(start, word), room)
+                    val endOfLine = endWithoutSpace(start, word)
+                    stretch(start, endOfLine, room - widthOf(start, endOfLine))
                     start = word
                 } else {
                     // Longer than a line of its own. Android breaks it where the line ends.
@@ -168,11 +171,12 @@ private class ParagraphBreaker(
         return fits
     }
 
+    /** Spreads [room] over the spaces. */
     private fun stretch(start: Int, end: Int, room: Float) {
         if (!justify) return
         val spaces = (start until end).filter { breakable[it] == ' ' }
         // A pixel less, so that no rounding pushes the last word out.
-        val slack = room - widthOf(start, end) - 1
+        val slack = room - 1
         if (spaces.isEmpty() || slack <= 0) return
         for (space in spaces) {
             val natural = widthOf(space, space + 1)
@@ -182,7 +186,12 @@ private class ParagraphBreaker(
         }
     }
 
-    private class Split(val offset: Int, val hyphenWidth: Float)
+    /**
+     * [width] is that of the part before [offset] with its hyphen, and [restExcess] by how much the
+     * rest is wider than it was within the word. Both differ from it if the break takes a ligature
+     * apart.
+     */
+    private class Split(val offset: Int, val width: Float, val restExcess: Float)
 
     /** As much of a word as fits into [room], with its hyphen, by the patterns Android has. */
     private fun hyphenate(start: Int, end: Int, room: Float): Split? {
@@ -207,13 +216,24 @@ private class ParagraphBreaker(
             .appendStyleRun(paint, word.length, false)
             .setComputeHyphenation(MeasuredText.Builder.HYPHENATION_MODE_NORMAL)
             .build()
-        // Compose has the same, but does not tell a hyphen from a break at just any letter.
-        val lines = LineBreaker.Builder()
-            .setHyphenationFrequency(LineBreaker.HYPHENATION_FREQUENCY_FULL)
-            .build()
-            .computeLineBreaks(measured, LineBreaker.ParagraphConstraints().apply { setWidth(room) }, 0)
-        if (lines.getEndLineHyphenEdit(0) != Paint.END_HYPHEN_EDIT_INSERT_HYPHEN) return null
-        return Split(start + lines.getLineBreakOffset(0), paint.measureText("-"))
+        var limit = room
+        while (limit > 0) {
+            // Compose has the same, but does not tell a hyphen from a break at just any letter.
+            val lines = LineBreaker.Builder()
+                .setHyphenationFrequency(LineBreaker.HYPHENATION_FREQUENCY_FULL)
+                .build()
+                .computeLineBreaks(measured, LineBreaker.ParagraphConstraints().apply { setWidth(limit) }, 0)
+            if (lines.getEndLineHyphenEdit(0) != Paint.END_HYPHEN_EDIT_INSERT_HYPHEN) return null
+            val length = lines.getLineBreakOffset(0)
+            val partWidth = paint.measureText(word.substring(0, length) + "-")
+            if (partWidth <= room) {
+                val restWidth = paint.measureText(word, length, word.length)
+                return Split(start + length, partWidth, restWidth - widthOf(start + length, end))
+            }
+            // It counted another hyphen than the one that is drawn.
+            limit -= partWidth - room + 1
+        }
+        return null
     }
 
     private fun withHyphens(broken: InlineLayout): InlineLayout {

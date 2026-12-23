@@ -266,6 +266,8 @@ private fun HeadingBlock(heading: Block.Heading, style: TextStyle) {
             // Less than the font asks for, which only this mode allows.
             lineHeightStyle = style.lineHeightStyle?.copy(mode = LineHeightStyle.Mode.Fixed),
             letterSpacing = (-0.005).em,
+            // Browsers join no letters that have been moved. Android does if it is this little.
+            fontFeatureSettings = "'liga' 0, 'clig' 0",
         )
     }
     val underline = if (level != 2) {
