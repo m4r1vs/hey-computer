@@ -1,10 +1,8 @@
 package io.github.m4r1vs.heycomputer.markdown
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
@@ -82,11 +80,16 @@ internal fun TableBlock(table: Block.Table, style: TextStyle) {
                 )
             }
         }
-        // On the desktop a table that is too wide runs over the edge of the page. Here it scrolls.
-        val scroll = rememberScrollState()
-        val overflows = grid.width > available
-        Box(if (overflows) Modifier.horizontalScroll(scroll) else Modifier) {
-            TableCells(cells, grid, theme)
+        Box(
+            Modifier.cssBox(
+                background = theme.strongSurface,
+                border = theme.cardBorder,
+                highlight = theme.highlight,
+                shadows = theme.shadows,
+                clipContent = true,
+            ),
+        ) {
+            SidewaysScroll(barColor = theme.scrollThumb) { TableCells(cells, grid, theme) }
         }
     }
 }
@@ -102,22 +105,14 @@ private class TableGrid(val border: Int, val side: Int, val widths: IntArray) {
 private fun TableCells(cells: List<Cell>, grid: TableGrid, theme: MarkdownTheme) {
     Layout(
         content = { for (cell in cells) InlineText(cell.inline, cell.style) },
-        modifier = Modifier
-            .cssBox(
-                background = theme.strongSurface,
-                border = theme.cardBorder,
-                highlight = theme.highlight,
-                shadows = theme.shadows,
-                clipContent = true,
-            )
-            .drawBehind {
-                val line = 1.dp.toPx()
-                val body = grid.rowTops.drop(1)
-                body.firstOrNull()?.let {
-                    drawRect(theme.subtleSurface, size = Size(size.width, it.toFloat()))
-                }
-                for (top in body) drawRect(theme.hairline, Offset(0f, top - line), Size(size.width, line))
-            },
+        modifier = Modifier.drawBehind {
+            val line = 1.dp.toPx()
+            val body = grid.rowTops.drop(1)
+            body.firstOrNull()?.let {
+                drawRect(theme.subtleSurface, size = Size(size.width, it.toFloat()))
+            }
+            for (top in body) drawRect(theme.hairline, Offset(0f, top - line), Size(size.width, line))
+        },
     ) { measurables, _ ->
         val columns = grid.widths.size
         val rows = measurables.mapIndexed { index, measurable ->
@@ -160,7 +155,8 @@ private fun InlineLayout.oneWordPerLine(): AnnotatedString = buildAnnotatedStrin
     val source = this@oneWordPerLine.text
     val breakable = breakableText()
     for ((start, end) in breakable.lineBreaks().asSequence().zipWithNext()) {
-        val last = breakable.substring(start, end).trimEnd().length
+        // The room beside a piece of code is a space too, but one that belongs to it.
+        val last = breakable.substring(start, end).trimEnd { it != PAD && it.isWhitespace() }.length
         if (last == 0) continue
         if (length > 0) append('\n')
         val shown = if (breakable[start] == OBJECT_REPLACEMENT) last else minOf(last, LONGEST_WORD)
