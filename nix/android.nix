@@ -520,7 +520,9 @@
       if [ "$REINSTALL" -eq 1 ]; then
         adb -s "$SERIAL" uninstall io.github.m4r1vs.heycomputer || true
       fi
-      adb -s "$SERIAL" install -r "$SIGNED_APK"
+      # By default adb reports success while it still streams the APK. If the connection drops then,
+      # Android removes the app together with its data.
+      adb -s "$SERIAL" install --no-streaming -r "$SIGNED_APK"
     '';
   };
 
