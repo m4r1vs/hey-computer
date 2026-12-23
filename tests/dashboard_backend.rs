@@ -363,8 +363,21 @@ fn build_tls_client_config(server_cert_pem: &str) -> Arc<rustls::ClientConfig> {
 }
 
 fn write_executable_script(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    use std::io::Write;
+
+    // A child process writes it. If this process had the file open for
+    // writing, a test that forks at that moment would inherit the descriptor,
+    // and running the script would fail with ETXTBSY.
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[tokio::test]
