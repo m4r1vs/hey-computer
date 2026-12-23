@@ -26,6 +26,12 @@ git add flake.lock && git commit -m "flake(hey-computer): bump" && git push orig
 nix develop -c ssh brainix 'sudo comin fetch && comin status'   # optional: activate now
 ```
 
+The server and the nodes refuse fields they do not know, so the order matters when a release
+changes what they send each other. A new field in `NodeCapabilities` needs the server first: an
+older server drops the whole presence of a node that sends it. A new field in `NodePresentation`
+needs the nodes first: an older node drops the notification. A release with both goes out in two
+steps.
+
 ## Inspect a thread
 
 From any enrolled workstation:
