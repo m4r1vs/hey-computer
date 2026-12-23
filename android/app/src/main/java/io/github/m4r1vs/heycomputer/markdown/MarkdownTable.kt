@@ -24,8 +24,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
-import java.text.BreakIterator
-import java.util.Locale
 
 @Immutable
 private class Cell(val inline: InlineLayout, val style: TextStyle, val minimum: Int, val preferred: Int)
@@ -160,16 +158,13 @@ private fun TextMeasurer.widthOf(inline: InlineLayout, text: AnnotatedString, st
 /** As wide as the longest piece that cannot be broken. Compose counts the space after it too. */
 private fun InlineLayout.oneWordPerLine(): AnnotatedString = buildAnnotatedString {
     val source = this@oneWordPerLine.text
-    val breaks = BreakIterator.getLineInstance(Locale.ENGLISH).apply { setText(breakableText()) }
-    var start = breaks.first()
-    var end = breaks.next()
-    while (end != BreakIterator.DONE) {
-        val last = source.text.substring(start, end).trimEnd().length
-        if (last > 0) {
-            if (length > 0) append('\n')
-            append(source.subSequence(start, start + last))
-        }
-        start = end
-        end = breaks.next()
+    val breakable = breakableText()
+    for ((start, end) in breakable.lineBreaks().asSequence().zipWithNext()) {
+        val last = breakable.substring(start, end).trimEnd().length
+        if (last == 0) continue
+        if (length > 0) append('\n')
+        // A longer word is broken, or it would make the table as wide as itself.
+        val shown = if (breakable[start] == OBJECT_REPLACEMENT) last else minOf(last, LONGEST_WORD)
+        append(source.subSequence(start, start + shown))
     }
 }

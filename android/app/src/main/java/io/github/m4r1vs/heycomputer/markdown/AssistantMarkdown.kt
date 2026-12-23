@@ -104,7 +104,7 @@ fun AssistantMarkdown(
             document != null -> Blocks(document.blocks, BlockPlace(), theme.body)
             // Holds the place for the moment until the first result, so that nothing jumps.
             parsed == null && MarkdownNative.isAvailable ->
-                BasicText(markdown, Modifier.alpha(0f), theme.body)
+                BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
             else -> BasicText(parsed?.source ?: markdown, style = theme.body)
         }
     }

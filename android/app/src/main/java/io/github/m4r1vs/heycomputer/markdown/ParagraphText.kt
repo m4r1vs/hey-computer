@@ -11,16 +11,17 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.unit.Density
-import java.text.BreakIterator
+import java.text.Bidi
 import java.util.Locale
 
 /**
@@ -34,6 +35,10 @@ import java.util.Locale
  */
 @Composable
 internal fun ParagraphText(content: List<Inline>, style: TextStyle, justify: Boolean) {
+    if (content.isLong()) {
+        InlineText(content, style)
+        return
+    }
     val markdown = LocalMarkdown.current
     val density = LocalDensity.current
     val fonts = LocalFontFamilyResolver.current
@@ -62,34 +67,65 @@ private class ParagraphBreaker(
     private val stretched = AnnotatedString.Builder(text)
     private val hyphens = mutableListOf<Int>()
 
-    /** The left and right edges of every character, in one line for each hard break. */
-    private val bounds = FloatArray(text.length * 4)
+    /** Where each piece begins that cannot be broken at a space, and the end of the text. */
+    private val pieces = breakable.lineBreaks()
 
-    private fun left(index: Int) = bounds[index * 4]
+    /**
+     * The text with each piece on a line of its own. On the one long line that would do too, finding
+     * a place takes time with the length of the line.
+     */
+    private lateinit var lines: TextLayoutResult
 
-    private fun right(index: Int) = bounds[index * 4 + 2]
+    /** Where each piece would begin on that one long line. */
+    private val origins = FloatArray(pieces.size)
 
-    fun run(): InlineLayout {
-        if (text.isEmpty()) return inline
-        val flat = measurer.measure(
-            text,
+    /** Where the character at [offset] would begin on one long line, or the last one before it ends. */
+    private fun place(offset: Int, piece: Int = pieceBefore(offset)): Float =
+        origins[piece] + lines.getHorizontalPosition(offset + piece, usePrimaryDirection = true)
+
+    private fun pieceBefore(offset: Int): Int {
+        val found = pieces.binarySearch(offset)
+        return if (found >= 0) found.coerceAtMost(pieces.size - 2) else -found - 2
+    }
+
+    private fun widthOf(start: Int, end: Int) = place(end) - place(start)
+
+    private fun measure() {
+        val onePerLine = buildAnnotatedString {
+            for ((start, end) in pieces.asSequence().zipWithNext()) {
+                append(text.subSequence(start, end))
+                append('\n')
+            }
+        }
+        lines = measurer.measure(
+            onePerLine,
             style.copy(textIndent = null),
             softWrap = false,
-            placeholders = inline.placeholdersIn(text),
+            placeholders = inline.placeholdersIn(onePerLine),
         )
-        val indent = with(density) { style.textIndent?.firstLine?.toPx() ?: 0f }
-        if (flat.size.width + indent <= width) return inline
-        flat.multiParagraph.fillBoundingBoxes(TextRange(0, text.length), bounds, 0)
+        for (piece in 0 until pieces.size - 1) {
+            val end = pieces[piece + 1]
+            // After a hard break there is no more of the line.
+            origins[piece + 1] = place(if (breakable[end - 1] == '\n') end - 1 else end, piece)
+        }
+    }
 
-        var room = width - indent
+    fun run(): InlineLayout {
+        // Text from right to left is left to Android too: the widths below would be negative.
+        if (text.isEmpty() || Bidi.requiresBidi(text.text.toCharArray(), 0, text.length)) return inline
+        // Nor is there anything to gain in a word of many lines.
+        if (pieces.asSequence().zipWithNext().any { (start, end) -> end - start > MOST_IN_ONE_PIECE }) return inline
+        measure()
+
+        var room = width - with(density) { style.textIndent?.firstLine?.toPx() ?: 0f }
         var start = 0
         var word = 0
-        val breaks = BreakIterator.getLineInstance(Locale.ENGLISH).apply { setText(breakable) }
-        var next = breaks.next()
-        while (next != BreakIterator.DONE) {
+        var piece = 1
+        while (piece < pieces.size) {
+            val next = pieces[piece]
             val end = endWithoutSpace(word, next)
-            if (end > word && right(end - 1) - left(start) > room) {
-                val split = hyphenate(word, end, room - (left(word) - left(start)))
+            if (end > word && widthOf(start, end) > room) {
+                val split = hyphenate(word, end, room - widthOf(start, word))
                 if (split != null) {
                     hyphens += split.offset
                     stretch(start, split.offset, room - split.hyphenWidth)
@@ -100,8 +136,7 @@ private class ParagraphBreaker(
                     start = word
                 } else {
                     // Longer than a line of its own. Android breaks it where the line ends.
-                    val fitting = (start until end).firstOrNull { right(it) - left(start) > width } ?: end
-                    start = fitting.coerceAtLeast(start + 1)
+                    start = endOfFirstLine(start, end)
                     word = start
                 }
                 room = width.toFloat()
@@ -112,7 +147,7 @@ private class ParagraphBreaker(
                 room = width.toFloat()
             }
             word = next
-            next = breaks.next()
+            piece++
         }
         return withHyphens(InlineLayout(stretched.toAnnotatedString(), inline.content, inline.boxes))
     }
@@ -123,14 +158,24 @@ private class ParagraphBreaker(
         return last
     }
 
+    private fun endOfFirstLine(start: Int, end: Int): Int {
+        var fits = start + 1
+        var tooFar = end
+        while (tooFar - fits > 1) {
+            val middle = (fits + tooFar) / 2
+            if (widthOf(start, middle) <= width) fits = middle else tooFar = middle
+        }
+        return fits
+    }
+
     private fun stretch(start: Int, end: Int, room: Float) {
         if (!justify) return
         val spaces = (start until end).filter { breakable[it] == ' ' }
         // A pixel less, so that no rounding pushes the last word out.
-        val slack = room - (right(end - 1) - left(start)) - 1
+        val slack = room - widthOf(start, end) - 1
         if (spaces.isEmpty() || slack <= 0) return
         for (space in spaces) {
-            val natural = right(space) - left(space)
+            val natural = widthOf(space, space + 1)
             if (natural <= 0) continue
             val wider = TextGeometricTransform(scaleX = 1 + slack / spaces.size / natural)
             stretched.addStyle(SpanStyle(textGeometricTransform = wider), space, space + 1)
@@ -143,6 +188,7 @@ private class ParagraphBreaker(
     private fun hyphenate(start: Int, end: Int, room: Float): Split? {
         // WebKit does not start a word in less than this.
         if (room <= with(density) { style.fontSize.toPx() } * 1.25f) return null
+        if (end - start > LONGEST_WORD) return null
         val word = breakable.substring(start, end)
         if (word.count(Char::isLetter) < 5 || OBJECT_REPLACEMENT in word) return null
         val font = text.spanStyles.filter { it.start <= start && start < it.end }
