@@ -38,7 +38,7 @@ use hey_computer::present::{Presentation, Presenter};
 use hey_computer::protocol::{
     Actor, Attachment, AttachmentKind, CallerKind, CodingTarget, InputSource, NodeCapabilities,
     NodeCodingEvent, NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation, NodeRpc,
-    NodeRpcResult, OriginContext, Reply, Request, WsClientFrame, WsServerFrame,
+    NodeRpcResult, OriginContext, Reply, Request, ThreadRunState, WsClientFrame, WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::{generate_client_csr, generate_self_signed_server_cert};
@@ -2518,7 +2518,10 @@ async fn node_cannot_spoof_coding_events_for_other_sessions() {
 
 #[tokio::test]
 async fn automated_and_restricted_lanes_blocked_from_local_coding() {
+    // The API-key agent is slow to start, so that the automated turn is still
+    // starting when the first check could run: waiting for it is what counts.
     let barrier_script = r#"{
+        "init_delay_ms_with_key": 500,
         "turns": [
             {
                 "match": "BLOCK_AUTO",
@@ -2801,8 +2804,22 @@ async fn automated_and_restricted_lanes_blocked_from_local_coding() {
     .await
     .unwrap();
 
-    // Wait briefly until the automated turn is registered as running.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The check below is about a turn that runs, so wait until it does.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Reply::Status(status) = ipc::request(&h.socket, &Request::Status).await.unwrap()
+                && status
+                    .active_threads
+                    .iter()
+                    .any(|t| t.turn_id == auto_turn_id && t.status == ThreadRunState::Running)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the automated turn did not start running");
 
     // 1) Explicit `parent_turn_id: Some(auto_turn_id)` targeting `local:workstation-a` -> DENIED!
     match ipc::request(
