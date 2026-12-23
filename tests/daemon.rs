@@ -11564,10 +11564,12 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
         {
           "match": "banner_after_read",
           "steps": [
+            {"wait_for": "child_started"},
             {"tool_call": {"kind": "read", "title": "read_file"}},
             {"chunk": "⚠ There was a network issue connecting to the server, please try again."}
           ]
         },
+        {"match": "let_banner_come", "steps": [{"signal": "child_started"}, {"chunk": "ok"}]},
         {
           "match": "quoted_banner_answer",
           "steps": [{"chunk": "The log showed `⚠ There was a network issue connecting to the server, please try again.` during the outage."}]
@@ -11706,6 +11708,7 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
     )
     .await
     .unwrap();
+    h.wait_log("banner_after_read").await;
     // Attach a live Orchestrator-owned child coding session to `turn2_id`.
     let child_id = start_mock_coding_session(
         &h.socket,
@@ -11714,6 +11717,8 @@ async fn soft_network_banner_classifies_as_network_error_preserves_warm_session_
         turn2_id,
     )
     .await;
+    // Only a turn that still runs may start one.
+    delegate_signal(&h.socket, "let_banner_come").await;
     let mut saw_chunk2 = false;
     let terminal2 = loop {
         let ev = stream2.next(Some(Duration::from_secs(5))).await.unwrap();
