@@ -1798,7 +1798,7 @@
       },
       "NodeCapabilities": {
         "additionalProperties": false,
-        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
+        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).\n\nA server refuses unknown fields, so one that is older than a new capability\ndrops the whole presence of a node that reports it. Update the server before\nthe nodes.",
         "properties": {
           "agent": {
             "default": false,
@@ -1874,7 +1874,7 @@
       },
       "NodeCapabilitiesOut": {
         "additionalProperties": false,
-        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
+        "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).\n\nA server refuses unknown fields, so one that is older than a new capability\ndrops the whole presence of a node that reports it. Update the server before\nthe nodes.",
         "properties": {
           "agent": {
             "default": false,

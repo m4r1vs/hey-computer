@@ -1582,6 +1582,10 @@ pub enum Reply {
 /// or [`crate::store::DeviceRole::Mobile`] device.
 ///
 /// Missing fields deserialize as `false` (fail-closed on the wire).
+///
+/// A server refuses unknown fields, so one that is older than a new capability
+/// drops the whole presence of a node that reports it. Update the server before
+/// the nodes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeCapabilities {

@@ -14,8 +14,9 @@
 //! Markdown/MathML/Flexoki rendering, `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
 //! protocol, `transport` a client's choice between the local socket and the
-//! remote server, `server` the central server's HTTPS/WSS listeners, private CA
-//! and dashboard backend, `node` the workstation host node, `coding` coding
+//! remote server, `server` the central server's HTTPS/WSS listeners, private CA,
+//! dashboard backend and the tasks it gives to host nodes, `node` the
+//! workstation host node with its file access and its own agent, `coding` coding
 //! sessions (discovery, orchestration, sandboxes, PTYs), `scheduler` scheduled
 //! jobs, `projects` vault-backed projects, `memory` and `distill` durable
 //! memory, `browser` the browser bridge client, `bridge` and `messenger` the
