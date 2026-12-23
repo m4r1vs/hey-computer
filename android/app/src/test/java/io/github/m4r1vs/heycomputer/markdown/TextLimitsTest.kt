@@ -2,19 +2,9 @@ package io.github.m4r1vs.heycomputer.markdown
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextLimitsTest {
-    @Test
-    fun aParagraphIsLongByAllThatIsInIt() {
-        val half = "a".repeat(1000)
-        val nested = Inline.Strong(listOf(Inline.Emphasis(listOf(Inline.Text(half)))))
-        assertFalse(listOf(Inline.Text(half), nested).isLong())
-        assertTrue(listOf(Inline.Text(half), nested, Inline.Code("a")).isLong())
-    }
-
     @Test
     fun partsAreCountedAtAllDepths() {
         val nested = Inline.Strong(listOf(Inline.Text("a"), Inline.Emphasis(listOf(Inline.Code("b")))))

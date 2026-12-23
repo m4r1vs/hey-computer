@@ -8,30 +8,11 @@ import java.util.Locale
  * out in full would stop the main thread for seconds.
  */
 
-/** A longer paragraph is left to Android: neither hyphenated nor justified, with lines of one height. */
-private const val LONGEST_PARAGRAPH = 2000
-
 /** A text of more parts loses its markup. Android looks through all of them for each line. */
 internal const val MOST_PARTS = 400
 
-/** Longer ones are addresses, keys or noise, of which no pattern knows where to break them. */
+/** A longer one in a table is broken, or it would make its column as wide as itself. */
 internal const val LONGEST_WORD = 60
-
-/** A paragraph with a longer one is left to Android like a long paragraph. */
-internal const val MOST_IN_ONE_PIECE = 500
-
-internal fun List<Inline>.isLong(): Boolean = sumOf { it.length } > LONGEST_PARAGRAPH
-
-private val Inline.length: Int
-    get() = when (this) {
-        is Inline.Text -> text.length
-        is Inline.Code -> text.length
-        is Inline.Math -> tex.length
-        is Inline.DisplayMath -> tex.length
-        is Inline.Image -> alt.length
-        is Inline.FootnoteRef, Inline.SoftBreak, Inline.HardBreak -> 1
-        else -> children.sumOf { it.length }
-    }
 
 private val Inline.children: List<Inline>
     get() = when (this) {

@@ -213,12 +213,9 @@ private fun ParagraphBlock(paragraph: Block.Paragraph, place: BlockPlace, style:
     val loaded = image?.url?.let { rememberImage(it) }
     when {
         loaded != null -> ImageBlock(loaded, image.alt, paragraph, place)
-        place.parent == BlockPlace.Parent.TIGHT_ITEM -> InlineText(paragraph.content, style)
-        else -> ParagraphText(
-            paragraph.content,
-            if (place.inCallout) style.copy(fontSize = 1.12f.remText, lineHeight = 1.66.em) else style,
-            justify = !(place.inItem || place.inQuote || place.inCallout),
-        )
+        place.inCallout && place.parent != BlockPlace.Parent.TIGHT_ITEM ->
+            InlineText(paragraph.content, style.copy(fontSize = 1.12f.remText, lineHeight = 1.66.em))
+        else -> InlineText(paragraph.content, style)
     }
 }
 
@@ -493,10 +490,10 @@ private fun FootnoteBlock(footnote: Block.Footnote, place: BlockPlace, style: Te
         InlineText(label, style)
         Blocks(footnote.blocks, place, style)
     }
-private const val CODE_LINE_HEIGHT = 1.65f
 }
 
 private val COPY_BUTTON_SIZE = 48.dp
+private const val CODE_LINE_HEIGHT = 1.65f
 
 @Composable
 private fun CodeBlock(code: Block.Code, style: TextStyle) {
@@ -569,7 +566,6 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
             .size(COPY_BUTTON_SIZE)
             // Hides the first line up to the edge of the block, or its rest would stand beside the icon.
             .drawBehind {
-                val height = 28.dp.toPx()
                 drawRect(
                     Brush.horizontalGradient(0f to ground.copy(alpha = 0f), 0.25f to ground),
                     Offset(0f, 1.1f.rem.toPx()),

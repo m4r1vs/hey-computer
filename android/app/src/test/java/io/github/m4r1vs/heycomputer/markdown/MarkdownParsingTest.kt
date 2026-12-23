@@ -90,6 +90,5 @@ class MarkdownParsingTest {
     @Test
     fun aCopyHoldsNoLayoutCharacters() {
         assertEquals("run ls -l now", withoutLayoutCharacters("run ${PAD}ls -l$PAD now"))
-        assertEquals("a hyphenated well-known", withoutLayoutCharacters("a hyphen${LAYOUT_HYPHEN}ated well-known"))
     }
 }

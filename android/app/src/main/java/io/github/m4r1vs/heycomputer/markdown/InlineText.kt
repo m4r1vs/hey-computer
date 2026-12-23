@@ -127,24 +127,18 @@ internal fun layOutInline(
     uppercase: Boolean = false,
 ): InlineLayout {
     val shown = if (content.parts() > MOST_PARTS) listOf(Inline.Text(content.text())) else content
-    return InlineBuilder(style, markdown, uppercase, shown.isLong()).apply { append(shown) }.build()
+    return InlineBuilder(style, markdown, uppercase).apply { append(shown) }.build()
 }
 
 /** The number of a footnote, as it stands above its text. */
 internal fun superscript(text: String, style: TextStyle, markdown: MarkdownContext): InlineLayout =
     InlineBuilder(style, markdown, uppercase = false).apply { appendSuperscript(text) }.build()
 
-/** Padding within the text: as wide as asked, never stretched to justify a line, never its end. */
+/** Padding within the text: as wide as asked, and never the end of a line. */
 internal const val PAD = '\u2007'
 
 private const val WORD_JOINER = '\u2060'
 internal const val OBJECT_REPLACEMENT = '\uFFFC'
-
-/**
- * Breaks a word where the layout wants it: a hyphen, and a space without width, since Android does
- * not break after a hyphen alone. Together they can be told from a hyphen of the answer.
- */
-internal const val LAYOUT_HYPHEN = "-\u200B"
 
 /** The advance of [PAD] in Reforma, in em. */
 private const val PAD_ADVANCE = 0.6f
@@ -174,12 +168,9 @@ private class InlineBuilder(
     private val style: TextStyle,
     private val markdown: MarkdownContext,
     private val uppercase: Boolean,
-    private val isLong: Boolean = false,
 ) {
     private val theme = markdown.theme
 
-    /** Headings have lines of one height, whatever is in them, and long text has no time for it. */
-    private val fitLines = !isLong && style.lineHeightStyle?.mode != LineHeightStyle.Mode.Fixed
     private val out = AnnotatedString.Builder()
     private val content = mutableMapOf<String, InlineTextContent>()
     private val boxes = mutableListOf<InlineBox>()
@@ -238,8 +229,7 @@ private class InlineBuilder(
         }
         val start = out.length
         out.append(shown.toString())
-        if (isLong) return
-        for (arrows in ARROWS.findAll(shown)) {
+        for (arrows in ARROWS.findAll(shown).take(MOST_PARTS)) {
             out.addStyle(ARROW_STYLE, start + arrows.range.first, start + arrows.range.last + 1)
         }
     }
@@ -371,7 +361,8 @@ private class InlineBuilder(
      * placeholders without width push it up from the baseline and down from the top of the letters.
      */
     private fun fit(box: LineBox) {
-        if (!fitLines) return
+        // Headings have lines of one height, whatever is in them.
+        if (style.lineHeightStyle?.mode == LineHeightStyle.Mode.Fixed) return
         if (box.above - line.above < 0.3f && box.below - line.below < 0.3f) return
         if (firstTallLine < 0) firstTallLine = out.length
         val above = max(box.above, line.above) / fontSize
@@ -468,4 +459,4 @@ internal class CleanClipboard(private val clipboard: Clipboard) : Clipboard by c
 }
 
 internal fun withoutLayoutCharacters(text: CharSequence): String =
-    text.toString().replace(LAYOUT_HYPHEN, "").filter { it != PAD }
+    text.filter { it != PAD }.toString()

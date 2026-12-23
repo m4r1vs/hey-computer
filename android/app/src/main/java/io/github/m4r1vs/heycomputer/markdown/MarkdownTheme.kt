@@ -11,8 +11,6 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.intl.LocaleList
-import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextMotion
@@ -134,11 +132,8 @@ data class MarkdownTheme(
         platformStyle = PlatformTextStyle(includeFontPadding = false),
         // Letters where the font puts them, not on whole pixels: lines break as on the desktop.
         textMotion = TextMotion.Animated,
-        // Fills each line, as a browser does. `<p>` is hyphenated in ParagraphText.
+        // Fills each line, as a browser does.
         lineBreak = LineBreak.Simple,
-        hyphens = Hyphens.None,
-        // The page is `lang="en"`, which picks the hyphenation.
-        localeList = LocaleList("en-US"),
     )
 
     internal val mono = body.copy(
