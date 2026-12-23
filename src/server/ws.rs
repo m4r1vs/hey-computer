@@ -1,5 +1,11 @@
 //! Multiplexed JSON-frame WebSocket handler for `/v1/ws`. Only mTLS devices
 //! reach it: the browser dashboard has no WebSocket and cannot send requests.
+//!
+//! A host node's connection is watched for silence (`liveness`). The writer
+//! task does it, as it owns the sending half that the pings need. When it
+//! gives up it returns, which closes its channel, and the reader takes that
+//! for the end of the connection: the node is unregistered, and calls that
+//! wait for it fail as `Offline`.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,10 +16,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::daemon::{self, CallerTrust, DaemonServices};
+use crate::liveness::{Activity, Pulse, SendError, Watch, send_watched};
 use crate::protocol::{MAX_REQUEST_LINE, Reply, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame};
+use crate::store::DeviceRole;
 
 const MAX_CONCURRENT_WS_REQUESTS: usize = 32;
 const WS_CLOSE_REVOKED: u16 = 4403;
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const DISPATCH_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,9 +44,44 @@ async fn shutdown_dispatch(reply_rx: mpsc::Receiver<Reply>, mut disp: JoinHandle
     }
 }
 
+/// Whether the peer has to show that it is alive. Only a host node: calls wait
+/// for its answers, and it is awake for as long as it is connected. A phone is
+/// silent while it sleeps and gets what was sent when it wakes; a ping would
+/// wake its radio. A client asks and waits itself.
+fn is_watched(trust: &CallerTrust) -> bool {
+    match trust {
+        CallerTrust::MtlsDevice(dev) => match dev.role {
+            DeviceRole::HostNode => true,
+            DeviceRole::Mobile | DeviceRole::Cli | DeviceRole::Web => false,
+        },
+        CallerTrust::LocalUnix | CallerTrust::SandboxCaller { .. } => false,
+    }
+}
+
+/// The next tick of the watch. Without one it never comes.
+async fn tick(watch: &mut Option<Watch>) -> Pulse {
+    match watch {
+        Some(watch) => watch.tick().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn log_silence(device_id: Option<&str>) {
+    tracing::info!(
+        device_id = device_id.unwrap_or_default(),
+        "closing the WebSocket of a silent host node"
+    );
+}
+
 /// Run one multiplexed WebSocket session until the peer disconnects or the
-/// authenticated device is revoked.
-pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust: CallerTrust) {
+/// authenticated device is revoked, or until a host node goes silent.
+/// `activity` counts the signs of life on the connection below `socket`.
+pub(crate) async fn handle_socket(
+    socket: WebSocket,
+    svc: DaemonServices,
+    trust: CallerTrust,
+    activity: Activity,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let (device_id, role) = match &trust {
@@ -60,13 +104,37 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         return;
     }
 
+    let mut watch = is_watched(&trust).then(|| Watch::new(activity, svc.nodes.link_timing()));
+    let watched_device = device_id.clone();
     let writer = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&frame) else {
-                continue;
+        loop {
+            let message = tokio::select! {
+                frame = out_rx.recv() => match frame {
+                    Some(frame) => match serde_json::to_string(&frame) {
+                        Ok(text) => Message::Text(text.into()),
+                        Err(_) => continue,
+                    },
+                    None => break,
+                },
+                pulse = tick(&mut watch) => match pulse {
+                    Pulse::Ping => Message::Ping(Vec::new().into()),
+                    Pulse::Silent => {
+                        log_silence(watched_device.as_deref());
+                        break;
+                    }
+                },
             };
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                break;
+            let sent = match &mut watch {
+                Some(watch) => send_watched(&mut ws_tx, message, watch).await,
+                None => ws_tx.send(message).await.map_err(SendError::Failed),
+            };
+            match sent {
+                Ok(()) => {}
+                Err(SendError::Silent) => {
+                    log_silence(watched_device.as_deref());
+                    break;
+                }
+                Err(SendError::Failed(_)) => break,
             }
         }
         ws_tx
@@ -74,15 +142,12 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
 
     let mut node_session: Option<(
         String,
-        crate::store::DeviceRole,
+        DeviceRole,
         u64,
         tokio::sync::oneshot::Receiver<crate::server::nodes::DisconnectReason>,
     )> = match &trust {
         CallerTrust::MtlsDevice(dev)
-            if matches!(
-                dev.role,
-                crate::store::DeviceRole::HostNode | crate::store::DeviceRole::Mobile
-            ) =>
+            if matches!(dev.role, DeviceRole::HostNode | DeviceRole::Mobile) =>
         {
             let (conn_id, replace_rx) = svc.nodes.register(dev, out_tx.clone()).await;
             Some((dev.id.clone(), dev.role, conn_id, replace_rx))
@@ -124,6 +189,8 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                     break;
                 }
             }
+            // The writer has given up: nothing can be answered any more.
+            () = out_tx.closed() => break,
             maybe_msg = ws_rx.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
@@ -289,7 +356,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                     continue;
                                 };
-                                if session_role != crate::store::DeviceRole::HostNode {
+                                if session_role != DeviceRole::HostNode {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
@@ -317,7 +384,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                         .await;
                                     continue;
                                 };
-                                if session_role != crate::store::DeviceRole::HostNode {
+                                if session_role != DeviceRole::HostNode {
                                     let _ = out_tx
                                         .send(WsServerFrame::Error {
                                             req_id: None,
@@ -332,7 +399,7 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                     .await;
                             }
                             WsClientFrame::HostAgentEvent { task_id, event } => {
-                                let Some((dev_id, crate::store::DeviceRole::HostNode, _, _)) =
+                                let Some((dev_id, DeviceRole::HostNode, _, _)) =
                                     &node_session
                                 else {
                                     let _ = out_tx
@@ -378,12 +445,12 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
         match close_reason {
             WsCloseReason::Normal => {}
             WsCloseReason::DeviceRevoked => {
-                let _ = ws_tx
-                    .send(Message::Close(Some(CloseFrame {
-                        code: WS_CLOSE_REVOKED,
-                        reason: "device revoked".into(),
-                    })))
-                    .await;
+                let close = Message::Close(Some(CloseFrame {
+                    code: WS_CLOSE_REVOKED,
+                    reason: "device revoked".into(),
+                }));
+                // Nobody watches the peer any more, and it may be gone.
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.send(close)).await;
             }
         }
     }

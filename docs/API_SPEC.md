@@ -145,8 +145,11 @@ running, queued or `needs_attention` turns; finished results come from `turn_get
 oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
 of the first turn received. Without `limit` it returns all.
 
-**Keep-alive.** None from the server; `/v1/ws` has no idle timeout. Turns can be silent for minutes,
-so no short read timeouts on streams. `/v1/ws` answers `ping {ts_ms}` with `pong`.
+**Keep-alive.** Turns can be silent for minutes, so no short read timeouts on streams. `/v1/ws` answers
+`ping {ts_ms}` with `pong`, and WebSocket pings as every endpoint does. The server sends WebSocket
+pings to `host_node` devices only, every 15 s, and closes such a connection when nothing at all
+arrived from it for 45 to 60 s: answer pings (most libraries do while the socket is read) and never
+stop reading for that long. Connections of other roles are not pinged and have no idle timeout.
 
 ### Limits
 
@@ -178,7 +181,8 @@ JSON **text** frames, `WsClientFrame` / `WsServerFrame`, tagged by `op`. The ser
 - **Node frames.** Client→server `node_presence`, `node_rpc_response` (nodes), `dismiss_event`,
   `coding_event` (`host_node` only); server→client `node_rpc_request`, `push_event`.
 - **Closing.** A client close stops every in-flight request as `cancel_request` would. Revocation:
-  `4403 device revoked`. Replacement by a newer connection: closed without a code.
+  `4403 device revoked`. Replacement by a newer connection: closed without a code. A silent
+  `host_node` (see Keep-alive): the connection just ends.
 
 ## PTY: `GET /v1/coding/{id}/pty`
 

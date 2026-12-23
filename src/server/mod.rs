@@ -10,7 +10,8 @@
 //!   `/v1/rpc`, `/v1/rpc/ndjson`, the device WebSocket `/v1/ws` (`ws`, host
 //!   nodes in `nodes`, the tasks given to their agents in `host_agent`), the
 //!   sandbox terminal `/v1/coding/{id}/pty` (`pty_ws`), `/v1/cert/renew` and
-//!   `/v1/whoami`.
+//!   `/v1/whoami`. Both ways to listen count the bytes of each connection
+//!   (`liveness::Metered`), so that `ws` can tell a silent host node.
 //! - Dashboard (`server.dashboard_listen`, `http::dashboard_router`): passkey
 //!   (WebAuthn) login with a session cookie, Origin + CSRF checks and step-up
 //!   (`auth`), serving the embedded Svelte connections hub (`assets`), device
@@ -72,15 +73,18 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::ConnectInfo;
+use axum::extract::connect_info::Connected;
+use axum::serve::IncomingStream;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
 use crate::daemon::DaemonServices;
+use crate::liveness::{Activity, Metered};
 use crate::server::auth::{PeerClientCertDer, RateLimiter, WebAuthnState};
 use crate::server::ca::PrivateCa;
 use crate::server::http::{ApiState, DashboardState, api_router, dashboard_router};
@@ -266,13 +270,63 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// A listener whose connections count their peer's signs of life.
+struct MeteredListener(TcpListener);
+
+impl axum::serve::Listener for MeteredListener {
+    type Io = Metered<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        // The one of axum, which logs and retries.
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        (Metered::new(stream), addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// What a handler can know about the connection of its request.
+#[derive(Clone)]
+struct Connection {
+    addr: SocketAddr,
+    activity: Activity,
+}
+
+impl Connected<IncomingStream<'_, MeteredListener>> for Connection {
+    fn connect_info(stream: IncomingStream<'_, MeteredListener>) -> Self {
+        Self {
+            addr: *stream.remote_addr(),
+            activity: stream.io().activity(),
+        }
+    }
+}
+
+impl Connection {
+    fn describe<B>(&self, req: &mut axum::http::Request<B>) {
+        req.extensions_mut().insert(ConnectInfo(self.addr));
+        req.extensions_mut().insert(self.activity.clone());
+    }
+}
+
 async fn serve_plain(
     listener: TcpListener,
     router: axum::Router,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let svc = router.into_make_service_with_connect_info::<SocketAddr>();
-    let result = axum::serve(listener, svc)
+    let svc =
+        router
+            .layer(axum::middleware::map_request(
+                |ConnectInfo(connection): ConnectInfo<Connection>,
+                 mut req: axum::extract::Request| async move {
+                    connection.describe(&mut req);
+                    req
+                },
+            ))
+            .into_make_service_with_connect_info::<Connection>();
+    let result = axum::serve(MeteredListener(listener), svc)
         .with_graceful_shutdown(async move {
             wait_shutdown(&mut shutdown).await;
         })
@@ -304,6 +358,12 @@ async fn serve_tls(
                 let acceptor = acceptor.clone();
                 let router = router.clone();
                 conns.spawn(async move {
+                    // Below TLS: a peer that sends anything at all is alive.
+                    let tcp = Metered::new(tcp);
+                    let connection = Connection {
+                        addr: peer_addr,
+                        activity: tcp.activity(),
+                    };
                     let tls_stream = match acceptor.accept(tcp).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -324,7 +384,7 @@ async fn serve_tls(
                     let svc = tower::service_fn(
                         move |req: axum::http::Request<hyper::body::Incoming>| {
                             let mut req = req.map(axum::body::Body::new);
-                            req.extensions_mut().insert(ConnectInfo(peer_addr));
+                            connection.describe(&mut req);
                             if let Some(ref cert) = peer_cert_der {
                                 req.extensions_mut().insert(cert.clone());
                             }

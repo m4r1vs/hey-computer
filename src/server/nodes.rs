@@ -1,6 +1,11 @@
 //! Server-side registry of live connected [`DeviceRole::HostNode`] sessions,
 //! typed capability RPC routing, `SEC-4`/`SEC-5` double-enforcement, and
 //! metadata-only audit logging.
+//!
+//! A host node is online while its socket is served. `ws` closes the socket
+//! of a node that has gone silent, 45 to 60 seconds after its last sign of
+//! life, and until then a call to it ends with its own timeout. A phone is not
+//! watched and can count as online for long after it lost its network.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -12,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::liveness::LinkTiming;
 use crate::policy::Policy;
 use crate::protocol::{
     Actor, DIRECT_HUMAN_CODING_TURN_ID, HostSummary, NodeAgentEvent, NodeAgentTaskState,
@@ -198,6 +204,7 @@ pub struct NodeRegistry {
     host_agent_event_sink: Arc<Mutex<Option<HostAgentEventSink>>>,
     host_link_sink: Arc<Mutex<Option<HostLinkSink>>>,
     desktop_ready: Arc<tokio::sync::Notify>,
+    link_timing: Arc<Mutex<LinkTiming>>,
 }
 
 impl NodeRegistry {
@@ -210,7 +217,19 @@ impl NodeRegistry {
             host_agent_event_sink: Arc::new(Mutex::new(None)),
             host_link_sink: Arc::new(Mutex::new(None)),
             desktop_ready: Arc::new(tokio::sync::Notify::new()),
+            link_timing: Arc::new(Mutex::new(LinkTiming::default())),
         }
+    }
+
+    /// Give up on a silent node sooner (for deterministic tests). Holds for
+    /// connections made from then on.
+    #[doc(hidden)]
+    pub fn set_link_timing(&self, timing: LinkTiming) {
+        *self.link_timing.lock().expect("link timing mutex poisoned") = timing;
+    }
+
+    pub(crate) fn link_timing(&self) -> LinkTiming {
+        *self.link_timing.lock().expect("link timing mutex poisoned")
     }
 
     /// Resolves when a desktop reports that it is unlocked and shows

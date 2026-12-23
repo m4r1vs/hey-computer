@@ -42,6 +42,6 @@ Never move file contents as base64 or in pieces through `host_exec`.
 
 ## When something fails
 
-- **Timeout, although `list_hosts` says `online: true`:** the computer has probably lost its network. `list_hosts` can go on saying online for many minutes; an old `last_seen_at_ms` gives it away. Try once more at most, then tell the user that the host does not answer and that nothing was changed, or what is in doubt.
+- **Timeout, although `list_hosts` says `online: true`:** the computer has probably just lost its network. The server notices that after about a minute, and then the host is no longer online; until then an old `last_seen_at_ms` gives it away. Try once more at most, then tell the user that the host does not answer and that nothing was changed, or what is in doubt.
 - **A tool is refused or a capability is missing:** look at the host's `caps`. Not every host allows files or has an agent. With `exec` alone, use `host_exec`.
 - **Scheduled and other automated turns** do not have these tools. Say what would need the user.

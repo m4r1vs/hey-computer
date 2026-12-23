@@ -29,6 +29,7 @@ use hey_computer::protocol::{
     WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
+use hey_computer::server::auth::{HEADER_SSL_CLIENT_CERT, HEADER_SSL_CLIENT_VERIFY};
 use hey_computer::server::ca::generate_self_signed_server_cert;
 use hey_computer::server::routing::{MultiHostPresenter, Options};
 use hey_computer::store::{self, AuditOutcome, DeviceRole, Lane};
@@ -6886,12 +6887,10 @@ fn link_timing(tick_ms: u64) -> LinkTiming {
     }
 }
 
-/// Short enough for a test that waits for the end of a silent link.
-const SILENCE_TICK_MS: u64 = 100;
-/// For a link that has to stay up: what the watch allows, 900 ms, has to be
-/// more than a busy machine keeps a ping waiting.
-const HEALTHY_TICK_MS: u64 = 300;
-/// Several times what the watch allows a healthy link.
+/// What the watch allows with it, 900 ms, has to be more than a busy machine
+/// keeps a ping waiting.
+const TICK_MS: u64 = 300;
+/// Several times what the watch allows.
 const LONG_WAIT: Duration = Duration::from_secs(4);
 
 const HOLD_SCRIPT: &str = r#"{
@@ -6924,7 +6923,8 @@ fn waiting_ask(text: &str) -> Request {
     }
 }
 
-/// `node-a` with a local socket, reached through a [`Relay`].
+/// `node-a` with a local socket. It and the server watch their link, which goes
+/// through a [`Relay`].
 struct RelayedNode {
     srv: ServerHarness,
     relay: Relay,
@@ -6946,6 +6946,9 @@ impl RelayedNode {
             );
         })
         .await;
+        srv.handles
+            .node_registry()
+            .set_link_timing(link_timing(tick_ms));
         let relay = Relay::to(&srv.api_url).await;
         let cert_dir = srv.dir.join("node-a-pki");
         let device_id = srv.enroll("node-a", DeviceRole::HostNode, &cert_dir).await;
@@ -7009,7 +7012,7 @@ impl RelayedNode {
 
 #[tokio::test]
 async fn a_node_notices_a_silent_server_and_reconnects() {
-    let mut node = RelayedNode::start(HOLD_SCRIPT, SILENCE_TICK_MS, |_| {}).await;
+    let mut node = RelayedNode::start(HOLD_SCRIPT, TICK_MS, |_| {}).await;
     let (_, mut client) = ipc::ask_request(&node.socket, &waiting_ask("hold"))
         .await
         .unwrap();
@@ -7053,7 +7056,7 @@ async fn a_stopped_local_client_does_not_block_the_node() {
         "turns": [{ "match": "flood", "steps": steps }],
         "default": ["echo"]
     });
-    let node = RelayedNode::start(&script.to_string(), HEALTHY_TICK_MS, |_| {}).await;
+    let node = RelayedNode::start(&script.to_string(), TICK_MS, |_| {}).await;
 
     let mut stopped = tokio::net::UnixStream::connect(&node.socket).await.unwrap();
     let mut ask = waiting_ask("flood");
@@ -7091,7 +7094,7 @@ async fn a_direct_client_notices_a_silent_server() {
     srv.enroll("cli", DeviceRole::Cli, &cert_dir).await;
     let client = RemoteClient::new(&relay.url(), &cert_dir, Some(&srv.server_ca_cert))
         .unwrap()
-        .with_link_timing(link_timing(HEALTHY_TICK_MS));
+        .with_link_timing(link_timing(TICK_MS));
 
     let mut stream = client.send_stream(&waiting_ask("hold")).await.unwrap();
     let accepted = stream.next(Some(Duration::from_secs(20))).await.unwrap();
@@ -7118,7 +7121,7 @@ async fn a_direct_client_notices_a_silent_server() {
 
 #[tokio::test]
 async fn a_link_with_nothing_to_say_is_not_cut() {
-    let node = RelayedNode::start(HOLD_SCRIPT, HEALTHY_TICK_MS, |cfg| {
+    let node = RelayedNode::start(HOLD_SCRIPT, TICK_MS, |cfg| {
         cfg.node.heartbeat_secs = 300;
         cfg.node.allow_exec = true;
         cfg.node.capabilities.exec = true;
@@ -7148,4 +7151,269 @@ async fn a_link_with_nothing_to_say_is_not_cut() {
     assert!(!node.lost_link());
 
     node.stop().await;
+}
+
+/// 17 MiB each way at once, slower than several times what the watch allows.
+#[tokio::test]
+async fn a_large_frame_on_a_slow_link_is_not_silence() {
+    // 1.5 s without a sign of life. The kernel takes up to 4 MB at once, and
+    // that has to be through before.
+    let node = RelayedNode::start(MOCK_SCRIPT, 500, |_| {}).await;
+    let large = "x".repeat(17 * 1024 * 1024);
+    node.relay.set(Network::Slow(32 * 1024));
+    let started = std::time::Instant::now();
+
+    let auth = human_turn_auth();
+    let registry = node.srv.handles.node_registry();
+    let to_node = registry.call_rpc(
+        &node.device_id,
+        NodeRpc::ClipboardCopy {
+            text: large.clone(),
+        },
+        Some(&auth),
+        Duration::from_secs(120),
+    );
+    let to_server = async {
+        let mut client = ipc::Client::send(
+            &node.socket,
+            &Request::HostClipboardCopy {
+                host: Some("node-a".to_string()),
+                text: large.clone(),
+                caller_turn_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        client.next(Some(Duration::from_secs(120))).await.unwrap()
+    };
+    let (copied, answered) = tokio::join!(to_node, to_server);
+
+    assert_eq!(copied, Ok(NodeRpcResult::Ok));
+    assert!(
+        matches!(&answered, Reply::Error { message } if message.contains("local daemon socket")),
+        "{answered:?}"
+    );
+    assert!(started.elapsed() > Duration::from_millis(3 * 1500));
+    assert!(!node.lost_link());
+    node.relay.set(Network::Up);
+    node.stop().await;
+}
+
+fn is_online_in_store(srv: &ServerHarness, device_id: &str) -> bool {
+    store::get_device(&srv.state_dir, device_id)
+        .unwrap()
+        .unwrap()
+        .online
+}
+
+async fn wait_offline(srv: &ServerHarness, device_id: &str) {
+    let registry = srv.handles.node_registry();
+    eventually("the server to give the node up", || async {
+        (registry.resolve_host(device_id).is_err() && !is_online_in_store(srv, device_id))
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_silent_node_goes_offline_and_its_calls_fail() {
+    let srv = ServerHarness::start().await;
+    let registry = srv.handles.node_registry();
+    registry.set_link_timing(link_timing(TICK_MS));
+    let cert_dir = srv.dir.join("node-a-pki");
+    let device_id = srv.enroll("node-a", DeviceRole::HostNode, &cert_dir).await;
+    let client = RemoteClient::new(&srv.api_url, &cert_dir, Some(&srv.server_ca_cert)).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        client.ws_url().into_client_request().unwrap(),
+        None,
+        false,
+        Some(Connector::Rustls(client.tls_config())),
+    )
+    .await
+    .unwrap();
+    ws.send(presence_of(DeviceRole::HostNode)).await.unwrap();
+    wait_host_present(&srv, &device_id).await;
+    assert!(is_online_in_store(&srv, &device_id));
+
+    // From here on nobody reads the socket, and it stays open.
+    let auth = human_turn_auth();
+    let answer = registry
+        .call_rpc(
+            &device_id,
+            read_rpc(Path::new("/nowhere"), &auth),
+            Some(&auth),
+            Duration::from_secs(60),
+        )
+        .await;
+    assert_eq!(answer, Err(NodeErrorCode::Offline));
+    wait_offline(&srv, &device_id).await;
+    drop(ws);
+    srv.stop().await;
+}
+
+fn presence_of(role: DeviceRole) -> WsMessage {
+    let frame = WsClientFrame::NodePresence {
+        presence: NodePresence {
+            capabilities: NodeCapabilities::allowed_for_role(role),
+            ..NodePresence::default()
+        },
+    };
+    WsMessage::Text(serde_json::to_string(&frame).unwrap().into())
+}
+
+/// The way the deployed server is reached: a proxy ends TLS, and the server
+/// listens without it. The node is one that sends nothing by itself.
+#[tokio::test]
+async fn a_node_behind_a_proxy_stays_online_while_it_answers_pings() {
+    let srv = ServerHarness::start_with_script_and_config(MOCK_SCRIPT, |cfg| {
+        cfg.server.api_tls_cert = None;
+        cfg.server.api_tls_key = None;
+        cfg.server.trust_proxy_mtls_headers = true;
+    })
+    .await;
+    srv.handles
+        .node_registry()
+        .set_link_timing(link_timing(TICK_MS));
+    let cert_dir = srv.dir.join("node-a-pki");
+    let device_id = srv.enroll("node-a", DeviceRole::HostNode, &cert_dir).await;
+
+    let api = srv.handles.api_addr.unwrap();
+    let mut request = format!("ws://{api}/v1/ws").into_client_request().unwrap();
+    let cert = std::fs::read(cert_dir.join("client.crt")).unwrap();
+    let escaped: String = url::form_urlencoded::byte_serialize(&cert).collect();
+    for (name, value) in [
+        (HEADER_SSL_CLIENT_VERIFY, "SUCCESS"),
+        (HEADER_SSL_CLIENT_CERT, &escaped.replace('+', "%20")),
+    ] {
+        request
+            .headers_mut()
+            .insert(name, value.parse().expect("a header value"));
+    }
+    let stream = tokio::net::TcpStream::connect(api).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    ws.send(presence_of(DeviceRole::HostNode)).await.unwrap();
+    wait_host_present(&srv, &device_id).await;
+
+    // Reading is all it takes to answer a ping. Ten times what the watch allows.
+    let mut pings = 0;
+    let read = tokio::time::timeout(Duration::from_secs(9), async {
+        while let Some(Ok(message)) = ws.next().await {
+            pings += usize::from(message.is_ping());
+        }
+    })
+    .await;
+    assert!(read.is_err(), "the server hung up after {pings} pings");
+    assert!(pings > 10, "{pings}");
+    assert!(is_online_in_store(&srv, &device_id));
+
+    wait_offline(&srv, &device_id).await;
+    drop(ws);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_silent_phone_is_not_disconnected() {
+    let srv = ServerHarness::start().await;
+    let registry = srv.handles.node_registry();
+    registry.set_link_timing(link_timing(100));
+    let cert_dir = srv.dir.join("phone-pki");
+    let device_id = srv.enroll("phone", DeviceRole::Mobile, &cert_dir).await;
+    let mut ws = connect_mobile_ws(&srv, &cert_dir).await;
+    ws.send(presence_of(DeviceRole::Mobile)).await.unwrap();
+    eventually("the phone's presence", || async {
+        registry
+            .resolve_device(&device_id)
+            .is_ok_and(|phone| phone.capabilities.phone_notify)
+            .then_some(())
+    })
+    .await;
+
+    // It sleeps for many times what a host node may.
+    tokio::time::sleep(LONG_WAIT).await;
+    let push = PushEvent::Dismiss {
+        conversation_id: 7,
+        turn_id: None,
+        reason: "read elsewhere".to_string(),
+    };
+    assert!(registry.deliver_to_mobile(&device_id, push.clone()));
+
+    // The first thing it reads is the push: nothing pinged it meanwhile.
+    let first = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        .await
+        .expect("the push did not arrive")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(text) = first else {
+        panic!("expected the push, got {first:?}");
+    };
+    match serde_json::from_str::<WsServerFrame>(&text).unwrap() {
+        WsServerFrame::PushEvent { event } => assert_eq!(*event, push),
+        other => panic!("expected the push, got {other:?}"),
+    }
+    drop(ws);
+    srv.stop().await;
+}
+
+/// [`slow_task_rig`] with its node behind a [`Relay`], watched by the server.
+async fn relayed_slow_task_rig() -> (HostAskRig, Relay) {
+    let mut rig = slow_task_rig().await;
+    rig.stop_node().await;
+    rig.srv
+        .handles
+        .node_registry()
+        .set_link_timing(link_timing(TICK_MS));
+    let relay = Relay::to(&rig.srv.api_url).await;
+    rig.node_cfg.client.api_url = relay.url();
+    rig.start_node().await;
+    (rig, relay)
+}
+
+#[tokio::test]
+async fn an_owed_cancel_is_quiet_while_the_node_is_silent() {
+    let (rig, relay) = relayed_slow_task_rig().await;
+    rig.set_timing(|timing| {
+        timing.status_poll = Duration::from_millis(50);
+        // Only the end of the link ends a call.
+        timing.rpc_timeout = Duration::from_secs(60);
+    });
+    let (turn_id, _client, task_id) = park_on_slow_task(&rig).await;
+
+    relay.set(Network::Silent);
+    rig.cancel(turn_id).await;
+    wait_offline(&rig.srv, &rig.dev_a).await;
+    // One failed call if the cancel was under way, none if it waited for a poll
+    // before it. After that nothing is tried: each try would be another row.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let failed = rig.audit_rows("node.agent_cancel", &task_id);
+    assert!(failed.len() <= 1, "{failed:?}");
+    assert!(
+        failed.iter().all(|row| row.outcome == AuditOutcome::Error),
+        "{failed:?}"
+    );
+
+    relay.recover();
+    rig.wait_agent_offered().await;
+    rig.wait_cancelled_on_node(&task_id).await;
+    wait_forgotten(&rig, &task_id).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_host_result_survives_a_silent_link() {
+    let (rig, relay) = relayed_slow_task_rig().await;
+    let (turn_id, mut client, task_id) = park_on_slow_task(&rig).await;
+    finish_unheard(&rig, turn_id, &task_id).await;
+
+    relay.set(Network::Silent);
+    wait_offline(&rig.srv, &rig.dev_a).await;
+    assert!(rig.is_parked(turn_id).await);
+
+    relay.recover();
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"completed\""), "{block}");
+    assert!(block.contains("RESULT_CANARY slow"), "{block}");
+    rig.stop().await;
 }

@@ -36,6 +36,7 @@ use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::bridge::protocol::Platform;
 use crate::daemon::{self, CallerTrust, DaemonServices};
+use crate::liveness::Activity;
 use crate::protocol::{MAX_REQUEST_LINE, Reply, Request};
 use crate::server::auth::{
     self, AuthenticatedDevice, PeerClientCertDer, PendingChallenge, RateLimiter, WebAuthnState,
@@ -355,6 +356,7 @@ async fn api_ws(
     State(state): State<ApiState>,
     headers: HeaderMap,
     peer_cert: Option<Extension<PeerClientCertDer>>,
+    Extension(activity): Extension<Activity>,
     ws_upgrade: WebSocketUpgrade,
 ) -> Response {
     let dev = match require_mtls(&state, &headers, peer_cert.as_ref().map(|e| &e.0)).await {
@@ -365,7 +367,9 @@ async fn api_ws(
     ws_upgrade
         .max_message_size(MAX_REQUEST_LINE)
         .max_frame_size(MAX_REQUEST_LINE)
-        .on_upgrade(move |socket| ws::handle_socket(socket, svc, CallerTrust::MtlsDevice(dev)))
+        .on_upgrade(move |socket| {
+            ws::handle_socket(socket, svc, CallerTrust::MtlsDevice(dev), activity)
+        })
 }
 
 #[derive(Debug, Deserialize)]
