@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,6 +41,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
@@ -107,9 +109,8 @@ fun AssistantMarkdown(
         when {
             document != null -> Blocks(document.blocks, BlockPlace(), theme.body)
             // Holds the place for the moment until the first result, so that nothing jumps.
-            parsed == null && MarkdownNative.isAvailable ->
-                BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
-            else -> BasicText(parsed?.source ?: markdown, style = theme.body)
+            parsed == null -> BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
+            else -> BasicText(parsed.source, style = theme.body)
         }
     }
 }
@@ -125,11 +126,10 @@ internal fun MarkdownTree(document: MarkdownDocument, theme: MarkdownTheme, modi
 @Composable
 private fun rememberParsedMarkdown(markdown: String, streaming: Boolean): ParsedMarkdown? {
     val latest by rememberUpdatedState(markdown)
-    val isStreaming by rememberUpdatedState(streaming)
-    val parsed by produceState(remember { MarkdownDocuments.known(markdown) }) {
+    val parsed by produceState(remember { MarkdownDocuments.known(markdown) }, streaming) {
         snapshotFlow { latest }
-            .parsedAtMostEvery({ if (isStreaming) PARSE_INTERVAL_MS else 0L }) { source ->
-                MarkdownDocuments.load(source, isStreaming)
+            .parsedAtMostEvery({ if (streaming) PARSE_INTERVAL_MS else 0L }) { source ->
+                MarkdownDocuments.load(source, streaming)
             }
             .flowOn(Dispatchers.Default)
             .collect { value = it }
@@ -224,9 +224,11 @@ private fun ParagraphBlock(paragraph: Block.Paragraph, place: BlockPlace, style:
 
 @Composable
 private fun rememberImage(url: String): LoadedImage? =
-    produceState(MarkdownImages.cached(url), url) {
-        if (value == null) value = MarkdownImages.load(url)
-    }.value
+    key(url) {
+        produceState(MarkdownImages.cached(url)) {
+            if (value == null) value = MarkdownImages.load(url)
+        }.value
+    }
 
 @Composable
 private fun ImageBlock(image: LoadedImage, alt: String, paragraph: Block.Paragraph, place: BlockPlace) {
@@ -560,9 +562,19 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
 @Composable
 private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     val theme = LocalMarkdown.current.theme
+    val ground = theme.strongSurface.compositeOver(theme.page)
     Box(
         modifier
             .size(COPY_BUTTON_SIZE)
+            // Hides the first line up to the edge of the block, or its rest would stand beside the icon.
+            .drawBehind {
+                val height = 28.dp.toPx()
+                drawRect(
+                    Brush.horizontalGradient(0f to ground.copy(alpha = 0f), 0.25f to ground),
+                    Offset(0f, (size.height - height) / 2),
+                    Size(size.width, height),
+                )
+            }
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "Copy code" },
         contentAlignment = Alignment.Center,
@@ -571,10 +583,7 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
             rememberVectorPainter(Icons.Rounded.ContentCopy),
             contentDescription = null,
             colorFilter = ColorFilter.tint(theme.secondaryText),
-            modifier = Modifier
-                .background(theme.strongSurface.compositeOver(theme.page), RoundedCornerShape(6.dp))
-                .padding(6.dp)
-                .size(16.dp),
+            modifier = Modifier.size(16.dp),
         )
     }
 }

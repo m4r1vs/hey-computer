@@ -143,7 +143,7 @@ sealed interface Inline {
     @SerialName("link")
     data class Link(val url: String, val content: List<Inline>) : Inline
 
-    /** The [url] is a web address, or null for what only the server or nobody could show. */
+    /** The [url] is an https address, or null for an image that is not loaded from elsewhere. */
     @Immutable
     @Serializable
     @SerialName("image")
@@ -227,7 +227,6 @@ sealed interface MathItem {
         override val x: Float,
         override val y: Float,
         val size: Float,
-        val mirrored: Boolean = false,
     ) : MathItem
 
     @Immutable

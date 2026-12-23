@@ -1,6 +1,6 @@
 package io.github.m4r1vs.heycomputer.markdown
 
-import android.util.LruCache
+import androidx.collection.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -12,7 +12,7 @@ import kotlinx.coroutines.withContext
  * functions return null and the caller shows the source.
  */
 object MarkdownNative {
-    val isAvailable: Boolean by lazy {
+    private val isAvailable: Boolean by lazy {
         runCatching { System.loadLibrary("hc_markdown") }.isSuccess
     }
 
@@ -79,8 +79,17 @@ object MarkdownDocuments {
         val known = known(markdown)?.takeIf { it.source == markdown }?.document
         val document = known ?: MarkdownNative.document(markdown) ?: return null
         document.layOutFormulas()
-        if (streaming) streamed = ParsedMarkdown(markdown, document) else finished.put(markdown, document)
+        keep(markdown, document, streaming)
         return document
+    }
+
+    internal fun keep(markdown: String, document: MarkdownDocument, streaming: Boolean) {
+        if (streaming) {
+            streamed = ParsedMarkdown(markdown, document)
+        } else {
+            finished.put(markdown, document)
+            if (streamed?.source?.let(markdown::startsWith) == true) streamed = null
+        }
     }
 
     /** Loads [answers] before they are looked at, the first ones first, as far as there is room. */
@@ -94,10 +103,13 @@ object MarkdownDocuments {
         }
     }
 
-    /** What can be shown at once: [markdown] itself, or as much of it as was there when it streamed. */
+    /**
+     * What can be shown at once: [markdown] itself, or as much of it as was there when it streamed.
+     * That must be most of it. Many an answer starts like another one that was just "Yes".
+     */
     internal fun known(markdown: String): ParsedMarkdown? =
         finished[markdown]?.let { ParsedMarkdown(markdown, it) }
-            ?: streamed?.takeIf { it.source.isNotBlank() && markdown.startsWith(it.source) }
+            ?: streamed?.takeIf { it.source.length * 2 > markdown.length && markdown.startsWith(it.source) }
 }
 
 private fun MarkdownDocument.layOutFormulas() {

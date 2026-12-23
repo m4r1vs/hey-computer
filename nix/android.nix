@@ -100,7 +100,10 @@
           (lib.fileset.maybeMissing (root + "/crates"))
           eulerFont
         ])
-        (lib.fileset.maybeMissing (root + "/android/native/target"));
+        (lib.fileset.unions [
+          (lib.fileset.maybeMissing (root + "/android/native/target"))
+          (lib.fileset.maybeMissing (root + "/crates/hc-markdown/tests"))
+        ]);
     };
 
     cargoRoot = "android/native";

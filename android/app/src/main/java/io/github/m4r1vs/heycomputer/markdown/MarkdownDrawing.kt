@@ -189,12 +189,7 @@ internal fun DrawScope.drawFormula(
 
             is MathItem.Glyph -> {
                 paint.textSize = item.size * fontSize
-                native.save()
-                if (item.mirrored) {
-                    native.scale(-1f, 1f, x + font.getGlyphBounds(item.id, paint, null) / 2, y)
-                }
                 native.drawGlyphs(intArrayOf(item.id), 0, floatArrayOf(x, y), 0, 1, font, paint)
-                native.restore()
             }
         }
     }

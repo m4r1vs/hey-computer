@@ -9,11 +9,13 @@ import kotlin.math.ceil
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 
 /** [width] is the one of the file, in CSS pixels. The [bitmap] can be smaller. */
 internal class LoadedImage(val bitmap: Bitmap, val width: Int)
@@ -24,7 +26,6 @@ internal class LoadedImage(val bitmap: Bitmap, val width: Int)
  */
 internal object MarkdownImages {
     private const val MAX_BYTES = 10L * 1024 * 1024
-    private const val MAX_PIXELS = 4_000_000.0
     private const val CACHE_BYTES = 32 * 1024 * 1024
 
     /** Each load holds a whole file in memory, and an answer can name many. */
@@ -47,34 +48,48 @@ internal object MarkdownImages {
     suspend fun load(url: String): LoadedImage? {
         val address = imageAddress(url) ?: return null
         return try {
-            runInterruptible(loading) { fetch(address)?.let(::decode) }
+            withContext(loading) { fetch(address)?.let(::decode) }
                 ?.also { cache.put(url, it) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
+        } catch (_: OutOfMemoryError) {
+            null
         }
     }
 
-    private fun fetch(address: HttpUrl): ByteArray? =
-        client.newCall(Request.Builder().url(address).build()).execute().use { response ->
-            val source = response.body.source()
-            // True once more than that has arrived, whatever the headers said.
-            if (!response.isSuccessful || source.request(MAX_BYTES + 1)) null else source.readByteArray()
-        }
+    /** A server that sends slowly would keep one of the few places, so leaving the answer ends the call. */
+    private suspend fun fetch(address: HttpUrl): ByteArray? = suspendCancellableCoroutine { waiting ->
+        val call = client.newCall(Request.Builder().url(address).build())
+        waiting.invokeOnCancellation { call.cancel() }
+        waiting.resumeWith(runCatching { call.execute().use(::bodyOf) })
+    }
+
+    private fun bodyOf(response: Response): ByteArray? {
+        val source = response.body.source()
+        // True once more than that has arrived, whatever the headers said.
+        return if (!response.isSuccessful || source.request(MAX_BYTES + 1)) null else source.readByteArray()
+    }
 
     private fun decode(bytes: ByteArray): LoadedImage {
         var width = 0
         val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
         val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             width = info.size.width
-            val pixels = info.size.width.toDouble() * info.size.height
-            if (pixels > MAX_PIXELS) {
-                decoder.setTargetSampleSize(ceil(sqrt(pixels / MAX_PIXELS)).toInt())
-            }
+            decoder.setTargetSampleSize(imageSampleSize(width, info.size.height))
         }
         return LoadedImage(bitmap, width)
     }
 }
+
+private const val MAX_PIXELS = 4_000_000.0
+
+/** What every GPU takes as one texture. */
+private const val MAX_SIDE = 4096.0
+
+/** Of how many pixels in a row one is kept, so that the image can be held and drawn. */
+internal fun imageSampleSize(width: Int, height: Int): Int =
+    ceil(maxOf(1.0, sqrt(width.toDouble() * height / MAX_PIXELS), maxOf(width, height) / MAX_SIDE)).toInt()
 
 internal fun imageAddress(url: String): HttpUrl? = url.toHttpUrlOrNull()?.takeIf { it.isHttps }
