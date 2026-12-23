@@ -1249,6 +1249,14 @@ impl CodingDenied {
     }
 }
 
+/// The interactive human thread turns that run, for a coding request that
+/// says it comes from an agent turn and names none.
+enum SoleHumanTurn<'a> {
+    None,
+    One(&'a ActiveTurnAuth),
+    Several(Vec<u64>),
+}
+
 struct SharedNeedsAttention {
     turn_id: u64,
     actor: Actor,
@@ -1506,6 +1514,30 @@ impl Shared {
             .chain(restricted)
             .chain(caller)
             .min_by_key(|turn| turn.turn_id())
+    }
+
+    fn sole_human_turn(&self) -> SoleHumanTurn<'_> {
+        let eligible: Vec<&ActiveTurnAuth> = self
+            .human_host_auth
+            .iter()
+            .filter(|t| {
+                !t.restricted
+                    && !t.is_caller
+                    && !t.hidden
+                    && t.actor == Actor::Human
+                    && t.lane == Lane::Thread
+                    && t.turn_id > 0
+            })
+            .collect();
+        match eligible.as_slice() {
+            [] => SoleHumanTurn::None,
+            [only] => SoleHumanTurn::One(only),
+            several => {
+                let mut ids: Vec<u64> = several.iter().map(|t| t.turn_id).collect();
+                ids.sort_unstable();
+                SoleHumanTurn::Several(ids)
+            }
+        }
     }
 
     /// A coding request in the name of turn `tid`: only for an interactive
@@ -2699,20 +2731,6 @@ impl Handle {
         }
     }
 
-    /// Return the `turn_id`s of all currently running visible human threads.
-    pub fn running_human_turn_ids(&self) -> Vec<u64> {
-        self.shared
-            .lock()
-            .map(|s| {
-                s.human_active_threads
-                    .iter()
-                    .filter(|t| t.summary.status == ThreadRunState::Running)
-                    .map(|t| t.summary.turn_id)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     /// Attach the daemon's [`crate::coding::CodingManager`] so conductor
     /// terminal aborts (`TurnTimeout`, `DeniedTool`, `Cancelled`, etc.)
     /// cascade-stop orchestrator-owned child coding sessions.
@@ -2957,6 +2975,14 @@ impl Handle {
     /// Always fails closed while an untrusted (`Automated`, `Restricted`, or
     /// `Caller`) turn exists (`Shared::untrusted_turn`). Never falls back to
     /// `shared.turn_meta` or persisted SQLite turns.
+    ///
+    /// The turn the request is tied to is in the result (`turn_id`, or
+    /// `DIRECT_HUMAN_CODING_TURN_ID` for none). It is found under the lock
+    /// that decides, so the caller does not look it up again: a second look
+    /// could see other turns than the decision did. A request that says it
+    /// comes from an agent turn and names none is tied to the one interactive
+    /// human turn that runs. With several it is refused, since any choice
+    /// would be a guess at which turn's cancel stops the session.
     pub fn authorize_coding_turn(
         &self,
         parent_turn_id: Option<u64>,
@@ -2973,34 +2999,66 @@ impl Handle {
         if let Some(untrusted) = shared.untrusted_turn() {
             return Err(untrusted.denial());
         }
-
-        if from_agent_turn {
-            let eligible: Vec<&ActiveTurnAuth> = shared
-                .human_host_auth
-                .iter()
-                .filter(|t| {
-                    !t.restricted
-                        && !t.is_caller
-                        && !t.hidden
-                        && t.actor == Actor::Human
-                        && t.lane == Lane::Thread
-                        && t.turn_id > 0
-                })
-                .collect();
-            if let Some(first) = eligible.first() {
-                return Ok(NodeExecAuth {
-                    turn_id: first.turn_id,
-                    conversation_id: first.conversation_id,
-                    actor: Actor::Human,
-                    lane: Lane::Thread,
-                });
-            }
-            return Err(CodingDenied::new(
-                "coding RPC from agent turn requires an active interactive human thread turn (SEC-4)",
-            ));
+        if !from_agent_turn {
+            return Ok(NodeExecAuth::direct_human_coding());
         }
+        match shared.sole_human_turn() {
+            SoleHumanTurn::One(turn) => Ok(NodeExecAuth {
+                turn_id: turn.turn_id,
+                conversation_id: turn.conversation_id,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            }),
+            SoleHumanTurn::None => Err(CodingDenied::new(
+                "coding RPC from agent turn requires an active interactive human thread turn (SEC-4)",
+            )),
+            SoleHumanTurn::Several(ids) => Err(CodingDenied::new(format!(
+                "coding RPC from agent turn is ambiguous: {} interactive human turns are running ({ids:?}); \
+                 pass --turn-id from [Turn metadata: ...] (SEC-4)",
+                ids.len()
+            ))),
+        }
+    }
 
-        Ok(NodeExecAuth::direct_human_coding())
+    /// The same for an enrolled device, whose request is a person's own and
+    /// needs no turn. Only a request that names a turn, or says it comes from
+    /// an agent turn while exactly one interactive human turn runs, is tied
+    /// to that turn and then held to the rules of [`Self::authorize_coding_turn`].
+    /// With several such turns the session starts untied, and the second
+    /// value says so for the client.
+    pub fn authorize_device_coding_turn(
+        &self,
+        parent_turn_id: Option<u64>,
+        from_agent_turn: bool,
+    ) -> std::result::Result<(NodeExecAuth, Option<String>), CodingDenied> {
+        let direct = || Ok((NodeExecAuth::direct_human_coding(), None));
+        if parent_turn_id.is_none() && !from_agent_turn {
+            return direct();
+        }
+        let shared = self
+            .shared
+            .lock()
+            .map_err(|_| CodingDenied::new("conductor shared state unavailable"))?;
+        if let Some(tid) = parent_turn_id {
+            return shared
+                .authorize_named_coding_turn(tid)
+                .map(|auth| (auth, None));
+        }
+        match shared.sole_human_turn() {
+            SoleHumanTurn::One(turn) => shared
+                .authorize_named_coding_turn(turn.turn_id)
+                .map(|auth| (auth, None)),
+            SoleHumanTurn::None => direct(),
+            SoleHumanTurn::Several(ids) => {
+                let warning = format!(
+                    "coding start omitted --turn-id while {} human turns are running ({ids:?}); \
+                     cannot auto-link parent_turn_id for cancel-cascade — pass --turn-id explicitly",
+                    ids.len()
+                );
+                tracing::warn!("{warning}");
+                Ok((NodeExecAuth::direct_human_coding(), Some(warning)))
+            }
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -17109,6 +17167,125 @@ done
         assert!(denied.message.contains("on automated turn"), "{denied:?}");
         let denied = handle.authorize_coding_turn(None, true).unwrap_err();
         assert_eq!(denied.blocking_turn_id, Some(earlier));
+    }
+
+    #[tokio::test]
+    async fn a_request_from_an_agent_turn_is_tied_to_the_one_human_turn_that_runs() {
+        use crate::protocol::DIRECT_HUMAN_CODING_TURN_ID;
+
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        let from_agent_turn = || handle.authorize_coding_turn(None, true);
+        let from_terminal = || handle.authorize_coding_turn(None, false);
+
+        // No turn runs: an agent turn that says it is one is not believed.
+        let denied = from_agent_turn().unwrap_err();
+        assert!(
+            denied
+                .message
+                .contains("requires an active interactive human thread turn"),
+            "{denied:?}"
+        );
+        assert_eq!(denied.blocking_turn_id, None);
+        assert_eq!(
+            from_terminal().unwrap().turn_id,
+            DIRECT_HUMAN_CODING_TURN_ID
+        );
+
+        // One runs: that is the turn.
+        register_active_host_auth(&handle, 101, 10, Actor::Human, Lane::Thread, &running);
+        let auth = from_agent_turn().unwrap();
+        assert_eq!((auth.turn_id, auth.conversation_id), (101, 10));
+        assert_eq!((auth.actor, auth.lane), (Actor::Human, Lane::Thread));
+        assert_eq!(
+            from_terminal().unwrap().turn_id,
+            DIRECT_HUMAN_CODING_TURN_ID
+        );
+
+        // Two run: no guess. The turn has to be named, and then it is that one.
+        register_active_host_auth(&handle, 102, 11, Actor::Human, Lane::Thread, &running);
+        let denied = from_agent_turn().unwrap_err();
+        assert!(
+            denied.message.contains("--turn-id")
+                && denied.message.contains("2 interactive human turns")
+                && denied.message.contains("[101, 102]")
+                && denied.message.contains("SEC-4"),
+            "{denied:?}"
+        );
+        assert_eq!(denied.blocking_turn_id, None);
+        assert_eq!(
+            handle
+                .authorize_coding_turn(Some(102), true)
+                .unwrap()
+                .turn_id,
+            102
+        );
+        // The owner's terminal, key binding and viewer name no turn and say
+        // nothing of one: they are not asked to choose.
+        assert_eq!(
+            from_terminal().unwrap().turn_id,
+            DIRECT_HUMAN_CODING_TURN_ID
+        );
+
+        // An automated turn is accepted: all of it is refused, the request in
+        // the name of a human turn that runs as well.
+        let automated = handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        for (turn, agent) in [(None, true), (None, false), (Some(101), true)] {
+            let denied = handle.authorize_coding_turn(turn, agent).unwrap_err();
+            assert_eq!(denied.blocking_turn_id, Some(automated));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_needs_no_turn_and_is_tied_to_one_only_without_a_guess() {
+        use crate::protocol::DIRECT_HUMAN_CODING_TURN_ID;
+
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        let device = |turn, agent| handle.authorize_device_coding_turn(turn, agent);
+
+        // No turn runs.
+        for from_agent_turn in [false, true] {
+            let (auth, warning) = device(None, from_agent_turn).unwrap();
+            assert_eq!(auth.turn_id, DIRECT_HUMAN_CODING_TURN_ID);
+            assert_eq!(warning, None);
+        }
+        // One runs.
+        register_active_host_auth(&handle, 101, 10, Actor::Human, Lane::Thread, &running);
+        assert_eq!(device(None, true).unwrap().0.turn_id, 101);
+        assert_eq!(
+            device(None, false).unwrap().0.turn_id,
+            DIRECT_HUMAN_CODING_TURN_ID
+        );
+        // Two run: the session starts untied, and the client is told.
+        register_active_host_auth(&handle, 102, 11, Actor::Human, Lane::Thread, &running);
+        let (auth, warning) = device(None, true).unwrap();
+        assert_eq!(auth.turn_id, DIRECT_HUMAN_CODING_TURN_ID);
+        let warning = warning.expect("a warning for the client");
+        assert!(
+            warning.contains("--turn-id") && warning.contains("2 human turns"),
+            "{warning}"
+        );
+        assert_eq!(device(Some(102), false).unwrap().0.turn_id, 102);
+
+        // An automated turn exists. The phone's own request passes as before;
+        // one in the name of a turn is refused as on the local socket.
+        handle.shared.lock().unwrap().human_host_auth.truncate(1);
+        let automated = handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        assert_eq!(
+            device(None, false).unwrap().0.turn_id,
+            DIRECT_HUMAN_CODING_TURN_ID
+        );
+        for (turn, agent) in [(Some(101), false), (None, true)] {
+            assert_eq!(
+                device(turn, agent).unwrap_err().blocking_turn_id,
+                Some(automated)
+            );
+        }
     }
 
     #[tokio::test]

@@ -1620,29 +1620,34 @@ async fn dispatch_request_inner(
                     prompt.trim()
                 )
             };
-            let mut parent_turn_warning: Option<String> = None;
-            let effective_parent_turn_id = if let Some(tid) = parent_turn_id {
-                Some(tid)
-            } else if from_agent_turn {
-                let active = handle.running_human_turn_ids();
-                match active.as_slice() {
-                    [only] => Some(*only),
-                    [] => None,
-                    many => {
-                        let msg = format!(
-                            "coding start omitted --turn-id while {} human turns are running ({:?}); \
-                             cannot auto-link parent_turn_id for cancel-cascade — pass --turn-id explicitly",
-                            many.len(),
-                            many
-                        );
-                        tracing::warn!("{msg}");
-                        parent_turn_warning = Some(msg);
-                        None
-                    }
+            // The turn the session is tied to comes out of the authorization,
+            // which found it under the lock that decided. A second look at the
+            // running turns here could see others.
+            let granted = match authorize_coding_request(
+                svc,
+                &trust,
+                parent_turn_id,
+                from_agent_turn,
+                CodingAuthScope::Start {
+                    target: target.as_deref(),
+                },
+            ) {
+                Ok(granted) => granted,
+                Err(denied) => {
+                    audit_coding_auth_denied(svc, &trust, parent_turn_id, "coding_start", &denied)
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
-            } else {
-                None
             };
+            let effective_parent_turn_id = granted.parent_turn_id();
+            let parent_turn_warning = granted.warning;
+            let auth = granted.auth;
 
             let origin_device_id = match &trust {
                 CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
@@ -1655,35 +1660,6 @@ async fn dispatch_request_inner(
                             .and_then(|t| t.origin_device_id)
                     })
                 }),
-            };
-
-            let auth = match authorize_coding_request(
-                svc,
-                &trust,
-                effective_parent_turn_id,
-                from_agent_turn,
-                CodingAuthScope::Start {
-                    target: target.as_deref(),
-                },
-            ) {
-                Ok(auth) => auth,
-                Err(denied) => {
-                    audit_coding_auth_denied(
-                        svc,
-                        &trust,
-                        effective_parent_turn_id,
-                        "coding_start",
-                        &denied,
-                    )
-                    .await;
-                    return send_reply(
-                        &reply_tx,
-                        Reply::Error {
-                            message: denied.message,
-                        },
-                    )
-                    .await;
-                }
             };
             let restrict_host_device_id = match &trust {
                 CallerTrust::MtlsDevice(dev) if dev.role == store::DeviceRole::HostNode => {
@@ -1788,7 +1764,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_output", &denied).await;
                     return send_reply(
@@ -1831,7 +1807,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_send", &denied).await;
                     return send_reply(
@@ -1884,7 +1860,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_answer", &denied).await;
                     return send_reply(
@@ -1974,7 +1950,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_takeover", &denied).await;
                     return send_reply(
@@ -2018,7 +1994,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_handback", &denied).await;
                     return send_reply(
@@ -2062,7 +2038,7 @@ async fn dispatch_request_inner(
                 false,
                 CodingAuthScope::ExistingSession { session_id: &id },
             ) {
-                Ok(auth) => auth,
+                Ok(granted) => granted.auth,
                 Err(denied) => {
                     audit_coding_auth_denied(svc, &trust, None, "coding_stop", &denied).await;
                     return send_reply(
@@ -4044,6 +4020,22 @@ enum CodingAuthScope<'a> {
     ExistingSession { session_id: &'a str },
 }
 
+/// An authorized coding request.
+struct CodingGrant {
+    auth: protocol::NodeExecAuth,
+    /// For the client: the session starts without a turn whose cancel stops
+    /// it, and why.
+    warning: Option<String>,
+}
+
+impl CodingGrant {
+    /// The turn the session is tied to, when the request was authorized in
+    /// the name of one.
+    fn parent_turn_id(&self) -> Option<u64> {
+        (self.auth.turn_id != protocol::DIRECT_HUMAN_CODING_TURN_ID).then_some(self.auth.turn_id)
+    }
+}
+
 /// A refused coding request: the reason for the audit row, the message for
 /// the client and, when one stands in the way, the automated, restricted or
 /// caller turn.
@@ -4080,13 +4072,16 @@ impl CodingAuthDenied {
 ///   conductor or direct unattributed human CLI, both only while no automated,
 ///   restricted or caller turn exists, NEVER from historical `turn_meta` or persisted
 ///   SQLite turns.
+///
+/// The turn a new session is tied to is part of the result, not an argument: `turn_id`
+/// is the one the client named, if it named one.
 fn authorize_coding_request(
     svc: &DaemonServices,
     trust: &CallerTrust,
-    explicit_turn_id: Option<u64>,
+    turn_id: Option<u64>,
     from_agent_turn: bool,
     scope: CodingAuthScope<'_>,
-) -> std::result::Result<protocol::NodeExecAuth, CodingAuthDenied> {
+) -> std::result::Result<CodingGrant, CodingAuthDenied> {
     match trust {
         CallerTrust::SandboxCaller { .. } => Err(CodingAuthDenied::new(
             "sandbox_caller_denied",
@@ -4146,17 +4141,18 @@ fn authorize_coding_request(
                     }
                 }
             }
-            if let Some(tid) = explicit_turn_id {
-                return svc
-                    .handle
-                    .authorize_coding_turn(Some(tid), false)
-                    .map_err(CodingAuthDenied::unauthorized_lane);
-            }
-            Ok(protocol::NodeExecAuth::direct_human_coding())
+            svc.handle
+                .authorize_device_coding_turn(turn_id, from_agent_turn)
+                .map(|(auth, warning)| CodingGrant { auth, warning })
+                .map_err(CodingAuthDenied::unauthorized_lane)
         }
         CallerTrust::LocalUnix => svc
             .handle
-            .authorize_coding_turn(explicit_turn_id, from_agent_turn)
+            .authorize_coding_turn(turn_id, from_agent_turn)
+            .map(|auth| CodingGrant {
+                auth,
+                warning: None,
+            })
             .map_err(CodingAuthDenied::unauthorized_lane),
     }
 }

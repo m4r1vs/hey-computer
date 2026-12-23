@@ -10086,7 +10086,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
 }
 
 #[tokio::test]
-async fn coding_cancel_cascade_runs_on_disconnect_and_conductor_abort_and_warns_on_ambiguous_parent()
+async fn coding_cancel_cascade_runs_on_disconnect_and_conductor_abort_and_an_ambiguous_parent_is_refused()
  {
     use std::os::unix::fs::PermissionsExt;
 
@@ -10357,7 +10357,7 @@ done
     )
     .await;
 
-    // 3. Omitting `--turn-id` while >=2 human turns are running includes a clear warning.
+    // 3. Omitting `--turn-id` while >=2 human turns are running.
     let mut p1 = Client::send(
         &h.socket,
         &Request::Ask {
@@ -10433,35 +10433,45 @@ done
     })
     .await;
 
-    match ipc::request(
-        &h.socket,
-        &Request::CodingStart {
-            cli: Some("agy".to_string()),
-            cwd: Some(h.dir.clone()),
-            prompt: "ambiguous parent".to_string(),
-            project_slug: None,
-            title: None,
-            model: None,
-            target: None,
-            repo: None,
-            parent_turn_id: None,
-            from_agent_turn: true,
-        },
-    )
-    .await
-    .unwrap()
+    // A request that says it comes from an agent turn and names none is not
+    // tied to a guess at one of the two: it is refused, and told what to pass.
+    let start = |parent_turn_id: Option<u64>, from_agent_turn: bool| Request::CodingStart {
+        cli: Some("agy".to_string()),
+        cwd: Some(h.dir.clone()),
+        prompt: "ambiguous parent".to_string(),
+        project_slug: None,
+        title: None,
+        model: None,
+        target: None,
+        repo: None,
+        parent_turn_id,
+        from_agent_turn,
+    };
+    match ipc::request(&h.socket, &start(None, true)).await.unwrap() {
+        Reply::Error { message } => assert!(
+            message.contains("--turn-id")
+                && message.contains("2 interactive human turns")
+                && message.contains(&format!("[{p1_id}, {p2_id}]")),
+            "unexpected refusal: {message}"
+        ),
+        other => panic!("expected a refusal that asks for --turn-id, got {other:?}"),
+    }
+    // With the turn named it starts, tied to that turn.
+    match ipc::request(&h.socket, &start(Some(p2_id), true))
+        .await
+        .unwrap()
     {
+        Reply::CodingResult { payload } => assert_eq!(payload["parent_turn_id"], p2_id),
+        other => panic!("expected CodingResult for a named turn, got {other:?}"),
+    }
+    // The owner's terminal is in no turn and names none: as before, the
+    // session starts and is tied to nothing, however many turns run.
+    match ipc::request(&h.socket, &start(None, false)).await.unwrap() {
         Reply::CodingResult { payload } => {
             assert!(payload.get("parent_turn_id").is_none());
-            let warning = payload["warning"]
-                .as_str()
-                .expect("expected warning when --turn-id omitted with >=2 active human turns");
-            assert!(
-                warning.contains("--turn-id") && warning.contains("2 human turns"),
-                "unexpected warning text: {warning}"
-            );
+            assert!(payload.get("warning").is_none());
         }
-        other => panic!("expected CodingResult with warning, got {other:?}"),
+        other => panic!("expected CodingResult for the owner's terminal, got {other:?}"),
     }
 
     drop(p1);
