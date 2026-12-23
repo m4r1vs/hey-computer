@@ -23,9 +23,7 @@ import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
 import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -72,7 +70,7 @@ class TurnNotificationManager(
      * What to show and what to take away, in the order it was decided. Markdown takes too long to
      * read for the main thread, and a dismissal must not overtake the text it is about.
      */
-    private val changes = Channel<() -> Unit>(Channel.UNLIMITED)
+    private val changes = ChangeQueue(scope)
 
     /** The live update worth showing. Those that a newer one or the end of the turn overtook are not. */
     @Volatile
@@ -84,9 +82,6 @@ class TurnNotificationManager(
 
     init {
         ensureChannels()
-        scope.launch(Dispatchers.Default) {
-            for (change in changes) change()
-        }
         scope.launch {
             combine(
                 activeTurn,
@@ -106,7 +101,7 @@ class TurnNotificationManager(
         mainActivityResumed.value = resumed
         mainActivityConversationId.value = conversationId
         if (resumed && conversationId != null) {
-            cancelSafely(notificationIdFor(conversationId, null, null))
+            cancel(notificationIdFor(conversationId, null, null))
             val currentTurn = activeTurn.value
             if (currentTurn != null && currentTurn.conversationId == conversationId) {
                 val turnId = currentTurn.turnId
@@ -180,7 +175,7 @@ class TurnNotificationManager(
         if (turnId != null && turnId > 0L) {
             deduplicator.markViewed(turnId)
         }
-        cancelSafely(notificationIdFor(conversationId, null, null))
+        cancel(notificationIdFor(conversationId, null, null))
     }
 
     private fun ensureChannels() {
@@ -315,14 +310,19 @@ class TurnNotificationManager(
         val elapsedMs = (System.currentTimeMillis() - trackedTurnStartMs).coerceAtLeast(0L)
         val update = Any()
         latestLive = update
-        changes.trySend {
+        changes.add {
             if (latestLive === update) showLiveNotification(snapshot, elapsedMs)
         }
     }
 
-    private fun cancelLiveNotification() {
+    fun cancelLiveNotification() {
         latestLive = null
-        cancelSafely(LIVE_NOTIFICATION_ID)
+        cancel(LIVE_NOTIFICATION_ID)
+    }
+
+    /** The one that a button belongs to. The live one goes on until its turn ends. */
+    fun cancelMessage(notificationId: Int) {
+        if (notificationId >= 0 && notificationId != LIVE_NOTIFICATION_ID) cancel(notificationId)
     }
 
     private fun showLiveNotification(snapshot: ActiveTurnSnapshot, elapsedMs: Long) {
@@ -375,7 +375,7 @@ class TurnNotificationManager(
             )
         }
 
-        notifySafely(LIVE_NOTIFICATION_ID, builder.build())
+        notify(LIVE_NOTIFICATION_ID, builder.build())
     }
 
     private fun postCompletedNotification(snapshot: ActiveTurnSnapshot) {
@@ -419,7 +419,7 @@ class TurnNotificationManager(
         turnId: Long?,
         isQuestion: Boolean,
     ) {
-        changes.trySend {
+        changes.add {
             val shown = body().trim().ifEmpty { "Tap to open" }
             showMessage(notificationId, title, shown, text, actions, conversationId, turnId, isQuestion)
         }
@@ -471,7 +471,7 @@ class TurnNotificationManager(
                 "copy" -> builder.addAction(0, action.label, buildCopyPendingIntent(notificationId, text))
             }
         }
-        notifySafely(notificationId, builder.build())
+        notify(notificationId, builder.build())
     }
 
     private fun buildOpenAppPendingIntent(
@@ -553,22 +553,9 @@ class TurnNotificationManager(
     }
 
     @SuppressLint("MissingPermission")
-    private fun notifySafely(id: Int, notification: Notification) {
-        if (!hasNotificationPermission()) return
-        try {
-            notificationManagerCompat.notify(id, notification)
-        } catch (_: SecurityException) {
-            // Permission may have been revoked between check and notify.
-        }
+    private fun notify(id: Int, notification: Notification) {
+        if (hasNotificationPermission()) notificationManagerCompat.notify(id, notification)
     }
 
-    private fun cancelSafely(id: Int) {
-        changes.trySend {
-            try {
-                notificationManagerCompat.cancel(id)
-            } catch (_: Throwable) {
-                // Best-effort cancellation.
-            }
-        }
-    }
+    private fun cancel(id: Int) = changes.add { notificationManagerCompat.cancel(id) }
 }
