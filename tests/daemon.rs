@@ -8708,11 +8708,14 @@ async fn busy_threads_cannot_keep_waking_each_other() {
         .await;
     assert!(items.is_some(), "the woken turn must see the refusal");
     assert!(h.status().await.active_threads.is_empty());
-    let hops: Vec<(u64, u8)> = turns()
-        .into_iter()
-        .map(|(cid, _, hop)| (cid, hop))
-        .collect();
-    assert_eq!(hops, [(1, 0), (1, 1), (2, 0)]);
+    // The store writes behind the turn, so the last row may still be on its way.
+    h.eventually("one woken turn and no other", || {
+        turns()
+            .into_iter()
+            .map(|(cid, _, hop)| (cid, hop))
+            .eq([(1, 0), (1, 1), (2, 0)])
+    })
+    .await;
 
     h.stop().await;
 }
