@@ -742,6 +742,15 @@
     bodyEl.replaceChildren(wrap);
   }
 
+  /* The answer is replaced while it streams: what was unfolded stays so. */
+  function replaceBodyHtml(bodyEl, html) {
+    const open = Array.from(bodyEl.querySelectorAll("details.md-details"), (d) => d.open);
+    bodyEl.innerHTML = html;
+    bodyEl.querySelectorAll("details.md-details").forEach(function (d, i) {
+      if (i < open.length) d.open = open[i];
+    });
+  }
+
   function setBodySanitizedHtml(bodyEl, html, fallbackMd) {
     if (!bodyEl) return;
     const trimmed = String(html || "").trim();
@@ -755,7 +764,7 @@
     }
     if (trimmed.indexOf("markdown-content") !== -1) {
       // Pre-rendered sanitized HTML from Rust `render_markdown`
-      bodyEl.innerHTML = trimmed;
+      replaceBodyHtml(bodyEl, trimmed);
     } else {
       const wrap = el("div", "markdown-content");
       wrap.innerHTML = trimmed;

@@ -15,9 +15,9 @@ Around it: the Android app (`android/`), the dashboard (`dashboard/`, Svelte), t
 `cargo` exists only inside `nix develop`:
 
 ```sh
-cargo test                                # unit tests, and integration tests against a mock agent
+cargo test --workspace                    # unit tests, and integration tests against a mock agent
 cargo test --test daemon <test_name>      # one integration test
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
 alejandra -q flake.nix nix/*.nix          # never `nix fmt` without a path
 nix flake check                           # the gate: every commit passes it

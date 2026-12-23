@@ -1,0 +1,470 @@
+{
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 1,
+      "content": [
+        {
+          "type": "text",
+          "text": "Heading with "
+        },
+        {
+          "type": "code",
+          "text": "code"
+        }
+      ]
+    },
+    {
+      "type": "paragraph",
+      "content": [
+        {
+          "type": "text",
+          "text": "Text with "
+        },
+        {
+          "type": "strong",
+          "content": [
+            {
+              "type": "text",
+              "text": "bold"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "emphasis",
+          "content": [
+            {
+              "type": "text",
+              "text": "italics"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "strike",
+          "content": [
+            {
+              "type": "text",
+              "text": "struck"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "code",
+          "text": "code"
+        },
+        {
+          "type": "text",
+          "text": ", "
+        },
+        {
+          "type": "math",
+          "tex": "x^2"
+        },
+        {
+          "type": "text",
+          "text": " and a "
+        },
+        {
+          "type": "link",
+          "url": "https://example.org/a?b=c",
+          "content": [
+            {
+              "type": "text",
+              "text": "link"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "."
+        },
+        {
+          "type": "soft_break"
+        },
+        {
+          "type": "text",
+          "text": "After a soft break, an entity & an escape *."
+        },
+        {
+          "type": "hard_break"
+        },
+        {
+          "type": "text",
+          "text": "After a hard break"
+        },
+        {
+          "type": "footnote_ref",
+          "label": "note",
+          "number": 1
+        },
+        {
+          "type": "text",
+          "text": "."
+        }
+      ]
+    },
+    {
+      "type": "math",
+      "tex": "a < b"
+    },
+    {
+      "type": "paragraph",
+      "content": [
+        {
+          "type": "text",
+          "text": "Before "
+        },
+        {
+          "type": "display_math",
+          "tex": "c"
+        },
+        {
+          "type": "text",
+          "text": " after."
+        }
+      ]
+    },
+    {
+      "type": "list",
+      "start": null,
+      "tight": true,
+      "items": [
+        {
+          "checked": null,
+          "blocks": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "One"
+                }
+              ]
+            },
+            {
+              "type": "list",
+              "start": 1,
+              "tight": true,
+              "items": [
+                {
+                  "checked": null,
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "Nested"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "checked": null,
+          "blocks": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Two"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "list",
+      "start": 3,
+      "tight": false,
+      "items": [
+        {
+          "checked": null,
+          "blocks": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Three"
+                }
+              ]
+            },
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "A second paragraph."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "list",
+      "start": null,
+      "tight": true,
+      "items": [
+        {
+          "checked": false,
+          "blocks": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Open"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "checked": true,
+          "blocks": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Done"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "quote",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "Quote"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "callout",
+      "kind": "warning",
+      "title": "Warning",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "Careful."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "details",
+      "open": true,
+      "summary": [
+        {
+          "type": "text",
+          "text": "More "
+        },
+        {
+          "type": "emphasis",
+          "content": [
+            {
+              "type": "text",
+              "text": "here"
+            }
+          ]
+        }
+      ],
+      "blocks": [
+        {
+          "type": "list",
+          "start": null,
+          "tight": true,
+          "items": [
+            {
+              "checked": null,
+              "blocks": [
+                {
+                  "type": "paragraph",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Inside"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "code",
+      "lang": "sh",
+      "raw": "echo \"hi\" # greet",
+      "lines": [
+        [
+          {
+            "token": "fn",
+            "text": "echo"
+          },
+          {
+            "token": "fg",
+            "text": " "
+          },
+          {
+            "token": "str",
+            "text": "\"hi\""
+          },
+          {
+            "token": "fg",
+            "text": " "
+          },
+          {
+            "token": "comment",
+            "text": "# greet"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "table",
+      "alignments": [
+        "left",
+        "center",
+        "right",
+        "none"
+      ],
+      "header": [
+        [
+          {
+            "type": "text",
+            "text": "Left"
+          }
+        ],
+        [
+          {
+            "type": "text",
+            "text": "Center"
+          }
+        ],
+        [
+          {
+            "type": "text",
+            "text": "Right"
+          }
+        ],
+        [
+          {
+            "type": "text",
+            "text": "None"
+          }
+        ]
+      ],
+      "rows": [
+        [
+          [
+            {
+              "type": "text",
+              "text": "a"
+            }
+          ],
+          [
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ],
+          [
+            {
+              "type": "strong",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "c"
+                }
+              ]
+            }
+          ],
+          []
+        ]
+      ]
+    },
+    {
+      "type": "rule"
+    },
+    {
+      "type": "paragraph",
+      "content": [
+        {
+          "type": "image",
+          "url": "https://example.org/picture.png",
+          "alt": "Remote image"
+        },
+        {
+          "type": "soft_break"
+        },
+        {
+          "type": "image",
+          "url": null,
+          "alt": "Local image"
+        },
+        {
+          "type": "soft_break"
+        },
+        {
+          "type": "image",
+          "url": null,
+          "alt": "Refused"
+        }
+      ]
+    },
+    {
+      "type": "footnote",
+      "label": "note",
+      "number": 1,
+      "blocks": [
+        {
+          "type": "paragraph",
+          "content": [
+            {
+              "type": "text",
+              "text": "The footnote."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -6912,6 +6912,9 @@ async fn warm_start_discards_model_less_session_and_restarts_cleanly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coding_wait_online_polls_until_session_finishes() {
     let h = Harness::start(SCRIPT, |_| {}).await;
+    // A daemon that opens the store after the row is written takes it for an
+    // orphan of the last run and makes it idle.
+    h.wait_log("new mock-1").await;
     let state_dir = h.dir.join("state");
     let mut rec = hey_computer::store::CodingSessionRecord {
         id: "cs-online-1".to_string(),
@@ -8712,11 +8715,14 @@ async fn busy_threads_cannot_keep_waking_each_other() {
         .await;
     assert!(items.is_some(), "the woken turn must see the refusal");
     assert!(h.status().await.active_threads.is_empty());
-    let hops: Vec<(u64, u8)> = turns()
-        .into_iter()
-        .map(|(cid, _, hop)| (cid, hop))
-        .collect();
-    assert_eq!(hops, [(1, 0), (1, 1), (2, 0)]);
+    // The store writes behind the turn, so the last row may still be on its way.
+    h.eventually("one woken turn and no other", || {
+        turns()
+            .into_iter()
+            .map(|(cid, _, hop)| (cid, hop))
+            .eq([(1, 0), (1, 1), (2, 0)])
+    })
+    .await;
 
     h.stop().await;
 }
@@ -9198,7 +9204,7 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
             .flatten()
             .is_some_and(|t| {
                 t.status == hey_computer::store::TurnStatus::Completed
-                    && t.answer == "SILENT_OK"
+                    && t.answer == "Done."
                     && !t.tool_icons.is_empty()
             })
     })
@@ -9241,7 +9247,9 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
         .await
         .unwrap()
     {
-        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        Reply::Answer {
+            suppressed, text, ..
+        } => assert!(suppressed && text == "Done.", "{text}"),
         other => panic!("expected suppressed Reply::Answer, got {other:?}"),
     }
 
@@ -9291,7 +9299,9 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
         "silent stream should not emit raw SILENT_OK chunks"
     );
     match final_reply {
-        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        Reply::Answer {
+            suppressed, text, ..
+        } => assert!(suppressed && text == "Done.", "{text}"),
         other => panic!("expected suppressed Reply::Answer, got {other:?}"),
     }
 
@@ -9384,8 +9394,10 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
         .expect("denied turn returning SILENT_OK must NOT be suppressed");
     assert!(denied_items.iter().any(|p| matches!(
         p,
-        Presentation::ThreadComplete { turn_id, denied, .. }
-            if *turn_id == denied_id && denied.iter().any(|d| d.contains("sudo"))
+        Presentation::ThreadComplete { turn_id, denied, text, .. }
+            if *turn_id == denied_id
+                && denied.iter().any(|d| d.contains("sudo"))
+                && text == "Done."
     )));
     assert!(
         !denied_items.iter().any(|p| matches!(
@@ -9433,8 +9445,8 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
         .expect("widget turn returning SILENT_OK must NOT be suppressed");
     assert!(widget_items.iter().any(|p| matches!(
         p,
-        Presentation::ThreadComplete { turn_id, widgets, .. }
-            if *turn_id == widget_id && widgets.len() == 1
+        Presentation::ThreadComplete { turn_id, widgets, text, .. }
+            if *turn_id == widget_id && widgets.len() == 1 && text == "Done."
     )));
     assert!(
         !widget_items.iter().any(|p| matches!(

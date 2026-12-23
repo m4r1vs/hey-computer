@@ -1,0 +1,27 @@
+[package]
+name = "hc-markdown-android"
+version = "0.1.0"
+edition = "2024"
+description = "JNI entry points of the Android app to the shared Markdown crate"
+license = "MIT"
+publish = false
+
+[lib]
+name = "hc_markdown"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.22.5"
+hc-markdown = { path = "../../crates/hc-markdown" }
+serde_json = "1.0.151"
+
+# Panics must unwind: the entry points turn one into `null`, which `panic = "abort"` would prevent.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# Its own workspace, so that it builds the same in the checkout and in the Nix source, which has no
+# root manifest: a member of the root workspace would need all of `src/` there.
+[workspace]

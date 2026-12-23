@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 import io.github.m4r1vs.heycomputer.wire.InputSource
@@ -21,6 +20,7 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
             ?.trim()
         val app = context.applicationContext as? HeyComputerApp ?: return
         val container = app.container
+        val notifications = container.turnNotificationManager
         val pendingResult = goAsync()
         container.applicationScope.launch {
             try {
@@ -29,8 +29,7 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
                         val turnId = intent.getLongExtra(TurnNotificationManager.EXTRA_TURN_ID, -1L)
                         if (turnId > 0L) {
                             container.repository.cancelTurn(turnId)
-                            NotificationManagerCompat.from(context.applicationContext)
-                                .cancel(LIVE_NOTIFICATION_ID)
+                            notifications.cancelLiveNotification()
                         }
                     }
 
@@ -42,7 +41,7 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
                         val answer = intent.getStringExtra(TurnNotificationManager.EXTRA_ANSWER)
                         if (conversationId >= 0L && !answer.isNullOrBlank()) {
                             val answered = container.repository.answerQuestion(conversationId, answer)
-                            if (answered.isSuccess) cancel(context, notificationId)
+                            if (answered.isSuccess) notifications.cancelMessage(notificationId)
                         }
                     }
 
@@ -64,7 +63,7 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
                             }
                         }
                         // It shows the text as being sent until it is replaced or gone.
-                        cancel(context, notificationId)
+                        notifications.cancelMessage(notificationId)
                     }
 
                     TurnNotificationManager.ACTION_COPY -> {
@@ -76,13 +75,6 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
             } finally {
                 pendingResult.finish()
             }
-        }
-    }
-
-    private fun cancel(context: Context, notificationId: Int) {
-        // The live one goes on until its turn ends.
-        if (notificationId >= 0 && notificationId != LIVE_NOTIFICATION_ID) {
-            NotificationManagerCompat.from(context.applicationContext).cancel(notificationId)
         }
     }
 }

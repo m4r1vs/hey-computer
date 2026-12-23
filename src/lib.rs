@@ -10,8 +10,8 @@
 //! time/desktop headers, `store` persistent SQLite state (`history.db`),
 //! `present` TTS and the viewer, `viewer_core` the
 //! toolkit-agnostic viewer logic shared by the GTK viewer and `viewer_bridge`
-//! (the macOS viewer's stdio sidecar), `render` and `highlight` pure-Rust
-//! Markdown/MathML/Flexoki rendering, `policy` the deny list and lane policies,
+//! (the macOS viewer's stdio sidecar), `render` answer exports (Markdown
+//! itself is read by the `hc-markdown` crate, which the Android app shares), `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
 //! protocol, `transport` a client's choice between the local socket and the
 //! remote server, `server` the central server's HTTPS/WSS listeners, private CA,
@@ -39,7 +39,6 @@ pub mod daemon;
 pub mod debug;
 pub mod distill;
 pub mod environment;
-pub mod highlight;
 pub mod icons;
 pub mod ipc;
 pub mod keyring;
@@ -63,3 +62,5 @@ pub mod store;
 pub mod transport;
 pub mod viewer_bridge;
 pub mod viewer_core;
+
+pub use hc_markdown::highlight;

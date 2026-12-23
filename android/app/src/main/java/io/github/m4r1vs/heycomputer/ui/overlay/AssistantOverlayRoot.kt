@@ -94,6 +94,7 @@ fun AssistantOverlayRoot(
     onOpenSetup: () -> Unit,
     onGrantMicrophone: () -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
+    onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
     onSendLocalPromptToAssistant: () -> Unit = {},
     onCancelAutoDismiss: () -> Unit = {},
@@ -226,6 +227,7 @@ fun AssistantOverlayRoot(
                                 onAnswerQuestion = onAnswerQuestion,
                                 onCancelTurn = onCancelTurn,
                                 onOpenInApp = onOpenInApp,
+                                onOpenLink = onOpenLink,
                             )
 
                             is OverlayUiState.Completed -> CompletedCard(
@@ -235,6 +237,7 @@ fun AssistantOverlayRoot(
                                 onSubmitFollowUp = onSubmitTyped,
                                 onStartFollowUpVoice = onStartFollowUpVoice,
                                 onOpenInApp = onOpenInApp,
+                                onOpenLink = onOpenLink,
                             )
 
                             is OverlayUiState.LocalActionConfirmed -> LocalActionConfirmedCard(

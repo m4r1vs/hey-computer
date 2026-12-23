@@ -239,6 +239,11 @@ html {
   font-size: 10pt;
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-optical-sizing: auto;
+  /* All ligatures and other letter shapes of Reforma (ss07 is the italic Y).
+     "liga" by name also joins letters where letter-spacing would not.
+     JetBrains Mono has none of these sets, and math is reset below.
+     Same in src/render.rs and in the Android app's MarkdownTheme.kt. */
+  font-feature-settings: "liga", "dlig", "salt", "ss07";
   background-color: rgb(var(--bg-color));
   color: rgb(var(--primary-text-color));
 }
@@ -1306,15 +1311,19 @@ pre.shiki-flexoki code {
    GFM Tables, Callouts, MathML & Disarmed Images
    ========================================================================== */
 
-.markdown-content table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
+.markdown-content .table-scroll {
   margin: 1.5rem 0;
   background-color: rgb(var(--secondary-bg-color));
   border: 1px solid var(--card-border);
   border-radius: 12px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown-content table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 1.05rem;
 }
 
@@ -1378,6 +1387,48 @@ pre.shiki-flexoki code {
   margin-bottom: 0;
 }
 
+.md-details {
+  margin: 1.45rem 0;
+  padding: 0 1.1rem;
+  background-color: rgb(var(--secondary-bg-color));
+  border: 1px solid var(--card-border);
+  border-radius: 12px;
+}
+
+.md-details > summary {
+  padding: 0.72rem 0;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.md-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.md-details > summary::before {
+  content: "▸";
+  display: inline-block;
+  width: 1.15rem;
+  color: rgb(var(--muted-text-color));
+}
+
+.md-details[open] > summary::before {
+  content: "▾";
+}
+
+.details-body {
+  padding-bottom: 0.88rem;
+}
+
+.details-body > :first-child {
+  margin-top: 0;
+}
+
+.details-body > :last-child {
+  margin-bottom: 0;
+}
+
 .callout-note { border-left-color: var(--fx-blue); }
 .callout-note .callout-title { color: var(--fx-blue); }
 .callout-tip { border-left-color: var(--fx-green); }
@@ -1392,6 +1443,7 @@ pre.shiki-flexoki code {
 math,
 math * {
   font-family: "Euler Math", "Euler-Math", "DejaVu Math TeX Gyre", "STIX Two Math", "Latin Modern Math", math;
+  font-feature-settings: normal;
 }
 
 .math-inline {
@@ -5686,6 +5738,10 @@ math * {
     word-break: break-word !important;
     overflow: visible !important;
     padding: 0.9rem 1rem !important;
+  }
+
+  .markdown-content .table-scroll {
+    overflow: visible !important;
   }
 
   .markdown-content a {

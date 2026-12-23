@@ -26,6 +26,9 @@ nix run .#android-emulator          # create (first run) and start the AVD
 - **Fast inner loop.** Inside `nix develop .#android`: `cd android && gradle assembleDebug
   testDebugUnitTest`. Install that build with
   `nix run .#android-install -- android/app/build/outputs/apk/debug/app-debug.apk`.
+- **Native library.** `libhc_markdown.so` (`android/native`, Rust) is built by Nix, never by Gradle.
+  For the inner loop, run `nix build .#android-jnilibs -o android/app/src/main/jniLibs` from the
+  repository root, and again after a change in `android/native` or `crates/`.
 - **Signing.** The Nix build signs with a throwaway debug key, so always install through
   `android-install`, which re-signs with a persistent RSA PKCS12 keystore at
   `${XDG_DATA_HOME:-~/.local/share}/hey-computer/android-dev.{p12,pass}` (override with

@@ -19,6 +19,13 @@
       url = "github:obsidianmd/obsidian-skills/b110b2f8e9eb1f287892f937050dfd40af862cbb";
       flake = false;
     };
+
+    # Only for nix/android.nix: nixpkgs' rustc has no standard library for
+    # Android targets.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = {
@@ -26,6 +33,7 @@
     nixpkgs,
     home-manager,
     obsidian-skills,
+    rust-overlay,
     ...
   }: let
     supportedSystems = [
@@ -44,8 +52,9 @@
         };
       };
     androidFor = system:
-      import ./nix/android.nix {
+      import ./nix/android.nix rec {
         pkgs = pkgsAndroidFor system;
+        rustBin = rust-overlay.lib.mkRustBin {} pkgs;
         root = ./.;
       };
 
@@ -69,6 +78,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./rustfmt.toml
+              ./crates
               ./src
               ./skills
               ./assets
@@ -77,8 +87,13 @@
             ++ pkgs.lib.optional withTests ./tests
             # `server::openapi`'s drift test `include_str!`s it.
             ++ pkgs.lib.optional withTests ./docs/openapi.json
+            # `hc-markdown`'s drift test reads it.
+            ++ pkgs.lib.optional withTests ./android/app/src/test/resources/markdown-golden.json
           ))
-          (pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.);
+          (pkgs.lib.fileset.unions (
+            [(pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.)]
+            ++ pkgs.lib.optional (!withTests) ./crates/hc-markdown/tests
+          ));
       };
 
     dashboardSrc = pkgs:
@@ -486,6 +501,7 @@
         default = mkPackage pkgs;
         icons = mkIcons pkgs;
         android = android.apk;
+        android-jnilibs = android.jniLibs;
       }
       // pkgs.lib.optionalAttrs isLinux {
         server = mkServerPackage pkgs;
@@ -554,12 +570,13 @@
             cargoCheckType = "debug";
             doCheck = true;
             nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
+            cargoTestFlags = ["--workspace"];
             installPhase = "touch $out";
             dontFixup = true;
           }
           // pkgs.lib.optionalAttrs (!isLinux) {
             cargoCheckNoDefaultFeatures = true;
-            cargoTestFlags = ["--lib" "--bin" "hey-computer"];
+            cargoTestFlags = ["--workspace" "--features" "hc-markdown/math" "--lib" "--bin" "hey-computer"];
           });
 
         clippy = (mkPackage pkgs).overrideAttrs (old: {
@@ -571,22 +588,32 @@
             if isLinux
             then ''
               runHook preBuild
-              cargo clippy --all-targets --all-features -- -D warnings
+              cargo clippy --workspace --all-targets --all-features -- -D warnings
             ''
             else ''
               runHook preBuild
-              cargo clippy --no-default-features --lib --bin hey-computer -- -D warnings
+              cargo clippy --workspace --no-default-features --features hc-markdown/math --lib --bin hey-computer -- -D warnings
             '';
           doCheck = false;
           installPhase = "touch $out";
           dontFixup = true;
         });
 
-        fmt =
+        fmt = let
+          rust = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./src
+              ./tests
+              ./crates
+              (pkgs.lib.fileset.maybeMissing ./android/native/src)
+            ];
+          };
+        in
           pkgs.runCommand "hey-computer-fmt" {
             nativeBuildInputs = [pkgs.rustfmt pkgs.alejandra];
           } ''
-            find ${./src} ${./tests} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
+            find ${rust} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
             alejandra --check --quiet ${./flake.nix} ${./nix}
             touch $out
           '';

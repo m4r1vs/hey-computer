@@ -24,3 +24,6 @@
 /android/captures/
 /android/.externalNativeBuild/
 /android/.cxx/
+/android/native/target
+# May be the out-link of `nix build .#android-jnilibs`, so without a trailing slash.
+/android/app/src/main/jniLibs

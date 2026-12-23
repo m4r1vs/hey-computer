@@ -80,13 +80,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
+import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
-import io.github.m4r1vs.heycomputer.ui.theme.assistantAnswerTextStyle
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
@@ -193,6 +194,9 @@ fun ThreadDetailScreen(
             isLoading = false
         }
     }
+
+    // The thread opens at its end, and is read upwards from there.
+    LaunchedEffect(turns) { MarkdownDocuments.preload(turns.map { it.answer }.asReversed()) }
 
     val matchingActiveTurn: ActiveTurnSnapshot? = activeTurn?.takeIf { snapshot ->
         when {
@@ -427,7 +431,7 @@ fun ThreadDetailScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "Ask a question below to start a new thread. Responses render verbatim as raw markdown.",
+                        text = "Ask a question below to start a new thread.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -561,13 +565,12 @@ private fun TurnItem(
                 }
 
                 if (turn.answer.isNotBlank()) {
-                    SelectionContainer {
-                        Text(
-                            text = turn.answer,
-                            style = assistantAnswerTextStyle(),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    AssistantMarkdown(
+                        markdown = turn.answer,
+                        streaming = false,
+                        modifier = Modifier.fillMaxWidth(),
+                        selectable = true,
+                    )
                 } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
                     Text(
                         text = "(${turn.status.name.lowercase(Locale.ROOT)}…)",
@@ -675,13 +678,12 @@ private fun ActiveTurnItem(
                 }
 
                 if (snapshot.streamedMarkdown.isNotBlank()) {
-                    SelectionContainer {
-                        Text(
-                            text = snapshot.streamedMarkdown,
-                            style = assistantAnswerTextStyle(),
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    AssistantMarkdown(
+                        markdown = snapshot.streamedMarkdown,
+                        streaming = snapshot.isStreaming,
+                        modifier = Modifier.fillMaxWidth(),
+                        selectable = true,
+                    )
                 }
 
                 val pending = snapshot.pendingQuestion
