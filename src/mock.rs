@@ -711,19 +711,31 @@ impl Mock {
                     notify.notify_waiters();
                 }
                 Step::WaitFor(name) => loop {
-                    let (signaled, notify) = {
+                    let notify = {
                         let mut state = self.state.lock().unwrap();
                         let entry = state
                             .barriers
                             .entry(name.clone())
                             .or_insert_with(|| (false, Arc::new(Notify::new())));
-                        (entry.0, Arc::clone(&entry.1))
+                        Arc::clone(&entry.1)
                     };
+                    // Made before the flag is read: from here on it gets
+                    // every signal. Made after, it would miss the signal of
+                    // a turn that started in the same moment, and wait for
+                    // ever.
+                    let notified = notify.notified();
+                    let signaled = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .barriers
+                        .get(&name)
+                        .is_some_and(|entry| entry.0);
                     if signaled {
                         break;
                     }
                     tokio::select! {
-                        () = notify.notified() => {}
+                        () = notified => {}
                         () = cancel.notified() => return cancelled(),
                     }
                 },

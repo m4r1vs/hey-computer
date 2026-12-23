@@ -4560,8 +4560,10 @@ impl HostAskRig {
         .await;
         assert!(
             found.is_ok(),
-            "turn #{turn_id} is not parked with `{status}`: {last:?}\nserver agent:\n{}",
-            self.server_log()
+            "turn #{turn_id} is not parked with `{status}`: {last:?}\nserver agent:\n{}\nnode \
+             agent:\n{}",
+            self.server_log(),
+            self.node_log()
         );
     }
 
