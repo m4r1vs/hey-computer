@@ -366,6 +366,18 @@ fn ids(event: &Presentation) -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// Whether only the newer of two waiting events still matters: of one
+/// conversation, or of one schedule, which could otherwise fill the queue alone.
+fn outdates(new: &Presentation, old: &Presentation) -> bool {
+    match (new, old) {
+        (
+            Presentation::ScheduleNotice { name: new, .. },
+            Presentation::ScheduleNotice { name: old, .. },
+        ) => new == old,
+        _ => ids(new).0.is_some() && ids(new).0 == ids(old).0,
+    }
+}
+
 /// Work for the task that serves the desktops.
 enum Job {
     Present {
@@ -460,11 +472,14 @@ impl Delivery {
         compose::compose(event, target).map(|notification| notification.item)
     }
 
-    /// Try the desktops one after the other. Returns whether one showed it.
+    /// Try the desktops one after the other. Returns whether one showed it. Only
+    /// the one that asked reads it aloud: whoever spoke to it may be nowhere near
+    /// another one, or may have gone long ago.
     async fn present(&self, event: &Presentation, prefer: Option<String>) -> bool {
         let mut tried: Vec<String> = Vec::new();
-        let mut next: Option<HostSummary> =
-            prefer.and_then(|device| self.nodes.resolve_host(&device).ok());
+        let mut next: Option<HostSummary> = prefer
+            .as_deref()
+            .and_then(|device| self.nodes.resolve_host(device).ok());
         loop {
             let Some(host) = next
                 .take()
@@ -472,9 +487,10 @@ impl Delivery {
             else {
                 return false;
             };
-            let Some(item) = self.compose(event, &host.platform) else {
+            let Some(mut item) = self.compose(event, &host.platform) else {
                 return true;
             };
+            item.speak &= prefer.as_ref() == Some(&host.device_id);
             let rpc = NodeRpc::Present { item };
             let call = self
                 .nodes
@@ -506,10 +522,7 @@ impl Delivery {
         }
         let (conversation_id, turn_id) = ids(&event);
         let mut queue = self.queued();
-        // Only the latest of a conversation still matters.
-        if conversation_id.is_some() {
-            queue.retain(|queued| ids(&queued.event).0 != conversation_id);
-        }
+        queue.retain(|queued| !outdates(&event, &queued.event));
         let dropped_oldest = queue.len() >= MAX_OFFLINE_QUEUE_LEN;
         if dropped_oldest {
             queue.pop_front();
@@ -709,6 +722,12 @@ mod tests {
             reg.unregister(&self.id, self.conn_id).await;
         }
 
+        fn speaks(&self) -> bool {
+            let seen = self.seen.lock().unwrap();
+            let speaks = |seen: &Seen| matches!(seen, Seen::Shown(item) if item.speak);
+            seen.iter().any(speaks)
+        }
+
         /// The titles of what it shows, once that are `count`.
         async fn titles(&self, count: usize) -> Vec<String> {
             let shown = || -> Vec<String> {
@@ -818,8 +837,7 @@ mod tests {
             active.titles(4).await,
             ["answer 3", "answer 4", "Needs your reply", "Brief"]
         );
-        let speaks = |item: &Seen| matches!(item, Seen::Shown(item) if item.speak);
-        assert!(speaks(&asked.seen.lock().unwrap()[1]));
+        assert!(asked.speaks() && !active.speaks());
         assert!(
             local.take().is_empty(),
             "a server has no desktop of its own"
@@ -863,16 +881,24 @@ mod tests {
         // The newer answer of a conversation is the one that matters.
         router.present(completion(1, 11, 90, false));
         router.present(notice("Unimportant", Urgency::Low));
+        for body in ["first", "second"] {
+            router.present(Presentation::ScheduleNotice {
+                name: "Backup".to_string(),
+                body: body.to_string(),
+                failed: false,
+            });
+        }
         settle(&router).await;
-        assert_eq!(router.offline_queue_len(), 2);
+        assert_eq!(router.offline_queue_len(), 3);
         assert!(local.take().is_empty());
 
         let desktop = FakeDesktop::connect(&reg, &store, "node-a", false).await;
-        assert_eq!(desktop.titles(2).await, ["answer 20", "answer 11"]);
+        let caught_up = ["answer 20", "answer 11", "Backup"];
+        assert_eq!(desktop.titles(3).await, caught_up);
         desktop.report(&reg, false).await;
         router.present(notice("Later", Urgency::Normal));
-        assert_eq!(desktop.titles(3).await.last().unwrap(), "Later");
-        assert_eq!(desktop.titles(3).await.len(), 3);
+        assert_eq!(desktop.titles(4).await.last().unwrap(), "Later");
+        assert_eq!(desktop.titles(4).await.len(), 4);
         assert_eq!(router.offline_queue_len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -965,17 +991,20 @@ mod tests {
         let other = FakeDesktop::connect(&reg, &store, "node-b", false).await;
         assert_eq!(other.titles(1).await, ["answer 10"]);
         router.record_turn_origin(2, 20, Some("node-a".to_string()));
-        router.present(completion(2, 20, 1, false));
+        router.present(completion(2, 20, 1, true));
         assert_eq!(other.titles(2).await, ["answer 10", "answer 20"]);
+        assert!(!other.speaks());
 
         // Gone for good: the next one waits, and the broken one works again.
         other.disconnect(&reg).await;
-        router.present(completion(3, 30, 90, false));
+        router.record_turn_origin(3, 30, Some("node-a".to_string()));
+        router.present(completion(3, 30, 90, true));
         settle(&router).await;
         assert_eq!(router.offline_queue_len(), 1);
         broken.works.store(true, Ordering::SeqCst);
         broken.report(&reg, false).await;
         assert_eq!(broken.titles(1).await, ["answer 30"]);
+        assert!(!broken.speaks(), "too late to be spoken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

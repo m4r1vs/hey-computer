@@ -22,11 +22,15 @@ const MAX_BODY_CHARS: usize = 2_000;
 /// Whether the app is running and would show a notification.
 pub async fn available() -> bool {
     match viewer_control_socket_path() {
-        Ok(socket) => send_viewer_control_frame(&socket, &ViewerControlRequest::Ping, TIMEOUT)
-            .await
-            .is_ok(),
+        Ok(socket) => answers(&socket).await,
         Err(_) => false,
     }
+}
+
+async fn answers(socket: &Path) -> bool {
+    send_viewer_control_frame(socket, &ViewerControlRequest::Ping, TIMEOUT)
+        .await
+        .is_ok()
 }
 
 pub async fn show(item: &NodePresentation) -> Result<(), String> {
@@ -310,6 +314,18 @@ mod tests {
         let ping = ViewerControlRequest::Ping;
         let hung = send_viewer_control_frame(&hangs, &ping, Duration::from_millis(100)).await;
         assert!(hung.unwrap_err().contains("timed out"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_app_is_available_while_it_answers() {
+        let dir = temp_private_socket_dir("vc-ping");
+        let socket = dir.join("viewer.sock");
+        assert!(!answers(&socket).await);
+        let app = app(&socket, &[r#"{"ok":true}"#]);
+        assert!(answers(&socket).await);
+        assert_eq!(app.await.unwrap()[0]["type"], "ping");
+        assert!(!answers(&socket).await, "the socket file outlives the app");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

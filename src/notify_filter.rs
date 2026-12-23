@@ -2201,6 +2201,12 @@ mod tests {
         // 4-layer self-loop block.
         for self_notif in [
             IncomingNotification {
+                app_name: crate::notify::APP_NAME.to_string(),
+                summary: "Answer".to_string(),
+                body: "Hello".to_string(),
+                ..IncomingNotification::default()
+            },
+            IncomingNotification {
                 app_name: "hey-computer".to_string(),
                 summary: "Answer".to_string(),
                 body: "Hello".to_string(),
