@@ -41,8 +41,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -109,9 +109,8 @@ fun AssistantMarkdown(
         when {
             document != null -> Blocks(document.blocks, BlockPlace(), theme.body)
             // Holds the place for the moment until the first result, so that nothing jumps.
-            parsed == null && MarkdownNative.isAvailable ->
-                BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
-            else -> BasicText(parsed?.source ?: markdown, style = theme.body)
+            parsed == null -> BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
+            else -> BasicText(parsed.source, style = theme.body)
         }
     }
 }
@@ -127,11 +126,10 @@ internal fun MarkdownTree(document: MarkdownDocument, theme: MarkdownTheme, modi
 @Composable
 private fun rememberParsedMarkdown(markdown: String, streaming: Boolean): ParsedMarkdown? {
     val latest by rememberUpdatedState(markdown)
-    val isStreaming by rememberUpdatedState(streaming)
-    val parsed by produceState(remember { MarkdownDocuments.known(markdown) }) {
+    val parsed by produceState(remember { MarkdownDocuments.known(markdown) }, streaming) {
         snapshotFlow { latest }
-            .parsedAtMostEvery({ if (isStreaming) PARSE_INTERVAL_MS else 0L }) { source ->
-                MarkdownDocuments.load(source, isStreaming)
+            .parsedAtMostEvery({ if (streaming) PARSE_INTERVAL_MS else 0L }) { source ->
+                MarkdownDocuments.load(source, streaming)
             }
             .flowOn(Dispatchers.Default)
             .collect { value = it }
@@ -564,11 +562,10 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
 @Composable
 private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     val theme = LocalMarkdown.current.theme
-    Box(
     val ground = theme.strongSurface.compositeOver(theme.page)
+    Box(
         modifier
             .size(COPY_BUTTON_SIZE)
-            .clickable(role = Role.Button, onClick = onClick)
             // Hides the first line up to the edge of the block, or its rest would stand beside the icon.
             .drawBehind {
                 val height = 28.dp.toPx()
@@ -578,6 +575,7 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
                     Size(size.width, height),
                 )
             }
+            .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "Copy code" },
         contentAlignment = Alignment.Center,
     ) {
