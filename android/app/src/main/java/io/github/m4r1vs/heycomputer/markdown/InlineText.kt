@@ -150,7 +150,7 @@ internal const val LAYOUT_HYPHEN = "-\u200B"
 private const val PAD_ADVANCE = 0.6f
 
 /** Reforma has no arrows, and those Android puts in are smaller and lower than a browser's. */
-private val ARROWS = '\u2190'..'\u21FF'
+private val ARROWS = Regex("[\u2190-\u21FF]+")
 private val ARROW_STYLE = SpanStyle(fontFamily = JetBrainsMonoFontFamily)
 
 /** Distances from the baseline to the top and bottom of a line, in CSS pixels. */
@@ -230,14 +230,17 @@ private class InlineBuilder(
 
     /** White space collapses as in HTML. */
     private fun appendText(text: String) {
+        val shown = StringBuilder()
         for (char in if (uppercase) text.uppercase(Locale.ROOT) else text) {
             val isSpace = char == ' ' || char == '\n' || char == '\t' || char == '\r'
-            when {
-                char in ARROWS && !isLong -> out.withStyle(ARROW_STYLE) { append(char) }
-                !isSpace -> out.append(char)
-                !endsWithSpace -> out.append(' ')
-            }
+            if (!isSpace) shown.append(char) else if (!endsWithSpace) shown.append(' ')
             endsWithSpace = isSpace
+        }
+        val start = out.length
+        out.append(shown.toString())
+        if (isLong) return
+        for (arrows in ARROWS.findAll(shown)) {
+            out.addStyle(ARROW_STYLE, start + arrows.range.first, start + arrows.range.last + 1)
         }
     }
 

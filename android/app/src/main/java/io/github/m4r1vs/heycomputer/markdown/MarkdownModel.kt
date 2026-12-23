@@ -227,7 +227,6 @@ sealed interface MathItem {
         override val x: Float,
         override val y: Float,
         val size: Float,
-        val mirrored: Boolean = false,
     ) : MathItem
 
     @Immutable
