@@ -5995,6 +5995,16 @@ impl PlayedNode {
         .await
     }
 
+    /// The next request for the state of a task.
+    async fn status(&mut self) -> String {
+        let (rpc_id, ()) = self
+            .request("a request for the state of a task", |rpc| {
+                matches!(rpc, NodeRpc::AgentStatus { .. }).then_some(())
+            })
+            .await;
+        rpc_id
+    }
+
     /// The next cancel, with the id of the task it stops.
     async fn cancel(&mut self) -> (String, String) {
         self.request("a cancel", |rpc| match rpc {
@@ -6107,6 +6117,89 @@ async fn a_start_that_was_on_its_way_when_the_connection_ended_is_cancelled() {
     // The node may run the task: it is told to stop it when it is back.
     rig.set_timing(|timing| timing.status_poll = Duration::from_millis(100));
     let mut node = PlayedNode::connect(&rig).await;
+    let (rpc_id, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
+    node.answer(rpc_id, NodeRpcResult::Ok).await;
+    wait_forgotten(&rig, &task_id).await;
+
+    node.leave(&rig).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_that_no_longer_says_how_a_task_is_fails_it() {
+    let silence = Duration::from_millis(600);
+    let mut rig = HostAskRig::start(
+        vec![
+            repeat_host_results(),
+            yielding_turn("long job", "task slow"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    rig.set_timing(|timing| {
+        timing.status_poll = Duration::from_millis(50);
+        timing.rpc_timeout = Duration::from_millis(100);
+        timing.max_absence = silence;
+    });
+    rig.stop_node().await;
+    let mut node = PlayedNode::connect(&rig).await;
+    let hosts = rig.srv.handles.host_agents();
+
+    let (turn_id, mut client) = rig.ask("long job").await;
+    let (rpc_id, task_id) = node.start().await;
+    node.answer(
+        rpc_id,
+        NodeRpcResult::AgentStarted {
+            reused_session: false,
+        },
+    )
+    .await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+
+    // The node answers no request for the state of the task, but the task
+    // reports what it does: it is not given up, for longer than a node may
+    // be silent.
+    let until = std::time::Instant::now() + silence * 3 / 2;
+    while std::time::Instant::now() < until {
+        node.status().await;
+        node.send(WsClientFrame::HostAgentEvent {
+            task_id: task_id.clone(),
+            event: Box::new(NodeAgentEvent::Progress {
+                text: "working".to_string(),
+            }),
+        })
+        .await;
+    }
+    assert!(hosts.view(&task_id).unwrap().end.is_none());
+
+    // The same with a node that answers and reports nothing.
+    let until = std::time::Instant::now() + silence * 3 / 2;
+    while std::time::Instant::now() < until {
+        let rpc_id = node.status().await;
+        node.answer(
+            rpc_id,
+            NodeRpcResult::AgentStatus {
+                state: NodeAgentTaskState::Running { progress: None },
+            },
+        )
+        .await;
+    }
+    assert!(hosts.view(&task_id).unwrap().end.is_none());
+
+    // From here the node stays connected and says nothing.
+    let seen = turn_end(&mut client).await;
+    let block = host_block(seen.answer(), &task_id);
+    assert!(block.contains("status=\"failed\""), "{block}");
+    assert!(
+        block.contains("The host has not answered for more than"),
+        "{block}"
+    );
+
+    // Nobody waits for the task any more. The node is there and is told to
+    // stop it, until it answers.
+    let (_, cancelled) = node.cancel().await;
+    assert_eq!(cancelled, task_id);
     let (rpc_id, cancelled) = node.cancel().await;
     assert_eq!(cancelled, task_id);
     node.answer(rpc_id, NodeRpcResult::Ok).await;

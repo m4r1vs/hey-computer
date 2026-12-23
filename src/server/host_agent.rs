@@ -34,7 +34,11 @@
 //!   the connection or without a disconnect. `unknown` from the node means
 //!   that it restarted, and the task fails. A node that stays away for ten
 //!   minutes fails its tasks, and is told to stop them should it return while
-//!   they are remembered. A revoked device fails its tasks at once.
+//!   they are remembered. So does a node that is connected and leaves the
+//!   question for a task's state open for ten minutes, counted from the first
+//!   request that brought no state: a timeout, a lost connection, an error.
+//!   A state or an event of the task from the node starts that anew. A revoked
+//!   device fails its tasks at once.
 //! - The sinks for events and for link news run on the reader loop of the
 //!   node's socket, which also reads the answers to RPCs. They never wait for
 //!   an RPC; every RPC that follows from them is spawned.
@@ -81,7 +85,8 @@ pub struct HostAgentTiming {
     /// How often a connected node is asked for the state of a task. That
     /// finds the end of a task whose event was lost without a disconnect.
     pub status_poll: Duration,
-    /// A node that stays away for longer fails its tasks.
+    /// A node that stays away for longer fails its tasks, and so does one
+    /// that leaves the question for a task's state open for longer.
     pub max_absence: Duration,
     /// A task that is over, whose node still has to hear that, is forgotten
     /// after this long, as the node forgets it.
@@ -186,6 +191,9 @@ struct Task {
     rpc_in_flight: bool,
     last_rpc: Instant,
     absent_since: Option<Instant>,
+    /// When the first status request was sent that brought no state, since
+    /// the node last said something about the task.
+    unanswered_since: Option<Instant>,
 }
 
 impl Task {
@@ -340,6 +348,7 @@ impl HostAgentManager {
                     rpc_in_flight: false,
                     last_rpc: now,
                     absent_since: None,
+                    unanswered_since: None,
                 },
             );
             state
@@ -583,12 +592,20 @@ impl HostAgentManager {
             task_id: task_id.clone(),
             auth: auth.clone(),
         };
+        let asked_at = Instant::now();
         let answer = self
             .nodes
             .call_rpc(&device_id, rpc, Some(&auth), self.timing().rpc_timeout)
             .await;
         let cancelled_meanwhile = match self.state().tasks.get_mut(&task_id) {
             Some(task) => {
+                if matches!(answer, Ok(NodeRpcResult::AgentStatus { .. })) {
+                    task.unanswered_since = None;
+                } else {
+                    // Whatever came instead, the state of the task is not
+                    // known, and a task may not wait for it without end.
+                    task.unanswered_since.get_or_insert(asked_at);
+                }
                 // A cancel waits for the RPC before it: send it now.
                 task.rpc_in_flight = task.cancel_owed;
                 task.cancel_owed
@@ -625,9 +642,10 @@ impl HostAgentManager {
     pub async fn on_event(&self, device_id: &str, task_id: &str, event: NodeAgentEvent) {
         if let NodeAgentEvent::Progress { text } = &event {
             let progress = {
-                let state = self.state();
-                match state.tasks.get(task_id) {
+                let mut state = self.state();
+                match state.tasks.get_mut(task_id) {
                     Some(task) if task.device_id == device_id && task.is_unfinished() => {
+                        task.unanswered_since = None;
                         Some(HostProgress {
                             conversation_id: task.conversation_id,
                             turn_id: task.turn_id,
@@ -674,6 +692,7 @@ impl HostAgentManager {
                 return;
             }
             task.ending = true;
+            task.unanswered_since = None;
             task.started_at.elapsed()
         };
 
@@ -744,13 +763,18 @@ impl HostAgentManager {
 
     /// End the task, unless it has ended already.
     fn finish(&self, task_id: &str, end: HostTaskEnd) {
-        let mut state = self.state();
+        Self::finish_locked(&mut self.state(), task_id, end);
+    }
+
+    /// Whether this call ended the task: `false` when it had ended already
+    /// or is forgotten.
+    fn finish_locked(state: &mut State, task_id: &str, end: HostTaskEnd) -> bool {
         let Some(task) = state.tasks.get_mut(task_id) else {
-            return;
+            return false;
         };
         task.ending = false;
         if task.finished_at.is_some() {
-            return;
+            return false;
         }
         let now = Instant::now();
         let bytes = match &end {
@@ -768,6 +792,7 @@ impl HostAgentManager {
         );
         task.finished_at = Some(now);
         task.end.send_replace(Some(Arc::new(end)));
+        true
     }
 
     /// Called from the reader loop of the device's socket: returns at once.
@@ -825,10 +850,10 @@ impl HostAgentManager {
     }
 
     /// Ask for the state of running tasks, repeat owed cancels, fail the
-    /// tasks of a node that stayed away, forget what waited too long for its
-    /// node. With a device,
-    /// only its tasks are looked at, and its RPCs are sent now: it has just
-    /// come back.
+    /// tasks of a node that stayed away or left the question for their state
+    /// open, forget what waited too long for its node. With a device, only
+    /// its tasks are looked at, and its RPCs are sent now: it has just come
+    /// back.
     fn look_at_tasks(self: &Arc<Self>, returned: Option<&str>) {
         let timing = self.timing();
         let devices: Vec<String> = {
@@ -860,8 +885,9 @@ impl HostAgentManager {
 
         let now = Instant::now();
         let mut follow = Vec::new();
-        let mut lost = Vec::new();
         {
+            // A task given up, and whether its node is there to be told.
+            let mut lost: Vec<(String, bool)> = Vec::new();
             let mut state = self.state();
             let old: Vec<String> = state
                 .tasks
@@ -886,10 +912,17 @@ impl HostAgentManager {
                 if task.is_unfinished() {
                     if up {
                         task.absent_since = None;
+                        if task
+                            .unanswered_since
+                            .is_some_and(|since| now.duration_since(since) >= timing.max_absence)
+                        {
+                            lost.push((id.clone(), true));
+                            continue;
+                        }
                     } else {
                         let since = *task.absent_since.get_or_insert(now);
                         if now.duration_since(since) >= timing.max_absence {
-                            lost.push(id.clone());
+                            lost.push((id.clone(), false));
                         }
                         continue;
                     }
@@ -912,22 +945,40 @@ impl HostAgentManager {
                 task.last_rpc = now;
                 follow.push((what, id.clone(), task.device_id.clone(), task.auth.clone()));
             }
-        }
-        for task_id in lost {
-            self.finish(
-                &task_id,
-                HostTaskEnd::Failed {
-                    message: format!(
-                        "The host has been unreachable for more than {} and the task is given \
-                         up. It may still be running there.",
-                        describe(timing.max_absence)
-                    ),
-                },
-            );
-            // Should the host come back while the task is remembered, it is
-            // told to stop: nobody waits for that result any more.
-            if let Some(task) = self.state().tasks.get_mut(&task_id) {
+            for (task_id, up) in lost {
+                let message = format!(
+                    "The host has {} for more than {} and the task is given up. It may still \
+                     be running there.",
+                    if up {
+                        "not answered"
+                    } else {
+                        "been unreachable"
+                    },
+                    describe(timing.max_absence)
+                );
+                if !Self::finish_locked(&mut state, &task_id, HostTaskEnd::Failed { message }) {
+                    continue;
+                }
+                // Nobody waits for that result any more, so the host is told
+                // to stop: now when it is there, else should it come back
+                // while the task is remembered. The cancel is owed under the
+                // lock that ended the task: the turn may read the end at
+                // once, and an end that is read and owes nothing is
+                // forgotten.
+                let Some(task) = state.tasks.get_mut(&task_id) else {
+                    continue;
+                };
                 task.cancel_owed = true;
+                if up && !task.rpc_in_flight {
+                    task.rpc_in_flight = true;
+                    task.last_rpc = now;
+                    follow.push((
+                        Follow::Cancel,
+                        task_id,
+                        task.device_id.clone(),
+                        task.auth.clone(),
+                    ));
+                }
             }
         }
         for (what, task_id, device_id, auth) in follow {
