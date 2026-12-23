@@ -143,7 +143,8 @@ history, the scheduler, the messenger bridge and the coding sandboxes, and serve
 
 `nixosModules.server` (`services.hey-computer`, [`nix/nixos-server.nix`](nix/nixos-server.nix))
 sets up the service under its own user, nginx in front of both listeners, the private CA and the
-optional sandbox runner.
+optional sandbox runner. With `android.enable` it also signs the Android app on the server and
+offers it for download at `/pair`, the page behind the dashboard's QR code.
 
 A device gets its certificate once, with a single-use token:
 
