@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use pulldown_cmark::{CowStr, Event, LinkType, Tag};
+use pulldown_cmark::{CowStr, Event, LinkType, Tag, TagEnd};
 
 use crate::disarm::disarm_html;
 use crate::highlight::{escape_html, highlight_code, strip_final_newline};
@@ -72,10 +72,19 @@ fn render_markdown_inner(
             id: CowStr::Borrowed(""),
         }),
     });
+    // A table cannot scroll by itself, so one wider than the page needs a box.
+    let events = events.flat_map(|event| match event {
+        Event::Start(Tag::Table(_)) => [
+            Some(Event::Html("<div class=\"table-scroll\">".into())),
+            Some(event),
+        ],
+        Event::End(TagEnd::Table) => [Some(event), Some(Event::Html("</div>\n".into()))],
+        _ => [Some(event), None],
+    });
 
     let mut out = String::with_capacity(safe_md.len() * 2 + 64);
     out.push_str("<div class=\"markdown-content\">");
-    pulldown_cmark::html::push_html(&mut out, events);
+    pulldown_cmark::html::push_html(&mut out, events.flatten());
     out.push_str("</div>");
     out
 }

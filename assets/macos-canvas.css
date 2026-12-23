@@ -143,7 +143,7 @@ body {
   box-shadow: var(--hc-surface-highlight);
 }
 
-.markdown-content table {
+.markdown-content .table-scroll {
   background-color: var(--hc-surface-translucent-strong);
   border-color: var(--card-border);
   box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
@@ -565,7 +565,7 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
   .markdown-content .code-block,
   .callout,
   .markdown-content blockquote,
-  .markdown-content table,
+  .markdown-content .table-scroll,
   .math-display,
   .turn-error-banner,
   .turn-denied-banner {

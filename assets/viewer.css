@@ -1311,15 +1311,19 @@ pre.shiki-flexoki code {
    GFM Tables, Callouts, MathML & Disarmed Images
    ========================================================================== */
 
-.markdown-content table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
+.markdown-content .table-scroll {
   margin: 1.5rem 0;
   background-color: rgb(var(--secondary-bg-color));
   border: 1px solid var(--card-border);
   border-radius: 12px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.markdown-content table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 1.05rem;
 }
 
@@ -5692,6 +5696,10 @@ math * {
     word-break: break-word !important;
     overflow: visible !important;
     padding: 0.9rem 1rem !important;
+  }
+
+  .markdown-content .table-scroll {
+    overflow: visible !important;
   }
 
   .markdown-content a {
