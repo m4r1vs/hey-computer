@@ -1251,6 +1251,8 @@ enum DebugCommand {
     },
     /// Show an answer the way the daemon would.
     Present { text: Vec<String> },
+    /// Show one notification of each kind on this machine, to look at them.
+    Notifications,
     /// Print the OpenAPI 3.1 document of the device API (`docs/openapi.json`).
     Openapi,
     /// Act as a scripted ACP agent, for tests.
@@ -1852,6 +1854,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                         text_or_stdin(text).await?
                     };
                     debug::prompt(config, prompt_text, profile, attach).await?
+                }
+                DebugCommand::Notifications => {
+                    debug::notifications(&config).await?;
+                    true
                 }
                 DebugCommand::Present { text } => {
                     debug::present(&config, text_or_stdin(text).await?).await?;
