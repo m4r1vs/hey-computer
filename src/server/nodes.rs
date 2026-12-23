@@ -14,9 +14,10 @@ use uuid::Uuid;
 
 use crate::policy::Policy;
 use crate::protocol::{
-    Actor, DIRECT_HUMAN_CODING_TURN_ID, HostSummary, NodeCapabilities, NodeCodingEvent,
-    NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc, NodeRpcResult, PhoneClockAction,
-    PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction, PushEvent, WsServerFrame,
+    Actor, DIRECT_HUMAN_CODING_TURN_ID, HostSummary, NodeAgentEvent, NodeAgentTaskState,
+    NodeCapabilities, NodeCodingEvent, NodeErrorCode, NodeExecAuth, NodePresence, NodeRpc,
+    NodeRpcResult, PhoneClockAction, PhoneDeviceAction, PhoneNotificationAction, PhoneUiAction,
+    PushEvent, WsServerFrame,
 };
 use crate::server::auth::AuthenticatedDevice;
 use crate::store::{self, AuditOutcome, DeviceRole, Lane, NewAuditEvent, Store};
@@ -25,6 +26,14 @@ use crate::store::{self, AuditOutcome, DeviceRole, Lane, NewAuditEvent, Store};
 /// updates emitted by connected Host Nodes over `/v1/ws`.
 pub type CodingEventSink = Arc<
     dyn Fn(String, String, NodeCodingEvent) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Async callback receiving authenticated `(device_id, task_id, event)`
+/// updates about tasks of a Host Node's own agent.
+pub type HostAgentEventSink = Arc<
+    dyn Fn(String, String, NodeAgentEvent) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;
@@ -176,6 +185,7 @@ pub struct NodeRegistry {
     store: Store,
     deny_policy: Arc<Policy>,
     coding_event_sink: Arc<Mutex<Option<CodingEventSink>>>,
+    host_agent_event_sink: Arc<Mutex<Option<HostAgentEventSink>>>,
     desktop_ready: Arc<tokio::sync::Notify>,
 }
 
@@ -186,6 +196,7 @@ impl NodeRegistry {
             store,
             deny_policy: Arc::new(deny_policy.with_mandatory_node_exec_deny()),
             coding_event_sink: Arc::new(Mutex::new(None)),
+            host_agent_event_sink: Arc::new(Mutex::new(None)),
             desktop_ready: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -221,6 +232,33 @@ impl NodeRegistry {
             .clone();
         if let Some(sink) = sink {
             sink(device_id.to_string(), session_id, event).await;
+        }
+    }
+
+    /// Register the consumer of `WsClientFrame::HostAgentEvent`.
+    pub fn set_host_agent_event_sink(&self, sink: HostAgentEventSink) {
+        *self
+            .host_agent_event_sink
+            .lock()
+            .expect("host agent event sink mutex poisoned") = Some(sink);
+    }
+
+    /// Dispatch news of a Host Node's agent task. `device_id` is the
+    /// mTLS-authenticated one: a task id alone does not prove whose task it is.
+    pub async fn dispatch_host_agent_event(
+        &self,
+        device_id: &str,
+        task_id: String,
+        event: NodeAgentEvent,
+    ) {
+        let sink = self
+            .host_agent_event_sink
+            .lock()
+            .expect("host agent event sink mutex poisoned")
+            .clone();
+        match sink {
+            Some(sink) => sink(device_id.to_string(), task_id, event).await,
+            None => tracing::debug!("dropping a host agent event from {device_id}: no consumer"),
         }
     }
 
@@ -686,6 +724,18 @@ impl NodeRegistry {
                 meta["exists"] = serde_json::json!(exists);
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
+            Ok(NodeRpcResult::AgentStarted { reused_session }) => {
+                meta["reused_session"] = serde_json::json!(reused_session);
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
+            Ok(NodeRpcResult::AgentStatus { state }) => {
+                meta["state"] = serde_json::json!(match state {
+                    NodeAgentTaskState::Running { .. } => "running",
+                    NodeAgentTaskState::Finished { .. } => "finished",
+                    NodeAgentTaskState::Unknown => "unknown",
+                });
+                (AuditOutcome::Ok, format!("{event_type} ok"))
+            }
             Ok(NodeRpcResult::PhoneJson { data }) => {
                 meta["payload_bytes"] =
                     serde_json::json!(serde_json::to_string(data).map_or(0, |s| s.len()));
@@ -1142,6 +1192,9 @@ fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
         | NodeRpc::CodingHandback { auth, .. }
         | NodeRpc::CodingStop { auth, .. }
         | NodeRpc::CodingOutput { auth, .. }
+        | NodeRpc::AgentStart { auth, .. }
+        | NodeRpc::AgentCancel { auth, .. }
+        | NodeRpc::AgentStatus { auth, .. }
         | NodeRpc::PhoneClock { auth, .. }
         | NodeRpc::PhoneDevice { auth, .. }
         | NodeRpc::PhoneNotifications { auth, .. }
@@ -1177,9 +1230,15 @@ enum RequiredAuth {
 
 fn rpc_required_auth(rpc: &NodeRpc) -> RequiredAuth {
     match rpc {
-        NodeRpc::Exec { .. } | NodeRpc::ReadFile { .. } | NodeRpc::WriteFile { .. } => {
-            RequiredAuth::HumanExec
-        }
+        // The check looks at the auth's shape, not at whether its turn still
+        // runs: a host agent task outlives the turn that started it, and its
+        // cancel and status carry that same auth.
+        NodeRpc::Exec { .. }
+        | NodeRpc::ReadFile { .. }
+        | NodeRpc::WriteFile { .. }
+        | NodeRpc::AgentStart { .. }
+        | NodeRpc::AgentCancel { .. }
+        | NodeRpc::AgentStatus { .. } => RequiredAuth::HumanExec,
         NodeRpc::ClipboardCopy { .. }
         | NodeRpc::OpenUrl { .. }
         | NodeRpc::OpenViewer { .. }
@@ -1222,6 +1281,9 @@ fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
         NodeRpc::CodingOutput { .. } => "node.coding_output",
         NodeRpc::CodingDiscover { .. } => "node.coding_discover",
         NodeRpc::CodingCheckRepo { .. } => "node.coding_check_repo",
+        NodeRpc::AgentStart { .. } => "node.agent_start",
+        NodeRpc::AgentCancel { .. } => "node.agent_cancel",
+        NodeRpc::AgentStatus { .. } => "node.agent_status",
         NodeRpc::PhoneClock { .. } => "node.phone_clock",
         NodeRpc::PhoneDevice { .. } => "node.phone_device",
         NodeRpc::PhoneNotifications { .. } => "node.phone_notifications",
@@ -1249,6 +1311,9 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
         | NodeRpc::CodingOutput { .. }
         | NodeRpc::CodingDiscover { .. }
         | NodeRpc::CodingCheckRepo { .. } => caps.coding,
+        NodeRpc::AgentStart { .. } | NodeRpc::AgentCancel { .. } | NodeRpc::AgentStatus { .. } => {
+            caps.agent
+        }
         NodeRpc::PhoneClock { action, .. } => {
             caps.phone_clock
                 && (!matches!(action, PhoneClockAction::Stopwatch { .. }) || caps.phone_ui)
@@ -1369,6 +1434,25 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
             "has_path": path.is_some(),
             "has_repo_slug": repo_slug.is_some(),
         }),
+        NodeRpc::AgentStart {
+            task_id,
+            conversation_id,
+            prompt,
+            cwd,
+            profile,
+            new_session,
+            ..
+        } => serde_json::json!({
+            "task_id": task_id,
+            "conversation_id": conversation_id,
+            "prompt_bytes": prompt.len(),
+            "has_cwd": cwd.is_some(),
+            "has_profile": profile.is_some(),
+            "new_session": new_session,
+        }),
+        NodeRpc::AgentCancel { task_id, .. } | NodeRpc::AgentStatus { task_id, .. } => {
+            serde_json::json!({ "task_id": task_id })
+        }
         NodeRpc::PhoneClock { action, .. } => match action {
             PhoneClockAction::SetAlarm { .. } => serde_json::json!({ "op": "set_alarm" }),
             PhoneClockAction::DismissAlarm { .. } => serde_json::json!({ "op": "dismiss_alarm" }),
@@ -1604,6 +1688,7 @@ mod tests {
             phone_notify: false,
             file_read: true,
             file_write: true,
+            agent: true,
         }
     }
 
@@ -1999,6 +2084,7 @@ mod tests {
             phone_notify: true,
             file_read: true,
             file_write: true,
+            agent: true,
         };
         reg.update_presence(
             "mob-a",

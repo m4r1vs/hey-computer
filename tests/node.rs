@@ -21,10 +21,10 @@ use hey_computer::node::handlers::{BoxFuture, NodePlatform};
 use hey_computer::node::{self, NodeHandle};
 use hey_computer::present::{Presentation, Presenter, Recorder};
 use hey_computer::protocol::{
-    Actor, Attachment, AttachmentKind, Base64Data, MAX_HOST_FILE_BYTES, NodeCapabilities,
-    NodeErrorCode, NodeExecAuth, NodePresence, NodePresentation, NodePresentationKind, NodeRpc,
-    NodeRpcResult, NodeUrgency, OriginContext, PushEvent, QuestionKind, Reply, Request,
-    WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame,
+    Actor, Attachment, AttachmentKind, Base64Data, MAX_HOST_FILE_BYTES, NodeAgentEvent,
+    NodeAgentTaskState, NodeCapabilities, NodeErrorCode, NodeExecAuth, NodePresence,
+    NodePresentation, NodePresentationKind, NodeRpc, NodeRpcResult, NodeUrgency, OriginContext,
+    PushEvent, QuestionKind, Reply, Request, WS_PROTOCOL_VERSION, WsClientFrame, WsServerFrame,
 };
 use hey_computer::server::ServerHandles;
 use hey_computer::server::ca::generate_self_signed_server_cert;
@@ -106,6 +106,7 @@ impl MockPlatform {
                     phone_notify: false,
                     file_read: true,
                     file_write: true,
+                    agent: true,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),
@@ -2605,6 +2606,7 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
                 phone_notify: true,
                 file_read: true,
                 file_write: true,
+                agent: true,
             },
         },
     };
@@ -2662,8 +2664,17 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
         other => panic!("expected HostList, got {other:?}"),
     }
 
-    // Mobile MUST receive Error for DismissEvent and CodingEvent.
+    // Mobile MUST receive Error for DismissEvent, CodingEvent and HostAgentEvent.
+    let (agent_events, mut agent_event_rx) = tokio::sync::mpsc::unbounded_channel();
+    reg.set_host_agent_event_sink(Arc::new(move |device_id, _, _| {
+        let _ = agent_events.send(device_id);
+        Box::pin(async {})
+    }));
     for forbidden in [
+        WsClientFrame::HostAgentEvent {
+            task_id: "t-1".to_string(),
+            event: Box::new(NodeAgentEvent::Cancelled),
+        },
         WsClientFrame::DismissEvent {
             conversation_id: 1,
             turn_id: None,
@@ -2693,6 +2704,7 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
             "expected host_node role rejection, got {reply:?}"
         );
     }
+    assert!(agent_event_rx.try_recv().is_err());
 
     // Without a desktop these wait for one. They must never go to a phone that did not ask.
     let local_rec = Arc::new(Recorder::default());
@@ -3802,6 +3814,308 @@ async fn frames_above_16_mib_pass_in_both_directions() {
         matches!(&reply, Reply::Error { message } if message.contains("local daemon socket")),
         "got {reply:?}"
     );
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
+/// A node whose own agent is the mock. The mock's log is `node-agent.log`.
+fn node_agent_config(srv: &ServerHarness, cert_dir: &Path, script: &serde_json::Value) -> Config {
+    let script_path = srv.dir.join("node-agent.json");
+    std::fs::write(&script_path, script.to_string()).unwrap();
+    let mut cfg = node_config(srv, cert_dir, &srv.dir.join("node-a.sock"));
+    cfg.state_dir = srv.dir.join("node-state");
+    cfg.node.agent.enabled = true;
+    cfg.agent.command = [
+        env!("CARGO_BIN_EXE_hey-computer"),
+        "debug",
+        "mock-agent",
+        script_path.to_str().unwrap(),
+        "--log",
+        srv.dir.join("node-agent.log").to_str().unwrap(),
+        "--gemini-dir",
+        "{agent_dir}",
+    ]
+    .map(String::from)
+    .to_vec();
+    cfg
+}
+
+fn agent_start(task_id: &str, prompt: &str, auth: &NodeExecAuth) -> NodeRpc {
+    NodeRpc::AgentStart {
+        task_id: task_id.to_string(),
+        conversation_id: auth.conversation_id,
+        prompt: prompt.to_string(),
+        cwd: None,
+        profile: None,
+        new_session: false,
+        auth: auth.clone(),
+    }
+}
+
+/// Start, news, status and cancel over mTLS, and a result that outlives the
+/// connection it was made on.
+#[tokio::test]
+async fn host_agent_tasks_report_over_mtls_and_results_survive_a_reconnect() {
+    let srv = ServerHarness::start().await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let script = serde_json::json!({
+        "advertise_system_prompt_append": true,
+        "turns": [
+            {"match": "PROMPT_CANARY quick", "steps": [{"chunk": "RESULT_CANARY quick"}]},
+            {"match": "PROMPT_CANARY slow", "steps": [
+                {"sleep_ms": 700}, {"chunk": "RESULT_CANARY slow"}
+            ]},
+            {"match": "PROMPT_CANARY hang", "steps": ["hang"]}
+        ],
+        "default": ["echo"]
+    });
+    let cfg_a = node_agent_config(&srv, &cert_a, &script);
+    let (mut handle_a, sd_a, task_a) =
+        start_node(cfg_a, None, Arc::new(MockPlatform::new("lab", None))).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let reg = srv.handles.node_registry();
+    assert!(reg.resolve_host("node-a").unwrap().capabilities.agent);
+    // No turn has this id any more: the check is about the auth's shape, so a
+    // task can be asked for and cancelled after its turn.
+    let auth = NodeExecAuth {
+        turn_id: 987_654,
+        ..human_turn_auth()
+    };
+    let call = async |rpc: NodeRpc| {
+        reg.call_rpc("node-a", rpc, Some(&auth), Duration::from_secs(10))
+            .await
+            .unwrap()
+    };
+    let status = async |task_id: &str| match call(NodeRpc::AgentStatus {
+        task_id: task_id.to_string(),
+        auth: auth.clone(),
+    })
+    .await
+    {
+        NodeRpcResult::AgentStatus { state } => state,
+        other => panic!("expected AgentStatus, got {other:?}"),
+    };
+
+    // Without a consumer the news is dropped, and the result is still there.
+    let started = call(agent_start("t-1", "PROMPT_CANARY quick", &auth)).await;
+    assert_eq!(
+        started,
+        NodeRpcResult::AgentStarted {
+            reused_session: false
+        }
+    );
+    let wait_finished = async |task_id: &str| {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let NodeAgentTaskState::Finished { event } = status(task_id).await {
+                    break *event;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the task did not finish")
+    };
+    let first = wait_finished("t-1").await;
+    assert!(
+        matches!(&first, NodeAgentEvent::Completed { text, .. } if text == "RESULT_CANARY quick"),
+        "{first:?}"
+    );
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    reg.set_host_agent_event_sink(Arc::new(move |device_id, task_id, event| {
+        let _ = events_tx.send((device_id, task_id, event));
+        Box::pin(async {})
+    }));
+    let started = call(agent_start("t-2", "PROMPT_CANARY quick", &auth)).await;
+    assert_eq!(
+        started,
+        NodeRpcResult::AgentStarted {
+            reused_session: true
+        }
+    );
+    let (device_id, task_id, event) = tokio::time::timeout(Duration::from_secs(15), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((device_id, task_id.as_str()), (dev_a.clone(), "t-2"));
+    assert!(
+        matches!(event, NodeAgentEvent::Completed { .. }),
+        "{event:?}"
+    );
+
+    call(agent_start("t-3", "PROMPT_CANARY hang", &auth)).await;
+    let cancelled = call(NodeRpc::AgentCancel {
+        task_id: "t-3".to_string(),
+        auth: auth.clone(),
+    })
+    .await;
+    assert_eq!(cancelled, NodeRpcResult::Ok);
+    assert_eq!(wait_finished("t-3").await, NodeAgentEvent::Cancelled);
+
+    // A second connection with the node's certificate throws the node out
+    // while its task runs. It comes back and still knows the result.
+    call(agent_start("t-4", "PROMPT_CANARY slow", &auth)).await;
+    let client = RemoteClient::new(&srv.api_url, &cert_a, Some(&srv.server_ca_cert)).unwrap();
+    let (mut intruder, _) = tokio_tungstenite::connect_async_tls_with_config(
+        client.ws_url().into_client_request().unwrap(),
+        None,
+        false,
+        Some(Connector::Rustls(client.tls_config())),
+    )
+    .await
+    .unwrap();
+    // The node's return closes it in turn.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(_)) = intruder.next().await {}
+    })
+    .await
+    .expect("the node did not come back");
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+    let slow = wait_finished("t-4").await;
+    assert!(
+        matches!(&slow, NodeAgentEvent::Completed { text, .. } if text == "RESULT_CANARY slow"),
+        "{slow:?}"
+    );
+    assert_eq!(status("t-unknown").await, NodeAgentTaskState::Unknown);
+
+    let audits = store::list_audit_events(&srv.state_dir, 200).unwrap();
+    for event_type in ["node.agent_start", "node.agent_cancel", "node.agent_status"] {
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.event_type == event_type && a.outcome == AuditOutcome::Ok),
+            "{event_type}"
+        );
+    }
+    let dumped = serde_json::to_string(&audits).unwrap();
+    assert!(dumped.contains("t-4") && !dumped.contains("CANARY"));
+
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn host_agent_rpcs_are_refused_by_server_and_node_without_a_human_turn() {
+    use hey_computer::node::agent::NodeAgentPool;
+    use hey_computer::node::handlers::{dispatch_node_rpc, dispatch_node_rpc_with_pools};
+    use hey_computer::policy::Policy;
+
+    let srv = ServerHarness::start().await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let cfg_a = node_agent_config(&srv, &cert_a, &serde_json::json!({"default": ["echo"]}));
+    let platform = Arc::new(MockPlatform::new("lab", None));
+    let (mut handle_a, sd_a, task_a) = start_node(
+        cfg_a.clone(),
+        None,
+        Arc::clone(&platform) as Arc<dyn NodePlatform>,
+    )
+    .await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let reg = srv.handles.node_registry();
+    let pool = Arc::new(NodeAgentPool::new(cfg_a.clone()));
+    let policy = Policy::new(&[]);
+    let human = human_turn_auth();
+    let all_rpcs = |auth: &NodeExecAuth| {
+        let task_id = "t-1".to_string();
+        [
+            agent_start("t-1", "PROMPT_CANARY", auth),
+            NodeRpc::AgentCancel {
+                task_id: task_id.clone(),
+                auth: auth.clone(),
+            },
+            NodeRpc::AgentStatus {
+                task_id,
+                auth: auth.clone(),
+            },
+        ]
+    };
+    for bad in [
+        NodeExecAuth {
+            actor: Actor::Automated,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Automated,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Restricted,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            lane: Lane::Caller,
+            ..human.clone()
+        },
+        NodeExecAuth {
+            turn_id: 0,
+            ..human.clone()
+        },
+        NodeExecAuth::direct_human_coding(),
+    ] {
+        for rpc in all_rpcs(&bad) {
+            // A good context does not excuse what the RPC itself says.
+            for context in [&bad, &human] {
+                let refused = reg
+                    .call_rpc("node-a", rpc.clone(), Some(context), Duration::from_secs(5))
+                    .await;
+                assert_eq!(refused.unwrap_err(), NodeErrorCode::UnauthorizedLane);
+            }
+            let on_node = dispatch_node_rpc_with_pools(
+                platform.as_ref(),
+                None,
+                Some(&pool),
+                rpc,
+                &cfg_a,
+                &policy,
+                &dev_a,
+            )
+            .await;
+            assert_rpc_error(Ok(on_node), NodeErrorCode::UnauthorizedLane);
+        }
+    }
+    assert!(!srv.dir.join("node-agent.log").exists());
+    for rpc in all_rpcs(&human) {
+        let without_pool = dispatch_node_rpc(platform.as_ref(), rpc, &cfg_a, &policy, &dev_a).await;
+        assert_rpc_error(Ok(without_pool), NodeErrorCode::UnsupportedCapability);
+    }
+
+    // A node without the agent does not offer it, whatever its platform says.
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    assert!(platform.presence.lock().unwrap().capabilities.agent);
+    let mut disabled = cfg_a;
+    disabled.node.agent.enabled = false;
+    let (mut handle_a, sd_a, task_a) = start_node(disabled, None, platform).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+    assert!(!reg.resolve_host("node-a").unwrap().capabilities.agent);
+    for rpc in all_rpcs(&human) {
+        let refused = reg
+            .call_rpc("node-a", rpc, Some(&human), Duration::from_secs(5))
+            .await;
+        assert_eq!(refused.unwrap_err(), NodeErrorCode::UnsupportedCapability);
+    }
+
+    let audits = store::list_audit_events(&srv.state_dir, 200).unwrap();
+    for event_type in ["node.agent_start", "node.agent_cancel", "node.agent_status"] {
+        let denied = audits
+            .iter()
+            .filter(|a| a.event_type == event_type && a.outcome == AuditOutcome::Denied)
+            .count();
+        assert!(denied >= 12, "{event_type}: {denied}");
+    }
+    assert!(!serde_json::to_string(&audits).unwrap().contains("CANARY"));
 
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();

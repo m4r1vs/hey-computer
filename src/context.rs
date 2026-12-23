@@ -3771,6 +3771,7 @@ fi
                     phone_notify: false,
                     file_read: true,
                     file_write: true,
+                    agent: true,
                 },
                 last_seen_at_ms: 1_700_000_000_000,
             })

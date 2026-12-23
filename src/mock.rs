@@ -112,6 +112,9 @@ pub enum Step {
         /// (defaults to `"pending"`; set `"in_progress"` to replicate `agy acp`).
         #[serde(default)]
         initial_status: Option<String>,
+        /// The tool's name instead of the one that goes with `kind`.
+        #[serde(default)]
+        tool: Option<String>,
         /// When true, continue to subsequent steps after `reject_once` so tests
         /// can verify assistant recovery after a denied tool call.
         #[serde(default)]
@@ -895,6 +898,7 @@ impl Mock {
                     server,
                     arguments,
                     initial_status,
+                    tool,
                     continue_on_deny,
                 } => {
                     // Derive toolCallId and JSON-RPC id from a single atomic increment so
@@ -923,7 +927,7 @@ impl Mock {
                     let tool = json!({
                         "sessionUpdate": "tool_call",
                         "toolCallId": call,
-                        "name": tool_name,
+                        "name": tool.as_deref().unwrap_or(tool_name),
                         "args": input,
                         "status": initial_status.as_deref().unwrap_or("pending"),
                         "kind": kind,

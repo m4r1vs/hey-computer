@@ -71,6 +71,9 @@ pub const MAX_PROMPT_TEXT_BYTES: usize = 256 * 1024;
 /// The host node, the server and `mcp-hosts` each check it.
 pub const MAX_HOST_FILE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Largest final message of a node's agent ([`NodeAgentEvent::Completed`]).
+pub const MAX_HOST_AGENT_RESULT_BYTES: usize = 1024 * 1024;
+
 // A file travels as base64 in one line or frame, next to a path and its auth.
 const _: () = assert!(base64_len(MAX_HOST_FILE_BYTES) + 64 * 1024 < MAX_REQUEST_LINE);
 
@@ -1570,6 +1573,9 @@ pub struct NodeCapabilities {
     pub file_read: bool,
     #[serde(default)]
     pub file_write: bool,
+    /// The node runs its own agent for tasks from the server.
+    #[serde(default)]
+    pub agent: bool,
 }
 
 impl NodeCapabilities {
@@ -1593,6 +1599,7 @@ impl NodeCapabilities {
             (self.phone_notify, "phone_notify"),
             (self.file_read, "file_read"),
             (self.file_write, "file_write"),
+            (self.agent, "agent"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1627,6 +1634,7 @@ impl NodeCapabilities {
                 "phone_notify" => caps.phone_notify = true,
                 "file_read" => caps.file_read = true,
                 "file_write" => caps.file_write = true,
+                "agent" => caps.agent = true,
                 _ => {}
             }
         }
@@ -1652,6 +1660,7 @@ impl NodeCapabilities {
             phone_notify: self.phone_notify && other.phone_notify,
             file_read: self.file_read && other.file_read,
             file_write: self.file_write && other.file_write,
+            agent: self.agent && other.agent,
         }
     }
 
@@ -1675,6 +1684,7 @@ impl NodeCapabilities {
                 phone_notify: false,
                 file_read: true,
                 file_write: true,
+                agent: true,
             },
             crate::store::DeviceRole::Mobile => Self {
                 clipboard_copy: true,
@@ -1703,9 +1713,9 @@ pub struct NodePresence {
     pub capabilities: NodeCapabilities,
 }
 
-/// Execution provenance carried by privileged [`NodeRpc::Exec`], file and
-/// mutating `NodeRpc::Coding*` calls so both the server and host node can independently
-/// enforce `SEC-4`.
+/// Execution provenance carried by privileged [`NodeRpc::Exec`], file,
+/// `NodeRpc::Agent*` and mutating `NodeRpc::Coding*` calls so both the server
+/// and host node can independently enforce `SEC-4`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeExecAuth {
@@ -2267,6 +2277,39 @@ pub enum NodeRpc {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_slug: Option<String>,
     },
+    /// Give the node's own agent a task. The answer comes once the task is
+    /// accepted; what becomes of it follows as [`WsClientFrame::HostAgentEvent`],
+    /// whose first ones may overtake the answer.
+    AgentStart {
+        /// Chosen by the server, 1 to 64 of `[A-Za-z0-9_-]`. An id the node
+        /// still knows is refused, so that a repeated request cannot run a
+        /// task twice.
+        task_id: String,
+        /// Tasks of one conversation continue one session of the node's agent.
+        conversation_id: u64,
+        prompt: String,
+        /// Absolute or `~/`, on the node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// One of the node's own profiles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// Forget the conversation's session and start another.
+        #[serde(default)]
+        new_session: bool,
+        auth: NodeExecAuth,
+    },
+    /// Stop a task. Also `Ok` for one that is finished or unknown.
+    AgentCancel {
+        task_id: String,
+        auth: NodeExecAuth,
+    },
+    /// What became of a task. The server asks after a reconnect: the node does
+    /// not send again an event that was lost with the connection.
+    AgentStatus {
+        task_id: String,
+        auth: NodeExecAuth,
+    },
     PhoneClock {
         action: PhoneClockAction,
         auth: NodeExecAuth,
@@ -2347,6 +2390,13 @@ pub enum NodeRpcResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_cwd: Option<String>,
     },
+    AgentStarted {
+        /// Whether the agent still knows the earlier tasks of the conversation.
+        reused_session: bool,
+    },
+    AgentStatus {
+        state: NodeAgentTaskState,
+    },
     PhoneJson {
         data: serde_json::Value,
     },
@@ -2362,6 +2412,45 @@ pub enum NodeRpcResult {
         code: NodeErrorCode,
         message: String,
     },
+}
+
+/// What the node's agent reports about a task. Every kind but `Progress` is
+/// final and comes once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeAgentEvent {
+    /// What the agent is doing, for display.
+    Progress {
+        text: String,
+    },
+    Completed {
+        /// The agent's last message, at most [`MAX_HOST_AGENT_RESULT_BYTES`].
+        text: String,
+        /// `text` was longer than that and is cut.
+        #[serde(default)]
+        truncated: bool,
+        duration_ms: u64,
+    },
+    Failed {
+        message: String,
+    },
+    Cancelled,
+}
+
+/// Answer to [`NodeRpc::AgentStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeAgentTaskState {
+    Running {
+        /// The text of the last `Progress`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
+    },
+    /// `event` is the final one, never `Progress`.
+    Finished { event: Box<NodeAgentEvent> },
+    /// Never started here, older than the node keeps results, or lost when the
+    /// node restarted.
+    Unknown,
 }
 
 /// Asynchronous lifecycle event emitted by a Host Node's coding driver pool
@@ -2486,6 +2575,11 @@ pub enum WsClientFrame {
     CodingEvent {
         session_id: String,
         event: Box<NodeCodingEvent>,
+    },
+    /// From a host node: news of a task started with [`NodeRpc::AgentStart`].
+    HostAgentEvent {
+        task_id: String,
+        event: Box<NodeAgentEvent>,
     },
 }
 
@@ -3687,6 +3781,23 @@ mod tests {
                 mode: Some(0o600),
                 auth: NodeExecAuth::direct_human_coding(),
             },
+            NodeRpc::AgentStart {
+                task_id: "t-1".to_string(),
+                conversation_id: 7,
+                prompt: "run the tests".to_string(),
+                cwd: Some("~/project".to_string()),
+                profile: Some("deep".to_string()),
+                new_session: true,
+                auth: NodeExecAuth::direct_human_coding(),
+            },
+            NodeRpc::AgentCancel {
+                task_id: "t-1".to_string(),
+                auth: NodeExecAuth::direct_human_coding(),
+            },
+            NodeRpc::AgentStatus {
+                task_id: "t-1".to_string(),
+                auth: NodeExecAuth::direct_human_coding(),
+            },
         ];
         for rpc in &rpcs {
             let encoded = serde_json::to_string(rpc).unwrap();
@@ -4142,6 +4253,47 @@ mod tests {
             },
             NodeCodingEvent::Stopped { conv_id: None },
         ];
+        for event in [
+            NodeAgentEvent::Progress {
+                text: "cargo test".to_string(),
+            },
+            NodeAgentEvent::Completed {
+                text: "All tests pass.".to_string(),
+                truncated: true,
+                duration_ms: 12,
+            },
+            NodeAgentEvent::Failed {
+                message: "timeout".to_string(),
+            },
+            NodeAgentEvent::Cancelled,
+        ] {
+            let frame = WsClientFrame::HostAgentEvent {
+                task_id: "t-1".to_string(),
+                event: Box::new(event.clone()),
+            };
+            let encoded = serde_json::to_string(&frame).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WsClientFrame>(&encoded).unwrap(),
+                frame
+            );
+            for state in [
+                NodeAgentTaskState::Finished {
+                    event: Box::new(event),
+                },
+                NodeAgentTaskState::Running {
+                    progress: Some("cargo test".to_string()),
+                },
+                NodeAgentTaskState::Unknown,
+            ] {
+                let result = NodeRpcResult::AgentStatus { state };
+                let encoded = serde_json::to_string(&result).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
+                    result
+                );
+            }
+        }
+
         for ev in coding_events {
             let frame = WsClientFrame::CodingEvent {
                 session_id: "cs-1".to_string(),
@@ -4174,6 +4326,7 @@ mod tests {
         assert!(!mobile.coding);
         assert!(!mobile.file_read);
         assert!(!mobile.file_write);
+        assert!(!mobile.agent);
 
         let host = NodeCapabilities::allowed_for_role(crate::store::DeviceRole::HostNode);
         assert!(host.exec);
@@ -4181,11 +4334,12 @@ mod tests {
         assert!(host.present);
         assert!(host.file_read);
         assert!(host.file_write);
+        assert!(host.agent);
         assert_eq!(NodeCapabilities::from_names(host.to_names()), host);
 
         // A node older than a capability does not send it.
         let older: NodeCapabilities = serde_json::from_str(r#"{"exec":true}"#).unwrap();
-        assert!(older.exec && !older.file_read && !older.file_write);
+        assert!(older.exec && !older.file_read && !older.file_write && !older.agent);
         assert!(!host.phone_clock);
         assert!(!host.phone_device);
         assert!(!host.phone_notifications);

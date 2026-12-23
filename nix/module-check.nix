@@ -17,6 +17,7 @@
   stubPiper = pkgs.writeShellScriptBin "piper" ''cat >/dev/null'';
   stubTts = pkgs.writeShellScriptBin "hey-computer-tts" ''cat >/dev/null'';
   stubFfmpeg = pkgs.writeShellScriptBin "ffmpeg" ''cat'';
+  stubAgy = pkgs.writeShellScriptBin "agy" ''echo "agy stub: $*"'';
   stubBridge = pkgs.writeShellScriptBin "hey-computer-bridge" ''echo "bridge stub: $*"'';
   stubGoogleWorkspace = pkgs.writeShellScriptBin "workspace-mcp" ''echo "workspace-mcp stub: $*"'';
 
@@ -478,6 +479,33 @@
     node.capabilities.fileWrite = false;
   };
 
+  # As on a workstation where `agy` comes from elsewhere on the PATH.
+  nodeWithAgent = evaluate {
+    mode = "node";
+    agent.package = null;
+    skills.enable = false;
+    ytDlp.enable = false;
+    systemPath = ["/run/current-system/sw/bin"];
+    node.agent = {
+      enable = true;
+      maxTurnSecs = 300;
+    };
+  };
+
+  nodeWithAgentPackage = evaluate {
+    mode = "node";
+    agent.package = null;
+    node.agent = {
+      enable = true;
+      package = stubAgy;
+      skills = [];
+    };
+  };
+
+  daemonWithNodeAgent = evaluate {
+    node.agent.enable = true;
+  };
+
   nodeWithBridge = evaluate {
     mode = "node";
     messengerBridge = {
@@ -875,6 +903,35 @@
   "Linux mode = node must emit hey-computer-node.service (NoNewPrivileges), omit daemon/bridge services, keep TTS, and lower [client]/[node]";
   assert lib.assertMsg ((settingsOf nodeFileCapsOnly).node.capabilities == {file_write = false;})
   "node.capabilities.fileWrite must render without any other node option";
+  assert lib.assertMsg (
+    failedAssertionsOf nodeWithAgent
+    == []
+    && (settingsOf nodeWithAgent).node.agent.enabled == true
+    && (settingsOf nodeWithAgent).node.agent.max_turn_secs == 300
+    && !((settingsOf nodeWithAgent).node.agent ? warm_sessions)
+    && !((settingsOf nodeWithAgent).instructions ? skills)
+    && (let
+      names = map baseNameOf (settingsOf nodeWithAgent).node.agent.skills;
+    in
+      lib.elem "hyprland-desktop" names
+      && lib.elem "tmux" names
+      && !(lib.elem "yt-dlp" names)
+      && lib.intersectLists names ["recall" "schedule" "day-plan" "projects" "coding" "messenger"] == [])
+  )
+  "node.agent must render without agent.package and skills.enable, with the workstation's skills only";
+  assert lib.assertMsg (
+    failedAssertionsOf nodeWithAgentPackage
+    == []
+    && !((settingsOf nodeWithAgentPackage).node.agent ? skills)
+  )
+  "node.agent.skills = [] must render no skills";
+  assert lib.assertMsg (
+    !((settingsOf linuxNode).node ? agent)
+    && !((settingsOf bare) ? node)
+  )
+  "node.agent must not render unless it is set";
+  assert lib.assertMsg (!(builtins.tryEval daemonWithNodeAgent.programs.hey-computer.settings).success)
+  "node.agent.enable without mode = node must fail its assertion";
   assert lib.assertMsg (!(builtins.tryEval nodeWithBridge.programs.hey-computer.settings).success)
   "mode = node with messengerBridge.enable = true must fail SEC-9 / AC-5 assertion";
   # Darwin mode = "node" launchd assertions
@@ -905,7 +962,9 @@
   )
   "Darwin mode = node must configure launchd.agents.hey-computer-node and macOS defaults cleanly"; true;
 
+  nodeAgentConfig = nodeWithAgent.xdg.configFile."hey-computer/config.toml".source;
   linuxNodeConfig = linuxNode.xdg.configFile."hey-computer/config.toml".source;
+  nodeAgentPackageUnit = nodeWithAgentPackage.xdg.configFile."systemd/user/hey-computer-node.service".source;
   linuxNodeUnit = linuxNode.xdg.configFile."systemd/user/hey-computer-node.service".source;
   darwinNodeToml = (pkgs.formats.toml {}).generate "hey-computer-darwin-node.toml" (settingsOf darwinNode);
 
@@ -1042,8 +1101,13 @@ in
       # Host Node (Linux + Darwin TOML) configs and Linux systemd unit.
       $hc --config ${linuxNodeConfig} debug config > /dev/null
       $hc --config ${darwinNodeToml} debug config > /dev/null
+      $hc --config ${nodeAgentConfig} debug config | grep -q 'max_turn_secs = 300'
+      for skill in $(sed -n '/^\[node.agent\]/,/^\[/p' ${nodeAgentConfig} | grep -o '/nix/store/[^"]*/skills/[^"]*'); do
+        test -f "$skill/SKILL.md" || { echo "missing $skill" >&2; exit 1; }
+      done
       grep -qx 'NoNewPrivileges=true' ${linuxNodeUnit}
       grep -q -- '--config .* node$' ${linuxNodeUnit}
       grep -q 'desktop-context' ${linuxNodeUnit}
+      grep '^Environment=PATH=' ${nodeAgentPackageUnit} | grep -q '${stubAgy}/bin' || { echo "agy is not on the node service's PATH" >&2; exit 1; }
       touch $out
     ''

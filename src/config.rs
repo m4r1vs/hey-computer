@@ -104,7 +104,8 @@ impl Default for NodeCapabilitiesConfig {
 impl NodeCapabilitiesConfig {
     /// Convert config flags to wire [`crate::protocol::NodeCapabilities`].
     /// When `allow_exec` is `false`, `exec`, `file_read` and `file_write` are
-    /// forced disabled.
+    /// forced disabled. `agent` stays off here: it also depends on the agent's
+    /// program being installed, which `node::agent` finds out.
     pub fn to_wire(&self, allow_exec: bool) -> crate::protocol::NodeCapabilities {
         crate::protocol::NodeCapabilities {
             gather_context: self.gather_context,
@@ -123,7 +124,74 @@ impl NodeCapabilitiesConfig {
             phone_notify: false,
             file_read: self.file_read && allow_exec,
             file_write: self.file_write && allow_exec,
+            agent: false,
         }
+    }
+}
+
+/// The node's own agent (`[node.agent]`), which runs tasks for the central
+/// server. Its command, settings, model and profiles are those of `[agent]` and
+/// `[profiles]` in this node's configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeAgentConfig {
+    /// Let the server give tasks to an agent on this node. It works with this
+    /// user's rights and login. Also needs `node.allow_exec`: the agent runs
+    /// commands.
+    pub enabled: bool,
+    /// Skill directories for this agent, like `instructions.skills`, which it
+    /// does not read.
+    pub skills: Vec<PathBuf>,
+    /// How many sessions stay open, one per conversation on the server
+    /// (`1..=64`). Beyond that the idle one unused for longest is closed. Sessions
+    /// with a running task count too, so keep this above `max_concurrent`, or a
+    /// conversation loses its context as soon as its task ends.
+    pub warm_sessions: usize,
+    /// Close a session after this many seconds without a task (`1..=86_400`).
+    pub warm_ttl_secs: u64,
+    /// Stop the agent after this many seconds without a task (`1..=86_400`).
+    pub idle_timeout_secs: u64,
+    /// How many tasks may run at once (`1..=16`). Another one is refused.
+    pub max_concurrent: usize,
+    /// Stop a task that takes longer than this many seconds (`1..=86_400`).
+    pub max_turn_secs: u64,
+}
+
+impl Default for NodeAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skills: Vec::new(),
+            warm_sessions: 6,
+            warm_ttl_secs: 1_800,
+            idle_timeout_secs: 1_800,
+            max_concurrent: 4,
+            max_turn_secs: 600,
+        }
+    }
+}
+
+impl NodeAgentConfig {
+    fn validate(&self) -> Result<()> {
+        const DAY: u64 = 86_400;
+        for (key, value, max) in [
+            ("warm_sessions", self.warm_sessions as u64, 64),
+            ("warm_ttl_secs", self.warm_ttl_secs, DAY),
+            ("idle_timeout_secs", self.idle_timeout_secs, DAY),
+            ("max_concurrent", self.max_concurrent as u64, 16),
+            ("max_turn_secs", self.max_turn_secs, DAY),
+        ] {
+            if !(1..=max).contains(&value) {
+                bail!("node.agent.{key} must be in 1..={max}, got {value}");
+            }
+        }
+        if let Some(path) = self.skills.iter().find(|p| !p.is_absolute()) {
+            bail!(
+                "node.agent.skills must hold absolute paths, got {}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -151,6 +219,9 @@ pub struct NodeConfig {
     /// Per-capability enable flags advertised to the server.
     #[serde(default)]
     pub capabilities: NodeCapabilitiesConfig,
+    /// The agent that works on this node for the server.
+    #[serde(default)]
+    pub agent: NodeAgentConfig,
     /// Optional command emitting JSON `{locked, idle_secs, active_window_hint}`.
     pub presence_cmd: Vec<String>,
     /// Initial WebSocket reconnect backoff delay in milliseconds.
@@ -171,6 +242,7 @@ impl Default for NodeConfig {
             exec_max_output_bytes: 262_144,
             location_tag: String::new(),
             capabilities: NodeCapabilitiesConfig::default(),
+            agent: NodeAgentConfig::default(),
             presence_cmd: Vec::new(),
             reconnect_base_ms: 500,
             reconnect_max_ms: 30_000,
@@ -215,7 +287,7 @@ impl NodeConfig {
                 self.reconnect_base_ms
             );
         }
-        Ok(())
+        self.agent.validate()
     }
 
     /// Resolve effective location tag, falling back to `client.location`.
@@ -4141,6 +4213,7 @@ mod tests {
         assert!(defaults.node.capabilities.present);
         let default_caps = defaults.node.capabilities.to_wire(true);
         assert!(default_caps.file_read && default_caps.file_write);
+        assert!(!default_caps.agent && !defaults.node.agent.enabled);
 
         let parsed: Config = toml::from_str(
             r#"
@@ -4160,6 +4233,15 @@ mod tests {
             [node.capabilities]
             exec = true
             tts = false
+
+            [node.agent]
+            enabled = true
+            skills = ["/nix/store/skills"]
+            warm_sessions = 2
+            warm_ttl_secs = 60
+            idle_timeout_secs = 120
+            max_concurrent = 1
+            max_turn_secs = 30
             "#,
         )
         .unwrap();
@@ -4191,6 +4273,15 @@ mod tests {
             "[node]\nexec_max_output_bytes = 4194305\n",
             "[node]\nreconnect_base_ms = 0\n",
             "[node]\nreconnect_base_ms = 1000\nreconnect_max_ms = 500\n",
+            "[node.agent]\nskills = [\"skills\"]\n",
+            "[node.agent]\nwarm_sessions = 0\n",
+            "[node.agent]\nwarm_sessions = 65\n",
+            "[node.agent]\nwarm_ttl_secs = 0\n",
+            "[node.agent]\nidle_timeout_secs = 86401\n",
+            "[node.agent]\nmax_concurrent = 0\n",
+            "[node.agent]\nmax_concurrent = 17\n",
+            "[node.agent]\nmax_turn_secs = 0\n",
+            "[node.agent]\nmax_turn_secs = 86401\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.validate().is_err(), "{bad} should fail validation");

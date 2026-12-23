@@ -124,6 +124,11 @@ impl Policy {
         }
     }
 
+    /// The denied commands, as given.
+    pub fn words(&self) -> &[String] {
+        &self.deny
+    }
+
     /// Return a copy of this policy with [`MANDATORY_NODE_EXEC_DENY`]
     /// unconditionally merged into the deny set (`SEC-5`).
     pub fn with_mandatory_node_exec_deny(&self) -> Self {
@@ -426,6 +431,15 @@ impl LanePolicy {
             allowed_mcp_schema_agent_dir: None,
             always_proceed: false,
         }
+    }
+
+    /// For a host node's own agent: [`Self::caller`], plus what a node never
+    /// runs for the server ([`MANDATORY_NODE_EXEC_DENY`]). It catches mistakes;
+    /// a command can always be written so that no such list recognizes it.
+    pub fn node_agent(config: &crate::config::Config) -> Self {
+        let mut policy = Self::caller(config);
+        policy.deny_commands = policy.deny_commands.with_mandatory_node_exec_deny();
+        policy
     }
 
     /// Server-side coding sandbox `Caller`-lane policy (`SEC-7`): strictly

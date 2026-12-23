@@ -1807,7 +1807,7 @@ fn push_stderr_line(stderr_tail: &Arc<Mutex<String>>, text: &str, tag: &'static 
 const BRIEF_SIGNOFF_MAX_CHARS: usize = 240;
 const SUBSTANTIVE_REPORT_MIN_CHARS: usize = 1_000;
 
-fn flush_segment(segments: &mut Vec<String>, current: &mut String) {
+pub(crate) fn flush_segment(segments: &mut Vec<String>, current: &mut String) {
     if !current.trim().is_empty() {
         segments.push(std::mem::take(current));
     } else {

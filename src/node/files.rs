@@ -160,7 +160,7 @@ pub async fn write_node_file(
 
 /// Node-side `SEC-4`: a running human thread turn, and not the turn id that
 /// stands for coding requests made without a turn.
-fn is_human_thread_turn(auth: &NodeExecAuth) -> bool {
+pub(crate) fn is_human_thread_turn(auth: &NodeExecAuth) -> bool {
     auth.actor == Actor::Human
         && auth.lane == Lane::Thread
         && auth.turn_id > 0

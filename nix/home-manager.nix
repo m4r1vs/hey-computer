@@ -53,6 +53,22 @@
     )
     ++ map toString cfg.skills.extra;
 
+  # For a node's own agent: what makes sense on a workstation. The others need
+  # the central server's data (recall, schedule, day-plan, projects, coding,
+  # messenger). Not gated by `skills.enable`, which is about the assistant.
+  nodeAgentSkillDirs =
+    map (name: "${cfg.package}/share/hey-computer/skills/${name}") (
+      lib.optional isLinux "hyprland-desktop"
+      ++ lib.optional cfg.tmux.enable "tmux"
+      ++ lib.optional cfg.defuddle.enable "defuddle"
+      ++ lib.optional cfg.ytDlp.enable "yt-dlp"
+      ++ lib.optional cfg.gh.enable "gh"
+      ++ lib.optional (isLinux && cfg.desktopContext.enable) "desktop-context"
+      ++ lib.optional cfg.browser.enable "browser"
+      ++ lib.optional cfg.openhue.enable "openhue"
+    )
+    ++ lib.optionals cfg.obsidian.enable obsidianSkillDirs;
+
   desktopContextPkg = pkgs.writeShellApplication {
     name = "desktop-context";
     runtimeInputs = with pkgs;
@@ -403,6 +419,7 @@
               ++ lib.optional cfg.browser.enable pkgs.poppler-utils
               ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
               ++ lib.optional (cfg.agent.package != null) cfg.agent.package
+              ++ lib.optional (cfg.node.agent.enable && cfg.node.agent.package != null) cfg.node.agent.package
               ++ [cfg.package]
               ++ cfg.extraPackages
               ++ basics
@@ -1123,6 +1140,14 @@
     || cfg.node.capabilities.fileRead != null
     || cfg.node.capabilities.fileWrite != null;
 
+  nodeAgentConfigured =
+    cfg.node.agent.enable
+    || cfg.node.agent.warmSessions != null
+    || cfg.node.agent.warmTtlSecs != null
+    || cfg.node.agent.idleTimeoutSecs != null
+    || cfg.node.agent.maxConcurrent != null
+    || cfg.node.agent.maxTurnSecs != null;
+
   nodeConfigured =
     cfg.mode
     == "node"
@@ -1134,7 +1159,8 @@
     || cfg.node.execMaxOutputBytes != null
     || cfg.node.locationTag != null
     || cfg.node.presenceCmd != []
-    || nodeCapsConfigured;
+    || nodeCapsConfigured
+    || nodeAgentConfigured;
 in {
   options.programs.hey-computer = {
     enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
@@ -1246,6 +1272,70 @@ in {
         type = types.listOf types.str;
         default = [];
         description = "Optional command vector emitting `{locked, idle_secs, active_window_hint}` JSON (`node.presence_cmd`).";
+      };
+
+      agent = {
+        enable = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Let the central server give tasks to an agent on this host node
+            (`node.agent.enabled`). It is an `agy` process of its own that works
+            with this user's rights and login. Also needs `node.allow_exec` and
+            `agy` on the service's `PATH`: see {option}`node.agent.package`.
+          '';
+        };
+
+        package = mkOption {
+          type = types.nullOr types.package;
+          default = null;
+          description = ''
+            Package that provides `agy` for the node's agent, put on the
+            service's `PATH`. `null` when `agy` is there already, through
+            {option}`agent.package`, {option}`extraPackages` or
+            {option}`systemPath`.
+          '';
+        };
+
+        skills = mkOption {
+          type = types.listOf (types.either types.path types.str);
+          default = nodeAgentSkillDirs;
+          defaultText = literalExpression "the bundled skills that work on a workstation and whose tool is enabled";
+          description = ''
+            Skill directories for the node's agent (`node.agent.skills`). The
+            default does not depend on {option}`skills.enable`.
+          '';
+        };
+
+        warmSessions = mkOption {
+          type = types.nullOr (types.ints.between 1 64);
+          default = null;
+          description = "How many of the agent's sessions stay open, one per conversation (`node.agent.warm_sessions`, 1..=64).";
+        };
+
+        warmTtlSecs = mkOption {
+          type = types.nullOr (types.ints.between 1 86400);
+          default = null;
+          description = "Close a session after this many seconds without a task (`node.agent.warm_ttl_secs`).";
+        };
+
+        idleTimeoutSecs = mkOption {
+          type = types.nullOr (types.ints.between 1 86400);
+          default = null;
+          description = "Stop the agent after this many seconds without a task (`node.agent.idle_timeout_secs`).";
+        };
+
+        maxConcurrent = mkOption {
+          type = types.nullOr (types.ints.between 1 16);
+          default = null;
+          description = "How many tasks the agent may run at once (`node.agent.max_concurrent`, 1..=16).";
+        };
+
+        maxTurnSecs = mkOption {
+          type = types.nullOr (types.ints.between 1 86400);
+          default = null;
+          description = "Stop a task that takes longer than this many seconds (`node.agent.max_turn_secs`).";
+        };
       };
 
       capabilities = {
@@ -2652,6 +2742,10 @@ in {
         message = "programs.hey-computer.messengerBridge cannot be enabled in Host Node mode (SEC-9 / AC-5).";
       }
       {
+        assertion = !cfg.node.agent.enable || cfg.mode == "node";
+        message = "programs.hey-computer.node.agent.enable requires programs.hey-computer.mode = \"node\".";
+      }
+      {
         assertion = !cfg.messengerBridge.enable || (isLinux && cfg.messengerBridge.package != null);
         message = "programs.hey-computer.messengerBridge is only supported on Linux with a non-null package.";
       }
@@ -2824,6 +2918,15 @@ in {
         exec_max_output_bytes = mkIf (cfg.node.execMaxOutputBytes != null) (mkDefault cfg.node.execMaxOutputBytes);
         location_tag = mkIf (cfg.node.locationTag != null) (mkDefault cfg.node.locationTag);
         presence_cmd = mkIf (cfg.node.presenceCmd != []) (mkDefault cfg.node.presenceCmd);
+        agent = mkIf nodeAgentConfigured {
+          enabled = mkIf cfg.node.agent.enable (mkDefault true);
+          skills = mkIf (cfg.node.agent.enable && cfg.node.agent.skills != []) (mkDefault (map toString cfg.node.agent.skills));
+          warm_sessions = mkIf (cfg.node.agent.warmSessions != null) (mkDefault cfg.node.agent.warmSessions);
+          warm_ttl_secs = mkIf (cfg.node.agent.warmTtlSecs != null) (mkDefault cfg.node.agent.warmTtlSecs);
+          idle_timeout_secs = mkIf (cfg.node.agent.idleTimeoutSecs != null) (mkDefault cfg.node.agent.idleTimeoutSecs);
+          max_concurrent = mkIf (cfg.node.agent.maxConcurrent != null) (mkDefault cfg.node.agent.maxConcurrent);
+          max_turn_secs = mkIf (cfg.node.agent.maxTurnSecs != null) (mkDefault cfg.node.agent.maxTurnSecs);
+        };
         capabilities = mkIf nodeCapsConfigured {
           gather_context = mkIf (cfg.node.capabilities.gatherContext != null) (mkDefault cfg.node.capabilities.gatherContext);
           present = mkIf (cfg.node.capabilities.present != null) (mkDefault cfg.node.capabilities.present);

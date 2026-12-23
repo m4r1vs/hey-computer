@@ -775,9 +775,10 @@ mod tests {
     use super::*;
     use crate::protocol::{
         ActiveThreadSummary, AgentState, Attachment, AttachmentKind, Base64Data, CallerKind,
-        FailReason, HostSummary, InputSource, NodeCapabilities, NodeCodingEvent, NodeExecAuth,
-        NodePresence, NodePresentation, NodeRpc, NodeRpcResult, OriginContext, PendingQuestion,
-        PushEvent, QuestionKind, Status, StatusNote, StatusNoteKind, ThreadRunState, WidgetSpec,
+        FailReason, HostSummary, InputSource, NodeAgentEvent, NodeAgentTaskState, NodeCapabilities,
+        NodeCodingEvent, NodeExecAuth, NodePresence, NodePresentation, NodeRpc, NodeRpcResult,
+        OriginContext, PendingQuestion, PushEvent, QuestionKind, Status, StatusNote,
+        StatusNoteKind, ThreadRunState, WidgetSpec,
     };
     use crate::store::{DeviceRole, FailureDeliver, Lane};
 
@@ -1305,6 +1306,46 @@ mod tests {
                 session_id: "s1".into(),
                 event: Box::new(NodeCodingEvent::TurnRunning),
             },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p6".into(),
+                result: Box::new(NodeRpcResult::AgentStarted {
+                    reused_session: true,
+                }),
+            },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p7".into(),
+                result: Box::new(NodeRpcResult::AgentStatus {
+                    state: NodeAgentTaskState::Running { progress: None },
+                }),
+            },
+            WsClientFrame::NodeRpcResponse {
+                rpc_id: "p8".into(),
+                result: Box::new(NodeRpcResult::AgentStatus {
+                    state: NodeAgentTaskState::Finished {
+                        event: Box::new(NodeAgentEvent::Cancelled),
+                    },
+                }),
+            },
+            WsClientFrame::HostAgentEvent {
+                task_id: "t1".into(),
+                event: Box::new(NodeAgentEvent::Progress {
+                    text: "cargo test".into(),
+                }),
+            },
+            WsClientFrame::HostAgentEvent {
+                task_id: "t1".into(),
+                event: Box::new(NodeAgentEvent::Completed {
+                    text: "All tests pass.".into(),
+                    truncated: false,
+                    duration_ms: 12,
+                }),
+            },
+            WsClientFrame::HostAgentEvent {
+                task_id: "t1".into(),
+                event: Box::new(NodeAgentEvent::Failed {
+                    message: "nope".into(),
+                }),
+            },
         ];
         for frame in &client_frames {
             let value = serde_json::to_value(frame).expect("serialize");
@@ -1367,6 +1408,32 @@ mod tests {
                     overwrite: false,
                     create_dirs: false,
                     mode: Some(0o755),
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p5".into(),
+                rpc: Box::new(NodeRpc::AgentStart {
+                    task_id: "t1".into(),
+                    conversation_id: 7,
+                    prompt: "Run the tests.".into(),
+                    cwd: Some("~/project".into()),
+                    profile: None,
+                    new_session: false,
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p6".into(),
+                rpc: Box::new(NodeRpc::AgentCancel {
+                    task_id: "t1".into(),
+                    auth: NodeExecAuth::direct_human_coding(),
+                }),
+            },
+            WsServerFrame::NodeRpcRequest {
+                rpc_id: "p7".into(),
+                rpc: Box::new(NodeRpc::AgentStatus {
+                    task_id: "t1".into(),
                     auth: NodeExecAuth::direct_human_coding(),
                 }),
             },

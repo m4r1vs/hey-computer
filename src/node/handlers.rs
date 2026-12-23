@@ -19,6 +19,7 @@ use crate::config::{
     NodeConfig, Present as PresentConfig, Speak as SpeakConfig,
 };
 use crate::context;
+use crate::node::agent::NodeAgentPool;
 use crate::node::coding::{NodeCodingPool, discover_node_sessions_blocking};
 use crate::node::{exec, files, presence};
 use crate::notify::linux::{Display, Timing};
@@ -255,12 +256,25 @@ pub async fn dispatch_node_rpc(
     dispatch_node_rpc_with_coding(platform, None, rpc, config, policy, device_id).await
 }
 
-/// Dispatch one server-issued [`NodeRpc`] against `platform` and an optional
-/// [`NodeCodingPool`], enforcing configured capability flags, `SEC-4`/`SEC-5`,
-/// URL validation, and metadata-only audit logs.
+/// [`dispatch_node_rpc_with_pools`] without the node's own agent.
 pub async fn dispatch_node_rpc_with_coding(
     platform: &dyn NodePlatform,
     coding: Option<&Arc<NodeCodingPool>>,
+    rpc: NodeRpc,
+    config: &Config,
+    policy: &Policy,
+    device_id: &str,
+) -> NodeRpcResult {
+    dispatch_node_rpc_with_pools(platform, coding, None, rpc, config, policy, device_id).await
+}
+
+/// Dispatch one server-issued [`NodeRpc`] against `platform` and the optional
+/// pools, enforcing configured capability flags, `SEC-4`/`SEC-5`, URL
+/// validation, and metadata-only audit logs.
+pub async fn dispatch_node_rpc_with_pools(
+    platform: &dyn NodePlatform,
+    coding: Option<&Arc<NodeCodingPool>>,
+    agent: Option<&Arc<NodeAgentPool>>,
     rpc: NodeRpc,
     config: &Config,
     policy: &Policy,
@@ -430,6 +444,38 @@ pub async fn dispatch_node_rpc_with_coding(
             };
             files::write_node_file(req, &auth, &config.node, device_id).await
         }
+        NodeRpc::AgentStart {
+            task_id,
+            conversation_id,
+            prompt,
+            cwd,
+            profile,
+            new_session,
+            auth,
+        } => match agent {
+            Some(pool) => {
+                pool.start(
+                    task_id,
+                    conversation_id,
+                    prompt,
+                    cwd,
+                    profile,
+                    new_session,
+                    &auth,
+                    device_id,
+                )
+                .await
+            }
+            None => unsupported("agent"),
+        },
+        NodeRpc::AgentCancel { task_id, auth } => match agent {
+            Some(pool) => pool.cancel(&task_id, &auth, device_id),
+            None => unsupported("agent"),
+        },
+        NodeRpc::AgentStatus { task_id, auth } => match agent {
+            Some(pool) => pool.status(&task_id, &auth, device_id),
+            None => unsupported("agent"),
+        },
         NodeRpc::CodingStart {
             session_id,
             cli,

@@ -315,8 +315,12 @@ impl Connection {
         state_dir: &Path,
         env: &AgentEnv,
     ) -> Result<(Self, oneshot::Receiver<()>)> {
-        let program = argv.first().context("the agent command is empty")?;
-        let mut cmd = build_command(argv, cwd, state_dir, env)?;
+        Self::spawn_command(build_command(argv, cwd, state_dir, env)?)
+    }
+
+    /// Start a command from [`build_command`] that the caller prepared further.
+    pub fn spawn_command(mut cmd: Command) -> Result<(Self, oneshot::Receiver<()>)> {
+        let program = cmd.as_std().get_program().to_string_lossy().into_owned();
         let mut child = cmd.spawn().with_context(|| format!("starting {program}"))?;
         let pgid = child
             .id()

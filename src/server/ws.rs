@@ -331,6 +331,23 @@ pub(crate) async fn handle_socket(socket: WebSocket, svc: DaemonServices, trust:
                                     .dispatch_coding_event(dev_id, session_id, *event)
                                     .await;
                             }
+                            WsClientFrame::HostAgentEvent { task_id, event } => {
+                                let Some((dev_id, crate::store::DeviceRole::HostNode, _, _)) =
+                                    &node_session
+                                else {
+                                    let _ = out_tx
+                                        .send(WsServerFrame::Error {
+                                            req_id: None,
+                                            message: "host_agent_event requires host_node role"
+                                                .to_string(),
+                                        })
+                                        .await;
+                                    continue;
+                                };
+                                svc.nodes
+                                    .dispatch_host_agent_event(dev_id, task_id, *event)
+                                    .await;
+                            }
                         }
                     }
                     Message::Ping(_) | Message::Pong(_) => {}

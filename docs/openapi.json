@@ -1514,10 +1514,192 @@
         ],
         "type": "object"
       },
+      "NodeAgentEvent": {
+        "description": "What the node's agent reports about a task. Every kind but `Progress` is\nfinal and comes once.",
+        "discriminator": {
+          "mapping": {
+            "cancelled": "#/components/schemas/NodeAgentEventCancelled",
+            "completed": "#/components/schemas/NodeAgentEventCompleted",
+            "failed": "#/components/schemas/NodeAgentEventFailed",
+            "progress": "#/components/schemas/NodeAgentEventProgress"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/NodeAgentEventProgress"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgentEventCompleted"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgentEventFailed"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgentEventCancelled"
+          }
+        ]
+      },
+      "NodeAgentEventCancelled": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "cancelled",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "NodeAgentEventCompleted": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "completed",
+            "type": "string"
+          },
+          "text": {
+            "description": "The agent's last message, at most [`MAX_HOST_AGENT_RESULT_BYTES`].",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "description": "`text` was longer than that and is cut.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
+      "NodeAgentEventFailed": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "failed",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "NodeAgentEventProgress": {
+        "additionalProperties": false,
+        "description": "What the agent is doing, for display.",
+        "properties": {
+          "kind": {
+            "const": "progress",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "NodeAgentTaskState": {
+        "description": "Answer to [`NodeRpc::AgentStatus`].",
+        "discriminator": {
+          "mapping": {
+            "finished": "#/components/schemas/NodeAgentTaskStateFinished",
+            "running": "#/components/schemas/NodeAgentTaskStateRunning",
+            "unknown": "#/components/schemas/NodeAgentTaskStateUnknown"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/NodeAgentTaskStateRunning"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgentTaskStateFinished"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgentTaskStateUnknown"
+          }
+        ]
+      },
+      "NodeAgentTaskStateFinished": {
+        "additionalProperties": false,
+        "description": "`event` is the final one, never `Progress`.",
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/NodeAgentEvent"
+          },
+          "kind": {
+            "const": "finished",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "event"
+        ],
+        "type": "object"
+      },
+      "NodeAgentTaskStateRunning": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "running",
+            "type": "string"
+          },
+          "progress": {
+            "description": "The text of the last `Progress`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "NodeAgentTaskStateUnknown": {
+        "additionalProperties": false,
+        "description": "Never started here, older than the node keeps results, or lost when the\nnode restarted.",
+        "properties": {
+          "kind": {
+            "const": "unknown",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "NodeCapabilities": {
         "additionalProperties": false,
         "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
         "properties": {
+          "agent": {
+            "default": false,
+            "description": "The node runs its own agent for tasks from the server.",
+            "type": "boolean"
+          },
           "clipboard_copy": {
             "default": false,
             "type": "boolean"
@@ -1589,6 +1771,11 @@
         "additionalProperties": false,
         "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).",
         "properties": {
+          "agent": {
+            "default": false,
+            "description": "The node runs its own agent for tasks from the server.",
+            "type": "boolean"
+          },
           "clipboard_copy": {
             "default": false,
             "type": "boolean"
@@ -1670,7 +1857,8 @@
           "phone_ui",
           "phone_notify",
           "file_read",
-          "file_write"
+          "file_write",
+          "agent"
         ],
         "type": "object"
       },
@@ -1855,7 +2043,7 @@
       },
       "NodeExecAuth": {
         "additionalProperties": false,
-        "description": "Execution provenance carried by privileged [`NodeRpc::Exec`], file and\nmutating `NodeRpc::Coding*` calls so both the server and host node can independently\nenforce `SEC-4`.",
+        "description": "Execution provenance carried by privileged [`NodeRpc::Exec`], file,\n`NodeRpc::Agent*` and mutating `NodeRpc::Coding*` calls so both the server\nand host node can independently enforce `SEC-4`.",
         "properties": {
           "actor": {
             "$ref": "#/components/schemas/Actor"
@@ -1895,6 +2083,7 @@
           "capabilities": {
             "$ref": "#/components/schemas/NodeCapabilities",
             "default": {
+              "agent": false,
               "clipboard_copy": false,
               "coding": false,
               "dismiss": false,
@@ -2013,6 +2202,9 @@
         "description": "Typed capability RPC issued by the server to a connected host or mobile node.",
         "discriminator": {
           "mapping": {
+            "agent_cancel": "#/components/schemas/NodeRpcAgentCancel",
+            "agent_start": "#/components/schemas/NodeRpcAgentStart",
+            "agent_status": "#/components/schemas/NodeRpcAgentStatus",
             "clipboard_copy": "#/components/schemas/NodeRpcClipboardCopy",
             "coding_answer": "#/components/schemas/NodeRpcCodingAnswer",
             "coding_check_repo": "#/components/schemas/NodeRpcCodingCheckRepo",
@@ -2094,6 +2286,15 @@
             "$ref": "#/components/schemas/NodeRpcCodingCheckRepo"
           },
           {
+            "$ref": "#/components/schemas/NodeRpcAgentStart"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcAgentCancel"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcAgentStatus"
+          },
+          {
             "$ref": "#/components/schemas/NodeRpcPhoneClock"
           },
           {
@@ -2106,6 +2307,104 @@
             "$ref": "#/components/schemas/NodeRpcPhoneUi"
           }
         ]
+      },
+      "NodeRpcAgentCancel": {
+        "additionalProperties": false,
+        "description": "Stop a task. Also `Ok` for one that is finished or unknown.",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "agent_cancel",
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "task_id",
+          "auth"
+        ],
+        "type": "object"
+      },
+      "NodeRpcAgentStart": {
+        "additionalProperties": false,
+        "description": "Give the node's own agent a task. The answer comes once the task is\naccepted; what becomes of it follows as [`WsClientFrame::HostAgentEvent`],\nwhose first ones may overtake the answer.",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "conversation_id": {
+            "description": "Tasks of one conversation continue one session of the node's agent.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cwd": {
+            "description": "Absolute or `~/`, on the node.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "const": "agent_start",
+            "type": "string"
+          },
+          "new_session": {
+            "default": false,
+            "description": "Forget the conversation's session and start another.",
+            "type": "boolean"
+          },
+          "profile": {
+            "description": "One of the node's own profiles.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "task_id": {
+            "description": "Chosen by the server, 1 to 64 of `[A-Za-z0-9_-]`. An id the node\nstill knows is refused, so that a repeated request cannot run a\ntask twice.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "task_id",
+          "conversation_id",
+          "prompt",
+          "new_session",
+          "auth"
+        ],
+        "type": "object"
+      },
+      "NodeRpcAgentStatus": {
+        "additionalProperties": false,
+        "description": "What became of a task. The server asks after a reconnect: the node does\nnot send again an event that was lost with the connection.",
+        "properties": {
+          "auth": {
+            "$ref": "#/components/schemas/NodeExecAuth"
+          },
+          "kind": {
+            "const": "agent_status",
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "task_id",
+          "auth"
+        ],
+        "type": "object"
       },
       "NodeRpcClipboardCopy": {
         "additionalProperties": false,
@@ -2690,6 +2989,8 @@
         "description": "Typed result returned by a host node for a [`NodeRpc`].",
         "discriminator": {
           "mapping": {
+            "agent_started": "#/components/schemas/NodeRpcResultAgentStarted",
+            "agent_status": "#/components/schemas/NodeRpcResultAgentStatus",
             "coding_handback_ok": "#/components/schemas/NodeRpcResultCodingHandbackOk",
             "coding_output": "#/components/schemas/NodeRpcResultCodingOutput",
             "coding_repo_check": "#/components/schemas/NodeRpcResultCodingRepoCheck",
@@ -2742,6 +3043,12 @@
             "$ref": "#/components/schemas/NodeRpcResultCodingRepoCheck"
           },
           {
+            "$ref": "#/components/schemas/NodeRpcResultAgentStarted"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcResultAgentStatus"
+          },
+          {
             "$ref": "#/components/schemas/NodeRpcResultPhoneJson"
           },
           {
@@ -2751,6 +3058,41 @@
             "$ref": "#/components/schemas/NodeRpcResultError"
           }
         ]
+      },
+      "NodeRpcResultAgentStarted": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "agent_started",
+            "type": "string"
+          },
+          "reused_session": {
+            "description": "Whether the agent still knows the earlier tasks of the conversation.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "reused_session"
+        ],
+        "type": "object"
+      },
+      "NodeRpcResultAgentStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "agent_status",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/NodeAgentTaskState"
+          }
+        },
+        "required": [
+          "kind",
+          "state"
+        ],
+        "type": "object"
       },
       "NodeRpcResultCodingHandbackOk": {
         "additionalProperties": false,
@@ -9573,6 +9915,7 @@
             "cancel_request": "#/components/schemas/WsClientFrameCancelRequest",
             "coding_event": "#/components/schemas/WsClientFrameCodingEvent",
             "dismiss_event": "#/components/schemas/WsClientFrameDismissEvent",
+            "host_agent_event": "#/components/schemas/WsClientFrameHostAgentEvent",
             "node_presence": "#/components/schemas/WsClientFrameNodePresence",
             "node_rpc_response": "#/components/schemas/WsClientFrameNodeRpcResponse",
             "ping": "#/components/schemas/WsClientFramePing",
@@ -9601,6 +9944,9 @@
           },
           {
             "$ref": "#/components/schemas/WsClientFrameCodingEvent"
+          },
+          {
+            "$ref": "#/components/schemas/WsClientFrameHostAgentEvent"
           }
         ]
       },
@@ -9667,6 +10013,27 @@
         "required": [
           "op",
           "conversation_id"
+        ],
+        "type": "object"
+      },
+      "WsClientFrameHostAgentEvent": {
+        "description": "From a host node: news of a task started with [`NodeRpc::AgentStart`].",
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/NodeAgentEvent"
+          },
+          "op": {
+            "const": "host_agent_event",
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "task_id",
+          "event"
         ],
         "type": "object"
       },
