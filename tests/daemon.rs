@@ -6908,6 +6908,9 @@ async fn warm_start_discards_model_less_session_and_restarts_cleanly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coding_wait_online_polls_until_session_finishes() {
     let h = Harness::start(SCRIPT, |_| {}).await;
+    // A daemon that opens the store after the row is written takes it for an
+    // orphan of the last run and makes it idle.
+    h.wait_log("new mock-1").await;
     let state_dir = h.dir.join("state");
     let mut rec = hey_computer::store::CodingSessionRecord {
         id: "cs-online-1".to_string(),
