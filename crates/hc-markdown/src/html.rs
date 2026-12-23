@@ -3,12 +3,11 @@
 
 use std::collections::HashMap;
 
-use pulldown_cmark::{CowStr, Event, LinkType, Tag};
+use pulldown_cmark::{CowStr, Event, LinkType, Tag, TagEnd};
 
-use crate::disarm::disarm_html;
 use crate::highlight::{escape_html, highlight_code, strip_final_newline};
 use crate::mathml::mathml;
-use crate::pieces::{CalloutKind, ImageTarget, Piece, pieces};
+use crate::pieces::{CalloutKind, ImageTarget, Piece, pieces, prepare};
 
 /// Cache of already-highlighted code blocks keyed by `(lang, raw_code)` so
 /// streaming re-renders don't re-run `syntect` on unchanged blocks.
@@ -46,12 +45,22 @@ fn render_markdown_inner(
     mut code_cache: Option<&mut CodeHighlightCache>,
     interactive: bool,
 ) -> String {
-    let safe_md = disarm_html(markdown);
+    let safe_md = prepare(markdown);
     let mut code_index = 0usize;
     let events = pieces(&safe_md).into_iter().map(|piece| match piece {
         Piece::Event(event) => event,
         Piece::CalloutStart(kind) => Event::Html(callout_open(kind).into()),
         Piece::CalloutEnd => Event::Html("</div></aside>\n".into()),
+        // Nobody can unfold paper, so an export has it all open.
+        Piece::DetailsStart { open } => Event::Html(
+            format!(
+                "<details class=\"md-details\"{}><summary>",
+                if open || !interactive { " open" } else { "" }
+            )
+            .into(),
+        ),
+        Piece::SummaryEnd => Event::Html("</summary><div class=\"details-body\">".into()),
+        Piece::DetailsEnd => Event::Html("</div></details>\n".into()),
         Piece::Code { lang, raw } => {
             let block = render_code_block(
                 code_index,
@@ -73,10 +82,19 @@ fn render_markdown_inner(
             id: CowStr::Borrowed(""),
         }),
     });
+    // A table cannot scroll by itself, so one wider than the page needs a box.
+    let events = events.flat_map(|event| match event {
+        Event::Start(Tag::Table(_)) => [
+            Some(Event::Html("<div class=\"table-scroll\">".into())),
+            Some(event),
+        ],
+        Event::End(TagEnd::Table) => [Some(event), Some(Event::Html("</div>\n".into()))],
+        _ => [Some(event), None],
+    });
 
     let mut out = String::with_capacity(safe_md.len() * 2 + 64);
     out.push_str("<div class=\"markdown-content\">");
-    pulldown_cmark::html::push_html(&mut out, events);
+    pulldown_cmark::html::push_html(&mut out, events.flatten());
     out.push_str("</div>");
     out
 }

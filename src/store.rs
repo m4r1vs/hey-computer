@@ -3870,19 +3870,8 @@ fn derive_answer_preview(
     suppressed_token: Option<&str>,
 ) -> String {
     if !answer.trim().is_empty() {
-        // Strip leading `#` markers from first heading line so previews read cleanly.
-        let mut lines = Vec::new();
-        for line in answer.lines().take(6) {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with("```") || t.starts_with("~~~") {
-                continue;
-            }
-            let stripped = t.trim_start_matches('#').trim();
-            if !stripped.is_empty() {
-                lines.push(stripped);
-            }
-        }
-        return compact_single_line(&lines.join(" "), 180);
+        // Before cutting: half of a `**bold**` could not be read as Markdown any more.
+        return compact_single_line(&hc_markdown::plain_text(answer), 180);
     }
     if !widgets.is_empty() {
         return compact_single_line(&summarize_widgets(widgets), 180);
@@ -7844,6 +7833,24 @@ mod tests {
 
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn answer_preview_is_plain_text() {
+        let preview = |answer: &str| {
+            derive_answer_preview(TurnStatus::Completed, answer, &[], None, None, None)
+        };
+        assert_eq!(
+            preview("## Today\n\n**Two** [meetings](https://a.example) and `cargo test`."),
+            "Today Two meetings and cargo test."
+        );
+        // Cut in the middle of the bold text, which must leave no `**`.
+        let long = preview(&format!("**{}**", "word ".repeat(80).trim()));
+        assert!(
+            long.starts_with("word word") && !long.contains('*'),
+            "{long}"
+        );
+        assert!(long.chars().count() <= 180, "{long}");
     }
 
     #[tokio::test]

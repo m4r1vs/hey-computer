@@ -869,10 +869,14 @@ html, body.hc-export-doc {
 .tk-num     { color: var(--tk-num); }
 .tk-meta    { color: var(--tk-meta); }
 
+.markdown-content .table-scroll {
+  margin: 1.1rem 0;
+  overflow-x: auto;
+}
+
 .markdown-content table {
   width: 100%;
   border-collapse: collapse;
-  margin: 1.1rem 0;
   font-size: 0.92rem;
 }
 
@@ -897,6 +901,16 @@ html, body.hc-export-doc {
   border-left: 3px solid var(--fx-blue);
   background-color: #F7F5EB;
 }
+
+.markdown-content .md-details {
+  margin: 1rem 0;
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--hairline-border);
+  border-radius: 8px;
+}
+
+.markdown-content .md-details > summary { font-weight: 600; }
+.markdown-content .details-body > :last-child { margin-bottom: 0; }
 
 .markdown-content .callout-tip { border-left-color: var(--fx-green); }
 .markdown-content .callout-important { border-left-color: var(--fx-purple); }
@@ -1032,6 +1046,7 @@ math * {
   }
 
   thead { display: table-header-group; }
+  .markdown-content .table-scroll { overflow: visible; }
   p, li { orphans: 3; widows: 3; }
 
   .markdown-content pre.shiki-flexoki {
@@ -1109,7 +1124,8 @@ mod tests {
         let html = render_markdown(md);
         assert!(html.contains("<aside class=\"callout callout-tip\"><div class=\"callout-title\">Tip</div><div class=\"callout-body\">"));
         assert!(html.contains("<aside class=\"callout callout-warning\"><div class=\"callout-title\">Warning</div><div class=\"callout-body\">"));
-        assert!(html.contains("<table>"));
+        assert!(html.contains("<div class=\"table-scroll\"><table>"));
+        assert!(html.contains("</table>\n</div>"));
         assert!(html.contains("940 ms"));
         // Remote web image renders directly as <img>.
         assert!(

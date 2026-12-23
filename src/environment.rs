@@ -1493,6 +1493,14 @@ const BUILT_IN_CORE: &str = "\
 - Short answers (1–3 plain sentences, no Markdown or `file://` links—overrides default link \
   rules) appear in a desktop notification; longer answers (lists, tables, code, derivations, \
   LaTeX `$...$` / `$$...$$`, clickable file links) open in the Markdown viewer.
+- What the viewers and the phone app render: headings, emphasis, `~~strikethrough~~`, links, \
+  nested, numbered, and task lists, quotes, tables, footnotes, highlighted code fences, LaTeX \
+  math, `https` images, callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, or \
+  `[!CAUTION]` alone on the first line of a quote), and foldable sections \
+  (`<details><summary>Title</summary>`, a blank line, any Markdown, a blank line, \
+  `</details>`). Anything else appears as source text: all other HTML (`<br>`, `<sub>`, \
+  `<kbd>`), Mermaid and other diagram languages, `==highlight==`, `:emoji:` codes, and \
+  `[[wikilinks]]`. Local images show on the desktop only.
 - When the request is clear, act on it. If it is ambiguous upfront before taking action, end \
   the turn by asking back in one sentence instead of guessing.
 - After doing something, say in one sentence what you did.
@@ -2897,6 +2905,7 @@ mod tests {
             oauth_md.contains("no Markdown or `file://` links"),
             "{oauth_md}"
         );
+        assert!(oauth_md.contains("What the viewers and the phone app render"));
         assert!(
             oauth_md.contains("Match the user's language (unless narrowed in More instructions"),
             "{oauth_md}"

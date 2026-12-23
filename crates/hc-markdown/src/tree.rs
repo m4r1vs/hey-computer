@@ -12,9 +12,8 @@ use std::collections::HashMap;
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
 use serde::Serialize;
 
-use crate::disarm::disarm_html;
 use crate::highlight::{TokenRun, highlight_lines_cached, strip_final_newline};
-use crate::pieces::{CalloutKind, Piece, pieces};
+use crate::pieces::{CalloutKind, Piece, pieces, prepare};
 use crate::plain::inline_text;
 
 /// What is nested deeper keeps its text but not its containers. The parser has
@@ -51,6 +50,12 @@ pub enum Block {
     Callout {
         kind: CalloutKind,
         title: &'static str,
+        blocks: Vec<Block>,
+    },
+    Details {
+        /// Whether it starts unfolded.
+        open: bool,
+        summary: Vec<Inline>,
         blocks: Vec<Block>,
     },
     Code {
@@ -141,7 +146,7 @@ pub fn parse(markdown: &str) -> Document {
 type Highlight = fn(&str, &str) -> Vec<Vec<TokenRun>>;
 
 pub(crate) fn build(markdown: &str, highlight: Highlight) -> Document {
-    let safe_md = disarm_html(markdown);
+    let safe_md = prepare(markdown);
     let mut builder = Builder {
         pieces: pieces(&safe_md).into_iter(),
         open: Vec::new(),
@@ -169,6 +174,7 @@ impl<'a> Builder<'a> {
             match &piece {
                 Piece::Event(Event::Start(_))
                 | Piece::CalloutStart(_)
+                | Piece::DetailsStart { .. }
                 | Piece::ImageStart { .. } => {
                     // A list or table goes together with its items or cells.
                     let levels = match &piece {
@@ -191,7 +197,12 @@ impl<'a> Builder<'a> {
                         return Some(Piece::Event(Event::SoftBreak));
                     }
                 }
-                Piece::CalloutEnd => {
+                // The blocks come after it, at the same level.
+                Piece::SummaryEnd => {
+                    return (self.open.last() != Some(&true))
+                        .then_some(Piece::Event(Event::SoftBreak));
+                }
+                Piece::CalloutEnd | Piece::DetailsEnd => {
                     if self.open.pop() == Some(true) {
                         return None;
                     }
@@ -257,6 +268,11 @@ impl<'a> Builder<'a> {
             Piece::CalloutStart(kind) => Block::Callout {
                 kind,
                 title: kind.title(),
+                blocks: self.blocks().0,
+            },
+            Piece::DetailsStart { open } => Block::Details {
+                open,
+                summary: self.inlines(),
                 blocks: self.blocks().0,
             },
             Piece::Code { lang, raw } => Block::Code {

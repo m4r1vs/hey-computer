@@ -9,7 +9,8 @@
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 
-use crate::disarm::is_allowed_image_extension;
+use crate::details;
+use crate::disarm::{disarm_html, is_allowed_image_extension};
 
 pub(crate) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
@@ -24,6 +25,12 @@ pub(crate) enum Piece<'a> {
     Event(Event<'a>),
     CalloutStart(CalloutKind),
     CalloutEnd,
+    /// The summary follows, up to `SummaryEnd`, then the blocks.
+    DetailsStart {
+        open: bool,
+    },
+    SummaryEnd,
+    DetailsEnd,
     /// `raw` is what the parser gave, with its final newline.
     Code {
         lang: String,
@@ -49,7 +56,12 @@ pub(crate) struct ImageTarget {
     pub remote: bool,
 }
 
-/// Read `safe_md`, which has been through [`crate::disarm::disarm_html`].
+/// `markdown` as [`pieces`] reads it.
+pub(crate) fn prepare(markdown: &str) -> String {
+    disarm_html(&details::mark(markdown))
+}
+
+/// Read `safe_md`, which has been through [`prepare`].
 pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
     let events: Vec<Event<'_>> = Parser::new_ext(safe_md, OPTIONS).collect();
     let mut out: Vec<Piece<'_>> = Vec::with_capacity(events.len());
@@ -152,7 +164,7 @@ pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
         }
         i += 1;
     }
-    out
+    details::pair(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
