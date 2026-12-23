@@ -5223,30 +5223,27 @@ async fn a_wait_for_a_coding_session_alone_says_its_status_once() {
     rig.stop().await;
 }
 
-#[tokio::test]
-async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
+/// Parks `mixed job` on its host task and on a coding session, and lets the
+/// session ask its question. That cannot wait for the host, so the turn is
+/// resumed with the question and told what still runs, and the server's mock
+/// agent then does `steps`. Returns the rig, the turn, its client and the
+/// task, which runs on.
+async fn resumed_for_a_coding_question(
+    steps: serde_json::Value,
+    node_turns: Vec<serde_json::Value>,
+) -> (HostAskRig, u64, ipc::Client, String) {
     let mut server_turns = vec![
-        // The model looks at the question and waits for the host again.
         serde_json::json!({
-            "match": "Still running on a host",
-            "match_raw": true,
-            "steps": [{"chunk": "WAIT_HOST"}]
+            "match": "Still running on a host", "match_raw": true, "steps": steps
         }),
         repeat_host_results(),
     ];
     server_turns.extend(mixed_wait_turns());
-    let rig = HostAskRig::start_with(
-        server_turns,
-        gated_task("slow").to_vec(),
-        with_mock_coding_cli,
-    )
-    .await;
+    let rig = HostAskRig::start_with(server_turns, node_turns, with_mock_coding_cli).await;
     let gate = rig.srv.dir.join("question-gate");
-    let (turn_id, mut client, task_id, _coding_id) =
+    let (turn_id, client, task_id, _coding_id) =
         park_on_host_and_coding(&rig, &format!("build it ASK:{}", gate.display())).await;
 
-    // The session asks. That cannot wait for the host, so the turn resumes
-    // with the question and is told what still runs.
     std::fs::write(&gate, "").unwrap();
     rig.wait_server_log(
         &format!("Still running on a host: node-a (task {task_id})"),
@@ -5257,6 +5254,17 @@ async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
     assert!(log.contains("<coding_sessions_completed>"), "{log}");
     assert!(log.contains("Which database?"), "{log}");
     assert!(!log.contains("<host_agent_completed"), "{log}");
+    (rig, turn_id, client, task_id)
+}
+
+#[tokio::test]
+async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
+    // The model looks at the question and waits for the host again.
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!([{ "chunk": "WAIT_HOST" }]),
+        gated_task("slow").to_vec(),
+    )
+    .await;
 
     // The token parks it again, now on the task alone, which never stopped.
     rig.wait_parked(turn_id, "Waiting for node-a…").await;
@@ -5277,6 +5285,108 @@ async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
         "{answer}"
     );
     assert!(!answer.contains("<coding_sessions_completed>"), "{answer}");
+
+    rig.stop().await;
+}
+
+/// The prompt that resumes the turn for the question armed nothing: it was
+/// told that the task still runs. What the model says then without the token
+/// is its answer, however short, and the task ends with the turn.
+#[tokio::test]
+async fn an_answer_to_a_coding_question_ends_the_turn_and_its_host_task() {
+    let question = "Which database should it use?";
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!([{ "chunk": question }]),
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let seen = turn_end(&mut client).await;
+    assert_eq!(seen.answer(), question);
+    assert!(
+        !seen.notes.iter().any(|note| note.contains(question)),
+        "{:?}",
+        seen.notes
+    );
+    rig.wait_cancelled_on_node(&task_id).await;
+    let hosts = rig.srv.handles.host_agents();
+    assert!(hosts.unread_for_turn(turn_id).is_empty());
+    assert!(!rig.server_log().contains("<host_agent_completed"));
+
+    rig.stop().await;
+}
+
+/// With the token after it, the same short text is a remark of a turn that
+/// waits again.
+#[tokio::test]
+async fn a_remark_before_the_token_is_a_note_after_a_coding_question() {
+    let remark = "I'll look at that once the host is done.";
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!([{ "chunk": format!("{remark}\n\nWAIT_HOST") }]),
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    assert!(matches!(
+        rig.task_on_node(&task_id).await,
+        NodeAgentTaskState::Running { .. }
+    ));
+
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    assert!(
+        seen.notes.iter().any(|note| note == remark),
+        "{:?}",
+        seen.notes
+    );
+    assert!(
+        host_block(seen.answer(), &task_id).contains("RESULT_CANARY slow"),
+        "{}",
+        seen.answer()
+    );
+
+    rig.stop().await;
+}
+
+/// Once the resumed prompt has started a task of its own, the turn waits as
+/// every turn with an armed wait does, for all of it: a short remark at its
+/// end is a note, with or without the token.
+#[tokio::test]
+async fn a_remark_parks_a_turn_that_armed_a_task_next_to_a_carried_one() {
+    let remark = "I'll tell you when both are done.";
+    let mut node_turns = gated_task("slow").to_vec();
+    node_turns.extend(gated_task("other"));
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!([
+            host_ask_step("task other", serde_json::json!({ "max_wait_secs": 0 }), false),
+            { "chunk": remark }
+        ]),
+        node_turns,
+    )
+    .await;
+
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let both = rig.wait_tasks(turn_id, 2).await;
+    let other = both.iter().find(|id| **id != task_id).unwrap().clone();
+
+    rig.open("slow").await;
+    rig.open("other").await;
+    let seen = turn_end(&mut client).await;
+    assert!(
+        seen.notes.iter().any(|note| note == remark),
+        "{:?}",
+        seen.notes
+    );
+    let answer = seen.answer();
+    assert!(
+        host_block(answer, &task_id).contains("RESULT_CANARY slow"),
+        "{answer}"
+    );
+    assert!(
+        host_block(answer, &other).contains("RESULT_CANARY other"),
+        "{answer}"
+    );
 
     rig.stop().await;
 }
@@ -5559,8 +5669,9 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
     rig.wait_cancelled_on_node(&task_id).await;
     assert!(!rig.server_log().contains("<host_agent_completed"));
 
-    // A short sentence without the token is a remark: the turn waits, as it
-    // does for coding sessions.
+    // A short sentence without the token, at the end of the prompt that
+    // armed the wait, is a remark: the turn waits, as it does for coding
+    // sessions.
     let (short_id, mut short) = rig.ask("short remark").await;
     rig.wait_parked(short_id, "Waiting for node-a…").await;
     let task_id = rig.wait_tasks(short_id, 1).await.remove(0);

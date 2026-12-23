@@ -43,6 +43,16 @@
 //! turn resumed early waits for them again when it yields, and so does a
 //! prompt that is replayed after a network failure.
 //!
+//! A prompt that has only what it started with, and armed nothing itself,
+//! yields on stricter terms. It parks the turn when it ends with the token (a
+//! short remark before it is a status note) or with nothing. Text without the
+//! token is the answer, however short, and the tasks end with the turn: the
+//! model was told that they run and was not waiting for them. Once a tool
+//! call of the prompt has armed something, the rule for an armed wait holds
+//! for the whole set, and a short plain remark at the end is a status note of
+//! a turn that waits, with or without the token. Coding sessions are never
+//! carried, so a wait for them alone is not touched by this.
+//!
 //! A host task belongs to its turn. `finish_request_inner` cancels what a
 //! turn and the turns it absorbed still have running, with every outcome, and
 //! every way of ending a turn for good goes through it. A suspension is not an
@@ -883,6 +893,9 @@ struct HostWait {
     task_id: String,
     /// The host's name, for the status text.
     host: String,
+    /// The prompt that holds it did not arm it: it started with it
+    /// (`Conductor::carried_wait`).
+    carried: bool,
 }
 
 impl WaitSet {
@@ -915,6 +928,13 @@ impl WaitSet {
 
     fn remove_host(&mut self, task_id: &str) {
         self.host.retain(|w| w.task_id != task_id);
+    }
+
+    /// Whether the prompt that holds this set armed none of it. Then the
+    /// model was told what still runs and did not ask to wait for it, so the
+    /// turn waits only when the model says so.
+    fn only_carried(&self) -> bool {
+        self.coding.is_empty() && !self.host.is_empty() && self.host.iter().all(|wait| wait.carried)
     }
 
     /// What the user reads while the turn is parked. For coding sessions
@@ -1772,7 +1792,11 @@ impl Handle {
         self.messages
             .send(Message::HostAskWait {
                 turn_id,
-                wait: HostWait { task_id, host },
+                wait: HostWait {
+                    task_id,
+                    host,
+                    carried: false,
+                },
                 grace,
                 cancel_rx,
                 reply: tx,
@@ -8717,7 +8741,9 @@ impl Conductor {
     /// is a turn resumed early for a coding session's question, and each
     /// replay of a prompt after a network failure or a restart of the agent,
     /// during which a task may also have ended. It is read from the manager
-    /// each time, so that no replay loses them.
+    /// each time, so that no replay loses them. A prompt that arms nothing
+    /// more waits for them only on the token or an empty end: see the module
+    /// header.
     fn carried_wait(&self, ask: &Ask) -> Option<WaitSet> {
         if ask.restricted || ask.is_caller() {
             return None;
@@ -8731,6 +8757,7 @@ impl Conductor {
             carried.add_host(HostWait {
                 task_id: task.task_id,
                 host: task.host,
+                carried: true,
             });
         }
         Some(carried)
@@ -12511,18 +12538,25 @@ async fn turn(
         && !out.speech_started
         && out.answer.trim().is_empty()
     {
+        let mut said_token = false;
         if !out.segment_flushed && is_wait_sentinel(&out.current_segment) {
             out.current_segment.clear();
         }
         if !out.current_segment.is_empty() {
-            strip_leading_wait_sentinels(&mut out.current_segment);
-            strip_trailing_wait_sentinels(&mut out.current_segment);
+            said_token |= strip_leading_wait_sentinels(&mut out.current_segment);
+            said_token |= strip_trailing_wait_sentinels(&mut out.current_segment);
         }
         let trailing = out.current_segment.trim().to_string();
+        // A remark next to the token, or after a tool call of this prompt
+        // armed the wait, is narration of a turn that waits. Without either
+        // the model was only told what still runs, and its text is the
+        // answer: the turn ends, and its host tasks with it.
+        let remark_is_narration = said_token || !armed.only_carried();
         if trailing.is_empty() {
             out.current_segment.clear();
             waiting_for = Some(armed);
-        } else if let Some(max_chars) = ctx.narration_max_chars
+        } else if remark_is_narration
+            && let Some(max_chars) = ctx.narration_max_chars
             && trailing.chars().count() <= max_chars
             && !crate::present::is_rich(&trailing)
             && !acp::is_agy_synthetic_network_banner(&trailing)
@@ -15169,7 +15203,40 @@ done
         HostWait {
             task_id: task_id.to_string(),
             host: host.to_string(),
+            carried: false,
         }
+    }
+
+    #[test]
+    fn a_wait_set_is_only_carried_until_its_prompt_arms_something() {
+        let carried = |task_id: &str| HostWait {
+            carried: true,
+            ..host_wait(task_id, "desk")
+        };
+        let mut set = WaitSet::default();
+        assert!(!set.only_carried());
+        set.add_host(carried("ha-1"));
+        set.add_host(carried("ha-2"));
+        assert!(set.only_carried());
+
+        // A coding session or a task that the prompt itself waits for makes
+        // it an armed wait, and only for as long as that is in the set.
+        set.add_coding(&["cs-a".to_string()]);
+        assert!(!set.only_carried());
+        set.remove_coding(&["cs-a".to_string()]);
+        assert!(set.only_carried());
+        set.add_host(host_wait("ha-3", "desk"));
+        assert!(!set.only_carried());
+        set.remove_host("ha-3");
+        assert!(set.only_carried());
+
+        // What a tool call armed is never taken for carried.
+        let mut armed = WaitSet::default();
+        armed.add_coding(&["cs-a".to_string()]);
+        assert!(!armed.only_carried());
+        let mut armed = WaitSet::default();
+        armed.add_host(host_wait("ha-1", "desk"));
+        assert!(!armed.only_carried());
     }
 
     fn host_view(wait: &HostWait, end: Option<HostTaskEnd>) -> HostTaskView {
