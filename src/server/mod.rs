@@ -8,8 +8,9 @@
 //!   `auth::authenticate_mtls_request`, either on the TLS session or, behind a
 //!   loopback reverse proxy, from its client-certificate headers. Serves
 //!   `/v1/rpc`, `/v1/rpc/ndjson`, the device WebSocket `/v1/ws` (`ws`, host
-//!   nodes in `nodes`), the sandbox terminal `/v1/coding/{id}/pty` (`pty_ws`),
-//!   `/v1/cert/renew` and `/v1/whoami`.
+//!   nodes in `nodes`, the tasks given to their agents in `host_agent`), the
+//!   sandbox terminal `/v1/coding/{id}/pty` (`pty_ws`), `/v1/cert/renew` and
+//!   `/v1/whoami`.
 //! - Dashboard (`server.dashboard_listen`, `http::dashboard_router`): passkey
 //!   (WebAuthn) login with a session cookie, Origin + CSRF checks and step-up
 //!   (`auth`), serving the embedded Svelte connections hub (`assets`), device
@@ -54,6 +55,7 @@ pub mod auth;
 pub mod ca;
 pub mod caller_auth;
 pub mod health;
+pub mod host_agent;
 pub mod http;
 pub mod nodes;
 pub mod oauth;
