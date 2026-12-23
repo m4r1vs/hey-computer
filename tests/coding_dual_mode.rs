@@ -4172,7 +4172,25 @@ async fn historical_turn_id_and_concurrent_untrusted_turn_cannot_authorize_any_c
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The requests below are about turns that run: the human one authorizes
+    // nothing before it does. So wait for that, not for a while.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = daemon_status(&h.socket).await;
+            let running = |turn_id: u64| {
+                status
+                    .active_threads
+                    .iter()
+                    .any(|t| t.turn_id == turn_id && t.status == ThreadRunState::Running)
+            };
+            if running(live_human_tid) && running(auto_tid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the human and the automated turn did not both start running");
 
     // Even when supplying `parent_turn_id: Some(live_human_tid)` OR `Some(past_human_turn_id)`
     // OR `None`, concurrent untrusted turn MUST fail closed across ALL 7 coding RPCs on BOTH
