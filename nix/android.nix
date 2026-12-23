@@ -1,5 +1,6 @@
 {
   pkgs,
+  rustBin,
   root,
 }: let
   inherit (pkgs) lib;
@@ -11,6 +12,9 @@
   platformVersion = "37.2";
   buildToolsVersion = "37.0.0";
   cmdLineToolsVersion = "23.0";
+  ndkVersion = "30.0.16248370";
+  minSdk = 33; # as in android/app/build.gradle.kts
+  rustVersion = "1.99.1";
   systemImageType = "google_apis_ps16k";
   abiVersion =
     if pkgs.stdenv.hostPlatform.isAarch64
@@ -60,6 +64,81 @@
   androidSdkDevRoot = "${androidSdkDev}/libexec/android-sdk";
   aapt2DevPath = "${androidSdkDevRoot}/build-tools/${buildToolsVersion}/aapt2";
 
+  # The NDK is only a linker here: the Rust crates contain no C code.
+  ndk =
+    (pkgs.androidenv.composeAndroidPackages {
+      inherit cmdLineToolsVersion extraLicenses ndkVersion;
+      includeNDK = true;
+      includeEmulator = false;
+      includeSystemImages = false;
+      includeCmake = false;
+    }).ndk-bundle;
+
+  # Every phone the app supports is arm64. x86_64 is only for the emulator on an x86_64 host, so an
+  # APK built on a Mac, whose emulator is arm64, does not carry it.
+  rustTargets =
+    {arm64-v8a = "aarch64-linux-android";}
+    // lib.optionalAttrs isx86_64 {x86_64 = "x86_64-linux-android";};
+
+  rustToolchain = rustBin.stable.${rustVersion}.minimal.override {
+    targets = ["aarch64-linux-android" "x86_64-linux-android"];
+  };
+
+  eulerFont = root + "/assets/fonts/Euler-Math.otf";
+
+  # `<abi>/libhc_markdown.so`, the layout of Gradle's `jniLibs`. A plain derivation, because
+  # `buildRustPackage` builds for its stdenv's platform only and `pkgsCross` would compile rustc.
+  jniLibs = pkgs.stdenv.mkDerivation {
+    pname = "hey-computer-android-jnilibs";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      inherit root;
+      fileset =
+        lib.fileset.difference
+        (lib.fileset.unions [
+          (root + "/android/native")
+          (lib.fileset.maybeMissing (root + "/crates"))
+          eulerFont
+        ])
+        (lib.fileset.maybeMissing (root + "/android/native/target"));
+    };
+
+    cargoRoot = "android/native";
+    cargoDeps = pkgs.rustPlatform.importCargoLock {
+      lockFile = root + "/android/native/Cargo.lock";
+    };
+    nativeBuildInputs = [rustToolchain pkgs.rustPlatform.cargoSetupHook];
+
+    buildPhase = ''
+      runHook preBuild
+      cd "$cargoRoot"
+      ndkBin=$(echo ${ndk}/libexec/android-sdk/ndk/${ndkVersion}/toolchains/llvm/prebuilt/*/bin)
+      ${lib.concatMapAttrsStringSep "\n" (_: target: let
+          envName = lib.toUpper (lib.replaceStrings ["-"] ["_"] target);
+        in ''
+          export CARGO_TARGET_${envName}_LINKER="$ndkBin/${target}${toString minSdk}-clang"
+          # Devices with 16 KB pages refuse a library aligned to less. The build directory has a
+          # random name, which panic locations would carry into the library.
+          export CARGO_TARGET_${envName}_RUSTFLAGS="-Clink-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=$NIX_BUILD_TOP=/build"
+          cargo build --release --frozen --target ${target}
+        '')
+        rustTargets}
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      ${lib.concatMapAttrsStringSep "\n" (abi: target: ''
+          install -Dm644 target/${target}/release/libhc_markdown.so "$out/${abi}/libhc_markdown.so"
+        '')
+        rustTargets}
+      runHook postInstall
+    '';
+
+    # The host's strip and patchelf have no business in Android libraries.
+    dontFixup = true;
+  };
+
   androidSrc = lib.fileset.toSource {
     root = root + "/android";
     fileset =
@@ -74,6 +153,8 @@
         (lib.fileset.maybeMissing (root + "/android/app/build"))
         (lib.fileset.maybeMissing (root + "/android/local.properties"))
         (lib.fileset.maybeMissing (root + "/android/deps.json"))
+        # Built by `jniLibs`.
+        (root + "/android/native")
         # Documentation is no build input.
         (lib.fileset.maybeMissing (root + "/android/README.md"))
         (lib.fileset.maybeMissing (root + "/android/AGENTS.md"))
@@ -471,5 +552,5 @@
     '';
   };
 in {
-  inherit apk avdCreate emulator keystoreInit sign install devShell;
+  inherit apk jniLibs avdCreate emulator keystoreInit sign install devShell;
 }

@@ -24,3 +24,4 @@
 /android/captures/
 /android/.externalNativeBuild/
 /android/.cxx/
+/android/native/target
