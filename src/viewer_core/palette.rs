@@ -88,7 +88,9 @@ pub fn detect_system_dark() -> bool {
     }
     #[cfg(feature = "viewer")]
     {
-        gtk4::Settings::default().is_some_and(|s| s.is_gtk_application_prefer_dark_theme())
+        // The viewer asks before the application has started GTK, which panics.
+        gtk4::init().is_ok()
+            && gtk4::Settings::default().is_some_and(|s| s.is_gtk_application_prefer_dark_theme())
     }
     #[cfg(not(feature = "viewer"))]
     {
