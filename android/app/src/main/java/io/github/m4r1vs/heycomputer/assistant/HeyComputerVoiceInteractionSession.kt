@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.assistant
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -16,6 +17,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -148,6 +150,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         onOpenSetup = { openMainActivity() },
                         onGrantMicrophone = { openMainActivity(requestMic = true) },
                         onOpenInApp = { conversationId -> openMainActivity(conversationId = conversationId) },
+                        onOpenLink = { url -> openLink(url) },
                         onSendLocalPromptToAssistant = { overlayController.onSendLocalPromptToAssistant() },
                         onCancelAutoDismiss = { overlayController.cancelAutoDismiss() },
                     )
@@ -217,6 +220,17 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         if (lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) return
         if (lifecycleRegistry.currentState == target) return
         lifecycleRegistry.currentState = target
+    }
+
+    private fun openLink(url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startAssistantActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            // Nothing to open it with, so the answer stays.
+            return
+        }
+        hide()
     }
 
     private fun openMainActivity(

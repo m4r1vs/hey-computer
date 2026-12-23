@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- Not exported: the debug APK is the one that gets installed. -->
+        <activity
+            android:name=".markdown.MarkdownGalleryActivity"
+            android:exported="false" />
+    </application>
+</manifest>

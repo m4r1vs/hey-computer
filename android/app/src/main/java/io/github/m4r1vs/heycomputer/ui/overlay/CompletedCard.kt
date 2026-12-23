@@ -50,6 +50,7 @@ internal fun CompletedCard(
     onSubmitFollowUp: (String) -> Unit,
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
+    onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var followUpText by rememberSaveable(state.turnId) { mutableStateOf("") }
@@ -84,9 +85,11 @@ internal fun CompletedCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        RawMarkdownContainer(
+        MarkdownContainer(
             markdown = state.answerMarkdown.ifEmpty { "(Empty response)" },
+            streaming = false,
             maxHeight = maxContentHeight,
+            onOpenLink = onOpenLink,
             onClick = { onOpenInApp(state.conversationId) },
         )
 
