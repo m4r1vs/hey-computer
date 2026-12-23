@@ -17326,6 +17326,40 @@ done
         assert!(registered_turns(&handle).is_empty());
     }
 
+    /// A wakeup is not accepted by `Handle::ask`, so nothing there cleans up
+    /// after it. It goes from the thread's inbox into the queue in one step,
+    /// and from there it ends as any queued turn does.
+    #[tokio::test]
+    async fn a_wakeup_that_is_cancelled_in_the_queue_is_taken_out() {
+        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        let mut thread = live_thread(7, Actor::Automated);
+        thread.inbox.push_back(QueuedItem::Note {
+            message: InboxMessage {
+                at_ms: 0,
+                from: "thread:#1".to_string(),
+                text: "done".to_string(),
+            },
+            wake_if_idle: true,
+        });
+        conductor.threads.insert(7, thread);
+
+        let wake = conductor
+            .pop_next_thread_inbox_item(7)
+            .expect("a wakeup turn");
+        let id = wake.id;
+        conductor.thread_queue.push_front(wake);
+        conductor.publish_thread_state();
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(id));
+
+        // The turn named in the refusal can be cancelled by that id.
+        assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+        conductor.evict_cancelled_queued();
+        assert!(conductor.thread_queue.is_empty());
+        assert!(!terminal_coding_refused(&handle));
+        assert!(registered_turns(&handle).is_empty());
+    }
+
     #[tokio::test]
     async fn a_turn_that_moves_to_another_thread_stays_registered_and_automated() {
         let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
