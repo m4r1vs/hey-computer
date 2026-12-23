@@ -52,7 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
-import io.github.m4r1vs.heycomputer.ui.theme.assistantAnswerTextStyle
+import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.StatusNote
@@ -66,6 +66,7 @@ internal fun StreamingCard(
     onAnswerQuestion: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
+    onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -111,9 +112,11 @@ internal fun StreamingCard(
 
         if (state.streamedMarkdown.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
-            RawMarkdownContainer(
+            MarkdownContainer(
                 markdown = state.streamedMarkdown,
+                streaming = true,
                 maxHeight = maxContentHeight,
+                onOpenLink = onOpenLink,
                 onClick = state.conversationId?.let { id -> { onOpenInApp(id) } },
             )
         }
@@ -158,9 +161,11 @@ internal fun StreamingCard(
 }
 
 @Composable
-internal fun RawMarkdownContainer(
+internal fun MarkdownContainer(
     markdown: String,
+    streaming: Boolean,
     maxHeight: Dp,
+    onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
 ) {
@@ -179,14 +184,14 @@ internal fun RawMarkdownContainer(
         shape = ShapeDefaults.Large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Text(
-            text = markdown,
-            style = assistantAnswerTextStyle(),
-            color = MaterialTheme.colorScheme.onSurface,
+        AssistantMarkdown(
+            markdown = markdown,
+            streaming = streaming,
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
                 .padding(14.dp),
+            onLinkClick = onOpenLink,
         )
     }
 }
