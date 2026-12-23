@@ -155,6 +155,7 @@
         (lib.fileset.maybeMissing (root + "/android/deps.json"))
         # Built by `jniLibs`.
         (root + "/android/native")
+        (lib.fileset.maybeMissing (root + "/android/app/src/main/jniLibs"))
         # Documentation is no build input.
         (lib.fileset.maybeMissing (root + "/android/README.md"))
         (lib.fileset.maybeMissing (root + "/android/AGENTS.md"))
@@ -214,6 +215,11 @@
       export HOME="$TMPDIR/home"
       export ANDROID_USER_HOME="$TMPDIR/android-home"
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
+
+      cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
+      # In git a link to the repository's one copy, which is outside this source.
+      rm app/src/main/assets/fonts/Euler-Math.otf
+      cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
     '';
 
     installPhase = ''
