@@ -30,9 +30,10 @@ use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc;
 use hey_computer::keyring::{KeyringStatus, KeyringWatcher};
+use hey_computer::liveness::LinkTiming;
 use hey_computer::node::coding::NodeCodingPool;
 use hey_computer::node::handlers::{BoxFuture, NodePlatform, dispatch_node_rpc_with_coding};
-use hey_computer::node::{self, NodeHandle};
+use hey_computer::node::{self, NodeHandle, NodeTiming};
 use hey_computer::policy::Policy;
 use hey_computer::present::{Presentation, Presenter};
 use hey_computer::protocol::{
@@ -1270,6 +1271,34 @@ async fn enroll_and_spawn_node(
     platform: Arc<MockCodingPlatform>,
     tweak_node: impl FnOnce(&mut Config),
 ) -> RunningNode {
+    enroll_and_spawn_node_with(
+        h,
+        api_url,
+        dash_url,
+        server_ca_cert,
+        name,
+        capabilities,
+        acp_script,
+        platform,
+        tweak_node,
+        NodeTiming::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enroll_and_spawn_node_with(
+    h: &TestHarness,
+    api_url: &str,
+    dash_url: &str,
+    server_ca_cert: &Path,
+    name: &str,
+    capabilities: Vec<String>,
+    acp_script: &Path,
+    platform: Arc<MockCodingPlatform>,
+    tweak_node: impl FnOnce(&mut Config),
+    timing: NodeTiming,
+) -> RunningNode {
     let token = match ipc::request(
         &h.socket,
         &Request::DeviceCreateEnrollToken {
@@ -1323,7 +1352,7 @@ async fn enroll_and_spawn_node(
     let (ready_tx, ready_rx) = oneshot::channel();
     let sock_c = node_socket.clone();
     let task = tokio::spawn(async move {
-        node::serve_node_with_ready(
+        node::serve_node_with_timing(
             cfg,
             Some(sock_c),
             platform,
@@ -1331,6 +1360,7 @@ async fn enroll_and_spawn_node(
                 let _ = sd_rx.await;
             },
             Some(ready_tx),
+            timing,
         )
         .await
     });
@@ -5183,7 +5213,7 @@ struct OutageRig {
 }
 
 impl OutageRig {
-    async fn start() -> Self {
+    async fn start(timing: NodeTiming) -> Self {
         let log = init_log_capture();
         let (h, api_url, dash_url, ca_cert) =
             setup_tls_server_with_backends(MOCK_ECHO_SCRIPT, None, None, |_, _| {}).await;
@@ -5195,7 +5225,7 @@ impl OutageRig {
         let project = h.state_dir.join("projects/outage");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("memory.md"), "# Outage\n").unwrap();
-        let node = enroll_and_spawn_node(
+        let node = enroll_and_spawn_node_with(
             &h,
             &relay.url(),
             &dash_url,
@@ -5205,6 +5235,7 @@ impl OutageRig {
             &acp_script,
             Arc::new(MockCodingPlatform::new("desk", true, false, 3)),
             |_| {},
+            timing,
         )
         .await;
         let gate = h.dir.join("gate");
@@ -5294,7 +5325,7 @@ impl OutageRig {
 
 #[tokio::test]
 async fn a_turn_that_ends_without_a_link_is_reported_after_the_reconnect() {
-    let mut rig = OutageRig::start().await;
+    let mut rig = OutageRig::start(NodeTiming::default()).await;
     rig.relay.set(Network::Down);
     rig.wait_link(false).await;
 
@@ -5312,7 +5343,7 @@ async fn a_turn_that_ends_without_a_link_is_reported_after_the_reconnect() {
 
 #[tokio::test]
 async fn a_coding_event_that_the_server_confirmed_is_not_sent_again() {
-    let rig = OutageRig::start().await;
+    let rig = OutageRig::start(NodeTiming::default()).await;
     std::fs::write(&rig.gate, "").unwrap();
     rig.wait_status(CodingSessionStatus::Idle).await;
     rig.wait_log("the server confirmed").await;
@@ -5334,5 +5365,28 @@ async fn a_coding_event_that_the_server_confirmed_is_not_sent_again() {
         !Path::new(&artifact).exists(),
         "the turn was reported again"
     );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_while_the_link_is_silent_is_reported_after_the_reconnect() {
+    let mut rig = OutageRig::start(NodeTiming {
+        link: LinkTiming {
+            tick: Duration::from_millis(300),
+            quiet_ticks: 3,
+        },
+        ..NodeTiming::default()
+    })
+    .await;
+    // The node does not know yet: it writes the news to a link that takes it
+    // and brings it nowhere.
+    rig.relay.set(Network::Silent);
+    std::fs::write(&rig.gate, "").unwrap();
+    rig.wait_link(false).await;
+    assert_eq!(rig.record().status, CodingSessionStatus::Running);
+
+    rig.relay.recover();
+    rig.wait_link(true).await;
+    rig.wait_status(CodingSessionStatus::Idle).await;
     rig.stop().await;
 }

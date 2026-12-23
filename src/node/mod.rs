@@ -4,6 +4,13 @@
 //! with origin provenance and inline attachments, reports presence heartbeats,
 //! handles server-issued typed capability RPCs, and renews client certificates
 //! proactively before expiry.
+//!
+//! One loop (`run_ws_session`) serves the link. While it waits for something
+//! it neither reads nor answers a ping, and the server takes a node that does
+//! not answer for gone. So nothing in it waits without a limit: sends go
+//! through [`ServerLink`], which gives up on a silent server (`liveness`), and
+//! a local client that does not read its replies is dropped. The exception is
+//! the renewal of the certificate, which must never be cut short.
 
 pub mod agent;
 pub mod coding;
@@ -19,10 +26,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
@@ -32,6 +40,7 @@ use crate::config::Config;
 use crate::daemon;
 use crate::ipc;
 use crate::lines::{self, Line};
+use crate::liveness::{Activity, LinkTiming, Pulse, SendError, Watch, send_watched};
 use crate::node::agent::NodeAgentPool;
 use crate::node::coding::NodeCodingPool;
 use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc_with_pools};
@@ -45,6 +54,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RENEW_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 const RENEW_MISCONFIG_COOLDOWN: Duration = Duration::from_secs(3600);
 const MS_PER_DAY: i64 = 86_400_000;
+/// How long a goodbye may take. The other end may be gone already.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// What a local client reads whose request was with the server when the link
+/// ended.
+const LOST_IN_FLIGHT: &str = "lost the connection to the server; the request may have run, check \
+                              before repeating";
 
 /// Observable state handle returned by [`serve_node_with_ready`] for tests.
 #[derive(Clone, Debug)]
@@ -56,6 +71,26 @@ pub struct NodeHandle {
 struct ProxyEntry {
     tx: mpsc::Sender<Reply>,
     acknowledged: bool,
+}
+
+/// The durations of a node's link. Tests shorten them with
+/// [`serve_node_with_timing`].
+#[derive(Debug, Clone, Copy)]
+pub struct NodeTiming {
+    pub link: LinkTiming,
+    /// How long a local client may leave a reply unread once its queue is
+    /// full. The link is not served meanwhile, so this has to stay well below
+    /// what the server takes for silence.
+    pub client_stall: Duration,
+}
+
+impl Default for NodeTiming {
+    fn default() -> Self {
+        Self {
+            link: LinkTiming::default(),
+            client_stall: Duration::from_secs(5),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,7 +105,7 @@ impl ActiveLink {
         let drained: Vec<_> = self.proxies.drain().collect();
         for (_, entry) in drained {
             let _ = entry.tx.try_send(Reply::Error {
-                message: "not connected to server".to_string(),
+                message: LOST_IN_FLIGHT.to_string(),
             });
         }
     }
@@ -125,6 +160,27 @@ pub async fn serve_node_with_ready(
     platform: Arc<dyn NodePlatform>,
     shutdown: impl Future<Output = ()>,
     ready_tx: Option<oneshot::Sender<NodeHandle>>,
+) -> Result<()> {
+    serve_node_with_timing(
+        config,
+        socket,
+        platform,
+        shutdown,
+        ready_tx,
+        NodeTiming::default(),
+    )
+    .await
+}
+
+/// Like [`serve_node_with_ready`], with the durations of the link.
+#[doc(hidden)]
+pub async fn serve_node_with_timing(
+    config: Config,
+    socket: Option<PathBuf>,
+    platform: Arc<dyn NodePlatform>,
+    shutdown: impl Future<Output = ()>,
+    ready_tx: Option<oneshot::Sender<NodeHandle>>,
+    timing: NodeTiming,
 ) -> Result<()> {
     config.validate()?;
     let api_url = transport::effective_api_url(&config);
@@ -223,6 +279,7 @@ pub async fn serve_node_with_ready(
                 &renewals_tx,
                 &mut renew_state,
                 &mut sd,
+                timing,
             )
             .await;
 
@@ -234,7 +291,18 @@ pub async fn serve_node_with_ready(
             }
             let _ = connected_tx.send(false);
 
-            match session_res {
+            let session_end = session_res.unwrap_or_else(|lost| {
+                tracing::info!(
+                    device_id = %creds.device_id,
+                    reason = %lost.reason,
+                    connected_secs = lost.after.as_secs(),
+                    "lost the connection to the server"
+                );
+                SessionExit::Disconnected {
+                    was_connected: true,
+                }
+            });
+            match session_end {
                 SessionExit::Shutdown => break,
                 SessionExit::RenewedReconnect => {
                     backoff_ms = config.node.reconnect_base_ms;
@@ -274,6 +342,99 @@ enum SessionExit {
     Shutdown,
     RenewedReconnect,
     Disconnected { was_connected: bool },
+}
+
+/// The end of a link that was up.
+struct Lost {
+    reason: LostReason,
+    after: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum LostReason {
+    /// The server said nothing for as long as `liveness` allows.
+    Silent,
+    /// The server closed the connection, with this code.
+    Closed(Option<u16>),
+    /// The connection broke.
+    Broken,
+}
+
+impl std::fmt::Display for LostReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Silent => f.write_str("the server went silent"),
+            Self::Closed(Some(code)) => write!(f, "closed by the server with code {code}"),
+            Self::Closed(None) => f.write_str("closed by the server"),
+            Self::Broken => f.write_str("the connection broke"),
+        }
+    }
+}
+
+/// The WebSocket to the server together with the watch over it. Everything
+/// the node sends goes through here, because a send to a dead link can wait
+/// for as long as TCP hopes.
+struct ServerLink {
+    ws: transport::WsLink,
+    watch: Watch,
+    since: Instant,
+}
+
+impl ServerLink {
+    fn new(ws: transport::WsLink, activity: Activity, timing: LinkTiming) -> Self {
+        Self {
+            ws,
+            watch: Watch::new(activity, timing),
+            since: Instant::now(),
+        }
+    }
+
+    fn lost(&self, reason: LostReason) -> Lost {
+        Lost {
+            reason,
+            after: self.since.elapsed(),
+        }
+    }
+
+    async fn send(&mut self, message: WsMessage) -> std::result::Result<(), Lost> {
+        send_watched(&mut self.ws, message, &mut self.watch)
+            .await
+            .map_err(|e| {
+                self.lost(match e {
+                    SendError::Silent => LostReason::Silent,
+                    SendError::Failed(_) => LostReason::Broken,
+                })
+            })
+    }
+
+    async fn send_frame(&mut self, frame: &WsClientFrame) -> std::result::Result<(), Lost> {
+        match serde_json::to_string(frame) {
+            Ok(encoded) => self.send(WsMessage::Text(encoded.into())).await,
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Write the coding events that wait, and a ping whose answer confirms
+    /// them.
+    async fn send_coding_events(&mut self, pool: &NodeCodingPool) -> std::result::Result<(), Lost> {
+        let mut written = false;
+        while let Some(encoded) = pool.next_event() {
+            self.send(WsMessage::Text(encoded.into())).await?;
+            written = true;
+        }
+        if written {
+            self.ping(pool).await?;
+        }
+        Ok(())
+    }
+
+    async fn ping(&mut self, pool: &NodeCodingPool) -> std::result::Result<(), Lost> {
+        self.send(WsMessage::Ping(pool.ping_payload().into())).await
+    }
+
+    async fn close(&mut self) {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.ws.close(None)).await;
+    }
 }
 
 #[derive(Default)]
@@ -392,21 +553,22 @@ async fn run_ws_session(
     renewals_tx: &watch::Sender<u64>,
     renew_state: &mut CertRenewState,
     shutdown: &mut watch::Receiver<bool>,
-) -> SessionExit {
-    let mut ws = tokio::select! {
+    timing: NodeTiming,
+) -> std::result::Result<SessionExit, Lost> {
+    let (mut ws, activity) = tokio::select! {
         res = client.connect_ws() => match res {
-            Ok((ws, _)) => ws,
+            Ok(connected) => connected,
             Err(e) => {
                 tracing::debug!("node WebSocket connect failed: {e:#}");
-                return SessionExit::Disconnected { was_connected: false };
+                return Ok(SessionExit::Disconnected { was_connected: false });
             }
         },
-        _ = wait_shutdown(shutdown) => return SessionExit::Shutdown,
+        _ = wait_shutdown(shutdown) => return Ok(SessionExit::Shutdown),
     };
 
     let device_id = match tokio::select! {
         res = tokio::time::timeout(CONNECT_TIMEOUT, ws.next()) => res,
-        _ = wait_shutdown(shutdown) => return SessionExit::Shutdown,
+        _ = wait_shutdown(shutdown) => return Ok(SessionExit::Shutdown),
     } {
         Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str::<WsServerFrame>(&text) {
             Ok(WsServerFrame::Hello { device_id, .. }) => {
@@ -417,24 +579,25 @@ async fn run_ws_session(
                     frame = ws_server_frame_kind(&other),
                     "unexpected initial WS frame"
                 );
-                return SessionExit::Disconnected {
+                return Ok(SessionExit::Disconnected {
                     was_connected: false,
-                };
+                });
             }
             Err(e) => {
                 tracing::warn!("failed to decode server Hello frame: {e}");
-                return SessionExit::Disconnected {
+                return Ok(SessionExit::Disconnected {
                     was_connected: false,
-                };
+                });
             }
         },
         _ => {
-            return SessionExit::Disconnected {
+            return Ok(SessionExit::Disconnected {
                 was_connected: false,
-            };
+            });
         }
     };
 
+    let mut server = ServerLink::new(ws, activity, timing.link);
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<String>(256);
     coding_pool.link_up();
     agent_pool.set_ws_out_tx(Some(ws_out_tx.clone()));
@@ -447,25 +610,18 @@ async fn run_ws_session(
 
     // Before the presence: only after that does the server send requests, and a
     // new turn must not find the end of the last one behind it.
-    if send_coding_events(&mut ws, coding_pool).await.is_err() {
-        return SessionExit::Disconnected {
-            was_connected: true,
-        };
-    }
+    server.send_coding_events(coding_pool).await?;
 
     // Send initial presence immediately on connect.
     let mut initial_presence = platform
         .collect_presence(&config.node, &config.client)
         .await;
     initial_presence.capabilities.agent = agent_pool.available();
-    if let Ok(encoded) = serde_json::to_string(&WsClientFrame::NodePresence {
-        presence: initial_presence,
-    }) && ws.send(WsMessage::Text(encoded.into())).await.is_err()
-    {
-        return SessionExit::Disconnected {
-            was_connected: true,
-        };
-    }
+    server
+        .send_frame(&WsClientFrame::NodePresence {
+            presence: initial_presence,
+        })
+        .await?;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(config.node.heartbeat_secs));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -474,18 +630,18 @@ async fn run_ws_session(
     loop {
         tokio::select! {
             _ = wait_shutdown(shutdown) => {
-                let _ = ws.close(None).await;
-                return SessionExit::Shutdown;
+                server.close().await;
+                return Ok(SessionExit::Shutdown);
             }
             _ = heartbeat.tick() => {
                 let mut presence = platform.collect_presence(&config.node, &config.client).await;
                 presence.capabilities.agent = agent_pool.available();
-                let frame = WsClientFrame::NodePresence { presence };
-                if let Ok(encoded) = serde_json::to_string(&frame)
-                    && ws.send(WsMessage::Text(encoded.into())).await.is_err()
-                {
-                    return SessionExit::Disconnected { was_connected: true };
-                }
+                server
+                    .send_frame(&WsClientFrame::NodePresence { presence })
+                    .await?;
+                // Never cut short, also not by the watch: when the answer is
+                // lost, the server knows a certificate that this node has
+                // not, and it has to be enrolled again.
                 if maybe_renew_cert(
                     config,
                     api_url,
@@ -497,30 +653,30 @@ async fn run_ws_session(
                 )
                 .await
                 {
-                    let _ = ws.close(None).await;
-                    return SessionExit::RenewedReconnect;
+                    server.close().await;
+                    return Ok(SessionExit::RenewedReconnect);
                 }
             }
+            // An arm of the loop and not a wrapper around it, so that it can
+            // cut nothing short that has to finish.
+            pulse = server.watch.tick() => match pulse {
+                Pulse::Ping => server.ping(coding_pool).await?,
+                Pulse::Silent => return Err(server.lost(LostReason::Silent)),
+            },
             () = coding_pool.event_waiting() => {
-                if send_coding_events(&mut ws, coding_pool).await.is_err() {
-                    return SessionExit::Disconnected { was_connected: true };
-                }
+                server.send_coding_events(coding_pool).await?;
             }
             maybe_out = ws_out_rx.recv() => {
                 let Some(encoded) = maybe_out else {
                     break;
                 };
                 // An answer that follows from an event must not overtake it.
-                if send_coding_events(&mut ws, coding_pool).await.is_err() {
-                    return SessionExit::Disconnected { was_connected: true };
-                }
-                if ws.send(WsMessage::Text(encoded.into())).await.is_err() {
-                    return SessionExit::Disconnected { was_connected: true };
-                }
+                server.send_coding_events(coding_pool).await?;
+                server.send(WsMessage::Text(encoded.into())).await?;
             }
-            maybe_in = ws.next() => {
+            maybe_in = server.ws.next() => {
                 let Some(Ok(msg)) = maybe_in else {
-                    return SessionExit::Disconnected { was_connected: true };
+                    return Err(server.lost(LostReason::Broken));
                 };
                 match msg {
                     WsMessage::Text(text) => {
@@ -540,8 +696,23 @@ async fn run_ws_session(
                                         e.tx.clone()
                                     })
                                 };
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(*reply).await;
+                                if let Some(tx) = tx
+                                    && let Err(SendTimeoutError::Timeout(_)) =
+                                        tx.send_timeout(*reply, timing.client_stall).await
+                                {
+                                    // As if it had hung up: it would hold up the
+                                    // link and every other client.
+                                    tracing::info!(
+                                        req_id = %req_id,
+                                        "dropping a local client that does not read its replies"
+                                    );
+                                    link.lock()
+                                        .expect("node link mutex poisoned")
+                                        .proxies
+                                        .remove(&req_id);
+                                    server
+                                        .send_frame(&WsClientFrame::CancelRequest { req_id })
+                                        .await?;
                                 }
                             }
                             WsServerFrame::Done { req_id } => {
@@ -554,7 +725,9 @@ async fn run_ws_session(
                                     guard.proxies.remove(&req_id).map(|e| e.tx)
                                 };
                                 if let Some(tx) = tx {
-                                    let _ = tx.send(Reply::Error { message }).await;
+                                    let _ = tx
+                                        .send_timeout(Reply::Error { message }, timing.client_stall)
+                                        .await;
                                 }
                             }
                             WsServerFrame::Error { req_id: None, message } => {
@@ -564,11 +737,10 @@ async fn run_ws_session(
                                     guard.fail_unacknowledged(&message)
                                 };
                                 for tx in failed {
-                                    let _ = tx
-                                        .send(Reply::Error {
-                                            message: message.clone(),
-                                        })
-                                        .await;
+                                    // No reply has gone to it, so there is room.
+                                    let _ = tx.try_send(Reply::Error {
+                                        message: message.clone(),
+                                    });
                                 }
                             }
                             WsServerFrame::NodeRpcRequest { rpc_id, rpc } => {
@@ -613,12 +785,11 @@ async fn run_ws_session(
                         }
                     }
                     WsMessage::Ping(payload) => {
-                        if ws.send(WsMessage::Pong(payload)).await.is_err() {
-                            return SessionExit::Disconnected { was_connected: true };
-                        }
+                        server.send(WsMessage::Pong(payload)).await?;
                     }
-                    WsMessage::Close(_) => {
-                        return SessionExit::Disconnected { was_connected: true };
+                    WsMessage::Close(frame) => {
+                        let code = frame.map(|f| u16::from(f.code));
+                        return Err(server.lost(LostReason::Closed(code)));
                     }
                     WsMessage::Pong(payload) => coding_pool.on_pong(&payload),
                     WsMessage::Binary(_) | WsMessage::Frame(_) => {}
@@ -627,25 +798,7 @@ async fn run_ws_session(
         }
     }
 
-    SessionExit::Disconnected {
-        was_connected: true,
-    }
-}
-
-/// Write the coding events that wait, and a ping whose answer confirms them.
-async fn send_coding_events(
-    ws: &mut transport::WsLink,
-    pool: &NodeCodingPool,
-) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
-    let mut written = false;
-    while let Some(encoded) = pool.next_event() {
-        ws.send(WsMessage::Text(encoded.into())).await?;
-        written = true;
-    }
-    if written {
-        ws.send(WsMessage::Ping(pool.ping_payload().into())).await?;
-    }
-    Ok(())
+    Err(server.lost(LostReason::Broken))
 }
 
 async fn accept_loop(

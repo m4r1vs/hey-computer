@@ -25,6 +25,7 @@ pub enum Network {
 pub struct Relay {
     port: u16,
     network: Arc<watch::Sender<Network>>,
+    cuts: Arc<watch::Sender<()>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -36,15 +37,17 @@ impl Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let network = Arc::new(watch::Sender::new(Network::Up));
-        let state = Arc::clone(&network);
+        let cuts = Arc::new(watch::Sender::new(()));
+        let (state, cut) = (Arc::clone(&network), Arc::clone(&cuts));
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(relay(client, target, state.subscribe()));
+                tokio::spawn(relay(client, target, state.subscribe(), cut.subscribe()));
             }
         });
         Self {
             port,
             network,
+            cuts,
             accept,
         }
     }
@@ -57,6 +60,13 @@ impl Relay {
     pub fn set(&self, network: Network) {
         self.network.send_replace(network);
     }
+
+    /// The network is back after so long that every connection from before is
+    /// gone, with all that was on its way.
+    pub fn recover(&self) {
+        self.cuts.send_replace(());
+        self.set(Network::Up);
+    }
 }
 
 impl Drop for Relay {
@@ -66,7 +76,12 @@ impl Drop for Relay {
     }
 }
 
-async fn relay(client: TcpStream, target: u16, mut network: watch::Receiver<Network>) {
+async fn relay(
+    client: TcpStream,
+    target: u16,
+    mut network: watch::Receiver<Network>,
+    mut cut: watch::Receiver<()>,
+) {
     if *network.borrow() == Network::Down {
         return;
     }
@@ -77,9 +92,12 @@ async fn relay(client: TcpStream, target: u16, mut network: watch::Receiver<Netw
     let (server_read, server_write) = server.into_split();
     let down = network.clone();
     tokio::select! {
+        // First, so that nothing passes once the network is back.
+        biased;
+        _ = cut.changed() => {}
+        _ = network.wait_for(|now| *now == Network::Down) => {}
         _ = pump(client_read, server_write, down.clone()) => {}
         _ = pump(server_read, client_write, down) => {}
-        _ = network.wait_for(|now| *now == Network::Down) => {}
     }
 }
 

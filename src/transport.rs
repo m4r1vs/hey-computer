@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::ipc;
-use crate::liveness::{Activity, Metered};
+use crate::liveness::{Activity, LinkTiming, Metered, Pulse, SendError, Watch, send_watched};
 use crate::protocol::{
     MAX_REQUEST_LINE, OriginContext, Reply, Request, WsClientFrame, WsServerFrame,
 };
@@ -37,6 +37,8 @@ const DEVICE_META_FILE: &str = "device.json";
 
 const REMOTE_HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The server went silent. What it was asked to do may have been done.
+const LOST_CONNECTION: &str = "lost the connection to the server";
 
 /// Limits for every `/v1/ws` connection. Each JSON message is one frame,
 /// and tungstenite's default frame limit of 16 MiB is below what a request may
@@ -138,6 +140,7 @@ pub struct RemoteClient {
     server_ca_cert: Option<PathBuf>,
     http: reqwest::Client,
     tls_config: Arc<rustls::ClientConfig>,
+    link_timing: LinkTiming,
 }
 
 impl std::fmt::Debug for RemoteClient {
@@ -199,7 +202,15 @@ impl RemoteClient {
             server_ca_cert: server_ca_cert.map(Path::to_path_buf),
             http,
             tls_config,
+            link_timing: LinkTiming::default(),
         })
+    }
+
+    /// Give up on a silent server sooner (for deterministic tests).
+    #[doc(hidden)]
+    pub fn with_link_timing(mut self, timing: LinkTiming) -> Self {
+        self.link_timing = timing;
+        self
     }
 
     pub fn api_base(&self) -> &str {
@@ -301,7 +312,7 @@ impl RemoteClient {
 
     /// Open a WebSocket stream to `/v1/ws` and send one request frame.
     pub async fn send_stream(&self, req: &Request) -> Result<RemoteStream> {
-        let (mut ws, _) = self.connect_ws().await?;
+        let (mut ws, activity) = self.connect_ws().await?;
 
         // Expect Hello frame first.
         match tokio::time::timeout(REMOTE_CONNECT_TIMEOUT, ws.next())
@@ -326,12 +337,19 @@ impl RemoteClient {
             request: Box::new(req.clone()),
         };
         let encoded = serde_json::to_string(&frame).context("encoding WebSocket request frame")?;
-        ws.send(WsMessage::Text(encoded.into()))
+        let mut watch = Watch::new(activity, self.link_timing);
+        send_watched(&mut ws, WsMessage::Text(encoded.into()), &mut watch)
             .await
-            .context("sending WebSocket request frame")?;
+            .map_err(|e| match e {
+                SendError::Silent => anyhow::anyhow!(LOST_CONNECTION),
+                SendError::Failed(e) => {
+                    anyhow::Error::new(e).context("sending WebSocket request frame")
+                }
+            })?;
 
         Ok(RemoteStream {
             ws,
+            watch,
             req_id,
             done: false,
         })
@@ -397,23 +415,39 @@ impl RemoteClient {
 /// Active remote WebSocket stream bound to one `req_id`.
 pub struct RemoteStream {
     ws: WsLink,
+    watch: Watch,
     req_id: String,
     done: bool,
 }
 
 impl RemoteStream {
-    /// Read the next [`Reply`] frame for this request.
+    /// Read the next [`Reply`] frame for this request. `timeout` runs until
+    /// the reply is there, whatever else arrives before it.
     pub async fn next(&mut self, timeout: Option<Duration>) -> Result<Reply> {
         if self.done {
             bail!("remote stream already closed");
         }
+        match timeout {
+            Some(t) => tokio::time::timeout(t, self.next_reply())
+                .await
+                .with_context(|| format!("the remote server did not answer within {t:?}"))?,
+            None => self.next_reply().await,
+        }
+    }
+
+    /// A turn can say nothing for minutes, and a server that is gone says
+    /// nothing either. The pings tell them apart.
+    async fn next_reply(&mut self) -> Result<Reply> {
         loop {
-            let next_fut = self.ws.next();
-            let maybe_msg = match timeout {
-                Some(t) => tokio::time::timeout(t, next_fut)
-                    .await
-                    .with_context(|| format!("the remote server did not answer within {t:?}"))?,
-                None => next_fut.await,
+            let maybe_msg = tokio::select! {
+                msg = self.ws.next() => msg,
+                pulse = self.watch.tick() => {
+                    match pulse {
+                        Pulse::Ping => self.send(WsMessage::Ping(Vec::new().into())).await?,
+                        Pulse::Silent => return Err(self.lost()),
+                    }
+                    continue;
+                }
             };
             let msg = match maybe_msg {
                 Some(Ok(m)) => m,
@@ -447,7 +481,7 @@ impl RemoteStream {
                     }
                 }
                 WsMessage::Ping(payload) => {
-                    let _ = self.ws.send(WsMessage::Pong(payload)).await;
+                    self.send(WsMessage::Pong(payload)).await?;
                 }
                 WsMessage::Pong(_) => continue,
                 WsMessage::Close(_) => {
@@ -457,6 +491,20 @@ impl RemoteStream {
                 WsMessage::Binary(_) | WsMessage::Frame(_) => continue,
             }
         }
+    }
+
+    async fn send(&mut self, message: WsMessage) -> Result<()> {
+        match send_watched(&mut self.ws, message, &mut self.watch).await {
+            Err(SendError::Silent) => Err(self.lost()),
+            // The next read says what became of the connection, after the
+            // replies that had still arrived.
+            Ok(()) | Err(SendError::Failed(_)) => Ok(()),
+        }
+    }
+
+    fn lost(&mut self) -> anyhow::Error {
+        self.done = true;
+        anyhow::anyhow!(LOST_CONNECTION)
     }
 }
 

@@ -17,8 +17,9 @@ use hey_computer::context::ContextProvider;
 use hey_computer::daemon;
 use hey_computer::ipc;
 use hey_computer::keyring::{KeyringStatus, KeyringWatcher};
+use hey_computer::liveness::LinkTiming;
 use hey_computer::node::handlers::{BoxFuture, NodePlatform};
-use hey_computer::node::{self, NodeHandle};
+use hey_computer::node::{self, NodeHandle, NodeTiming};
 use hey_computer::present::{Presentation, Presenter, Recorder};
 use hey_computer::protocol::{
     Actor, Attachment, AttachmentKind, Base64Data, MAX_HOST_FILE_BYTES, NodeAgentEvent,
@@ -32,10 +33,14 @@ use hey_computer::server::ca::generate_self_signed_server_cert;
 use hey_computer::server::routing::{MultiHostPresenter, Options};
 use hey_computer::store::{self, AuditOutcome, DeviceRole, Lane};
 use hey_computer::transport::{self, RemoteClient};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+mod relay;
+use relay::{Network, Relay};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -372,10 +377,23 @@ async fn start_node(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
+    start_node_with(cfg, socket, platform, NodeTiming::default()).await
+}
+
+async fn start_node_with(
+    cfg: Config,
+    socket: Option<PathBuf>,
+    platform: Arc<dyn NodePlatform>,
+    timing: NodeTiming,
+) -> (
+    NodeHandle,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (sd_tx, sd_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        node::serve_node_with_ready(
+        node::serve_node_with_timing(
             cfg,
             socket,
             platform,
@@ -383,6 +401,7 @@ async fn start_node(
                 let _ = sd_rx.await;
             },
             Some(ready_tx),
+            timing,
         )
         .await
     });
@@ -6857,4 +6876,276 @@ async fn host_ask_is_refused_outside_a_human_turn() {
     assert!(!rig.node_log().contains("PROMPT_CANARY"));
 
     rig.stop().await;
+}
+
+/// A silent peer is given up after three ticks without a sign of life.
+fn link_timing(tick_ms: u64) -> LinkTiming {
+    LinkTiming {
+        tick: Duration::from_millis(tick_ms),
+        quiet_ticks: 3,
+    }
+}
+
+/// Short enough for a test that waits for the end of a silent link.
+const SILENCE_TICK_MS: u64 = 100;
+/// For a link that has to stay up: what the watch allows, 900 ms, has to be
+/// more than a busy machine keeps a ping waiting.
+const HEALTHY_TICK_MS: u64 = 300;
+/// Several times what the watch allows a healthy link.
+const LONG_WAIT: Duration = Duration::from_secs(4);
+
+const HOLD_SCRIPT: &str = r#"{
+    "turns": [{"match": "hold", "steps": ["hang"]}],
+    "default": ["echo"]
+}"#;
+
+fn waiting_ask(text: &str) -> Request {
+    Request::Ask {
+        text: text.to_string(),
+        wait: true,
+        new: true,
+        profile: None,
+        suppress_token: None,
+        attachments: Vec::new(),
+        source: hey_computer::protocol::InputSource::Typed,
+        reply_to: None,
+        interrupt: false,
+        thread_hop: 0,
+        stream: true,
+        distill: false,
+        schedule_id: None,
+        automated: false,
+        project: None,
+        caller: None,
+        caller_cwd: None,
+        depth: 0,
+        orchestrated_session_id: None,
+        origin: None,
+    }
+}
+
+/// `node-a` with a local socket, reached through a [`Relay`].
+struct RelayedNode {
+    srv: ServerHarness,
+    relay: Relay,
+    device_id: String,
+    socket: PathBuf,
+    handle: NodeHandle,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl RelayedNode {
+    async fn start(script: &str, tick_ms: u64, customize: impl FnOnce(&mut Config)) -> Self {
+        let srv = ServerHarness::start_with_script_and_config(script, |cfg| {
+            let log = cfg.state_dir.join("server-agent.log");
+            let at = cfg.agent.command.len() - 2;
+            cfg.agent.command.splice(
+                at..at,
+                ["--log".to_string(), log.to_str().unwrap().to_string()],
+            );
+        })
+        .await;
+        let relay = Relay::to(&srv.api_url).await;
+        let cert_dir = srv.dir.join("node-a-pki");
+        let device_id = srv.enroll("node-a", DeviceRole::HostNode, &cert_dir).await;
+        let socket = srv.dir.join("node-a.sock");
+        let mut cfg = node_config(&srv, &cert_dir, &socket);
+        cfg.client.api_url = relay.url();
+        customize(&mut cfg);
+        let (mut handle, shutdown, task) = start_node_with(
+            cfg,
+            Some(socket.clone()),
+            Arc::new(MockPlatform::new("lab", None)),
+            NodeTiming {
+                link: link_timing(tick_ms),
+                client_stall: Duration::from_millis(tick_ms),
+            },
+        )
+        .await;
+        wait_connected(&mut handle, true).await;
+        wait_host_present(&srv, &device_id).await;
+        handle.connected.mark_unchanged();
+        Self {
+            srv,
+            relay,
+            device_id,
+            socket,
+            handle,
+            shutdown,
+            task,
+        }
+    }
+
+    /// Whether the node lost its link since the start, also if it has a new
+    /// one by now.
+    fn lost_link(&self) -> bool {
+        self.handle.connected.has_changed().unwrap()
+    }
+
+    /// Waits until the server's agent has seen `what`.
+    async fn wait_agent_log(&self, what: &str) {
+        let log = self.srv.state_dir.join("server-agent.log");
+        eventually(what, || async {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains(what)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// A request over the node's socket that only the server can answer.
+    async fn status(&self) -> Reply {
+        ipc::request(&self.socket, &Request::Status).await.unwrap()
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(());
+        self.task.await.unwrap().unwrap();
+        self.srv.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_notices_a_silent_server_and_reconnects() {
+    let mut node = RelayedNode::start(HOLD_SCRIPT, SILENCE_TICK_MS, |_| {}).await;
+    let (_, mut client) = ipc::ask_request(&node.socket, &waiting_ask("hold"))
+        .await
+        .unwrap();
+
+    node.relay.set(Network::Silent);
+    let error = loop {
+        match client.next(Some(Duration::from_secs(20))).await.unwrap() {
+            Reply::Error { message } => break message,
+            Reply::Failed { message, .. } => panic!("the server answered: {message}"),
+            _ => {}
+        }
+    };
+    assert!(error.contains("lost the connection"), "{error}");
+    assert!(error.contains("may have run"), "{error}");
+
+    // The next request hears at once that there is no link.
+    let refused = node.status().await;
+    assert!(
+        matches!(&refused, Reply::Error { message } if message == "not connected to server"),
+        "{refused:?}"
+    );
+
+    node.relay.recover();
+    wait_connected(&mut node.handle, true).await;
+    let answered = node.status().await;
+    assert!(matches!(answered, Reply::Status(_)), "{answered:?}");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_stopped_local_client_does_not_block_the_node() {
+    // More than the client's socket and queue hold, and then a turn that ends
+    // only when it is cancelled.
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..150 {
+        steps.push(serde_json::json!({ "chunk": "x".repeat(20 * 1024) }));
+        steps.push(serde_json::json!({ "sleep_ms": 2 }));
+    }
+    steps.push(serde_json::json!("hang"));
+    let script = serde_json::json!({
+        "turns": [{ "match": "flood", "steps": steps }],
+        "default": ["echo"]
+    });
+    let node = RelayedNode::start(&script.to_string(), HEALTHY_TICK_MS, |_| {}).await;
+
+    let mut stopped = tokio::net::UnixStream::connect(&node.socket).await.unwrap();
+    let mut ask = waiting_ask("flood");
+    if let Request::Ask {
+        caller,
+        caller_cwd,
+        depth,
+        ..
+    } = &mut ask
+    {
+        // Without a caller the turn would go on when nobody listens.
+        *caller = Some(hey_computer::protocol::CallerKind::Claude);
+        *caller_cwd = Some(std::env::temp_dir());
+        *depth = 1;
+    }
+    let mut line = serde_json::to_vec(&ask).unwrap();
+    line.push(b'\n');
+    stopped.write_all(&line).await.unwrap();
+
+    // The node drops the client and tells the server, as if it had hung up.
+    node.wait_agent_log("cancel").await;
+    let answered = node.status().await;
+    assert!(matches!(answered, Reply::Status(_)), "{answered:?}");
+    assert!(!node.lost_link());
+
+    drop(stopped);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_direct_client_notices_a_silent_server() {
+    let srv = ServerHarness::start_with_script_and_config(HOLD_SCRIPT, |_| {}).await;
+    let relay = Relay::to(&srv.api_url).await;
+    let cert_dir = srv.dir.join("cli-pki");
+    srv.enroll("cli", DeviceRole::Cli, &cert_dir).await;
+    let client = RemoteClient::new(&relay.url(), &cert_dir, Some(&srv.server_ca_cert))
+        .unwrap()
+        .with_link_timing(link_timing(HEALTHY_TICK_MS));
+
+    let mut stream = client.send_stream(&waiting_ask("hold")).await.unwrap();
+    let accepted = stream.next(Some(Duration::from_secs(20))).await.unwrap();
+    assert!(matches!(accepted, Reply::Accepted { .. }), "{accepted:?}");
+
+    // The answers to its pings neither end the wait nor prolong it.
+    let started = std::time::Instant::now();
+    let error = loop {
+        let left = LONG_WAIT.saturating_sub(started.elapsed());
+        match stream.next(Some(left)).await {
+            Ok(Reply::Error { message } | Reply::Failed { message, .. }) => panic!("{message}"),
+            Ok(_) => {}
+            Err(e) => break format!("{e:#}"),
+        }
+    };
+    assert!(error.contains("did not answer within"), "{error}");
+
+    relay.set(Network::Silent);
+    let error = stream.next(Some(Duration::from_secs(20))).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert_eq!(error, "lost the connection to the server");
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn a_link_with_nothing_to_say_is_not_cut() {
+    let node = RelayedNode::start(HOLD_SCRIPT, HEALTHY_TICK_MS, |cfg| {
+        cfg.node.heartbeat_secs = 300;
+        cfg.node.allow_exec = true;
+        cfg.node.capabilities.exec = true;
+    })
+    .await;
+    let auth = human_turn_auth();
+    let slept = node
+        .srv
+        .handles
+        .node_registry()
+        .call_rpc(
+            &node.device_id,
+            NodeRpc::Exec {
+                command: format!("sleep {} && echo done", LONG_WAIT.as_secs()),
+                cwd: None,
+                timeout_secs: Some(30),
+                auth: auth.clone(),
+            },
+            Some(&auth),
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(
+        matches!(&slept, Ok(NodeRpcResult::ExecOutput { stdout, .. }) if stdout.contains("done")),
+        "{slept:?}"
+    );
+    assert!(!node.lost_link());
+
+    node.stop().await;
 }
