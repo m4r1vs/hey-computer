@@ -830,6 +830,18 @@ struct PendingQuestionSlot {
     tx: oneshot::Sender<PendingAnswer>,
 }
 
+/// A call of a `hosts` tool that the turn's agent has in flight.
+#[derive(Debug)]
+struct InflightHostsCall {
+    /// The ACP tool call id.
+    id: String,
+    tool: String,
+    /// It has authorized its request. A tool sends one, so whatever else asks
+    /// under this name is not this call. The entry stays until the call is
+    /// over, because each status update of it is recorded again.
+    used: bool,
+}
+
 #[derive(Clone)]
 struct RunningHandles {
     steer_flag: Arc<AtomicBool>,
@@ -838,7 +850,7 @@ struct RunningHandles {
     is_needs_attention: Arc<AtomicBool>,
     saw_side_effect_tool: Arc<AtomicBool>,
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
-    inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+    inflight_hosts_calls: Arc<Mutex<VecDeque<InflightHostsCall>>>,
     hosts_inflight_notify: Arc<Notify>,
     /// What the turn has armed so far, or `None`. `turn` takes it when the prompt ends.
     pending_wait: Arc<Mutex<Option<WaitSet>>>,
@@ -1197,7 +1209,7 @@ struct ActiveTurnAuth {
     restricted: bool,
     is_caller: bool,
     hidden: bool,
-    inflight_hosts_calls: Arc<Mutex<VecDeque<(String, String)>>>,
+    inflight_hosts_calls: Arc<Mutex<VecDeque<InflightHostsCall>>>,
 }
 
 /// What the socket handlers can see and do without waiting for the conductor.
@@ -2598,7 +2610,7 @@ impl Handle {
         let has_inflight_call = |t: &ActiveTurnAuth| -> bool {
             t.inflight_hosts_calls
                 .lock()
-                .is_ok_and(|calls| calls.iter().any(|(_, name)| name == tool_name))
+                .is_ok_and(|calls| calls.iter().any(|c| c.tool == tool_name && !c.used))
         };
 
         let target = if let Some(tid) = caller_turn_id {
@@ -2659,6 +2671,24 @@ impl Handle {
             }
         };
 
+        // Used up under the lock that finds it: of two requests at once, one
+        // gets it.
+        let used_up = target.inflight_hosts_calls.lock().is_ok_and(|mut calls| {
+            calls
+                .iter_mut()
+                .find(|c| c.tool == tool_name && !c.used)
+                .map(|c| c.used = true)
+                .is_some()
+        });
+        if !used_up {
+            return HostAuthCheck::PendingAcp {
+                fallback_err: format!(
+                    "`{tool_name}` denied: turn #{} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)",
+                    target.turn_id
+                ),
+            };
+        }
+
         HostAuthCheck::Authorized(NodeExecAuth {
             turn_id: target.turn_id,
             conversation_id: target.conversation_id,
@@ -2713,6 +2743,10 @@ impl Handle {
     /// from the conductor's live turn table and ACP-observed in-flight `hosts`
     /// tool calls (`SEC-4`), never trusting any model-supplied actor or lane
     /// and never falling back to an unrelated running human turn.
+    ///
+    /// Each call authorizes one request. `host_ask` stays in flight for
+    /// minutes, and for that long any other process of this user could
+    /// otherwise have its own request run under the turn's name.
     ///
     /// When an eligible interactive human thread turn is actively running but
     /// the ACP `tool_call` / permission event has not yet been recorded (an
@@ -11603,7 +11637,7 @@ fn clear_hosts_inflight(running: Option<&RunningHandles>, tc_id: Option<&str>) {
         };
         let key = tc_id.unwrap_or("__hosts_call");
         let before = calls.len();
-        calls.retain(|(cid, _)| cid != key);
+        calls.retain(|c| c.id != key);
         calls.len() != before
     };
     if removed {
@@ -11633,16 +11667,20 @@ fn record_hosts_inflight(
         if matches!(status, Some("completed" | "failed" | "cancelled")) {
             let key = tc_id.unwrap_or("__hosts_call");
             let before = calls.len();
-            calls.retain(|(cid, _)| cid != key);
+            calls.retain(|c| c.id != key);
             calls.len() != before
         } else if !allows_hosts {
             false
         } else if let Some(hc) = acp::extract_mcp_hosts_call_for_lazy(call, known_lazy_call) {
             let key = tc_id.unwrap_or("__hosts_call").to_string();
-            if let Some((_, existing_tool)) = calls.iter_mut().find(|(cid, _)| cid == &key) {
-                *existing_tool = hc.tool_name;
+            if let Some(existing) = calls.iter_mut().find(|c| c.id == key) {
+                existing.tool = hc.tool_name;
             } else {
-                calls.push_back((key, hc.tool_name));
+                calls.push_back(InflightHostsCall {
+                    id: key,
+                    tool: hc.tool_name,
+                    used: false,
+                });
             }
             true
         } else {
@@ -11657,7 +11695,7 @@ fn record_hosts_inflight(
             if overwritten {
                 let key = tc_id.unwrap_or("__hosts_call");
                 let before = calls.len();
-                calls.retain(|(cid, _)| cid != key);
+                calls.retain(|c| c.id != key);
                 calls.len() != before
             } else {
                 false
@@ -15963,6 +16001,49 @@ done
                 "expected immediate wakeup on ACP arrival for caller_turn_id={caller_turn_id:?}, elapsed={elapsed:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_authorizes_one_request() {
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 111, 11, Actor::Human, Lane::Thread, &running);
+        let record = |id: &str, status: &str| {
+            let call = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "name": "call_mcp_tool",
+                "status": status,
+                "rawInput": { "ServerName": "hosts", "ToolName": "host_ask" }
+            });
+            record_hosts_inflight(Some(&running), true, &call, None, Some(status), false);
+        };
+        let ask = |turn_id| {
+            handle.authorize_host_rpc_with_grace("host_ask", turn_id, Duration::from_millis(30))
+        };
+
+        record("tc-1", "in_progress");
+        assert_eq!(ask(Some(111)).await.unwrap().turn_id, 111);
+        // The call runs on for minutes. Its later updates open nothing again.
+        record("tc-1", "in_progress");
+        for turn_id in [Some(111), None] {
+            assert!(ask(turn_id).await.is_err(), "{turn_id:?}");
+        }
+
+        // A second call of the same turn has its own request, and of two at
+        // once only one gets it.
+        record("tc-2", "in_progress");
+        let (one, two) = tokio::join!(ask(Some(111)), ask(None));
+        assert!(one.is_ok() != two.is_ok());
+
+        // Another human turn asks before its own call is seen: it does not
+        // get the one that belongs to this turn.
+        let other = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 112, 12, Actor::Human, Lane::Thread, &other);
+        assert!(ask(None).await.is_err());
+        record("tc-1", "completed");
+        record("tc-2", "completed");
+        assert!(running.inflight_hosts_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
