@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,10 +29,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +67,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.collapse
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -188,6 +195,7 @@ private fun BlockView(block: Block, place: BlockPlace, style: TextStyle, modifie
             is Block.BulletOrNumberList -> ListBlock(block, place.inside(block), style)
             is Block.Quote -> QuoteBlock(block, place.inside(block), style)
             is Block.Callout -> CalloutBlock(block, place.inside(block), style)
+            is Block.Details -> DetailsBlock(block, place.inside(block), style)
             is Block.Code -> CodeBlock(block, style)
             is Block.Table -> TableBlock(block, style)
             is Block.Math -> MathBlock(block, style)
@@ -442,6 +450,72 @@ private fun QuoteBlock(quote: Block.Quote, place: BlockPlace, style: TextStyle) 
     ) {
         Blocks(quote.blocks, place, remember(style) { style.copy(fontStyle = FontStyle.Italic) })
     }
+}
+
+@Composable
+private fun DetailsBlock(details: Block.Details, place: BlockPlace, style: TextStyle) {
+    val theme = LocalMarkdown.current.theme
+    // Found again by its position in the answer, which a new parse does not change.
+    var open by rememberSaveable { mutableStateOf(details.open) }
+    // What is folded away is not composed. This remembers which blocks within it were open.
+    val inside = rememberSaveableStateHolder()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .cssBox(background = theme.surface, border = theme.cardBorder, highlight = theme.highlight)
+            .padding(1.dp),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(11.dp))
+                .clickable(role = Role.Button) { open = !open }
+                .semantics {
+                    if (open) collapse { open = false; true } else expand { open = true; true }
+                }
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 1.1f.rem, vertical = 0.72f.rem),
+        ) {
+            // In the space that the first line leaves for it. It ends on the baseline.
+            Canvas(Modifier.size(width = 0.dp, height = ARROW_HEIGHT.rem).alignBy { it.measuredHeight }) {
+                drawArrow(open, theme.mutedText)
+            }
+            val summaryStyle = remember(style) {
+                style.copy(fontWeight = FontWeight.Bold, textIndent = TextIndent(firstLine = 1.15f.remText))
+            }
+            InlineText(details.summary, summaryStyle, Modifier.alignByBaseline())
+        }
+        if (open) {
+            inside.SaveableStateProvider("blocks") {
+                Box(
+                    Modifier.padding(start = 1.1f.rem, end = 1.1f.rem, bottom = 0.88f.rem)
+                        .padding(bottom = bottomOf(details.blocks, place).rem),
+                ) {
+                    Blocks(details.blocks, place, style)
+                }
+            }
+        }
+    }
+}
+
+private const val ARROW_HEIGHT = 0.75f
+
+/** The triangles that the desktop's font has for ▸ and ▾. */
+private fun DrawScope.drawArrow(open: Boolean, color: Color) {
+    val unit = size.height / 12
+    val arrow = Path().apply {
+        if (open) {
+            moveTo(0.6f * unit, 3.6f * unit)
+            relativeLineTo(11.4f * unit, 0f)
+            relativeLineTo(-5.7f * unit, 6f * unit)
+        } else {
+            moveTo(3.4f * unit, 0.1f * unit)
+            relativeLineTo(0f, 11.4f * unit)
+            relativeLineTo(5.9f * unit, -5.7f * unit)
+        }
+        close()
+    }
+    drawPath(arrow, color)
 }
 
 /** A box with padding keeps the outer margins of its content inside. */

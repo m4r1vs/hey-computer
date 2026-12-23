@@ -60,6 +60,12 @@ sealed interface Block {
     @SerialName("callout")
     data class Callout(val kind: CalloutKind, val title: String, val blocks: List<Block>) : Block
 
+    /** Folded away until someone opens it, unless it is [open] from the start. */
+    @Immutable
+    @Serializable
+    @SerialName("details")
+    data class Details(val open: Boolean, val summary: List<Inline>, val blocks: List<Block>) : Block
+
     @Immutable
     @Serializable
     @SerialName("code")

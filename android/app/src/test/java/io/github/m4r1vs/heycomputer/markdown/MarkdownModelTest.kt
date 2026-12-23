@@ -33,6 +33,10 @@ class MarkdownModelTest {
                 is Block.BulletOrNumberList -> block.items.forEach { it.blocks.forEach(::visit) }
                 is Block.Quote -> block.blocks.forEach(::visit)
                 is Block.Callout -> block.blocks.forEach(::visit)
+                is Block.Details -> {
+                    block.summary.forEach(::visit)
+                    block.blocks.forEach(::visit)
+                }
                 is Block.Footnote -> block.blocks.forEach(::visit)
                 is Block.Table -> (block.header + block.rows.flatten()).flatten().forEach(::visit)
                 is Block.Code, is Block.Math, Block.Rule -> Unit
@@ -44,6 +48,7 @@ class MarkdownModelTest {
             setOf(
                 Block.Heading::class, Block.Paragraph::class, Block.Rule::class,
                 Block.BulletOrNumberList::class, Block.Quote::class, Block.Callout::class,
+                Block.Details::class,
                 Block.Code::class, Block.Table::class, Block.Math::class, Block.Footnote::class,
             ),
             blocks.map { it::class }.toSet(),
