@@ -200,10 +200,7 @@ private class ParagraphBreaker(
         if (end - start > LONGEST_WORD) return null
         val word = breakable.substring(start, end)
         if (word.count(Char::isLetter) < 5 || OBJECT_REPLACEMENT in word) return null
-        val font = text.spanStyles.filter { it.start <= start && start < it.end }
-            // The only size in em is the 1.em of InlineBuilder.build.
-            .filter { !it.item.fontSize.isEm }
-            .fold(style.toSpanStyle()) { merged, range -> merged.merge(range.item) }
+        val font = style.toSpanStyle().merge(fontAt(start))
         val typeface = fonts.resolve(
             font.fontFamily, font.fontWeight ?: FontWeight.Normal, font.fontStyle ?: FontStyle.Normal,
         ).value as Typeface
@@ -236,13 +233,19 @@ private class ParagraphBreaker(
         return null
     }
 
+    private fun fontAt(offset: Int): SpanStyle =
+        text.spanStyles.filter { it.start <= offset && offset < it.end }
+            // The only size in em is the 1.em of InlineBuilder.build.
+            .filter { !it.item.fontSize.isEm }
+            .fold(SpanStyle()) { merged, range -> merged.merge(range.item) }
+
     private fun withHyphens(broken: InlineLayout): InlineLayout {
         if (hyphens.isEmpty()) return broken
         val hyphenated = AnnotatedString.Builder()
         var from = 0
         for (offset in hyphens) {
             hyphenated.append(broken.text.subSequence(from, offset))
-            hyphenated.append(LAYOUT_HYPHEN)
+            hyphenated.append(AnnotatedString(LAYOUT_HYPHEN, fontAt(offset - 1)))
             from = offset
         }
         hyphenated.append(broken.text.subSequence(from, broken.text.length))
