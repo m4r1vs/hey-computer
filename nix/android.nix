@@ -3,7 +3,7 @@
   root,
 }: let
   inherit (pkgs) lib;
-  inherit (pkgs.stdenv.hostPlatform) isx86_64;
+  inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux isx86_64;
 
   jdk = pkgs.jdk21;
   gradle = pkgs.gradle_9.override {java = jdk;};
@@ -147,7 +147,7 @@
       description = "Android companion app and voice assistant overlay for hey-computer";
       homepage = "https://github.com/m4r1vs/hey-computer";
       license = licenses.mit;
-      platforms = ["x86_64-linux"];
+      platforms = ["x86_64-linux" "aarch64-darwin"];
       sourceProvenance = with sourceTypes; [
         fromSource
         binaryBytecode
@@ -227,9 +227,11 @@
         android-avd-create "$AVD_NAME"
       fi
 
-      if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-        echo "Warning: /dev/kvm is not read/write accessible. Emulator performance may be degraded." >&2
-      fi
+      ${lib.optionalString isLinux ''
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+          echo "Warning: /dev/kvm is not read/write accessible. Emulator performance may be degraded." >&2
+        fi
+      ''}
 
       GPU_MODE="''${ANDROID_EMULATOR_GPU:-host}"
 
@@ -445,7 +447,7 @@
         sign
         install
       ]
-      ++ lib.optionals isx86_64 [
+      ++ lib.optionals (isx86_64 || isDarwin) [
         avdCreate
         emulator
       ];

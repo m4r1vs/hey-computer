@@ -7,8 +7,8 @@ can optionally let the agent control the phone (alarms, device settings, notific
 
 ## Build and install
 
-Everything comes from [`nix/android.nix`](../nix/android.nix) via the root flake (Linux;
-the APK and the emulator are `x86_64-linux` only).
+Everything comes from [`nix/android.nix`](../nix/android.nix) via the root flake, on
+`x86_64-linux` and `aarch64-darwin` (Apple Silicon).
 
 ```sh
 nix develop .#android               # SDK, JDK 21, Gradle 9, adb, emulator, signing scripts
@@ -31,7 +31,9 @@ nix run .#android-emulator          # create (first run) and start the AVD
   `${XDG_DATA_HOME:-~/.local/share}/hey-computer/android-dev.{p12,pass}` (override with
   `HC_ANDROID_KEYSTORE` / `HC_ANDROID_KEYSTORE_PASS_FILE`), created on first use. A stable key
   lets `adb install -r` upgrade in place and keeps the enrolled `AndroidKeyStore` key. Local
-  `gradle assembleDebug` builds pick up the same keystore if it exists.
+  `gradle assembleDebug` builds pick up the same keystore if it exists. On a second workstation,
+  copy both files over before the first `android-install`: a new key cannot upgrade the installed
+  app.
 - **Device selection.** `android-install -s <serial>` or `ANDROID_SERIAL=<serial>`. If every
   attached entry is the same phone (Wireless Debugging often lists an `ip:port` and an mDNS
   `_adb-tls-connect` transport), it picks the `ip:port` one by itself.
@@ -40,9 +42,10 @@ nix run .#android-emulator          # create (first run) and start the AVD
 ## Emulator
 
 `nix run .#android-emulator` creates AVD `hey_computer_api_37_2` (`pixel_8`, API 37.2
-`google_apis_ps16k`, under `android/.android/avd/`) on first run and starts it. Needs read/write
-`/dev/kvm`. `ANDROID_AVD_NAME` picks another AVD, `ANDROID_EMULATOR_GPU=swiftshader_indirect`
-works without a host GPU, and arguments after `--` go to the emulator (e.g. `-wipe-data`).
+`google_apis_ps16k`, under `android/.android/avd/`) on first run and starts it. On Linux it needs
+read/write `/dev/kvm`; macOS uses Hypervisor.framework. `ANDROID_AVD_NAME` picks another AVD,
+`ANDROID_EMULATOR_GPU=swiftshader_indirect` works without a host GPU, and arguments after `--` go to
+the emulator (e.g. `-wipe-data`).
 Install with `nix run .#android-install -- -s emulator-5554`. The host's loopback is `10.0.2.2`
 from inside the emulator.
 
@@ -61,7 +64,9 @@ enable *Developer options → USB debugging*, connect, accept the RSA prompt, ch
 **Wireless Debugging:** enable *Developer options → Wireless debugging*. Once per workstation,
 tap *Pair device with pairing code* and run `adb pair <phone-ip>:<pairing-port>`. Each session,
 run `adb connect <phone-ip>:<connect-port>` with the address shown on that screen; IP and port
-change with the network and whenever Wireless debugging is toggled. Do not commit them.
+change with the network and whenever Wireless debugging is toggled. Do not commit them. If
+`adb mdns check` fails, another adb without mDNS (nixpkgs' `android-tools`) started the server: run
+`adb kill-server` inside the dev shell.
 
 **Setup checklist:**
 

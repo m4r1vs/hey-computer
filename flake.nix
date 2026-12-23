@@ -479,21 +479,21 @@
 
     packages = forAllSystems (system: let
       pkgs = pkgsFor system;
-      inherit (pkgs.stdenv.hostPlatform) isLinux isx86_64;
+      inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux isx86_64;
       android = androidFor system;
     in
       {
         default = mkPackage pkgs;
         icons = mkIcons pkgs;
+        android = android.apk;
       }
       // pkgs.lib.optionalAttrs isLinux {
         server = mkServerPackage pkgs;
         dashboard = mkDashboard pkgs;
         messenger-bridge = mkBridgePackage pkgs;
         tts = mkTtsPackage pkgs;
-        android = android.apk;
       }
-      // pkgs.lib.optionalAttrs (isLinux && isx86_64) {
+      // pkgs.lib.optionalAttrs (isDarwin || isx86_64) {
         android-avd-create = android.avdCreate;
         android-emulator = android.emulator;
       }
@@ -503,10 +503,10 @@
 
     apps = forAllSystems (system: let
       pkgs = pkgsFor system;
-      inherit (pkgs.stdenv.hostPlatform) isLinux isx86_64;
+      inherit (pkgs.stdenv.hostPlatform) isDarwin isx86_64;
       android = androidFor system;
     in
-      pkgs.lib.optionalAttrs isLinux {
+      {
         android-update-deps = {
           type = "app";
           program = "${android.apk.mitmCache.updateScript}";
@@ -523,7 +523,7 @@
           meta.description = "Sign and install the Android APK onto a connected ADB device";
         };
       }
-      // pkgs.lib.optionalAttrs (isLinux && isx86_64) {
+      // pkgs.lib.optionalAttrs (isDarwin || isx86_64) {
         android-emulator = {
           type = "app";
           program = "${android.emulator}/bin/android-emulator";
@@ -665,7 +665,7 @@
           '';
         };
       }
-      // pkgs.lib.optionalAttrs isLinux {
+      // {
         android = (androidFor system).devShell;
       });
   };
