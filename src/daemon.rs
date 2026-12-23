@@ -3760,7 +3760,13 @@ async fn call_host_file_rpc(
             HOST_FILE_TIMEOUT,
         )
         .await
-        .map_err(|code| format!("host `{host}` {tool_name} failed: {code:?}"))?;
+        .map_err(|code| match code {
+            protocol::NodeErrorCode::Timeout | protocol::NodeErrorCode::Offline => format!(
+                "host `{host}` did not answer {tool_name} ({code:?}). If it was a write, it \
+                 may still have happened: look before you repeat it."
+            ),
+            _ => format!("host `{host}` {tool_name} failed: {code:?}"),
+        })?;
     Ok((target, result))
 }
 

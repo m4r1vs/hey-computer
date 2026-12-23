@@ -53,8 +53,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::protocol::{
-    HostSummary, NodeAgentEvent, NodeAgentTaskState, NodeErrorCode, NodeExecAuth, NodeRpc,
-    NodeRpcResult,
+    HostSummary, MAX_HOST_AGENT_RESULT_BYTES, NodeAgentEvent, NodeAgentTaskState, NodeErrorCode,
+    NodeExecAuth, NodeRpc, NodeRpcResult,
 };
 use crate::server::nodes::{
     HostAgentEventSink, HostLinkEvent, HostLinkSink, NodeRegistry, sanitize_single_line,
@@ -65,6 +65,8 @@ pub const MAX_INLINE_RESULT_BYTES: usize = 24 * 1024;
 /// How much of a result that went to a file the turn still gets.
 const RESULT_PREVIEW_BYTES: usize = 4 * 1024;
 const MAX_PROGRESS_CHARS: usize = 120;
+/// A failure message is for the prompt of the turn, whole.
+const MAX_FAILURE_BYTES: usize = 4 * 1024;
 /// How long the node may take to stop its tasks when the daemon stops.
 const SHUTDOWN_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -676,9 +678,17 @@ impl HostAgentManager {
         let end = match event {
             NodeAgentEvent::Completed {
                 text,
-                truncated,
+                mut truncated,
                 duration_ms,
             } => {
+                // The node keeps to this limit. A server that has to rely on
+                // that would write whatever one frame can hold.
+                let mut text = text;
+                let kept = cut_at_char_boundary(&text, MAX_HOST_AGENT_RESULT_BYTES).len();
+                if kept < text.len() {
+                    text.truncate(kept);
+                    truncated = true;
+                }
                 let (text, artifact_path) = self.store_large_result(task_id, text).await;
                 HostTaskEnd::Completed {
                     text,
@@ -687,7 +697,9 @@ impl HostAgentManager {
                     duration_ms,
                 }
             }
-            NodeAgentEvent::Failed { message } => HostTaskEnd::Failed { message },
+            NodeAgentEvent::Failed { message } => HostTaskEnd::Failed {
+                message: cut_at_char_boundary(&message, MAX_FAILURE_BYTES).to_string(),
+            },
             NodeAgentEvent::Cancelled => HostTaskEnd::Cancelled,
             NodeAgentEvent::Progress { .. } => unreachable!("handled above"),
         };
