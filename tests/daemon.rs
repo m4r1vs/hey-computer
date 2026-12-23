@@ -9197,7 +9197,7 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
             .flatten()
             .is_some_and(|t| {
                 t.status == hey_computer::store::TurnStatus::Completed
-                    && t.answer == "SILENT_OK"
+                    && t.answer == "Done."
                     && !t.tool_icons.is_empty()
             })
     })
@@ -9240,7 +9240,9 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
         .await
         .unwrap()
     {
-        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        Reply::Answer {
+            suppressed, text, ..
+        } => assert!(suppressed && text == "Done.", "{text}"),
         other => panic!("expected suppressed Reply::Answer, got {other:?}"),
     }
 
@@ -9290,7 +9292,9 @@ async fn silent_completion_suppresses_notifications_tts_dismisses_progress_and_p
         "silent stream should not emit raw SILENT_OK chunks"
     );
     match final_reply {
-        Reply::Answer { suppressed, .. } => assert!(suppressed),
+        Reply::Answer {
+            suppressed, text, ..
+        } => assert!(suppressed && text == "Done.", "{text}"),
         other => panic!("expected suppressed Reply::Answer, got {other:?}"),
     }
 
@@ -9383,8 +9387,10 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
         .expect("denied turn returning SILENT_OK must NOT be suppressed");
     assert!(denied_items.iter().any(|p| matches!(
         p,
-        Presentation::ThreadComplete { turn_id, denied, .. }
-            if *turn_id == denied_id && denied.iter().any(|d| d.contains("sudo"))
+        Presentation::ThreadComplete { turn_id, denied, text, .. }
+            if *turn_id == denied_id
+                && denied.iter().any(|d| d.contains("sudo"))
+                && text == "Done."
     )));
     assert!(
         !denied_items.iter().any(|p| matches!(
@@ -9432,8 +9438,8 @@ async fn silent_completion_guards_denied_widget_and_config_toggle() {
         .expect("widget turn returning SILENT_OK must NOT be suppressed");
     assert!(widget_items.iter().any(|p| matches!(
         p,
-        Presentation::ThreadComplete { turn_id, widgets, .. }
-            if *turn_id == widget_id && widgets.len() == 1
+        Presentation::ThreadComplete { turn_id, widgets, text, .. }
+            if *turn_id == widget_id && widgets.len() == 1 && text == "Done."
     )));
     assert!(
         !widget_items.iter().any(|p| matches!(

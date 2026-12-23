@@ -3199,6 +3199,9 @@ fn is_internal_mcp_schema_read(agent_dir: Option<&Path>, call: &Value) -> bool {
 /// `present.allow_silent_completion` is enabled.
 pub const SILENT_COMPLETION_TOKEN: &str = "SILENT_OK";
 
+/// What people read in its place. The token is only for the agent and us.
+const SILENT_COMPLETION_ANSWER: &str = "Done.";
+
 fn allows_silent_completion(config: &Config, ask: &Ask) -> bool {
     config.present.allow_silent_completion
         && ask.suppress_token.is_none()
@@ -5717,6 +5720,9 @@ impl Conductor {
             && is_suppressed(text, token, denied)
         {
             *suppressed = true;
+            if ask.suppress_token.is_none() {
+                *text = SILENT_COMPLETION_ANSWER.to_string();
+            }
             tracing::info!(
                 "{} {}: suppressed (matched {})",
                 if ask.is_caller() {
@@ -10723,12 +10729,15 @@ impl TurnOutput {
             strip_trailing_wait_sentinels(&mut self.current_segment);
         }
         if !self.current_segment.is_empty() {
-            let silent_match = self.answer.is_empty()
-                && !has_widgets
-                && !has_denied
+            let mut silent_match = self.answer.is_empty()
                 && ctx
                     .silent_token
                     .is_some_and(|tok| is_suppressed(&self.current_segment, tok, &[]));
+            if silent_match && (has_widgets || has_denied) {
+                // This one is announced, so it is streamed and spoken too.
+                self.current_segment = SILENT_COMPLETION_ANSWER.to_string();
+                silent_match = false;
+            }
             let network_banner_match = self.answer.is_empty()
                 && !has_widgets
                 && !has_denied
@@ -12227,7 +12236,7 @@ mod tests {
             assert!(out.speech_started);
             assert!(
                 recorder.items().iter().any(
-                    |p| matches!(p, Presentation::SpeechChunk { delta, .. } if delta == "SILENT_OK")
+                    |p| matches!(p, Presentation::SpeechChunk { delta, .. } if delta == "Done.")
                 ),
                 "expected speech flush when has_widgets={has_widgets} has_denied={has_denied}: {:?}",
                 recorder.items()
