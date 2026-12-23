@@ -69,6 +69,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./rustfmt.toml
+              ./crates
               ./src
               ./skills
               ./assets
@@ -77,6 +78,8 @@
             ++ pkgs.lib.optional withTests ./tests
             # `server::openapi`'s drift test `include_str!`s it.
             ++ pkgs.lib.optional withTests ./docs/openapi.json
+            # `hc-markdown`'s drift test reads it.
+            ++ pkgs.lib.optional withTests ./android/app/src/test/resources/markdown-golden.json
           ))
           (pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.);
       };
@@ -554,12 +557,13 @@
             cargoCheckType = "debug";
             doCheck = true;
             nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
+            cargoTestFlags = ["--workspace"];
             installPhase = "touch $out";
             dontFixup = true;
           }
           // pkgs.lib.optionalAttrs (!isLinux) {
             cargoCheckNoDefaultFeatures = true;
-            cargoTestFlags = ["--lib" "--bin" "hey-computer"];
+            cargoTestFlags = ["--workspace" "--lib" "--bin" "hey-computer"];
           });
 
         clippy = (mkPackage pkgs).overrideAttrs (old: {
@@ -571,11 +575,11 @@
             if isLinux
             then ''
               runHook preBuild
-              cargo clippy --all-targets --all-features -- -D warnings
+              cargo clippy --workspace --all-targets --all-features -- -D warnings
             ''
             else ''
               runHook preBuild
-              cargo clippy --no-default-features --lib --bin hey-computer -- -D warnings
+              cargo clippy --workspace --no-default-features --lib --bin hey-computer -- -D warnings
             '';
           doCheck = false;
           installPhase = "touch $out";
@@ -586,7 +590,7 @@
           pkgs.runCommand "hey-computer-fmt" {
             nativeBuildInputs = [pkgs.rustfmt pkgs.alejandra];
           } ''
-            find ${./src} ${./tests} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
+            find ${./src} ${./tests} ${./crates} -name '*.rs' -exec rustfmt --check --edition 2024 {} +
             alejandra --check --quiet ${./flake.nix} ${./nix}
             touch $out
           '';

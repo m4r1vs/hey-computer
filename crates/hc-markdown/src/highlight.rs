@@ -1,21 +1,24 @@
-//! Syntax highlighting into Shiki-compatible `.line` + Flexoki `.tk-*` spans.
+//! Syntax highlighting into token runs, and those into Shiki-compatible `.line`
+//! + Flexoki `.tk-*` spans.
 //!
 //! Uses `two-face`'s extended TextMate grammar bundle (`nix`, `rust`, `svelte`,
 //! `typescript`, `toml`, `bash`, etc.) and maps `syntect`'s `ScopeStack` onto
 //! semantic Flexoki token classes so CSS themes switch light/dark cleanly via
 //! custom properties without re-rendering HTML.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
+use serde::Serialize;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
 thread_local! {
-    static SCOPE_CLASS_CACHE: RefCell<HashMap<Scope, Option<&'static str>>> =
+    static SCOPE_CLASS_CACHE: RefCell<HashMap<Scope, Option<Token>>> =
         RefCell::new(HashMap::with_capacity(128));
 }
 
@@ -30,7 +33,7 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
-pub fn push_escaped_html(out: &mut String, s: &str) {
+fn push_escaped_html(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -43,111 +46,163 @@ pub fn push_escaped_html(out: &mut String, s: &str) {
     }
 }
 
+/// The Flexoki token classes. `viewer.css` names them `.tk-*`, Android has the
+/// same colours in its theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Token {
+    Fg,
+    Comment,
+    Doc,
+    Kw,
+    Op,
+    Str,
+    Fn,
+    Entity,
+    Type,
+    Prop,
+    Num,
+    Meta,
+}
+
+impl Token {
+    fn css_class(self) -> &'static str {
+        match self {
+            Self::Fg => "tk-fg",
+            Self::Comment => "tk-comment",
+            Self::Doc => "tk-doc",
+            Self::Kw => "tk-kw",
+            Self::Op => "tk-op",
+            Self::Str => "tk-str",
+            Self::Fn => "tk-fn",
+            Self::Entity => "tk-entity",
+            Self::Type => "tk-type",
+            Self::Prop => "tk-prop",
+            Self::Num => "tk-num",
+            Self::Meta => "tk-meta",
+        }
+    }
+}
+
+/// Neighbouring characters of one line that share a token class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TokenRun {
+    pub token: Token,
+    pub text: String,
+}
+
 /// Highlight `code` for `lang`, wrapping each line in `<span class="line">…</span>`
 /// separated by `\n` so CSS `.line::before` counters match Shiki line numbering.
-pub fn highlight_code(code: &str, lang: &str) -> String {
-    let ss = syntax_set();
-    let syntax = resolve_syntax(ss, lang);
-    let mut parse_state = ParseState::new(syntax);
-    let mut scope_stack = ScopeStack::new();
-
-    // Strip a single trailing newline produced by fenced code blocks so an
-    // N-line snippet renders exactly N `.line` rows.
-    let trimmed = code
-        .strip_suffix("\r\n")
-        .or_else(|| code.strip_suffix('\n'))
-        .unwrap_or(code);
-    if trimmed.is_empty() {
-        return "<span class=\"line\"></span>".to_string();
-    }
-
-    let mut html = String::with_capacity(trimmed.len() * 2 + 64);
-    let mut first_line = true;
-    let mut pending_text = String::with_capacity(64);
-
-    for raw_line in LinesWithEndings::from(trimmed) {
-        if !first_line {
+pub(crate) fn highlight_code(code: &str, lang: &str) -> String {
+    let mut html = String::with_capacity(code.len() * 2 + 64);
+    for (i, line) in highlight_lines(code, lang).iter().enumerate() {
+        if i > 0 {
             html.push('\n');
         }
-        first_line = false;
         html.push_str("<span class=\"line\">");
-
-        // Ensure the grammar sees a trailing newline for line-anchored rules.
-        let owned_with_nl;
-        let parse_input = if raw_line.ends_with('\n') {
-            raw_line
-        } else {
-            owned_with_nl = format!("{raw_line}\n");
-            &owned_with_nl
-        };
-
-        match parse_state.parse_line(parse_input, ss) {
-            Ok(ops) => {
-                let mut prev_pos = 0usize;
-                let mut pending_class: Option<&'static str> = None;
-                pending_text.clear();
-
-                let flush_run = |out: &mut String, cls: Option<&'static str>, buf: &mut String| {
-                    if let Some(c) = cls
-                        && !buf.is_empty()
-                    {
-                        out.push_str("<span class=\"");
-                        out.push_str(c);
-                        out.push_str("\">");
-                        push_escaped_html(out, buf);
-                        out.push_str("</span>");
-                        buf.clear();
-                    }
-                };
-
-                for (offset, op) in ops {
-                    if offset > prev_pos && prev_pos < raw_line.len() {
-                        let end = offset.min(raw_line.len());
-                        let slice = strip_line_ending(&raw_line[prev_pos..end]);
-                        if !slice.is_empty() {
-                            let cls = classify_scopes(&scope_stack);
-                            if pending_class == Some(cls) {
-                                pending_text.push_str(slice);
-                            } else {
-                                flush_run(&mut html, pending_class, &mut pending_text);
-                                pending_class = Some(cls);
-                                pending_text.push_str(slice);
-                            }
-                        }
-                    }
-                    prev_pos = offset;
-                    let _ = scope_stack.apply(&op);
-                }
-
-                if prev_pos < raw_line.len() {
-                    let slice = strip_line_ending(&raw_line[prev_pos..]);
-                    if !slice.is_empty() {
-                        let cls = classify_scopes(&scope_stack);
-                        if pending_class == Some(cls) {
-                            pending_text.push_str(slice);
-                        } else {
-                            flush_run(&mut html, pending_class, &mut pending_text);
-                            pending_class = Some(cls);
-                            pending_text.push_str(slice);
-                        }
-                    }
-                }
-                flush_run(&mut html, pending_class, &mut pending_text);
-            }
-            Err(_) => {
-                let slice = strip_line_ending(raw_line);
-                if !slice.is_empty() {
-                    html.push_str("<span class=\"tk-fg\">");
-                    push_escaped_html(&mut html, slice);
-                    html.push_str("</span>");
-                }
-            }
+        for run in line {
+            html.push_str("<span class=\"");
+            html.push_str(run.token.css_class());
+            html.push_str("\">");
+            push_escaped_html(&mut html, &run.text);
+            html.push_str("</span>");
         }
-
         html.push_str("</span>");
     }
-
     html
+}
+
+/// The code without the one newline a fenced block always ends with, so that an
+/// N-line snippet has exactly N lines.
+pub(crate) fn strip_final_newline(code: &str) -> &str {
+    code.strip_suffix("\r\n")
+        .or_else(|| code.strip_suffix('\n'))
+        .unwrap_or(code)
+}
+
+/// The token runs of each line. Empty code is one empty line.
+fn highlight_lines(code: &str, lang: &str) -> Lines {
+    let ss = syntax_set();
+    let mut parse_state = ParseState::new(resolve_syntax(ss, lang));
+    let mut scope_stack = ScopeStack::new();
+
+    let code = strip_final_newline(code);
+    if code.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    let mut lines = Vec::new();
+    for raw_line in LinesWithEndings::from(code) {
+        let text = strip_line_ending(raw_line);
+        // Ensure the grammar sees a trailing newline for line-anchored rules.
+        let parse_input = if raw_line.ends_with('\n') {
+            Cow::Borrowed(raw_line)
+        } else {
+            Cow::Owned(format!("{raw_line}\n"))
+        };
+        let mut runs = Vec::new();
+        match parse_state.parse_line(&parse_input, ss) {
+            Ok(ops) => {
+                let mut pos = 0usize;
+                for (offset, op) in ops {
+                    let end = offset.min(text.len());
+                    if end > pos {
+                        push_run(&mut runs, classify_scopes(&scope_stack), &text[pos..end]);
+                        pos = end;
+                    }
+                    let _ = scope_stack.apply(&op);
+                }
+                push_run(&mut runs, classify_scopes(&scope_stack), &text[pos..]);
+            }
+            Err(_) => push_run(&mut runs, Token::Fg, text),
+        }
+        lines.push(runs);
+    }
+    lines
+}
+
+type Lines = Vec<Vec<TokenRun>>;
+
+/// `((lang, code), lines)` of the blocks used last, oldest first.
+static LINE_CACHE: Mutex<Vec<((String, String), Lines)>> = Mutex::new(Vec::new());
+
+const LINE_CACHE_BLOCKS: usize = 64;
+
+/// [`highlight_lines`], remembering the last blocks for the whole process. A
+/// streamed answer is parsed again every few words, and highlighting costs far
+/// more than parsing. The oldest *use* goes first: each parse uses the finished
+/// blocks again, so what falls out is the half-written states of the last one.
+pub(crate) fn highlight_lines_cached(code: &str, lang: &str) -> Lines {
+    // Whole operations only, so what a panicking thread leaves is still valid.
+    let lock = || LINE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let hit = {
+        let mut cache = lock();
+        cache
+            .iter()
+            .position(|((l, c), _)| l == lang && c == code)
+            .map(|i| cache.remove(i))
+    };
+    let (key, lines) =
+        hit.unwrap_or_else(|| ((lang.into(), code.into()), highlight_lines(code, lang)));
+    let mut cache = lock();
+    if cache.len() >= LINE_CACHE_BLOCKS {
+        cache.remove(0);
+    }
+    cache.push((key, lines.clone()));
+    lines
+}
+
+fn push_run(runs: &mut Vec<TokenRun>, token: Token, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if last.token == token => last.text.push_str(text),
+        _ => runs.push(TokenRun {
+            token,
+            text: text.to_string(),
+        }),
+    }
 }
 
 fn strip_line_ending(s: &str) -> &str {
@@ -211,16 +266,16 @@ fn resolve_syntax<'a>(ss: &'a SyntaxSet, raw_lang: &str) -> &'a SyntaxReference 
 /// Map the active TextMate `ScopeStack` (from innermost to outermost) to one of
 /// the 12 Flexoki token classes. Individual interned [`Scope`] IDs are cached
 /// per thread so `Scope::build_string` only runs once per unique scope.
-fn classify_scopes(stack: &ScopeStack) -> &'static str {
+fn classify_scopes(stack: &ScopeStack) -> Token {
     for &scope in stack.as_slice().iter().rev() {
         if let Some(cls) = classify_single_scope(scope) {
             return cls;
         }
     }
-    "tk-fg"
+    Token::Fg
 }
 
-fn classify_single_scope(scope: Scope) -> Option<&'static str> {
+fn classify_single_scope(scope: Scope) -> Option<Token> {
     SCOPE_CLASS_CACHE.with(|cache| {
         if let Some(&cached) = cache.borrow().get(&scope) {
             return cached;
@@ -232,16 +287,16 @@ fn classify_single_scope(scope: Scope) -> Option<&'static str> {
     })
 }
 
-fn classify_scope_str(s: &str) -> Option<&'static str> {
+fn classify_scope_str(s: &str) -> Option<Token> {
     if s.starts_with("comment.block.documentation")
         || s.starts_with("comment.line.documentation")
         || s.starts_with("string.quoted.docstring")
         || (s.starts_with("comment") && s.contains("documentation"))
     {
-        return Some("tk-doc");
+        return Some(Token::Doc);
     }
     if s.starts_with("comment") || s.starts_with("punctuation.definition.comment") {
-        return Some("tk-comment");
+        return Some(Token::Comment);
     }
 
     if s.starts_with("meta.annotation")
@@ -255,7 +310,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("meta.diff.header")
         || s.starts_with("meta.diff.range")
     {
-        return Some("tk-meta");
+        return Some(Token::Meta);
     }
 
     if s.starts_with("keyword.operator")
@@ -266,7 +321,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("punctuation.definition.interpolation")
         || s.starts_with("constant.character.escape")
     {
-        return Some("tk-op");
+        return Some(Token::Op);
     }
 
     if s.starts_with("keyword")
@@ -274,7 +329,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("storage.modifier")
         || s.starts_with("markup.deleted")
     {
-        return Some("tk-kw");
+        return Some(Token::Kw);
     }
 
     if s.starts_with("constant.numeric")
@@ -282,7 +337,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("constant.character")
         || s.starts_with("constant.other.color")
     {
-        return Some("tk-num");
+        return Some(Token::Num);
     }
 
     if s.starts_with("entity.name.function")
@@ -290,7 +345,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("variable.function")
         || s.starts_with("meta.function-call.generic")
     {
-        return Some("tk-fn");
+        return Some(Token::Fn);
     }
 
     if s.starts_with("entity.name.type")
@@ -303,7 +358,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("support.type.primitive")
         || s.starts_with("support.type.builtin")
     {
-        return Some("tk-type");
+        return Some(Token::Type);
     }
 
     if s.starts_with("support.type.property-name")
@@ -316,7 +371,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("meta.object-literal.key")
         || s.starts_with("entity.name.tag.yaml")
     {
-        return Some("tk-prop");
+        return Some(Token::Prop);
     }
 
     if s.starts_with("entity.name.tag")
@@ -326,11 +381,11 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("entity.other.inherited-class")
         || s.starts_with("support.class")
     {
-        return Some("tk-entity");
+        return Some(Token::Entity);
     }
 
     if s.starts_with("support.type") {
-        return Some("tk-type");
+        return Some(Token::Type);
     }
 
     // Stop before an outer `string` scope when inside `${...}` interpolation.
@@ -339,7 +394,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("meta.template.expression")
         || s.starts_with("meta.embedded")
     {
-        return Some("tk-fg");
+        return Some(Token::Fg);
     }
 
     if s.starts_with("string")
@@ -347,7 +402,7 @@ fn classify_scope_str(s: &str) -> Option<&'static str> {
         || s.starts_with("markup.inserted")
         || s.starts_with("markup.inline.raw")
     {
-        return Some("tk-str");
+        return Some(Token::Str);
     }
 
     None

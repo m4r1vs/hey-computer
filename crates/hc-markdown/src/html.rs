@@ -1,0 +1,184 @@
+//! The desktop's HTML: native MathML, callouts, and interactive
+//! Shiki/Flexoki code blocks.
+
+use std::collections::HashMap;
+
+use pulldown_cmark::{CowStr, Event, LinkType, Tag};
+
+use crate::disarm::disarm_html;
+use crate::highlight::{escape_html, highlight_code, strip_final_newline};
+use crate::mathml::mathml;
+use crate::pieces::{CalloutKind, ImageTarget, Piece, pieces};
+
+/// Cache of already-highlighted code blocks keyed by `(lang, raw_code)` so
+/// streaming re-renders don't re-run `syntect` on unchanged blocks.
+pub type CodeHighlightCache = HashMap<(String, String), String>;
+
+/// Whether a fenced code block language supports click-to-run in the viewer.
+pub(crate) fn is_runnable_lang(lang: &str) -> bool {
+    matches!(lang, "sh" | "bash" | "zsh" | "shell" | "python" | "py")
+}
+
+/// Convert raw Markdown into `<div class="markdown-content">…</div>` after
+/// disarming untrusted HTML and remote images.
+pub fn render_markdown(markdown: &str) -> String {
+    render_markdown_cached(markdown, None)
+}
+
+/// Like [`render_markdown`], omitting interactive viewer buttons (`Copy`,
+/// `▶ Run`) so exported standalone HTML stays static and print-clean.
+pub fn render_markdown_for_export(markdown: &str) -> String {
+    render_markdown_inner(markdown, None, false)
+}
+
+/// Like [`render_markdown`], optionally reusing highlighted code-block HTML
+/// across repeated streaming renders.
+pub fn render_markdown_cached(
+    markdown: &str,
+    code_cache: Option<&mut CodeHighlightCache>,
+) -> String {
+    render_markdown_inner(markdown, code_cache, true)
+}
+
+fn render_markdown_inner(
+    markdown: &str,
+    mut code_cache: Option<&mut CodeHighlightCache>,
+    interactive: bool,
+) -> String {
+    let safe_md = disarm_html(markdown);
+    let mut code_index = 0usize;
+    let events = pieces(&safe_md).into_iter().map(|piece| match piece {
+        Piece::Event(event) => event,
+        Piece::CalloutStart(kind) => Event::Html(callout_open(kind).into()),
+        Piece::CalloutEnd => Event::Html("</div></aside>\n".into()),
+        Piece::Code { lang, raw } => {
+            let block = render_code_block(
+                code_index,
+                lang,
+                raw,
+                code_cache.as_deref_mut(),
+                interactive,
+            );
+            code_index += 1;
+            Event::Html(block.into())
+        }
+        Piece::Math { tex, display } => Event::Html(render_math(&tex, display).into()),
+        Piece::ImageStart { target, title } => Event::Start(Tag::Image {
+            link_type: LinkType::Inline,
+            dest_url: image_src(target, interactive).into(),
+            title,
+            id: CowStr::Borrowed(""),
+        }),
+    });
+
+    let mut out = String::with_capacity(safe_md.len() * 2 + 64);
+    out.push_str("<div class=\"markdown-content\">");
+    pulldown_cmark::html::push_html(&mut out, events);
+    out.push_str("</div>");
+    out
+}
+
+fn callout_open(kind: CalloutKind) -> String {
+    let slug = match kind {
+        CalloutKind::Note => "callout-note",
+        CalloutKind::Tip => "callout-tip",
+        CalloutKind::Important => "callout-important",
+        CalloutKind::Warning => "callout-warning",
+        CalloutKind::Caution => "callout-caution",
+    };
+    let title = kind.title();
+    format!(
+        "<aside class=\"callout {slug}\"><div class=\"callout-title\">{title}</div><div class=\"callout-body\">"
+    )
+}
+
+/// The viewer loads local images through its own `hc://local/file` scheme. An
+/// export has no viewer behind it and keeps the path.
+fn image_src(target: ImageTarget, interactive: bool) -> String {
+    if target.remote || !interactive {
+        return target.url;
+    }
+    format!(
+        "hc://local/file?path={}",
+        percent_encode_uri_component(&target.url)
+    )
+}
+
+fn render_math(tex: &str, display: bool) -> String {
+    let inner =
+        mathml(tex, display).unwrap_or_else(|| format!("<code>{}</code>", escape_html(tex.trim())));
+    if display {
+        format!("<div class=\"math-display\">{inner}</div>")
+    } else {
+        format!("<span class=\"math-inline\">{inner}</span>")
+    }
+}
+
+/// Percent-encode an arbitrary UTF-8 string for safe inclusion as a query
+/// parameter value (`RFC 3986` unreserved characters stay literal).
+fn percent_encode_uri_component(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn render_line_gutter(line_count: usize) -> String {
+    use std::fmt::Write as _;
+
+    let count = line_count.max(1);
+    let mut out = String::with_capacity(count * 16 + 48);
+    out.push_str("<div class=\"code-gutter\" aria-hidden=\"true\">");
+    for n in 1..=count {
+        let _ = write!(out, "<span>{n}</span>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn render_code_block(
+    index: usize,
+    lang: String,
+    raw_code: String,
+    code_cache: Option<&mut CodeHighlightCache>,
+    interactive: bool,
+) -> String {
+    let runnable = is_runnable_lang(&lang);
+    let escaped_raw = escape_html(strip_final_newline(&raw_code));
+    let escaped_lang = escape_html(&lang);
+    let highlighted = if let Some(cache) = code_cache {
+        let key = (lang, raw_code);
+        if let Some(hit) = cache.get(&key) {
+            hit.clone()
+        } else {
+            let rendered = highlight_code(&key.1, &key.0);
+            cache.insert(key, rendered.clone());
+            rendered
+        }
+    } else {
+        highlight_code(&raw_code, &lang)
+    };
+    if !interactive {
+        return format!(
+            "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n  </div>\n  <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n</div>\n"
+        );
+    }
+    let line_count = highlighted.matches("<span class=\"line\">").count().max(1);
+    let gutter = render_line_gutter(line_count);
+    let run_btn = if runnable {
+        "\n    <button type=\"button\" class=\"code-btn code-btn-run\" data-action=\"run-code\" title=\"Run snippet\">▶ Run</button>"
+    } else {
+        ""
+    };
+
+    format!(
+        "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\" data-runnable=\"{runnable}\" data-raw=\"{escaped_raw}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n    <button type=\"button\" class=\"code-btn\" data-action=\"copy-code\" title=\"Copy code\">Copy</button>{run_btn}\n  </div>\n  <div class=\"code-body\">\n    {gutter}\n    <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n  </div>\n  <div class=\"code-output\" hidden></div>\n</div>\n"
+    )
+}
