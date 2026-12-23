@@ -563,7 +563,7 @@
           }
           // pkgs.lib.optionalAttrs (!isLinux) {
             cargoCheckNoDefaultFeatures = true;
-            cargoTestFlags = ["--workspace" "--lib" "--bin" "hey-computer"];
+            cargoTestFlags = ["--workspace" "--features" "hc-markdown/math" "--lib" "--bin" "hey-computer"];
           });
 
         clippy = (mkPackage pkgs).overrideAttrs (old: {
@@ -579,7 +579,7 @@
             ''
             else ''
               runHook preBuild
-              cargo clippy --workspace --no-default-features --lib --bin hey-computer -- -D warnings
+              cargo clippy --workspace --no-default-features --features hc-markdown/math --lib --bin hey-computer -- -D warnings
             '';
           doCheck = false;
           installPhase = "touch $out";

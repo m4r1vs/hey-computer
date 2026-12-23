@@ -13,6 +13,8 @@ pub mod disarm;
 mod export_text;
 pub mod highlight;
 mod html;
+#[cfg(feature = "math")]
+mod math;
 mod mathml;
 mod pieces;
 mod plain;
@@ -22,6 +24,8 @@ pub use export_text::{collapse_plain_text, markdown_to_plain_text};
 pub use html::{
     CodeHighlightCache, render_markdown, render_markdown_cached, render_markdown_for_export,
 };
+#[cfg(feature = "math")]
+pub use math::{MathItem, MathLayout, layout_math};
 pub use pieces::CalloutKind;
 pub use plain::plain_text;
 pub use tree::{Alignment, Block, Document, Inline, ListItem, parse};

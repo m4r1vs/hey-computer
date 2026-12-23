@@ -7,9 +7,15 @@ license = "MIT"
 repository = "https://github.com/m4r1vs/hey-computer"
 publish = false
 
+[features]
+default = ["math"]
+# `layout_math`, with its font. The desktop shows MathML and does without.
+math = ["dep:formulary"]
+
 # Pinned, because android/native has a lock file of its own and both must read
 # and highlight an answer the same way.
 [dependencies]
+formulary = { version = "=0.3.0", default-features = false, optional = true }
 pulldown-cmark = "=0.13.6"
 pulldown-latex = "=0.8.0"
 serde = { version = "1.0.229", features = ["derive"] }
