@@ -6549,13 +6549,14 @@ async fn a_turn_that_waits_with_text_ends_without_an_answer_when_it_is_stopped()
 /// Where the token stands does not matter, as long as it ends the step: in
 /// one message with the text, in a message of its own after it, or before a
 /// thought. Nor does it matter that the model writes both tokens, one on
-/// each line. It never reaches the user.
+/// each line, or that the white space before the token came first and went
+/// out. The token never reaches the user.
 #[tokio::test]
 async fn the_token_ends_a_step_with_text_wherever_it_stands() {
     let plan = long_text("my plan");
     let yield_now = serde_json::json!({ "max_wait_secs": 0 });
     let mut node_turns = Vec::new();
-    for name in ["one", "two", "three", "four"] {
+    for name in ["one", "two", "three", "four", "five"] {
         node_turns.extend(gated_task(name));
     }
     let mut then_thinks = says_and_waits("think after", &plan, "task one");
@@ -6600,10 +6601,22 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
             serde_json::json!({
                 "match": "both tokens",
                 "steps": [
-                    host_ask_step("task four", yield_now, false),
+                    host_ask_step("task four", yield_now.clone(), false),
                     {"chunk": plan},
                     {"chunk": "\n\nWAIT_CODING"},
                     {"chunk": "\nWAIT_HOST"}
+                ]
+            }),
+            on_result("five", serde_json::json!([{"chunk": "The fifth is done."}])),
+            // The indentation of the token's line went out before the token
+            // came, as all white space does.
+            serde_json::json!({
+                "match": "indented",
+                "steps": [
+                    host_ask_step("task five", yield_now, false),
+                    {"chunk": plan},
+                    {"chunk": "\n "},
+                    {"chunk": " WAIT_HOST"}
                 ]
             }),
         ],
@@ -6611,11 +6624,12 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
     )
     .await;
 
-    for (ask, gate, result) in [
-        ("think after", "one", "The first is done."),
-        ("one message", "two", "The second is done."),
-        ("own message", "three", "The third is done."),
-        ("both tokens", "four", "The fourth is done."),
+    for (ask, gate, result, shown_before) in [
+        ("think after", "one", "The first is done.", ""),
+        ("one message", "two", "The second is done.", ""),
+        ("own message", "three", "The third is done.", ""),
+        ("both tokens", "four", "The fourth is done.", ""),
+        ("indented", "five", "The fifth is done.", "\n "),
     ] {
         let (turn_id, mut client) = rig.ask(ask).await;
         rig.wait_parked(turn_id, "Waiting for node-a…").await;
@@ -6625,7 +6639,11 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
         assert_eq!(parked.trim_end(), plan, "{ask}");
         rig.open(gate).await;
         let seen = turn_end(&mut client).await;
-        assert_eq!(seen.answer(), format!("{plan}\n\n{result}"), "{ask}");
+        assert_eq!(
+            seen.answer(),
+            format!("{plan}{shown_before}\n\n{result}"),
+            "{ask}"
+        );
         assert_eq!(seen.shown, seen.answer(), "{ask}");
     }
 

@@ -12417,10 +12417,11 @@ impl TurnOutput {
     /// next, was prose and goes out with that text. A segment can therefore
     /// be flushed and not empty.
     fn flush_but_wait_token_tail(&mut self, ctx: &TurnContext<'_>) {
-        let at_line_start = !self.segment_flushed
-            || self.after_boundary
-            || self.answer.is_empty()
-            || self.answer.ends_with('\n');
+        // White space went out as it came, so a line that has nothing else
+        // yet is still at its beginning.
+        let last_line = self.answer.rsplit('\n').next().unwrap_or_default();
+        let at_line_start =
+            !self.segment_flushed || self.after_boundary || last_line.trim().is_empty();
         let tail_from = wait_token_tail(&self.current_segment, at_line_start);
         let tail = self.current_segment.split_off(tail_from);
         let head = std::mem::replace(&mut self.current_segment, tail);
@@ -16612,6 +16613,59 @@ done
                 out.push_chunk(delta, &ctx);
             }
             assert_eq!(sent_chunks(&mut rx), deltas);
+        }
+    }
+
+    /// The white space before the token may come in deltas of its own. It
+    /// goes out as it comes, and a line that has nothing but white space so
+    /// far is still at its beginning: the token that follows is held back.
+    #[test]
+    fn the_wait_token_is_held_back_after_indentation_that_went_out() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+
+        for narration in [Some(240), None] {
+            for deltas in [
+                vec!["\n ", " WAIT_HOST"],
+                vec!["\n", "  ", "WAIT_", "HOST\n"],
+                vec!["\n\n\t", "WAIT_HOST"],
+                vec!["\n", " ", "\t", " ", "`WAIT_HOST`"],
+            ] {
+                let case = format!("{deltas:?} {narration:?}");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                for delta in &deltas {
+                    out.push_chunk(delta, &ctx);
+                }
+                assert_eq!(
+                    sent_chunks(&mut rx).concat().trim_end(),
+                    STREAMED_TEXT,
+                    "{case}"
+                );
+                assert!(out.take_wait_token(), "{case}");
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer.trim_end(), STREAMED_TEXT, "{case}");
+                assert!(sent_chunks(&mut rx).concat().trim().is_empty(), "{case}");
+            }
+
+            // In a line that has text the token is prose, however much
+            // white space stands before it.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            out.push_chunk(" ", &ctx);
+            out.push_chunk(" WAIT_HOST", &ctx);
+            assert_eq!(
+                sent_chunks(&mut rx).concat(),
+                format!("{STREAMED_TEXT}  WAIT_HOST"),
+                "{narration:?}"
+            );
+            assert!(!out.take_wait_token(), "{narration:?}");
         }
     }
 
