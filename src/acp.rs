@@ -1200,7 +1200,7 @@ pub fn extract_mcp_hosts_call_for_lazy(
 }
 
 /// The arguments of a `hosts` call as one notification carries them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum McpArguments<'a> {
     /// This notification has none. A later one may.
     Absent,
@@ -1211,14 +1211,31 @@ pub enum McpArguments<'a> {
     Unreadable,
 }
 
+/// Which of the three it is, and nothing of the arguments: they must not get
+/// into a log by way of a `{:?}`.
+impl std::fmt::Debug for McpArguments<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "Absent",
+            Self::Present(_) => "Present(..)",
+            Self::Unreadable => "Unreadable",
+        })
+    }
+}
+
 /// The arguments of the `hosts` call in `params`, which
 /// [`extract_mcp_hosts_call_for_lazy`] has recognised with the same
 /// `known_lazy_call`.
 ///
 /// Unlike [`extract_mcp_ui_arguments`] it tells an empty object from no
-/// arguments, and it never guesses: what it cannot read is `Unreadable`, so
-/// that a shape agy has not shown before is refused and not taken for a call
-/// without arguments.
+/// arguments, and what is there without being an object of arguments is
+/// `Unreadable`, never a call without arguments.
+///
+/// agy 1.6.2 was seen to send them as the object `rawInput.Arguments`. The
+/// other places read here are those the reader for the widget calls knows and
+/// were not seen with agy: `args`, the lower-case `arguments`, and a string
+/// that holds an object. Reading them admits nothing by itself, since what is
+/// read is still parsed as the arguments of the tool and compared.
 pub fn extract_mcp_hosts_arguments(params: &Value, known_lazy_call: bool) -> McpArguments<'_> {
     let call = params.get("toolCall").unwrap_or(params);
     let is_lazy = match call.get("name") {
@@ -2450,6 +2467,14 @@ done
         assert_eq!(
             present(&lazy(json!({ "Arguments": arguments.to_string() })), false),
             Some(arguments.clone())
+        );
+        // What `{:?}` shows of them is not the arguments.
+        assert_eq!(
+            format!(
+                "{:?}",
+                extract_mcp_hosts_arguments(&lazy(json!({ "Arguments": arguments })), false)
+            ),
+            "Present(..)"
         );
 
         // A call that has not said them yet.
