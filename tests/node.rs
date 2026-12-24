@@ -5528,6 +5528,36 @@ async fn an_answer_to_a_coding_question_ends_the_turn_and_its_host_task() {
     rig.stop().await;
 }
 
+/// The same with the token for a silent end. Such an end shows nothing and
+/// tells nobody, and the task would be cancelled without a word: so this one
+/// is shown like every answer, and says what became of the task.
+#[tokio::test]
+async fn a_silent_end_that_cancels_a_host_task_is_shown() {
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!([{ "chunk": "SILENT_OK" }]),
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let seen = turn_end(&mut client).await;
+    let told = format!("Done.\n\n{TASK_CANCELLED}");
+    match &seen.end {
+        Some(Reply::Answer {
+            text, suppressed, ..
+        }) => {
+            assert_eq!(*text, told);
+            assert!(!suppressed);
+        }
+        other => panic!("the turn did not answer: {other:?}"),
+    }
+    rig.wait_cancelled_on_node(&task_id).await;
+    let row = finished_row(&rig, turn_id).await;
+    assert_eq!(row.status, store::TurnStatus::Completed);
+    assert_eq!(row.answer, told);
+
+    rig.stop().await;
+}
+
 /// With the token after it, the same short text is a remark of a turn that
 /// waits again.
 #[tokio::test]
@@ -6283,6 +6313,46 @@ async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
         16
     );
     assert_eq!(finished_row(&rig, turn_id).await.answer, seen.answer());
+
+    rig.stop().await;
+}
+
+/// The step after the wait fails for good. A turn that failed has no answer,
+/// after a wait as without one: the text from before the wait is not made
+/// one, and the turn ends with the failure. What was read stays where it was
+/// read until then.
+#[tokio::test]
+async fn a_turn_that_fails_after_a_wait_has_no_answer() {
+    use hey_computer::protocol::FailReason;
+
+    let plan = long_text("my plan");
+    let report = long_text("what the host found");
+    let rig = HostAskRig::start(
+        vec![
+            on_result(
+                "slow",
+                serde_json::json!([
+                    {"chunk": report},
+                    {"error": {"code": -32603, "message": "backend boom"}}
+                ]),
+            ),
+            says_and_waits("talk first", &plan, "task slow"),
+        ],
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("talk first").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    let (reason, message) = seen.failure();
+    assert_eq!(reason, FailReason::AgentError);
+    assert!(!message.contains(&plan), "{message}");
+    assert_eq!(seen.shown, format!("{plan}\n\n{report}"));
+    let row = finished_row(&rig, turn_id).await;
+    assert_eq!(row.status, store::TurnStatus::Failed);
+    assert_eq!(row.answer, "");
 
     rig.stop().await;
 }
