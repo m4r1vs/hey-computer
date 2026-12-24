@@ -4358,6 +4358,9 @@ fn gated_task(name: &str) -> [serde_json::Value; 2] {
 struct TurnSeen {
     progress: Vec<String>,
     notes: Vec<String>,
+    /// The streamed text as a client has it on screen: the chunks one after
+    /// the other, and nothing of what came before a `Reset`.
+    shown: String,
     end: Option<Reply>,
 }
 
@@ -4380,7 +4383,16 @@ impl TurnSeen {
 }
 
 async fn turn_end(client: &mut ipc::Client) -> TurnSeen {
-    let mut seen = TurnSeen::default();
+    turn_end_after(client, "").await
+}
+
+/// Like [`turn_end`], for a client that has `shown` on screen already: one
+/// that attached to a turn and got its text so far.
+async fn turn_end_after(client: &mut ipc::Client, shown: &str) -> TurnSeen {
+    let mut seen = TurnSeen {
+        shown: shown.to_string(),
+        ..TurnSeen::default()
+    };
     loop {
         let reply = client
             .next(Some(Duration::from_secs(30)))
@@ -4394,6 +4406,8 @@ async fn turn_end(client: &mut ipc::Client) -> TurnSeen {
         match reply {
             Reply::Progress { status, .. } => seen.progress.push(status),
             Reply::StatusNote { note, .. } => seen.notes.push(note.text),
+            Reply::Chunk { text, .. } => seen.shown.push_str(&text),
+            Reply::Reset { .. } => seen.shown.clear(),
             end @ (Reply::Answer { .. } | Reply::Failed { .. }) => {
                 seen.end = Some(end);
                 return seen;
@@ -5813,18 +5827,15 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
                     {"chunk": long}
                 ]
             }),
-            // The model means the text as a remark before the call and ends
-            // with the token, as it was told. A text too long for a status
-            // note is given out as the answer when the call starts, and a
-            // turn that has answered does not wait. This is the rule as it
-            // is for `wait_coding_sessions` (see the test below), not a
-            // wanted outcome: the task is cancelled.
+            // The text comes before the call here, and after the call comes
+            // nothing: no token. Without text an end like that parks the turn
+            // (it is how `yielding_turn` would end without its last step).
+            // With text it is an answer that was given early.
             serde_json::json!({
-                "match": "talk first",
+                "match": "talk and stop",
                 "steps": [
                     {"chunk": long},
-                    host_ask_step("task two", yield_now.clone(), false),
-                    {"chunk": "WAIT_HOST"}
+                    host_ask_step("task two", yield_now.clone(), false)
                 ]
             }),
             serde_json::json!({
@@ -5844,7 +5855,7 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
     let task_id = rig.started_task(early_id).await;
     rig.wait_cancelled_on_node(&task_id).await;
 
-    let (talk_id, mut talk) = rig.ask("talk first").await;
+    let (talk_id, mut talk) = rig.ask("talk and stop").await;
     assert_eq!(turn_end(&mut talk).await.answer(), long);
     let task_id = rig.started_task(talk_id).await;
     rig.wait_cancelled_on_node(&task_id).await;
@@ -5870,10 +5881,10 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
     rig.stop().await;
 }
 
-/// The rule that the test above shows for `host_ask` is the one of
-/// `wait_coding_sessions`: a text said before the call is a status note when
-/// it is short enough for one. A longer one is the answer, and a turn that
-/// has answered does not wait.
+/// The rule for a text before `host_ask` is the one of
+/// `wait_coding_sessions`: it is a status note when it is short enough for
+/// one. A longer one was streamed as text, and stays: the turn waits on the
+/// token all the same, and its answer begins with that text.
 #[tokio::test]
 async fn a_text_before_wait_coding_sessions_is_treated_as_before_host_ask() {
     let long = format!(
@@ -5945,19 +5956,350 @@ async fn a_text_before_wait_coding_sessions_is_treated_as_before_host_ask() {
     let (long_id, mut talk) = rig.ask("talk first").await;
     rig.wait_server_log("mcp_threads wait_coding_sessions", 2)
         .await;
-    rig.start_coding_wait(long_id, &format!("build it GATE:{}", gate.display()))
+    let coding_id = rig
+        .start_coding_wait(long_id, &format!("build it GATE:{}", gate.display()))
         .await;
     let (_, mut arm) = rig.ask("arm long").await;
     turn_end(&mut arm).await;
-    assert_eq!(turn_end(&mut talk).await.answer(), long);
+    rig.wait_parked(long_id, &format!("Waiting for coding session {coding_id}…"))
+        .await;
+    assert_eq!(shown_so_far(&rig, long_id).await.as_deref(), Some(&*long));
+    std::fs::write(&gate, "").unwrap();
+    let seen = turn_end(&mut talk).await;
+    let answer = seen.answer();
+    assert!(
+        answer.starts_with(&format!("{long}\n\nyou said: ")),
+        "{answer}"
+    );
+    assert!(answer.contains("<coding_sessions_completed>"), "{answer}");
+    assert_eq!(seen.shown, answer);
     assert_eq!(
         rig.server_log()
             .matches("<coding_sessions_completed>")
             .count(),
-        1
+        2
     );
 
-    std::fs::write(&gate, "").unwrap();
+    rig.stop().await;
+}
+
+/// A text too long for a status note, which is streamed as it comes.
+fn long_text(about: &str) -> String {
+    format!(
+        "Here is {about}{}.",
+        ", and one more thing that came to my mind".repeat(8)
+    )
+}
+
+/// Attaches to a turn as a viewer that is opened late does. Returns the text
+/// that the turn has shown so far and the client that gets what follows, or
+/// `None` while the turn is between two of its steps.
+async fn attach(rig: &HostAskRig, conversation_id: u64) -> Option<(String, ipc::Client)> {
+    match ipc::attach_request(&rig.srv.socket, conversation_id).await {
+        Ok((Reply::ThreadSnapshot { text_so_far, .. }, client)) => Some((text_so_far, client)),
+        _ => None,
+    }
+}
+
+async fn shown_so_far(rig: &HostAskRig, conversation_id: u64) -> Option<String> {
+    attach(rig, conversation_id).await.map(|(text, _)| text)
+}
+
+/// A step of the server's mock agent that says `text`, starts `task` on the
+/// node and ends with the token, as the model was told to.
+fn says_and_waits(name: &str, text: &str, task: &str) -> serde_json::Value {
+    serde_json::json!({
+        "match": name,
+        "steps": [
+            {"chunk": text},
+            host_ask_step(task, serde_json::json!({ "max_wait_secs": 0 }), false),
+            {"chunk": "WAIT_HOST"}
+        ]
+    })
+}
+
+/// What the server's mock agent does with the prompt that brings the result
+/// of the node's `task <name>`.
+fn on_result(name: &str, steps: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "match": format!("RESULT_CANARY {name}"), "match_raw": true, "steps": steps
+    })
+}
+
+/// The model says what it will do, starts a task and ends its step with the
+/// token. Its plan was too long for a status note and went out as text. The
+/// text stays, the turn waits, and the answer is the plan and then what the
+/// model says about the result: for the client that asked, for one that
+/// looks in later, and in the history.
+#[tokio::test]
+async fn a_plan_said_before_the_token_stays_and_the_turn_waits() {
+    let plan = long_text("my plan");
+    let report = long_text("what the host found");
+    let rig = HostAskRig::start(
+        vec![
+            on_result(
+                "slow",
+                serde_json::json!([
+                    {"chunk": report}, {"wait_for": "last word"}, {"chunk": " That is all."}
+                ]),
+            ),
+            serde_json::json!({
+                "match": "let go", "steps": [{"signal": "last word"}, {"chunk": "gone"}]
+            }),
+            says_and_waits("talk first", &plan, "task slow"),
+        ],
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("talk first").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(turn_id, 1).await.remove(0);
+    assert!(matches!(
+        rig.task_on_node(&task_id).await,
+        NodeAgentTaskState::Running { .. }
+    ));
+
+    // Who looks at the waiting turn finds the plan.
+    let (parked_text, mut parked) = attach(&rig, turn_id).await.expect("the turn is parked");
+    assert_eq!(parked_text, plan);
+
+    // Who comes while the model writes about the result finds both.
+    rig.open("slow").await;
+    let both = format!("{plan}\n\n{report}");
+    let (resumed_text, mut resumed) = eventually("the report next to the plan", || async {
+        attach(&rig, turn_id)
+            .await
+            .filter(|(text, _)| text.len() > plan.len())
+    })
+    .await;
+    assert_eq!(resumed_text, both);
+
+    let (_, mut go) = rig.ask("let go").await;
+    turn_end(&mut go).await;
+    let seen = turn_end(&mut client).await;
+    let answer = seen.answer();
+    assert_eq!(answer, format!("{both} That is all."));
+    assert_eq!(seen.shown, answer);
+    assert!(!answer.contains("WAIT_HOST"), "{answer}");
+    for (late, had) in [(&mut parked, &parked_text), (&mut resumed, &resumed_text)] {
+        let late = turn_end_after(late, had).await;
+        assert_eq!(late.answer(), answer);
+        assert_eq!(late.shown, answer);
+    }
+    let row = store::get_turn(&rig.srv.state_dir, turn_id)
+        .unwrap()
+        .expect("the turn's row");
+    assert_eq!(row.answer, answer);
+
+    // The model was told that its plan is on the screen already, and got the
+    // result once. The task was never stopped.
+    let log = rig.server_log();
+    assert!(log.contains("is already shown to the user"), "{log}");
+    assert_eq!(log.matches("<host_agent_completed").count(), 1, "{log}");
+    assert!(rig.audit_rows("node.agent_cancel", &task_id).is_empty());
+
+    rig.stop().await;
+}
+
+/// A turn that waits twice, with text before each wait: every part is in the
+/// answer once, in the order it was said.
+#[tokio::test]
+async fn the_text_of_every_step_that_waited_is_in_the_answer_once() {
+    let first = long_text("the first plan");
+    let second = long_text("the second plan");
+    let mut node_turns = gated_task("one").to_vec();
+    node_turns.extend(gated_task("two"));
+    let mut again = says_and_waits("", &second, "task two");
+    again["match"] = serde_json::json!("RESULT_CANARY one");
+    again["match_raw"] = serde_json::json!(true);
+    let rig = HostAskRig::start(
+        vec![
+            again,
+            on_result("two", serde_json::json!([{"chunk": "Both are done."}])),
+            says_and_waits("two steps", &first, "task one"),
+        ],
+        node_turns,
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("two steps").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let one = rig.wait_tasks(turn_id, 1).await.remove(0);
+    assert_eq!(shown_so_far(&rig, turn_id).await.as_deref(), Some(&*first));
+
+    // The result of the first task starts the second one, and the turn waits
+    // again.
+    rig.open("one").await;
+    let hosts = rig.srv.handles.host_agents();
+    eventually("the second task", || async {
+        hosts
+            .unfinished_for_turn(turn_id)
+            .into_iter()
+            .find(|task| task.task_id != one)
+    })
+    .await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    let both = format!("{first}\n\n{second}");
+    assert_eq!(shown_so_far(&rig, turn_id).await.as_deref(), Some(&*both));
+
+    rig.open("two").await;
+    let seen = turn_end(&mut client).await;
+    assert_eq!(seen.answer(), format!("{both}\n\nBoth are done."));
+    assert_eq!(seen.shown, seen.answer());
+
+    rig.stop().await;
+}
+
+/// The text of a turn that waits is no answer yet. A cancel ends the turn
+/// without one, and a request that takes its place starts with nothing of it.
+#[tokio::test]
+async fn a_turn_that_waits_with_text_ends_without_an_answer_when_it_is_stopped() {
+    use hey_computer::protocol::FailReason;
+
+    let plan = long_text("my plan");
+    let mut node_turns = gated_task("one").to_vec();
+    node_turns.extend(gated_task("two"));
+    let rig = HostAskRig::start(
+        vec![
+            says_and_waits("cancel me", &plan, "task one"),
+            says_and_waits("steer me", &plan, "task two"),
+        ],
+        node_turns,
+    )
+    .await;
+
+    let (cancel_id, mut cancelled) = rig.ask("cancel me").await;
+    rig.wait_parked(cancel_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(cancel_id, 1).await.remove(0);
+    rig.cancel(cancel_id).await;
+    let seen = turn_end(&mut cancelled).await;
+    assert_eq!(seen.failure().0, FailReason::Cancelled);
+    // The plan stays where it was read, and nothing is taken back.
+    assert_eq!(seen.shown, plan);
+    rig.wait_cancelled_on_node(&task_id).await;
+    let row = store::get_turn(&rig.srv.state_dir, cancel_id)
+        .unwrap()
+        .expect("the turn's row");
+    assert_eq!(row.status, store::TurnStatus::Cancelled);
+    assert_eq!(row.answer, "");
+
+    let (steer_id, mut steered) = rig.ask("steer me").await;
+    rig.wait_parked(steer_id, "Waiting for node-a…").await;
+    let task_id = rig.wait_tasks(steer_id, 1).await.remove(0);
+    let (_, mut steer) = rig.ask_in_thread("new plan", Some(steer_id), true).await;
+    let seen = turn_end(&mut steer).await;
+    let answer = seen.answer();
+    assert!(answer.contains("new plan"), "{answer}");
+    assert!(!answer.contains("Here is my plan"), "{answer}");
+    assert_eq!(seen.shown.trim(), answer);
+    assert_eq!(
+        turn_end(&mut steered).await.failure().0,
+        FailReason::Cancelled
+    );
+    rig.wait_cancelled_on_node(&task_id).await;
+    assert!(!rig.server_log().contains("<host_agent_completed"));
+
+    rig.stop().await;
+}
+
+/// Where the token stands does not matter, as long as it ends the step: in
+/// one message with the text, in a message of its own after it, or before a
+/// thought. It never reaches the user.
+#[tokio::test]
+async fn the_token_ends_a_step_with_text_wherever_it_stands() {
+    let plan = long_text("my plan");
+    let yield_now = serde_json::json!({ "max_wait_secs": 0 });
+    let mut node_turns = Vec::new();
+    for name in ["one", "two", "three"] {
+        node_turns.extend(gated_task(name));
+    }
+    let mut then_thinks = says_and_waits("think after", &plan, "task one");
+    then_thinks["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"update": {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "Now I wait."}
+        }}));
+    let rig = HostAskRig::start(
+        vec![
+            on_result("one", serde_json::json!([{"chunk": "The first is done."}])),
+            on_result("two", serde_json::json!([{"chunk": "The second is done."}])),
+            // What follows a text that waited is a new paragraph, however the
+            // model begins it.
+            on_result(
+                "three",
+                serde_json::json!([{"chunk": "\n\nThe third is done."}]),
+            ),
+            then_thinks,
+            serde_json::json!({
+                "match": "one message",
+                "steps": [
+                    host_ask_step("task two", yield_now.clone(), false),
+                    {"chunk": format!("{plan}\n\nWAIT_HOST")}
+                ]
+            }),
+            serde_json::json!({
+                "match": "own message",
+                "steps": [
+                    host_ask_step("task three", yield_now, false),
+                    {"chunk": format!("{plan}\n\n")},
+                    {"chunk": "WAIT_"},
+                    {"chunk": "HOST\n"}
+                ]
+            }),
+        ],
+        node_turns,
+    )
+    .await;
+
+    for (ask, gate, result) in [
+        ("think after", "one", "The first is done."),
+        ("one message", "two", "The second is done."),
+        ("own message", "three", "The third is done."),
+    ] {
+        let (turn_id, mut client) = rig.ask(ask).await;
+        rig.wait_parked(turn_id, "Waiting for node-a…").await;
+        let parked = shown_so_far(&rig, turn_id)
+            .await
+            .expect("the turn is parked");
+        assert_eq!(parked.trim_end(), plan, "{ask}");
+        rig.open(gate).await;
+        let seen = turn_end(&mut client).await;
+        assert_eq!(seen.answer(), format!("{plan}\n\n{result}"), "{ask}");
+        assert_eq!(seen.shown, seen.answer(), "{ask}");
+    }
+
+    rig.stop().await;
+}
+
+/// With `threads.narration_max_chars = 0` no text is held back for a status
+/// note, so every text before the call is streamed, however short. The token
+/// is held back all the same.
+#[tokio::test]
+async fn the_token_parks_a_turn_whose_remarks_are_streamed_as_text() {
+    let rig = HostAskRig::start_with(
+        vec![
+            on_result("slow", serde_json::json!([{"chunk": "It is done."}])),
+            says_and_waits("talk first", "I'll ask the workstation.", "task slow"),
+        ],
+        gated_task("slow").to_vec(),
+        |cfg| cfg.threads.narration_max_chars = 0,
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("talk first").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    assert_eq!(
+        shown_so_far(&rig, turn_id).await.as_deref(),
+        Some("I'll ask the workstation.")
+    );
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    assert_eq!(seen.answer(), "I'll ask the workstation.\n\nIt is done.");
+    assert_eq!(seen.shown, seen.answer());
+
     rig.stop().await;
 }
 

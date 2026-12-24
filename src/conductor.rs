@@ -53,6 +53,27 @@
 //! a turn that waits, with or without the token. Coding sessions are never
 //! carried, so a wait for them alone is not touched by this.
 //!
+//! Text that is longer than a status note, or formatted, went out while it
+//! was written, when nobody could know how the prompt would end. After such
+//! text only the token makes the turn wait, whatever is armed: an end with
+//! nothing more is the end of a turn that gave its answer early. The token
+//! counts when it is the last the model said in the prompt, on a line of its
+//! own or as a message of its own after a thought. A thought, or a call that
+//! is no step of the work, may follow it; text or another call takes it back.
+//! The token itself never goes out (`TurnOutput::flush_but_wait_token_tail`).
+//!
+//! The text of a prompt that ended in a wait stays where its readers have it,
+//! and `Ask::answer_prefix` keeps it. The answer of the turn is that text and
+//! the text of the last prompt as paragraphs (`join_kept_text`), and the
+//! stream, a late `Attach`, the reply, the history and the notification all
+//! carry the same. The kept text goes where the `Ask` goes. It is dropped
+//! with a turn that ends without an answer (stopped, steered, failed, shut
+//! down) and where a turn starts again from its request (the move to another
+//! thread; the retry on the deep profile has none, because it only takes a
+//! turn that has not waited). A prompt that the network failed is taken back
+//! with a `Reset`, which takes back all that a client has, so the kept text
+//! is sent again after it.
+//!
 //! A host task belongs to its turn. `finish_request_inner` cancels what a
 //! turn and the turns it absorbed still have running, with every outcome, and
 //! every way of ending a turn for good goes through it. A suspension is not an
@@ -774,6 +795,13 @@ pub struct Ask {
     /// Made by the daemon to wake a thread for a note
     /// (`build_internal_wakeup_ask`), not sent by a client.
     wakeup: bool,
+    /// The text of the prompts of this turn that ended in a wait, as it was
+    /// streamed: what a client that watched has on its screen. It is the
+    /// beginning of the answer, and `handle_finished` puts it before the
+    /// text of the last prompt. It is dropped with a turn that ends without
+    /// an answer, and where a turn starts again from its request (see the
+    /// module header).
+    answer_prefix: String,
 }
 
 impl Ask {
@@ -2635,6 +2663,7 @@ impl Handle {
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
             wakeup: false,
+            answer_prefix: String::new(),
         };
         if depth_denied {
             let message = format!(
@@ -3798,6 +3827,9 @@ struct TurnContext<'a> {
     narration_max_chars: Option<usize>,
     silent_token: Option<&'a str>,
     running: Option<&'a RunningHandles>,
+    /// Text of an earlier prompt of this turn is on the screen and will be the
+    /// beginning of the answer (`Ask::answer_prefix`).
+    after_kept_text: bool,
 }
 
 impl TurnContext<'_> {
@@ -5850,6 +5882,12 @@ impl Conductor {
                 let extra_notes = std::mem::take(&mut ask.pending_network_resume_notes);
                 let extra_notes_block = format_drained_notes_block(&extra_notes);
                 let turn_identity = context::format_turn_identity(root_cid, ask.id);
+                let kept_text = ask.answer_prefix.trim();
+                let kept_text_note = if kept_text.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{KEPT_TEXT_NOTE}")
+                };
                 if reused_warm && seeded_history.is_none() {
                     let body = if ask.continuation_delivered_session.as_deref()
                         == Some(session.as_str())
@@ -5861,7 +5899,7 @@ impl Conductor {
                     } else {
                         format!("{continuation_prompt}{extra_notes_block}")
                     };
-                    let prompt = format!("{turn_identity}\n\n{body}");
+                    let prompt = format!("{turn_identity}\n\n{body}{kept_text_note}");
                     vec![json!({"type": "text", "text": prompt})]
                 } else {
                     // Agent died/restarted while waiting: seed a fresh ACP session with
@@ -5925,9 +5963,18 @@ impl Conductor {
                         header_parts.push(h);
                     }
                     header_parts.push(in_progress_block.as_str());
+                    // A new session has not seen what the model wrote in the
+                    // one that is gone.
+                    let kept_text_block = format!(
+                        "<already_shown_to_user>\n{}\n</already_shown_to_user>",
+                        store::sanitize_recall_text(kept_text)
+                    );
+                    if !kept_text.is_empty() {
+                        header_parts.push(kept_text_block.as_str());
+                    }
                     let header = header_parts.join("\n\n");
                     let mut body = format!(
-                        "{continuation_prompt}{extra_notes_block}\n\nNote: This is a new session. The steps you took for the in-progress request before the wait are not shown here, but they were carried out. Check what is already done before you repeat one."
+                        "{continuation_prompt}{extra_notes_block}\n\nNote: This is a new session. The steps you took for the in-progress request before the wait are not shown here, but they were carried out. Check what is already done before you repeat one.{kept_text_note}"
                     );
                     if ask.saw_side_effect_on_failed_wake {
                         body.push_str(
@@ -6158,6 +6205,7 @@ impl Conductor {
                 narration_max_chars,
                 silent_token,
                 running: running_handles.as_ref(),
+                after_kept_text: !ask.answer_prefix.is_empty(),
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
             let _ = done_tx.send(TurnFinished {
@@ -6329,6 +6377,11 @@ impl Conductor {
                 }
                 let mut accumulated_notes = end.status_notes;
                 if let Ok(mut snap) = snapshot.lock() {
+                    // The text of this turn that is on the screen stays
+                    // there, and is the beginning of the answer.
+                    if !snap.text_so_far.trim().is_empty() {
+                        ask.answer_prefix.clone_from(&snap.text_so_far);
+                    }
                     snap.status = ThreadRunState::WaitingCoding;
                     snap.progress = Some(status_text.clone());
                     snap.project_slug = effective_project.clone();
@@ -6493,18 +6546,23 @@ impl Conductor {
                     end.status_notes = snap.status_notes.clone();
                 }
             }
-            if matches!(
+            // The model wanted to wait and the turn cannot. Without text
+            // there is no answer. With text, what the model wrote before a
+            // wait is the answer, unless the turn was stopped: nobody asked
+            // for an answer then, and this one would announce a wait.
+            let nothing_said = matches!(
                 end.outcome,
                 Outcome::Failed {
                     reason: FailReason::Empty,
                     ..
                 }
-            ) {
+            );
+            if nothing_said || matches!(end.outcome, Outcome::Answer { .. }) {
                 if let Some(reason) = ask.token.reason().or_else(|| {
                     (conv_cancelled || end.steer_cancelled).then_some(FailReason::Cancelled)
                 }) {
                     end.outcome = cancelled(reason);
-                } else if ask.wait_resumes >= MAX_WAIT_RESUMES {
+                } else if nothing_said && ask.wait_resumes >= MAX_WAIT_RESUMES {
                     end.outcome = Outcome::failed(
                         FailReason::LimitReached,
                         format!(
@@ -6544,10 +6602,19 @@ impl Conductor {
             let mut accumulated_notes = end.status_notes;
             if let Ok(mut snap) = snapshot.lock() {
                 if end.saw_flushed_text {
-                    snap.text_so_far.clear();
+                    // The text of the prompt that failed is taken back, and
+                    // a client can only take back all it has. So the text of
+                    // the prompts before it is sent again.
+                    snap.text_so_far.clone_from(&ask.answer_prefix);
                     snap.broadcast_all_streams(|id_ov| Reply::Reset {
                         id: id_ov.unwrap_or(ask.id),
                     });
+                    if !ask.answer_prefix.is_empty() {
+                        snap.broadcast_all_streams(|id_ov| Reply::Chunk {
+                            id: id_ov.unwrap_or(ask.id),
+                            text: ask.answer_prefix.clone(),
+                        });
+                    }
                 }
                 snap.status = ThreadRunState::WaitingCoding;
                 snap.progress = Some(status_text.clone());
@@ -6637,6 +6704,54 @@ impl Conductor {
             }
         }
 
+        let kept_text = std::mem::take(&mut ask.answer_prefix);
+        let effective_suppress_token = ask.suppress_token.as_deref().or_else(|| {
+            allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN)
+        });
+        // The text of the prompts that ended in a wait is the beginning of
+        // the answer, for whoever read it then and whoever did not. A last
+        // prompt that says nothing, or only that it has nothing to say, adds
+        // nothing to it. A turn that was stopped or that failed has no
+        // answer, as without a wait.
+        if !kept_text.trim().is_empty() {
+            let stopped = end.steer_cancelled || conv_cancelled || ask.token.reason().is_some();
+            if !stopped
+                && matches!(
+                    end.outcome,
+                    Outcome::Failed {
+                        reason: FailReason::Empty,
+                        ..
+                    }
+                )
+            {
+                end.outcome = Outcome::Answer {
+                    text: String::new(),
+                    denied: Vec::new(),
+                    suppressed: false,
+                    widgets: Vec::new(),
+                    conversation_id: None,
+                    profile: None,
+                    tool_icons: end.tool_icons.clone(),
+                    project_slug: None,
+                    status_notes: end.status_notes.clone(),
+                };
+            }
+            if let Outcome::Answer {
+                text,
+                denied,
+                widgets,
+                ..
+            } = &mut end.outcome
+            {
+                let nothing_more = text.trim().is_empty()
+                    || (widgets.is_empty()
+                        && effective_suppress_token
+                            .is_some_and(|token| is_suppressed(text, token, denied)));
+                let last = if nothing_more { "" } else { text.as_str() };
+                *text = join_kept_text(&kept_text, last);
+            }
+        }
+
         if let Outcome::Answer {
             conversation_id,
             profile,
@@ -6653,9 +6768,6 @@ impl Conductor {
             }
         }
 
-        let effective_suppress_token = ask.suppress_token.as_deref().or_else(|| {
-            allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN)
-        });
         if let Some(token) = effective_suppress_token
             && let Outcome::Answer {
                 text,
@@ -7091,6 +7203,9 @@ impl Conductor {
         ask.reply_to = Some(target_cid);
         ask.new = false;
         ask.escalated_once = false;
+        // The turn starts again from its request, and the reset below takes
+        // back what it has written.
+        ask.answer_prefix.clear();
         ask.actor = target_actor;
         ask.hidden = target_hidden;
         ask.restricted = target_restricted;
@@ -7246,6 +7361,7 @@ impl Conductor {
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
             wakeup: true,
+            answer_prefix: String::new(),
         })
     }
 
@@ -7362,6 +7478,7 @@ impl Conductor {
             narration_max_chars: None,
             silent_token: None,
             running: None,
+            after_kept_text: false,
         };
         let stop = Arc::clone(&self.stop);
         let interrupts = Interrupts {
@@ -10181,6 +10298,7 @@ impl Conductor {
                 narration_max_chars: None,
                 silent_token: None,
                 running: None,
+                after_kept_text: false,
             };
             let blocks = vec![json!({"type": "text", "text": full_prompt})];
             let end = turn(&client, sub, &session, blocks, interrupts, &ctx).await;
@@ -11524,6 +11642,35 @@ pub(crate) fn could_be_wait_sentinel_prefix(text: &str) -> bool {
         || could_be_suppressed_prefix(text, WAIT_HOST_TOKEN)
 }
 
+/// Said to the model with every prompt that follows text of its own turn
+/// which the user can read (`Ask::answer_prefix`), so that it goes on from
+/// that text and does not write it again.
+const KEPT_TEXT_NOTE: &str = "What you wrote in this turn before you waited is already shown to the user and is the beginning of your answer. Continue after it and do not repeat it.";
+
+/// What makes the text after `shown` a paragraph of its own: a blank line,
+/// less the line ends that `shown` already ends with.
+fn paragraph_break_after(shown: &str) -> &'static str {
+    match shown.len() - shown.trim_end_matches('\n').len() {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
+    }
+}
+
+/// The answer of a turn whose earlier prompts ended in a wait: `kept`, the
+/// text they wrote as it was streamed, and the text of the last prompt as a
+/// paragraph of its own. `TurnOutput::flush_text` streams the same join, so
+/// that the chunks of a turn are its answer.
+fn join_kept_text(kept: &str, last: &str) -> String {
+    let last = last.trim();
+    if last.is_empty() {
+        return kept.trim().to_string();
+    }
+    format!("{kept}{}{last}", paragraph_break_after(kept))
+        .trim()
+        .to_string()
+}
+
 /// More than the longest spelling of a wait token (in a fence that names a
 /// language) with a few blank lines around it. An end of a text that is
 /// longer than this is not looked at as a token.
@@ -11901,6 +12048,15 @@ struct TurnOutput {
     saw_exempt_tool_since_chunk: bool,
     speech_started: bool,
     promoted_notes: Vec<StatusNote>,
+    /// The last the model said was the wait token, which is out of the
+    /// segment already. Text takes it back, and a tool call that goes on with
+    /// the work. A token that ends the prompt is still in the segment then,
+    /// so this alone does not say whether the prompt ended with it.
+    said_wait_token: bool,
+    /// A thought, or a call that is no step of the work, came after the last
+    /// text that went out. What the model writes next is a message of its
+    /// own, so it begins a line, whatever the text before it ends with.
+    after_boundary: bool,
 }
 
 impl TurnOutput {
@@ -11913,11 +12069,14 @@ impl TurnOutput {
             saw_exempt_tool_since_chunk: false,
             speech_started: false,
             promoted_notes: Vec::new(),
+            said_wait_token: false,
+            after_boundary: false,
         }
     }
 
     fn on_thought_boundary(&mut self) {
         self.take_wait_token();
+        self.after_boundary = true;
     }
 
     /// Takes the wait token out of the segment when the segment is nothing
@@ -11933,14 +12092,23 @@ impl TurnOutput {
             0
         };
         self.current_segment.truncate(kept);
+        self.said_wait_token = true;
         true
     }
 
-    fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
+    fn flush_text(&mut self, mut text: String, ctx: &TurnContext<'_>) {
+        // The first text of a prompt that follows kept text is a new
+        // paragraph after it, however the model begins it.
+        let after_kept_text = ctx.after_kept_text && !self.saw_flushed_text;
+        if after_kept_text {
+            let blank = text.len() - text.trim_start().len();
+            text.drain(..blank);
+        }
         if text.is_empty() {
             return;
         }
         self.saw_flushed_text = true;
+        self.after_boundary = false;
         self.answer.push_str(&text);
         if ctx.emit_speech
             && let Some(sp) = ctx.presenter
@@ -11957,19 +12125,29 @@ impl TurnOutput {
                 delta: text.clone(),
             });
         }
+        // Only who reads the stream needs the paragraph break. The answer of
+        // this prompt is joined to the kept text when the turn ends, and what
+        // is spoken is an utterance of its own.
+        let shown = if after_kept_text {
+            let so_far = ctx.running.and_then(|r| r.snapshot.lock().ok());
+            let paragraph = paragraph_break_after(so_far.as_ref().map_or("", |s| &s.text_so_far));
+            format!("{paragraph}{text}")
+        } else {
+            text
+        };
         if let Some(tx) = ctx.stream_tx {
             let _ = tx.send(StreamDelivery::reply(Reply::Chunk {
                 id: ctx.id,
-                text: text.clone(),
+                text: shown.clone(),
             }));
         }
         if let Some(r) = ctx.running
             && let Ok(mut snap) = r.snapshot.lock()
         {
-            snap.text_so_far.push_str(&text);
+            snap.text_so_far.push_str(&shown);
             snap.broadcast_stream(|id_ov| Reply::Chunk {
                 id: id_ov.unwrap_or(ctx.id),
-                text: text.clone(),
+                text: shown.clone(),
             });
         }
     }
@@ -11987,8 +12165,10 @@ impl TurnOutput {
     /// what it is: so the token never reaches a user. A segment can
     /// therefore be flushed and not empty.
     fn flush_but_wait_token_tail(&mut self, ctx: &TurnContext<'_>) {
-        let at_line_start =
-            !self.segment_flushed || self.answer.is_empty() || self.answer.ends_with('\n');
+        let at_line_start = !self.segment_flushed
+            || self.after_boundary
+            || self.answer.is_empty()
+            || self.answer.ends_with('\n');
         let tail_from = wait_token_tail(&self.current_segment, at_line_start);
         let tail = self.current_segment.split_off(tail_from);
         let head = std::mem::replace(&mut self.current_segment, tail);
@@ -12001,6 +12181,9 @@ impl TurnOutput {
     fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) {
         if delta.is_empty() {
             return;
+        }
+        if !delta.trim().is_empty() {
+            self.said_wait_token = false;
         }
         if self.saw_exempt_tool_since_chunk {
             self.saw_exempt_tool_since_chunk = false;
@@ -12145,8 +12328,13 @@ impl TurnOutput {
         }
         if is_exempt {
             self.saw_exempt_tool_since_chunk = true;
+            self.after_boundary = true;
             return;
         }
+        // The model goes on with the work, so the token did not end the step.
+        // A call that is no step of the work (a thought, a schema that is
+        // read) leaves it said, as a thought chunk does.
+        self.said_wait_token = false;
         if self.segment_flushed {
             // The text before this call went out as it came. What is left of
             // it began like the wait token and is not it. The text after the
@@ -13284,10 +13472,9 @@ async fn turn(
         && widgets.is_empty()
         && denied.is_empty()
         && !out.speech_started
-        && out.answer.trim().is_empty()
     {
-        let mut said_token = false;
         out.take_wait_token();
+        let mut said_token = out.said_wait_token;
         if !out.current_segment.is_empty() {
             said_token |= strip_leading_wait_sentinels(&mut out.current_segment);
             said_token |= strip_trailing_wait_sentinels(&mut out.current_segment);
@@ -13298,7 +13485,14 @@ async fn turn(
         // the model was only told what still runs, and its text is the
         // answer: the turn ends, and its host tasks with it.
         let remark_is_narration = said_token || !armed.only_carried();
-        if trailing.is_empty() {
+        // Text that went out is no remark, and nobody could know how the
+        // prompt would end when it was streamed. After it only the token
+        // makes the turn wait. An end with nothing more is the end of a turn
+        // that gave its answer early.
+        let streamed = !out.answer.trim().is_empty();
+        if streamed && !said_token {
+            // The text is the answer.
+        } else if trailing.is_empty() {
             out.current_segment.clear();
             waiting_for = Some(armed);
         } else if remark_is_narration
@@ -13658,6 +13852,7 @@ mod tests {
                 narration_max_chars,
                 silent_token,
                 running: None,
+                after_kept_text: false,
             }
         }
 
@@ -14241,6 +14436,7 @@ mod tests {
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
             wakeup: false,
+            answer_prefix: String::new(),
         }
     }
 
@@ -15784,6 +15980,7 @@ done
                     narration_max_chars: Some(240),
                     silent_token: Some(SILENT_COMPLETION_TOKEN),
                     running: None,
+                    after_kept_text: false,
                 }
             };
         }
@@ -15968,6 +16165,7 @@ done
             narration_max_chars,
             silent_token: Some(SILENT_COMPLETION_TOKEN),
             running: None,
+            after_kept_text: false,
         }
     }
 
@@ -16091,6 +16289,31 @@ done
             }
         }
 
+        // After a thought, or a call that is no step of the work, the token
+        // is a message of its own, with no line end before it.
+        for exempt_call in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            if exempt_call {
+                tool_start(&mut out, true, &ctx);
+            } else {
+                out.on_thought_boundary();
+            }
+            out.push_chunk("WAIT_", &ctx);
+            out.push_chunk("HOST", &ctx);
+            assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+            assert!(is_wait_sentinel(&out.current_segment));
+
+            // The same beginning in a line that goes on is text.
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            out.push_chunk(" Now I", &ctx);
+            out.push_chunk(" WAIT", &ctx);
+            assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT, " Now I", " WAIT"]);
+        }
+
         // Without narration a remark before a tool call is streamed, however
         // short, and the token after the call is still not.
         {
@@ -16124,6 +16347,136 @@ done
             }
             assert_eq!(sent_chunks(&mut rx), deltas);
         }
+    }
+
+    #[test]
+    fn the_wait_token_counts_until_text_or_a_step_of_the_work_follows() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+        let said = |then: &dyn Fn(&mut TurnOutput)| {
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            out.push_chunk("\n\nWAIT_HOST", &ctx);
+            assert!(!out.said_wait_token, "it is still in the segment");
+            out.on_thought_boundary();
+            assert!(out.said_wait_token);
+            then(&mut out);
+            out.said_wait_token
+        };
+        let tool_start = |out: &mut TurnOutput, exempt: bool| {
+            out.on_tool_start(exempt, &[], &mut None, &mut 0, &ctx);
+        };
+
+        assert!(said(&|_| {}));
+        assert!(said(&|out| out.on_thought_boundary()));
+        assert!(said(&|out| out.push_chunk("\n", &ctx)));
+        assert!(said(&|out| tool_start(out, true)));
+        assert!(!said(&|out| out.push_chunk("One more thing.", &ctx)));
+        assert!(!said(&|out| tool_start(out, false)));
+        // Said again after it was taken back.
+        assert!(said(&|out| {
+            tool_start(out, false);
+            out.push_chunk("WAIT_HOST", &ctx);
+            tool_start(out, true);
+        }));
+
+        // A token that never was one.
+        let mut out = TurnOutput::new();
+        out.push_chunk(STREAMED_TEXT, &ctx);
+        out.push_chunk("\n\nWAIT_HO", &ctx);
+        out.on_thought_boundary();
+        assert!(!out.said_wait_token);
+    }
+
+    #[test]
+    fn the_text_after_kept_text_is_a_paragraph_of_its_own() {
+        assert_eq!(
+            join_kept_text("The plan.", "The report."),
+            "The plan.\n\nThe report."
+        );
+        assert_eq!(
+            join_kept_text("The plan.\n", "The report."),
+            "The plan.\n\nThe report."
+        );
+        assert_eq!(
+            join_kept_text("The plan.\n\n", "\n The report.\n"),
+            "The plan.\n\nThe report."
+        );
+        // What was streamed is not changed afterwards.
+        assert_eq!(
+            join_kept_text("- a\n- b\n\n\n", "The report."),
+            "- a\n- b\n\n\nThe report."
+        );
+        assert_eq!(join_kept_text("\nThe plan.\n", ""), "The plan.");
+        assert_eq!(join_kept_text("The plan.", " \n"), "The plan.");
+
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+
+        // The stream of a turn, joined, is its answer: for a kept text that
+        // ends with or without line ends, and a report that begins with or
+        // without them, in one segment or in two.
+        for kept in [
+            "The plan.",
+            "The plan.\n",
+            "The plan.\n\n",
+            "- a\n- b\n\n\n",
+        ] {
+            for start in ["", "\n\n", " "] {
+                for narration in [Some(240), None] {
+                    let running =
+                        make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+                    running.snapshot.lock().unwrap().text_so_far = kept.to_string();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                    ctx.running = Some(&running);
+                    ctx.after_kept_text = true;
+
+                    let mut out = TurnOutput::new();
+                    out.push_chunk(start, &ctx);
+                    out.push_chunk(STREAMED_TEXT, &ctx);
+                    out.on_tool_start(false, &[], &mut None, &mut 0, &ctx);
+                    out.push_chunk("\n\nThe second part of the report.\n", &ctx);
+                    out.finalize(false, false, &ctx);
+
+                    let case = format!("{kept:?} {start:?} {narration:?}");
+                    assert!(out.answer.starts_with(STREAMED_TEXT), "{case}");
+                    let answer = join_kept_text(kept, &out.answer);
+                    let shown = running.snapshot.lock().unwrap().text_so_far.clone();
+                    assert_eq!(shown.trim(), answer, "{case}");
+                    let streamed = format!("{kept}{}", sent_chunks(&mut rx).concat());
+                    assert_eq!(streamed, shown, "{case}");
+                    assert!(answer.contains(&format!("\n\n{STREAMED_TEXT}")), "{case}");
+                }
+            }
+        }
+
+        // A prompt that writes nothing after the kept text sends nothing.
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        running.snapshot.lock().unwrap().text_so_far = "The plan.".to_string();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+        ctx.running = Some(&running);
+        ctx.after_kept_text = true;
+        let mut out = TurnOutput::new();
+        out.push_chunk("\n\n", &ctx);
+        out.finalize(false, false, &ctx);
+        assert!(sent_chunks(&mut rx).is_empty());
+        assert_eq!(running.snapshot.lock().unwrap().text_so_far, "The plan.");
+
+        // Without kept text nothing is put before the first text.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, None);
+        let mut out = TurnOutput::new();
+        out.push_chunk(" The answer.", &ctx);
+        assert_eq!(sent_chunks(&mut rx), [" The answer."]);
     }
 
     #[test]
@@ -17239,6 +17592,7 @@ done
             narration_max_chars: None,
             silent_token: None,
             running: Some(&running),
+            after_kept_text: false,
         };
         let handle_bg = handle.clone();
         let release_bg = release_file.clone();
@@ -17307,6 +17661,7 @@ done
             narration_max_chars: None,
             silent_token: None,
             running: Some(&running_denied),
+            after_kept_text: false,
         };
         let end2 = turn(
             &client2,
@@ -17440,6 +17795,7 @@ done
                 narration_max_chars: None,
                 silent_token: None,
                 running: Some(&running),
+                after_kept_text: false,
             };
             let end = turn(
                 &client,

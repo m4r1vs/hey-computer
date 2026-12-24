@@ -13060,6 +13060,228 @@ async fn waiting_coding_cold_restart_network_recovery_replays_full_continuation(
     h.stop().await;
 }
 
+/// A text too long for a status note, which is streamed as it comes.
+fn long_text(about: &str) -> String {
+    format!(
+        "Here is {about}{}.",
+        ", and one more thing that came to my mind".repeat(8)
+    )
+}
+
+/// A step of the mock agent that says `text`, holds at `barrier` until the
+/// test has armed a wait for the turn, and ends with the token.
+fn says_and_waits(name: &str, text: &str, barrier: &str) -> serde_json::Value {
+    serde_json::json!({
+        "match": name,
+        "steps": [{"chunk": text}, {"wait_for": barrier}, {"chunk": "\n\nWAIT_CODING"}]
+    })
+}
+
+fn opens(name: &str, barrier: &str) -> serde_json::Value {
+    serde_json::json!({ "match": name, "steps": [{"signal": barrier}, {"chunk": "ok"}] })
+}
+
+/// Gives the running turn a coding session that ends once `gate` is there,
+/// arms the turn's wait for it and lets the mock agent end its step (`open`).
+/// Returns when the turn is parked.
+async fn park_on_coding_session(h: &Harness, turn_id: u64, gate: &Path, open: &str) -> String {
+    let coding_id = start_mock_coding_session(
+        &h.socket,
+        &h.dir,
+        &format!("clean work GATE:{}", gate.display()),
+        turn_id,
+    )
+    .await;
+    let armed = Request::ThreadWaitCoding {
+        ids: vec![coding_id.clone()],
+        timeout_ms: Some(0),
+        caller_turn_id: Some(turn_id),
+    };
+    match ipc::request(&h.socket, &armed).await.unwrap() {
+        Reply::CodingResult { payload } => assert_eq!(payload["waiting_async"], true, "{payload}"),
+        other => panic!("expected CodingResult, got {other:?}"),
+    }
+    delegate_signal(&h.socket, open).await;
+    wait_for_thread_state(h, turn_id, ThreadRunState::WaitingCoding).await;
+    coding_id
+}
+
+/// A turn that said its plan and then waited answers with the plan and with
+/// what came after the wait. That holds for a client that saw no stream too:
+/// one that waits for the answer alone, as `ask --print` does, a
+/// notification, and the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_text_before_a_wait_is_in_the_answer_without_a_stream() {
+    let plan = long_text("my plan");
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "<coding_sessions_completed>", "match_raw": true,
+                "steps": [{"chunk": "The session is done."}]
+            },
+            says_and_waits("plan_print", &plan, "armed_print"),
+            says_and_waits("plan_toast", &plan, "armed_toast"),
+            opens("unblock_print", "armed_print"),
+            opens("unblock_toast", "armed_toast"),
+        ],
+        "default": ["echo"]
+    })
+    .to_string();
+    let h = Harness::start(&script, |cfg| {
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+    let joined = format!("{plan}\n\nThe session is done.");
+
+    let (print_id, mut print) = ipc::ask(&h.socket, "plan_print", true, true).await.unwrap();
+    h.wait_log("plan_print").await;
+    let gate = h.dir.join("gate_print");
+    park_on_coding_session(&h, print_id, &gate, "unblock_print").await;
+    std::fs::write(&gate, "done").unwrap();
+    let reply = print.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&reply), joined);
+
+    // Nobody waits for this one: its answer is a notification.
+    let (toast_id, _toast) = ipc::ask(&h.socket, "plan_toast", false, true)
+        .await
+        .unwrap();
+    h.wait_log("plan_toast").await;
+    let gate = h.dir.join("gate_toast");
+    park_on_coding_session(&h, toast_id, &gate, "unblock_toast").await;
+    let completed = |h: &Harness| {
+        h.recorder.items().into_iter().find_map(|p| match p {
+            Presentation::ThreadComplete { turn_id, text, .. } if turn_id == toast_id => Some(text),
+            _ => None,
+        })
+    };
+    assert_eq!(completed(&h), None);
+    std::fs::write(&gate, "done").unwrap();
+    h.eventually("the notification", || completed(&h).is_some())
+        .await;
+    assert_eq!(completed(&h).as_deref(), Some(&*joined));
+    h.eventually("the row of the turn", || {
+        hey_computer::store::get_turn(&state_dir, toast_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.answer == joined)
+    })
+    .await;
+
+    h.stop().await;
+}
+
+/// Reads a streaming ask to its end. Returns the text that a client has on
+/// screen then (the chunks since the last `Reset`), how often the text was
+/// taken back, and the reply that ended the turn.
+async fn stream_to_end(client: &mut Client) -> (String, usize, Reply) {
+    let mut shown = String::new();
+    let mut resets = 0;
+    loop {
+        match client.next(Some(Duration::from_secs(20))).await.unwrap() {
+            Reply::Chunk { text, .. } => shown.push_str(&text),
+            Reply::Reset { .. } => {
+                shown.clear();
+                resets += 1;
+            }
+            end @ (Reply::Answer { .. } | Reply::Failed { .. }) => return (shown, resets, end),
+            _ => {}
+        }
+    }
+}
+
+/// The step that follows a wait streams text and then loses the network. That
+/// text is taken back, since the step runs again, and a client can only take
+/// back everything: so the text from before the wait is sent once more. The
+/// agent has been restarted meanwhile and knows nothing of that text, so the
+/// prompt that runs the step again quotes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_text_before_a_wait_survives_a_step_that_is_run_again() {
+    let plan = long_text("my plan");
+    let lost = long_text("what is lost with the network");
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "<in_progress_user_request>", "match_raw": true,
+                "steps": [{"chunk": "The session is done."}]
+            },
+            {
+                "match": "<coding_sessions_completed>", "match_raw": true,
+                "steps": [
+                    {"chunk": lost},
+                    {"error": {"code": -32603, "message": "getaddrinfo EAI_AGAIN api.invalid"}}
+                ]
+            },
+            says_and_waits("plan_outage", &plan, "armed_outage"),
+            opens("unblock_outage", "armed_outage"),
+            {"match": "crash_agent_now", "steps": [{"exit": 3}]},
+        ],
+        "default": ["echo"]
+    })
+    .to_string();
+    let probe = MockConnectivityProbe::new(false);
+    let h = Harness::start_with_probe(&script, probe.clone(), |cfg| {
+        cfg.threads.network_recovery_timeout_secs = 30.0;
+        let mock_agy = write_outage_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+    let state_dir = h.dir.join("state");
+
+    let mut ask = ask_request("plan_outage");
+    if let Request::Ask { stream, .. } = &mut ask {
+        *stream = true;
+    }
+    let (turn_id, mut client) = ipc::ask_request(&h.socket, &ask).await.unwrap();
+    h.wait_log("plan_outage").await;
+    let gate = h.dir.join("gate_outage");
+    park_on_coding_session(&h, turn_id, &gate, "unblock_outage").await;
+
+    // The session ends, the turn goes on, says something and loses the
+    // network: it waits again, until the network is back.
+    std::fs::write(&gate, "ok").unwrap();
+    h.eventually("the turn to wait for the network", || {
+        hey_computer::store::get_turn(&state_dir, turn_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.status_notes
+                    .iter()
+                    .any(|note| note.text.contains("Network offline"))
+            })
+    })
+    .await;
+    wait_for_thread_state(&h, turn_id, ThreadRunState::WaitingCoding).await;
+    match ipc::attach_request(&h.socket, turn_id).await.unwrap().0 {
+        Reply::ThreadSnapshot { text_so_far, .. } => assert_eq!(text_so_far, plan),
+        other => panic!("expected ThreadSnapshot, got {other:?}"),
+    }
+
+    let crashed = h.ask("crash_agent_now", true).await;
+    assert_eq!(failure(&crashed).0, FailReason::AgentDown);
+    h.eventually("the agent to be back", || h.log_count("new mock-1") >= 2)
+        .await;
+    probe.set_online(true);
+
+    let (shown, resets, end) = stream_to_end(&mut client).await;
+    let joined = format!("{plan}\n\nThe session is done.");
+    assert_eq!(answer(&end), joined);
+    assert_eq!(shown, joined);
+    assert_eq!(resets, 1);
+    let log = h.log_lines().join("\n");
+    let again = log
+        .rsplit("<in_progress_user_request>")
+        .next()
+        .expect("the prompt that runs the step again");
+    assert!(again.contains(&plan), "{log}");
+    assert!(!again.contains(&lost), "{log}");
+
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_coding_network_recovery_cancel_steer_and_timeout() {
     let script = r##"{
