@@ -9,8 +9,9 @@
 //!    with bidirectional rolling conversation context whenever the bridge runs.
 //! 3. Handles `BridgeEvent::UserReplied` by calling `store.dismiss_drafts_for_chat`
 //!    so stale pending drafts auto-dismiss when the user replies from their phone.
-//! 4. Routes verified `MessageKind::SelfChat` messages to standard desktop turns
-//!    (desktop presentation only, zero outbound messenger echo) and allowlisted
+//! 4. Routes verified `MessageKind::SelfChat` messages to automated turns (answered
+//!    by notification, on the desktop and on a server also on the phone; zero
+//!    outbound messenger echo) and allowlisted
 //!    `MessageKind::DirectMessage` events to `Lane::Restricted` fallback drafts
 //!    when `prefer_over_notifications` is enabled and no recent `NotifyHold` already
 //!    handled that message.
@@ -248,7 +249,10 @@ pub fn convert_context_messages(messages: &[ContextMessage]) -> Vec<ChatContextM
             let timestamp = LocalTime::from_epoch_ms(m.timestamp_ms).map(|lt| {
                 let hh = lt.minutes_since_midnight / 60;
                 let mm = lt.minutes_since_midnight % 60;
-                format!("{hh:02}:{mm:02}")
+                format!(
+                    "{:04}-{:02}-{:02} {hh:02}:{mm:02}",
+                    lt.year, lt.month, lt.day
+                )
             });
             ChatContextMessage {
                 author,
@@ -498,8 +502,8 @@ async fn handle_event(
                 restricted: false,
                 suppress_token: None,
                 attachments: Vec::new(),
-                // Typed source avoids unsolicited TTS while presenting on desktop only
-                // (never sends anything back to WhatsApp/Signal).
+                // Typed source avoids unsolicited TTS. The answer is a notification, on
+                // the phone too, and never goes back to WhatsApp/Signal.
                 source: InputSource::Typed,
                 reply_to: None,
                 distill: false,
@@ -851,6 +855,14 @@ fn compose_dm_body(
     parts.join("\n")
 }
 
+/// How every self-chat prompt starts. The viewers cut the line it is on.
+pub const SELF_CHAT_PREFIX: &str = "[From phone self-chat via ";
+
+/// Whether `request` was sent from the user's phone, by a message to themselves.
+pub fn is_self_chat_request(request: &str) -> bool {
+    request.starts_with(SELF_CHAT_PREFIX)
+}
+
 fn format_self_chat_prompt(
     platform: Platform,
     text: &str,
@@ -862,7 +874,7 @@ fn format_self_chat_prompt(
         return String::new();
     }
     format!(
-        "[From phone self-chat via {platform} — respond on desktop only; never attempt to send messages over {platform}]\n{body}"
+        "{SELF_CHAT_PREFIX}{platform} — the user gets your answer as a notification; never send messages over {platform}]\n{body}"
     )
 }
 

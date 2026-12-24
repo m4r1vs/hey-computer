@@ -248,10 +248,13 @@ impl Presenter for MultiHostPresenter {
                 is_voice,
                 fast_return_secs,
                 schedule,
+                request,
                 ..
             } => {
                 let origin = self.origin_for(conversation_id, turn_id);
-                if schedule.is_some() {
+                // A self-chat message comes from the phone, but through a messenger,
+                // so there is no origin device to answer.
+                if schedule.is_some() || crate::messenger::is_self_chat_request(request) {
                     if let Some(push) = Self::for_phone(&event) {
                         self.nodes.deliver_schedule_to_mobile(push);
                     }
@@ -1131,6 +1134,34 @@ mod tests {
         ));
         settle(&router).await;
         assert_eq!(router.offline_queue_len(), 1);
+
+        // So does the answer to a message the user sent themselves in a messenger.
+        router.present(Presentation::ThreadComplete {
+            conversation_id: 11,
+            turn_id: 110,
+            request: format!(
+                "{}signal — x]\nis it raining",
+                crate::messenger::SELF_CHAT_PREFIX
+            ),
+            text: "No.".to_string(),
+            denied: Vec::new(),
+            profile: None,
+            project_slug: None,
+            widgets: Vec::new(),
+            icons: Vec::new(),
+            elapsed: Duration::from_secs(1),
+            is_voice: false,
+            fast_return_secs: 0.0,
+            schedule: None,
+        });
+        assert!(matches!(
+            rx_m.try_recv().unwrap(),
+            WsServerFrame::PushEvent { event }
+                if matches!(*event, PushEvent::Present { turn_id: Some(110), ref item, .. }
+                    if item.body == "No.")
+        ));
+        settle(&router).await;
+        assert_eq!(router.offline_queue_len(), 2);
 
         // Non-turn schedule event (e.g. reminder) delivers to mobile.
         router.present(Presentation::ScheduleNotice {

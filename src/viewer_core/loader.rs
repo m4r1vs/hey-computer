@@ -474,7 +474,7 @@ pub fn is_synthetic_system_prompt(request: &str) -> bool {
 /// - `\n\n[Live Day Plan UI selections: …]` delta appended by `viewer.js`
 pub fn clean_display_prompt(request: &str) -> String {
     let mut s = request.trim();
-    if s.starts_with("[From phone self-chat via ") {
+    if crate::messenger::is_self_chat_request(s) {
         if let Some((first_line, rest)) = s.split_once('\n') {
             if first_line.trim_end().ends_with(']') {
                 s = rest.trim();
