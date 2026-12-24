@@ -4255,13 +4255,22 @@ async fn sandbox_caller_normalization_reply_to_ownership_and_sec7_policy() {
     // Verify DB row reflects pinned project_slug and cleared origin fields.
     {
         let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
-        let (proj, origin_dev, origin_host): (Option<String>, Option<String>, Option<String>) =
-            conn.query_row(
+        // The store writes on its own thread, so the row can come after the answer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (proj, origin_dev, origin_host): (Option<String>, Option<String>, Option<String>) = loop {
+            match conn.query_row(
                 "SELECT project_slug, origin_device_id, origin_host FROM turns WHERE id = ?1",
                 rusqlite::params![own_turn_id as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+            ) {
+                Err(rusqlite::Error::QueryReturnedNoRows)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                row => break row.unwrap(),
+            }
+        };
         assert_eq!(proj.as_deref(), Some("bound-proj"));
         assert_eq!(origin_dev, None);
         assert_eq!(origin_host, None);
