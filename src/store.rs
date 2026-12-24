@@ -2740,6 +2740,45 @@ pub fn conversation_page(
     before: Option<u64>,
     max_turns: usize,
 ) -> Result<ConversationPage> {
+    conversation_page_with(
+        state_dir,
+        target_id,
+        include_later,
+        before,
+        max_turns,
+        "'completed'",
+    )
+}
+
+/// [`conversation_turns`] with the failed and cancelled ones, for a session that
+/// has to know the whole conversation: a request that failed halfway still says
+/// what the user wants, and its steps may have had an effect.
+pub fn conversation_turns_for_replay(
+    state_dir: &Path,
+    target_id: u64,
+    include_later: bool,
+    max_turns: usize,
+) -> Result<Vec<TurnRecord>> {
+    conversation_page_with(
+        state_dir,
+        target_id,
+        include_later,
+        None,
+        max_turns,
+        "'completed', 'failed', 'cancelled'",
+    )
+    .map(|page| page.turns)
+}
+
+/// `statuses` goes into the SQL text: constants only.
+fn conversation_page_with(
+    state_dir: &Path,
+    target_id: u64,
+    include_later: bool,
+    before: Option<u64>,
+    max_turns: usize,
+    statuses: &'static str,
+) -> Result<ConversationPage> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(ConversationPage::default());
     };
@@ -2771,7 +2810,7 @@ pub fn conversation_page(
          FROM turns
          WHERE conversation_id = ?1
            AND id <= ?2
-           AND status = 'completed'
+           AND status IN ({statuses})
            AND hidden = ?3
          ORDER BY id DESC
          LIMIT ?4"
@@ -7891,6 +7930,23 @@ mod tests {
         assert_eq!(t2.status_notes[1].kind, StatusNoteKind::Question);
         assert_eq!(t2.status_notes[1].text, "Include personal calendars?");
         assert_eq!(t2.status_notes[1].answer.as_deref(), Some("yes"));
+
+        // Only a replay also has a turn that was cancelled.
+        store.create_turn(turn(
+            40,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            now - 100,
+            "never touch the archive",
+        ));
+        store.finish_failed(40, FailReason::Cancelled, "cancelled".to_string(), now - 50);
+        store.flush().await;
+        let ids = |turns: Vec<TurnRecord>| turns.iter().map(|t| t.id).collect::<Vec<_>>();
+        let replay = ids(conversation_turns_for_replay(&dir, 1, true, 50).unwrap());
+        let shown = ids(conversation_turns(&dir, 1, true, 50).unwrap());
+        assert!(replay.contains(&40) && !shown.contains(&40));
+        assert!(shown.iter().all(|id| replay.contains(id)));
 
         let prefix = conversation_turns(&dir, 2, false, 10).unwrap();
         assert_eq!(prefix.len(), 2);

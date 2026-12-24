@@ -1222,12 +1222,33 @@ enum TasksCommand {
     Cancel { id: u64 },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum InstructionsLane {
+    Interactive,
+    Automated,
+    Caller,
+}
+
+impl From<InstructionsLane> for crate::environment::Lane {
+    fn from(lane: InstructionsLane) -> Self {
+        match lane {
+            InstructionsLane::Interactive => Self::Interactive,
+            InstructionsLane::Automated => Self::Automated,
+            InstructionsLane::Caller => Self::Caller,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum DebugCommand {
     /// Check the configuration and print it with the defaults filled in.
     Config,
-    /// Print the instructions the agent gets in its AGENTS.md.
-    Instructions,
+    /// Print the instructions a session gets.
+    Instructions {
+        /// Whose session: `interactive`, `automated` or `caller` (a coding CLI).
+        #[arg(long, value_enum, default_value_t = InstructionsLane::Interactive)]
+        lane: InstructionsLane,
+    },
     /// Print the ambient context block that would be prepended to a turn.
     Context,
     /// Print only the ambient browser context block (testing the live private-window guard).
@@ -1819,8 +1840,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     debug::config(&config)?;
                     true
                 }
-                DebugCommand::Instructions => {
-                    debug::instructions(&config);
+                DebugCommand::Instructions { lane } => {
+                    debug::instructions(&config, lane.into());
                     true
                 }
                 DebugCommand::Context => {

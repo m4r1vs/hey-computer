@@ -10241,7 +10241,8 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
             {
                 "match": "outline of the quarterly roadmap",
                 "steps": [{"chunk": "main turn ok"}]
-            }
+            },
+            {"match": "caller_origin_probe", "steps": ["echo"]}
         ],
         "default": [{"chunk": "fallback"}]
     });
@@ -10279,6 +10280,42 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
         .await;
     assert_eq!(answer(&reply), "main turn ok");
 
+    // 2. A coding CLI gets its own instructions, although a spare main session is
+    // waiting. It is told where it runs, but not what the user is looking at.
+    let (_, reply) = h
+        .ask_with(&Request::Ask {
+            text: "caller_origin_probe".to_string(),
+            wait: true,
+            new: false,
+            profile: None,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: Some(CallerKind::Claude),
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: Some(hey_computer::protocol::OriginContext {
+                device_id: None,
+                host: Some("laptop".to_string()),
+                platform: Some("linux".to_string()),
+                location: None,
+                ambient_context: Some("active_window_title: private mail".to_string()),
+            }),
+        })
+        .await;
+    let seen = answer(&reply);
+    assert!(seen.contains("<origin_context host=\"laptop\""), "{seen}");
+    assert!(!seen.contains("private mail"), "{seen}");
+
     let new_lines: Vec<String> = h
         .log_lines()
         .into_iter()
@@ -10307,6 +10344,12 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
             .iter()
             .any(|l| l.contains("append=# Routing Triage Classifier")),
         "missing triage lane systemPrompt.append in {new_lines:?}"
+    );
+    assert!(
+        new_lines
+            .iter()
+            .any(|l| l.contains("append=# Personal assistant, asked by a coding CLI")),
+        "missing caller lane systemPrompt.append in {new_lines:?}"
     );
     h.stop().await;
 }
@@ -12088,9 +12131,39 @@ async fn waiting_coding_cold_restart_network_recovery_replays_full_continuation(
     let state_dir = h.dir.join("state");
     let gate = h.dir.join("gate_cold_rec");
 
-    let (turn_id, mut ask_client) = ipc::ask(&h.socket, "start_cold_recovery", true, true)
-        .await
-        .unwrap();
+    let (turn_id, mut ask_client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "start_cold_recovery".to_string(),
+            wait: true,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: Vec::new(),
+            source: InputSource::Cli,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: Some(hey_computer::protocol::OriginContext {
+                device_id: None,
+                host: Some("laptop".to_string()),
+                platform: None,
+                location: None,
+                ambient_context: Some("active_window_title: editor".to_string()),
+            }),
+        },
+    )
+    .await
+    .unwrap();
     h.wait_log("start_cold_recovery").await;
 
     let coding_id = start_mock_coding_session(
@@ -12151,6 +12224,9 @@ async fn waiting_coding_cold_restart_network_recovery_replays_full_continuation(
                 !text.contains("results already above"),
                 "cold restart must replay full results, not warm nudge: {text}"
             );
+            assert!(text.contains("Note: This is a new session."), "{text}");
+            assert!(text.contains("<origin_context host=\"laptop\"/>"), "{text}");
+            assert!(text.contains("active_window_title: editor"), "{text}");
         }
         other => panic!("expected Answer after cold restart recovery, got {other:?}"),
     }

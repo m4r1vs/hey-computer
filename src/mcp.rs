@@ -1809,7 +1809,7 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "host_present",
-            "description": "Show a notification (optionally spoken) on a connected host node.",
+            "description": "Show a notification (optionally spoken) on a connected computer. Not for a phone: use phone_notify there.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

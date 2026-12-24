@@ -22,8 +22,8 @@ pub fn config(config: &Config) -> Result<()> {
 }
 
 /// Print the instructions the agent gets.
-pub fn instructions(config: &Config) {
-    print!("{}", environment::instructions(config));
+pub fn instructions(config: &Config, lane: environment::Lane) {
+    print!("{}", environment::instructions_for(config, lane));
 }
 
 /// Print the ambient context block that would be prepended to a turn.

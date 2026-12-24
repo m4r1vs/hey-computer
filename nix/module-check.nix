@@ -1013,7 +1013,7 @@ in
       $hc --config ${memoryConfig} debug config > /dev/null
       $hc --config ${googleWorkspaceConfig} debug config > /dev/null
       $hc --config ${browserConfig} debug config > /dev/null
-      $hc --config ${browserConfig} debug instructions | grep -q "active_browser_url"
+      $hc --config ${browserConfig} debug instructions | grep -q "browser tab"
 
       test -x "${googleWorkspaceAuthPkg}/bin/google-workspace-auth" || { echo "missing google-workspace-auth binary" >&2; exit 1; }
       ${pkgs.bash}/bin/bash -n "${googleWorkspaceAuthPkg}/bin/google-workspace-auth"
@@ -1040,8 +1040,8 @@ in
       grep -q "Routing Triage Classifier" "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md"
       test -f "$XDG_STATE_HOME/hey-computer/restricted-workspace/AGENTS.md" || { echo "missing restricted-workspace AGENTS.md" >&2; exit 1; }
       test -f "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md" || { echo "missing restricted-enrich-workspace AGENTS.md" >&2; exit 1; }
-      grep -q "hey-computer-bridge" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
-      grep -q "run_command" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
+      grep -qiE "any (other )?tool call" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
+      grep -q "asked by a coding CLI" "$XDG_STATE_HOME/hey-computer/caller-workspace/AGENTS.md"
       refuse grep -q "Personal desktop assistant" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
       grep -q "Alice's Notes" $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
       grep -q "Prefer metric units." $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
