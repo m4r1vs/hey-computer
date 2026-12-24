@@ -2,7 +2,7 @@
 //! `SEC-4` / `SEC-5` enforcement, process-group timeout kills, bounded output
 //! capture, Linux `PR_SET_NO_NEW_PRIVS`, and metadata-only local audit logs.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -131,26 +131,26 @@ pub async fn execute_node_command(
         };
     }
 
-    if let Some(dir) = cwd {
-        let p = Path::new(dir);
-        if !p.is_dir() {
-            emit_exec_audit(
-                device_id,
-                auth,
-                "invalid_cwd",
-                &argv0,
-                &cmd_sha256,
-                None,
-                0,
-                0,
-                0,
-                false,
-            );
-            return NodeRpcResult::Error {
-                code: NodeErrorCode::InvalidArgument,
-                message: "working directory does not exist or is not a directory".to_string(),
-            };
-        }
+    let cwd = cwd.map(|dir| super::expand_home(dir).unwrap_or_else(|| PathBuf::from(dir)));
+    if let Some(dir) = &cwd
+        && !dir.is_dir()
+    {
+        emit_exec_audit(
+            device_id,
+            auth,
+            "invalid_cwd",
+            &argv0,
+            &cmd_sha256,
+            None,
+            0,
+            0,
+            0,
+            false,
+        );
+        return NodeRpcResult::Error {
+            code: NodeErrorCode::InvalidArgument,
+            message: "working directory does not exist or is not a directory".to_string(),
+        };
     }
 
     let max_timeout = cfg.exec_timeout_secs.max(1);
@@ -448,6 +448,19 @@ mod tests {
         {
             NodeRpcResult::Error { code, .. } => assert_eq!(code, NodeErrorCode::UnauthorizedLane),
             other => panic!("expected UnauthorizedLane, got {other:?}"),
+        }
+
+        // The server's agent writes `~`, not knowing where the home is. A build
+        // sandbox has none.
+        if let Some(home) = dirs::home_dir().and_then(|h| h.canonicalize().ok()) {
+            match execute_node_command("pwd -P", Some("~"), None, &human_auth(), &cfg, &policy, "d")
+                .await
+            {
+                NodeRpcResult::ExecOutput { stdout, .. } => {
+                    assert_eq!(PathBuf::from(stdout.trim()), home);
+                }
+                other => panic!("expected the home directory, got {other:?}"),
+            }
         }
 
         // SEC-5: deny list refused.

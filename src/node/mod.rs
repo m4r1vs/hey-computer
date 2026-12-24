@@ -927,6 +927,18 @@ async fn termination() {
     }
 }
 
+/// `raw` with a leading `~` or `~/` as this user's home. The server's agent
+/// writes paths of this machine without knowing where its home is. `None` when
+/// the home is needed and there is none.
+fn expand_home(raw: &str) -> Option<PathBuf> {
+    match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            Some(dirs::home_dir()?.join(rest.trim_start_matches('/')))
+        }
+        _ => Some(PathBuf::from(raw)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

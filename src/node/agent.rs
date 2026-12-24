@@ -1431,12 +1431,7 @@ fn is_installed(program: &str) -> bool {
 /// be one line.
 fn resolve_cwd(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
-    let path = match raw.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir()
-            .ok_or("this user has no home directory")?
-            .join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(raw),
-    };
+    let path = super::expand_home(raw).ok_or("this user has no home directory")?;
     if !path.is_absolute() || raw.chars().any(char::is_control) {
         return Err("the directory must be absolute or start with `~/`".to_string());
     }
