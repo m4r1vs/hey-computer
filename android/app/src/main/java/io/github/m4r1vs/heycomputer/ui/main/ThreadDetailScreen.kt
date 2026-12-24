@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -68,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
@@ -94,7 +95,6 @@ import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
-import java.util.Locale
 import kotlinx.coroutines.launch
 
 @OptIn(
@@ -105,6 +105,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ThreadDetailScreen(
     conversationId: Long?,
+    initialTitle: String?,
     repository: HeyComputerBackend,
     speechController: SpeechController,
     enrollmentState: EnrollmentState,
@@ -120,17 +121,18 @@ fun ThreadDetailScreen(
     val listState = rememberLazyListState()
     val activeTurn by repository.activeTurn.collectAsStateWithLifecycle()
 
-    var effectiveConversationId by remember(conversationId) { mutableStateOf(conversationId) }
-    var startedNewTurnHere by remember(conversationId) { mutableStateOf(false) }
+    var effectiveConversationId by rememberSaveable(conversationId) { mutableStateOf(conversationId) }
+    var startedNewTurnHere by rememberSaveable(conversationId) { mutableStateOf(false) }
+    var title by rememberSaveable(conversationId) { mutableStateOf(initialTitle) }
     var attachedHere by remember(conversationId) { mutableStateOf(false) }
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
     var turns by remember(conversationId) { mutableStateOf<List<TurnRecord>>(emptyList()) }
-    var isLoading by remember(conversationId) { mutableStateOf(conversationId != null) }
+    var isLoading by remember(conversationId) { mutableStateOf(effectiveConversationId != null) }
     var loadError by remember(conversationId) { mutableStateOf<String?>(null) }
 
-    var composerText by remember { mutableStateOf("") }
-    var usedVoiceInput by remember { mutableStateOf(false) }
+    var composerText by rememberSaveable { mutableStateOf("") }
+    var usedVoiceInput by rememberSaveable { mutableStateOf(false) }
     var isListening by remember { mutableStateOf(false) }
     var partialTranscript by remember { mutableStateOf("") }
     var micError by remember { mutableStateOf<String?>(null) }
@@ -155,7 +157,7 @@ fun ThreadDetailScreen(
     DisposableEffect(conversationId) {
         onDispose {
             val watched = repository.activeTurn.value
-            if (attachedHere && !startedNewTurnHere && watched?.conversationId == conversationId) {
+            if (attachedHere && !startedNewTurnHere && watched?.conversationId == effectiveConversationId) {
                 repository.clearActiveTurn()
             }
         }
@@ -176,6 +178,7 @@ fun ThreadDetailScreen(
             ?.firstOrNull { it.conversationId == targetId }
         unfinishedTurnId = unfinished?.id
         if (unfinished == null) return
+        if (title == null) title = unfinished.title
 
         val live = repository.activeTurn.value?.takeIf { it.isStreaming }
         val alreadyFollowed = live != null && (
@@ -200,6 +203,12 @@ fun ThreadDetailScreen(
                 .onSuccess { fetched ->
                     turns = fetched
                     followUnfinishedTurn(targetId)
+                    // Opened from a notification. The id is that of the thread's first turn.
+                    if (title == null) {
+                        val first = fetched.firstOrNull { it.id == targetId }
+                            ?: repository.fetchTurn(targetId).getOrNull()
+                        title = first?.request?.let(::threadTitle)
+                    }
                 }
                 .onFailure { err ->
                     loadError = err.message ?: "Failed to load conversation"
@@ -209,9 +218,10 @@ fun ThreadDetailScreen(
     }
 
     LaunchedEffect(conversationId) {
-        if (conversationId != null) {
-            loadConversation(conversationId)
-        } else {
+        val targetId = effectiveConversationId
+        if (targetId != null) {
+            loadConversation(targetId)
+        } else if (!startedNewTurnHere) {
             val currentLive = activeTurn
             if (currentLive != null && currentLive.conversationId != null) {
                 repository.clearActiveTurn()
@@ -247,7 +257,7 @@ fun ThreadDetailScreen(
     val attachRefused = attachedHere && matchingActiveTurn != null && !matchingActiveTurn.isStreaming &&
         matchingActiveTurn.turnId == null && !matchingActiveTurn.isRevoked
     LaunchedEffect(attachRefused) {
-        val targetId = conversationId
+        val targetId = effectiveConversationId
         if (attachRefused && targetId != null) {
             // Fetched first: clearing the turn restarts this effect.
             repository.fetchConversation(targetId).onSuccess { turns = it }
@@ -293,20 +303,31 @@ fun ThreadDetailScreen(
                 turns.none { it.id == matchingActiveTurn.turnId && it.answer == matchingActiveTurn.streamedMarkdown })
         )
 
-    // Only for a new turn: scrolling on every chunk would take a reader back to the start of the answer.
-    val totalItems = turns.size + if (showLiveSnapshot) 1 else 0
-    LaunchedEffect(totalItems) {
-        if (totalItems > 0) {
-            listState.animateScrollToItem(totalItems - 1)
-        }
+    // Only for a new last turn: scrolling on every chunk would take a reader back to the start of the
+    // answer. A thread opens at its last turn, and is not scrolled again when the activity is recreated.
+    val lastItem = when {
+        showLiveSnapshot -> matchingActiveTurn.turnId ?: PENDING_TURN
+        else -> turns.lastOrNull()?.id
     }
-
-    val title = effectiveConversationId?.let { "Thread #$it" } ?: "New Thread"
+    var scrolledTo by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(lastItem) {
+        if (lastItem == null || lastItem == scrolledTo) return@LaunchedEffect
+        val index = turns.size - if (showLiveSnapshot) 0 else 1
+        if (scrolledTo == null) listState.scrollToItem(index) else listState.animateScrollToItem(index)
+        scrolledTo = lastItem
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(title) },
+                title = {
+                    Text(
+                        text = title ?: if (effectiveConversationId == null) "New conversation" else "Conversation",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(
@@ -316,7 +337,7 @@ fun ThreadDetailScreen(
                     }
                 },
                 actions = {
-                    WsStatusBadge(connectionState = connectionState)
+                    ConnectionProblemBadge(connectionState = connectionState)
                     if (effectiveConversationId != null) {
                         IconButton(onClick = { loadConversation(effectiveConversationId!!) }) {
                             Icon(
@@ -409,6 +430,7 @@ fun ThreadDetailScreen(
                     micError = null
                     questionActionError = null
                     startedNewTurnHere = true
+                    if (title == null) title = threadTitle(prompt)
                     lastCelebratedTurnId = -1L
                     wasStreaming = true
                     haptics.play(HapticCue.MESSAGE_SENT)
@@ -585,7 +607,10 @@ private fun TurnItem(
                         }
                         if (turn.widgets.isNotEmpty()) {
                             MetaPill(
-                                text = "${turn.widgets.size} widget(s) — raw view",
+                                text = when (turn.widgets.size) {
+                                    1 -> "1 widget, not shown here"
+                                    else -> "${turn.widgets.size} widgets, not shown here"
+                                },
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             )
                         }
@@ -595,7 +620,7 @@ private fun TurnItem(
                         IconButton(onClick = { onCopy(turn.answer) }) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy raw markdown",
+                                contentDescription = "Copy answer",
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -615,7 +640,7 @@ private fun TurnItem(
                     )
                 } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
                     Text(
-                        text = "(${turn.status.name.lowercase(Locale.ROOT)}…)",
+                        text = "${turn.status.label}…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -707,7 +732,7 @@ private fun ActiveTurnItem(
                             IconButton(onClick = { onCopy(snapshot.streamedMarkdown) }) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "Copy raw markdown",
+                                    contentDescription = "Copy answer",
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -895,13 +920,13 @@ private fun CollapsibleStatusNotes(notes: List<StatusNote>) {
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "${notes.size} status note${if (notes.size == 1) "" else "s"}",
+                    text = "${notes.size} step${if (notes.size == 1) "" else "s"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Collapse status notes" else "Expand status notes",
+                    contentDescription = if (expanded) "Hide steps" else "Show steps",
                     modifier = Modifier.size(16.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -918,9 +943,6 @@ private fun CollapsibleStatusNotes(notes: List<StatusNote>) {
                 notes.forEach { note ->
                     Text(
                         text = buildString {
-                            append("[")
-                            append(note.kind.name.lowercase(Locale.ROOT))
-                            append("] ")
                             append(note.text)
                             if (!note.answer.isNullOrBlank()) {
                                 append(" → ")
@@ -967,15 +989,14 @@ private fun ThreadComposer(
     onSend: () -> Unit,
 ) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+        modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -1065,6 +1086,12 @@ private fun ThreadComposer(
 
 private fun copyTextToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    // Android itself shows what was copied.
     clipboard.setPrimaryClip(ClipData.newPlainText("Hey Computer", text))
-    Toast.makeText(context, "Copied raw markdown", Toast.LENGTH_SHORT).show()
 }
+
+internal fun threadTitle(request: String): String? =
+    request.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty)
+
+/** Stands for a turn that has no id yet. */
+private const val PENDING_TURN = -1L

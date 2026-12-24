@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,9 +22,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,6 +42,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
+import io.github.m4r1vs.heycomputer.ui.main.CardStack
 import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
@@ -52,7 +55,28 @@ import kotlinx.coroutines.launch
 sealed interface MainRoute {
     data object Setup : MainRoute
     data object Conversations : MainRoute
-    data class ThreadDetail(val conversationId: Long?) : MainRoute
+    data class ThreadDetail(val conversationId: Long?, val title: String? = null) : MainRoute
+
+    companion object {
+        val Saver = listSaver<MainRoute?, Any?>(
+            save = { route ->
+                when (route) {
+                    null -> emptyList()
+                    Setup -> listOf("setup")
+                    Conversations -> listOf("conversations")
+                    is ThreadDetail -> listOf("thread", route.conversationId, route.title)
+                }
+            },
+            restore = { saved ->
+                when (saved.firstOrNull()) {
+                    "setup" -> Setup
+                    "conversations" -> Conversations
+                    "thread" -> ThreadDetail(saved[1] as Long?, saved[2] as String?)
+                    else -> null
+                }
+            },
+        )
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -232,7 +256,7 @@ private fun HeyComputerRoot(
         isCheckingSpeech = false
     }
 
-    var route by remember { mutableStateOf<MainRoute?>(null) }
+    var route by rememberSaveable(stateSaver = MainRoute.Saver) { mutableStateOf(null) }
 
     LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn) {
         if (!isLoaded) return@LaunchedEffect
@@ -288,13 +312,6 @@ private fun HeyComputerRoot(
         }
 
         val canBackFromSetup = enrollmentState.isEnrolled
-        BackHandler(
-            enabled = currentRoute is MainRoute.ThreadDetail ||
-                (currentRoute is MainRoute.Setup && canBackFromSetup),
-        ) {
-            route = MainRoute.Conversations
-        }
-
         val refreshReadiness: () -> Unit = {
             hasMicPermission = hasRecordAudioPermission(context)
             isDefaultAssistant = isHeyComputerDefaultAssistant(context)
@@ -308,60 +325,79 @@ private fun HeyComputerRoot(
             }
         }
 
-        when (currentRoute) {
-            MainRoute.Setup -> SetupScreen(
-                repository = container.repository,
-                speechController = container.speechController,
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                hasMicPermission = hasMicPermission,
-                isDefaultAssistant = isDefaultAssistant,
-                permissionsStatus = permissionsStatus,
-                speechSupport = speechSupport,
-                isCheckingSpeech = isCheckingSpeech,
-                canNavigateBack = canBackFromSetup,
-                onNavigateBack = { route = MainRoute.Conversations },
-                onOpenConversations = { route = MainRoute.Conversations },
-                onRequestMicPermission = {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onRequestNotificationPermission = {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
-                onRefreshReadiness = refreshReadiness,
-                onPairingCode = pairing::open,
-                haptics = container.hapticController,
-            )
+        CardStack(
+            card = currentRoute.takeIf { it != MainRoute.Conversations },
+            canGoBack = currentRoute is MainRoute.ThreadDetail || canBackFromSetup,
+            onBack = { route = MainRoute.Conversations },
+            base = {
+                // Without an enrollment there is nothing below Setup.
+                if (enrollmentState.isEnrolled || currentRoute != MainRoute.Setup) {
+                    // The list of one server is not shown for the next one.
+                    key(enrollmentState.deviceId) {
+                        ConversationsScreen(
+                            repository = container.repository,
+                            enrollmentState = enrollmentState,
+                            connectionState = connectionState,
+                            isVisible = currentRoute == MainRoute.Conversations,
+                            onOpenConversation = { conversationId, title ->
+                                route = MainRoute.ThreadDetail(conversationId, title)
+                            },
+                            onNewConversation = {
+                                route = MainRoute.ThreadDetail(conversationId = null)
+                            },
+                            onOpenSetup = {
+                                route = MainRoute.Setup
+                            },
+                        )
+                    }
+                }
+            },
+        ) { card ->
+            when (card) {
+                MainRoute.Conversations -> Unit
 
-            MainRoute.Conversations -> ConversationsScreen(
-                repository = container.repository,
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                onOpenConversation = { conversationId ->
-                    route = MainRoute.ThreadDetail(conversationId)
-                },
-                onNewConversation = {
-                    route = MainRoute.ThreadDetail(conversationId = null)
-                },
-                onOpenSetup = {
-                    route = MainRoute.Setup
-                },
-            )
+                MainRoute.Setup -> SetupScreen(
+                    repository = container.repository,
+                    speechController = container.speechController,
+                    enrollmentState = enrollmentState,
+                    connectionState = connectionState,
+                    hasMicPermission = hasMicPermission,
+                    isDefaultAssistant = isDefaultAssistant,
+                    permissionsStatus = permissionsStatus,
+                    speechSupport = speechSupport,
+                    isCheckingSpeech = isCheckingSpeech,
+                    canNavigateBack = canBackFromSetup,
+                    onNavigateBack = { route = MainRoute.Conversations },
+                    onOpenConversations = { route = MainRoute.Conversations },
+                    onRequestMicPermission = {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    onRequestNotificationPermission = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    onRefreshReadiness = refreshReadiness,
+                    onPairingCode = pairing::open,
+                    haptics = container.hapticController,
+                )
 
-            is MainRoute.ThreadDetail -> ThreadDetailScreen(
-                conversationId = currentRoute.conversationId,
-                repository = container.repository,
-                speechController = container.speechController,
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                hasMicPermission = hasMicPermission,
-                onRequestMicPermission = {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onNavigateBack = { route = MainRoute.Conversations },
-                onOpenSetup = { route = MainRoute.Setup },
-                haptics = container.hapticController,
-            )
+                is MainRoute.ThreadDetail -> key(card.conversationId) {
+                    ThreadDetailScreen(
+                        conversationId = card.conversationId,
+                        initialTitle = card.title,
+                        repository = container.repository,
+                        speechController = container.speechController,
+                        enrollmentState = enrollmentState,
+                        connectionState = connectionState,
+                        hasMicPermission = hasMicPermission,
+                        onRequestMicPermission = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onNavigateBack = { route = MainRoute.Conversations },
+                        onOpenSetup = { route = MainRoute.Setup },
+                        haptics = container.hapticController,
+                    )
+                }
+            }
         }
     }
 

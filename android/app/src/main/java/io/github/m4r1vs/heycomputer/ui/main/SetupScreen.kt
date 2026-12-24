@@ -94,6 +94,8 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.control.PhonePermissionsStatus
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.ui.theme.successColor
+import kotlinx.coroutines.delay
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
@@ -1246,7 +1248,7 @@ private fun ReadinessItem(
     extraContent: (@Composable () -> Unit)? = null,
 ) {
     val (badgeIcon, badgeColor) = when (state) {
-        CheckState.OK -> Icons.Rounded.CheckCircle to Color(0xFF2E7D32)
+        CheckState.OK -> Icons.Rounded.CheckCircle to successColor
         CheckState.WARN -> Icons.Rounded.WarningAmber to MaterialTheme.colorScheme.tertiary
         CheckState.PENDING -> Icons.Rounded.ErrorOutline to MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -1400,7 +1402,7 @@ internal fun WsStatusBadge(
     val (label, dotColor, containerColor) = when (connectionState) {
         is WsConnectionState.Connected -> Triple(
             "Connected",
-            Color(0xFF2E7D32),
+            successColor,
             MaterialTheme.colorScheme.secondaryContainer,
         )
         WsConnectionState.Connecting -> Triple(
@@ -1449,6 +1451,25 @@ internal fun WsStatusBadge(
         }
     }
 }
+
+/** The badge while there is something to say: a short reconnect is not worth a flicker. */
+@Composable
+internal fun ConnectionProblemBadge(connectionState: WsConnectionState) {
+    val isConnected = connectionState is WsConnectionState.Connected
+    var isOverdue by remember { mutableStateOf(false) }
+    LaunchedEffect(isConnected) {
+        isOverdue = false
+        if (!isConnected) {
+            delay(CONNECTION_GRACE_MS)
+            isOverdue = true
+        }
+    }
+    if (!isConnected && (isOverdue || connectionState is WsConnectionState.Revoked)) {
+        WsStatusBadge(connectionState = connectionState)
+    }
+}
+
+private const val CONNECTION_GRACE_MS = 1_500L
 
 private fun connectionStatusLabel(connectionState: WsConnectionState): String =
     when (connectionState) {

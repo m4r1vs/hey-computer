@@ -3,12 +3,15 @@ package io.github.m4r1vs.heycomputer.ui.theme
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -27,6 +30,11 @@ val Reforma1969FontFamily =
         Font(R.font.reforma_1969_negra, FontWeight.Bold, FontStyle.Normal),
         Font(R.font.reforma_1969_negra_italica, FontWeight.Bold, FontStyle.Italic),
     )
+
+/** Material has no color for "all is well". */
+val successColor: Color
+    @Composable get() =
+        if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF81C784) else Color(0xFF2E7D32)
 
 @Composable
 fun HeyComputerTheme(

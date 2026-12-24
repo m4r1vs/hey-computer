@@ -1,6 +1,5 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -31,7 +31,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -61,7 +60,6 @@ import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
-import java.util.Locale
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -70,11 +68,13 @@ fun ConversationsScreen(
     repository: HeyComputerBackend,
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
-    onOpenConversation: (Long) -> Unit,
+    isVisible: Boolean,
+    onOpenConversation: (id: Long, title: String) -> Unit,
     onNewConversation: () -> Unit,
     onOpenSetup: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     var activeThreads by remember { mutableStateOf<List<HistoryActiveThread>>(emptyList()) }
@@ -84,7 +84,7 @@ fun ConversationsScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isRevokedError by remember { mutableStateOf(false) }
 
-    fun refresh() {
+    fun refresh(showProgress: Boolean = true) {
         if (!enrollmentState.isEnrolled) {
             errorMessage = if (enrollmentState.revoked) {
                 "Device certificate was revoked."
@@ -96,14 +96,17 @@ fun ConversationsScreen(
             isRefreshing = false
             return
         }
-        isRefreshing = true
+        if (showProgress) isRefreshing = true
         scope.launch {
             repository.fetchHistoryFeed(limit = 50)
                 .onSuccess { feed ->
+                    val wasAtTop = !listState.canScrollBackward
                     activeThreads = feed.activeThreads
                     historyItems = feed.items
                     errorMessage = null
                     isRevokedError = false
+                    // The list keeps the item it shows at its top, which hides a new one above it.
+                    if (wasAtTop) listState.requestScrollToItem(0)
                 }
                 .onFailure { err ->
                     errorMessage = err.message ?: "Failed to load conversations"
@@ -114,8 +117,9 @@ fun ConversationsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        refresh()
+    // It stays composed below an open thread, which may have changed the list.
+    LaunchedEffect(isVisible) {
+        if (isVisible || !hasLoadedOnce) refresh(showProgress = false)
     }
 
     LaunchedEffect(connectionState) {
@@ -132,7 +136,7 @@ fun ConversationsScreen(
             LargeTopAppBar(
                 title = { Text("Conversations") },
                 actions = {
-                    WsStatusBadge(connectionState = connectionState)
+                    ConnectionProblemBadge(connectionState = connectionState)
                     IconButton(onClick = { refresh() }) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -162,13 +166,9 @@ fun ConversationsScreen(
             onRefresh = { refresh() },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(top = innerPadding.calculateTopPadding()),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                if (isRefreshing && hasLoadedOnce) {
-                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-
                 when {
                     !hasLoadedOnce -> {
                         Box(
@@ -244,12 +244,13 @@ fun ConversationsScreen(
 
                     else -> {
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
                                 top = 8.dp,
-                                bottom = 96.dp,
+                                bottom = 96.dp + innerPadding.calculateBottomPadding(),
                             ),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -279,7 +280,7 @@ fun ConversationsScreen(
                                 ) { thread ->
                                     ActiveThreadCard(
                                         thread = thread,
-                                        onClick = { onOpenConversation(thread.conversationId) },
+                                        onClick = { onOpenConversation(thread.conversationId, thread.title) },
                                     )
                                 }
                             }
@@ -297,7 +298,7 @@ fun ConversationsScreen(
                                 ) { item ->
                                     HistoryItemCard(
                                         item = item,
-                                        onClick = { onOpenConversation(item.conversationId) },
+                                        onClick = { onOpenConversation(item.conversationId, item.title) },
                                     )
                                 }
                             }
@@ -356,9 +357,8 @@ private fun ActiveThreadCard(
     }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
         shape = ShapeDefaults.Large,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -378,7 +378,7 @@ private fun ActiveThreadCard(
                     color = statusContainer,
                 ) {
                     Text(
-                        text = thread.status.name.lowercase(Locale.ROOT),
+                        text = thread.status.label,
                         style = MaterialTheme.typography.labelSmall,
                         color = statusContent,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -445,9 +445,8 @@ private fun HistoryItemCard(
     onClick: () -> Unit,
 ) {
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
         shape = ShapeDefaults.Large,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -515,6 +514,12 @@ private fun HistoryItemCard(
         }
     }
 }
+
+internal val TurnStatus.label: String
+    get() = when (this) {
+        TurnStatus.NEEDS_ATTENTION -> "Needs your answer"
+        else -> name.lowercase().replaceFirstChar(Char::uppercase)
+    }
 
 private fun formatElapsed(secs: Long): String {
     val safe = secs.coerceAtLeast(0L)
