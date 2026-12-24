@@ -205,7 +205,10 @@ impl Logger {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(file, "{text}");
+            // In one write: the text and the line end of `writeln!` are two,
+            // and the line of a prompt that runs at the same time can come
+            // between them.
+            let _ = file.write_all(format!("{text}\n").as_bytes());
         }
     }
 }
@@ -1362,5 +1365,40 @@ mod tests {
         std::fs::write(&gate, "").unwrap();
         assert!(gate_opened(&gate, Duration::from_millis(30)).await);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Prompts run at the same time and each of them logs. A test that reads
+    /// the log for one line does not find it when two lines ran into each
+    /// other.
+    #[test]
+    fn lines_of_writers_at_the_same_time_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("hc-mock-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let log = Arc::new(Logger(Some(path.clone())));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    for line in 0..200 {
+                        log.line(&format!("writer {writer} line {line}"));
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let whole = |line: &str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            matches!(words[..], ["writer", writer, "line", number]
+                if writer.parse::<u32>().is_ok() && number.parse::<u32>().is_ok())
+        };
+        let broken: Vec<&str> = text.lines().filter(|line| !whole(line)).collect();
+        assert!(broken.is_empty(), "{} of them: {broken:?}", broken.len());
+        assert_eq!(text.lines().count(), 8 * 200);
     }
 }
