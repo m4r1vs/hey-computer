@@ -10,5 +10,14 @@
             android:name=".ui.ScreensGalleryActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ui.reference.ReferenceActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ui.reference.OverlayReferenceActivity"
+            android:exported="false"
+            android:theme="@style/Theme.HeyComputer.Assistant"
+            android:windowSoftInputMode="adjustNothing" />
     </application>
 </manifest>

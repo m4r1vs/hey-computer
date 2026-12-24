@@ -103,7 +103,7 @@ private const val LONG_THREAD_TURNS = 70
 private const val RUNNING_THREAD = 1_000L
 
 /** Outlives the activity, as the real one does. */
-private object GalleryBackend : HeyComputerBackend {
+internal object GalleryBackend : HeyComputerBackend {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var answering: Job? = null
     private var nextTurnId = 10_000L
