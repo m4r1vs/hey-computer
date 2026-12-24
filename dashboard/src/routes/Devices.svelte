@@ -22,6 +22,7 @@
     DeviceRole,
     EnrollTokenResponse,
   } from '../lib/types';
+  import { enrollCommand, pairingLink } from '../lib/pairing';
   import { startVisiblePolling } from '../lib/poll';
 
   const ALL_CAPABILITIES = [
@@ -78,22 +79,9 @@
     });
   });
 
-  let enrollCliCommand = $derived.by(() => {
-    if (!enrollResult) return '';
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://assistant.example.com';
-    return `hey-computer enroll --server ${origin} --token ${enrollResult.token} --ca-fingerprint ${enrollResult.ca_fingerprint}`;
-  });
-
-  let enrollQrPayload = $derived.by(() => {
-    if (!enrollResult) return '';
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://assistant.example.com';
-    return JSON.stringify({
-      server: origin,
-      token: enrollResult.token,
-      ca_fingerprint: enrollResult.ca_fingerprint,
-      role: enrollResult.role,
-    });
-  });
+  let enrollCliCommand = $derived(
+    enrollResult ? enrollCommand(window.location.origin, enrollResult.token) : ''
+  );
 
   async function loadAll() {
     error = null;
@@ -534,9 +522,18 @@
             <span class="xs muted mono tabular">{formatExpiryCountdown(enrollResult.expires_at_ms)}</span>
           </div>
 
-          <div class="qr-center">
-            <QrCode value={enrollQrPayload} label="Device enrollment QR code" sizePx={200} />
-          </div>
+          {#if enrollResult.role === 'mobile'}
+            <div class="qr-center">
+              <QrCode
+                value={pairingLink(window.location.origin, enrollResult.token)}
+                label="Device enrollment QR code"
+                sizePx={200}
+              />
+              <p class="small secondary">
+                Scan this code with the phone's camera, or in the Hey Computer app under Setup.
+              </p>
+            </div>
+          {/if}
 
           <div class="field">
             <span class="field-label">Token</span>
@@ -641,7 +638,10 @@
 
   .qr-center {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.6rem;
     padding: 0.25rem 0;
+    text-align: center;
   }
 </style>

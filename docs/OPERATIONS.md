@@ -32,6 +32,52 @@ older server drops the whole presence of a node that sends it. A new field in `N
 needs the nodes first: an older node drops the notification. A release with both goes out in two
 steps.
 
+## The Android app
+
+`services.hey-computer.android` publishes the app at `https://<dashboard host>/pair`, the address
+in the dashboard's QR code. The unsigned APK is built on the workstation and is part of brainix's
+system, so the deploy above brings it along. On brainix `hey-computer-apk-sign.service` signs it at
+boot and whenever the APK changes, and publishes it as `/var/lib/hey-computer-apk/hey-computer.apk`.
+
+When signing fails, the alert fires, the switch (and comin) reports a failed unit, and the last
+published APK stays online. If there never was one, the download is a 404. The journal has the
+reason:
+
+```sh
+(cd ~/NixConfig && nix develop -c ssh brainix \
+  'sudo -n journalctl -u hey-computer-apk-sign.service -n 30 --no-pager')
+```
+
+- `Failed to set up credentials`: a key file is missing, look at the agenix paths.
+- `keystore password was incorrect`: the two `.age` files do not belong together.
+- `not published: certificate SHA-256 …`: it is another key than `certFingerprints` says. Do not
+  just add the new fingerprint: Android refuses such an update over the installed app.
+
+A changed key file alone does not start the unit. After fixing one:
+`sudo systemctl restart hey-computer-apk-sign.service`.
+
+### Put the signing key into the NixOS configuration
+
+Once, by the owner and not by an agent. `<name>` stands for the names you choose, `KEYSTORE` and
+`PASSFILE` for the paths `android-keystore-init` uses (`android/README.md`). The files reach
+`agenix` on stdin, so nothing secret gets into the store, git, a log or the shell's history.
+
+```sh
+# in secrets.nix first:  "<name>-keystore.age".publicKeys = [<owner> <server>];  same for -pass
+cd <NixOS configuration>/secrets
+agenix -e <name>-keystore.age < "$KEYSTORE"
+agenix -e <name>-pass.age     < "$PASSFILE"
+# compare by hash, never print either file; the same for the passphrase:
+agenix -d <name>-keystore.age | sha256sum; sha256sum < "$KEYSTORE"
+git status --short    # only secrets.nix and the two .age files
+```
+
+Leave owner and mode of both `age.secrets` at agenix's default, root and `0400`: the `hey-computer`
+user runs commands for the agent and must not read them. Then set `keystoreFile` and
+`keystorePasswordFile` to their `.path`, and `certFingerprints` to what follows `SHA256:` in what
+`android-keystore-init` prints. Never write a Nix path to the plaintext files or read them with
+`builtins.readFile`: both copy them into the store, which everyone can read.
+
 ## Inspect a thread
 
 From any enrolled workstation:

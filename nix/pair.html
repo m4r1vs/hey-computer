@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Hey Computer for Android</title>
+<!-- nixos-server.nix allows exactly this style element by its hash. -->
+<style>
+:root {
+  color-scheme: light dark;
+  --canvas: #f2f0e5;
+  --surface: #fffcf0;
+  --border: #d0ccc0;
+  --text: #100f0f;
+  --secondary: #45433f;
+  --accent: #4c6006;
+  --on-accent: #fffcf0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0d0c0b;
+    --surface: #191816;
+    --border: #383531;
+    --text: #f0eee6;
+    --secondary: #bdbab0;
+    --accent: #a5ba52;
+    --on-accent: #100f0f;
+  }
+}
+body {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 1.5rem 1.1rem 2.5rem;
+  background: var(--canvas);
+  color: var(--text);
+  font: 1rem/1.55 system-ui, sans-serif;
+}
+h1 { margin: 0 0 .4rem; font-size: 1.55rem; line-height: 1.25; }
+h2 { margin: 0 0 .5rem; font-size: 1.08rem; }
+p { margin: 0 0 .8rem; }
+section {
+  margin-top: 1rem;
+  padding: 1rem 1.1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+section > :last-child { margin-bottom: 0; }
+ol, ul { margin: 0 0 .8rem; padding-left: 1.3rem; }
+li { margin-bottom: .45rem; }
+.secondary { color: var(--secondary); }
+.button {
+  display: block;
+  margin: 1.1rem 0;
+  padding: .85rem 1rem;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 650;
+  text-align: center;
+  text-decoration: none;
+}
+</style>
+</head>
+<body>
+<h1>Hey Computer for Android</h1>
+<p class="secondary">You scanned a code that connects this phone to a Hey Computer server. The app is not installed yet, or your phone did not open it, so you see this page.</p>
+
+<a class="button" href="/pair/hey-computer.apk">Download the app</a>
+
+<section>
+<h2>Connect this phone</h2>
+<ol>
+<li>Download and install the app. If the browser asks, allow it to install apps.</li>
+<li>Open the app and go to <strong>Setup</strong>.</li>
+<li>Scan the code again from there. It works once and only for a few minutes. If it has expired, create a new one in the dashboard.</li>
+</ol>
+<p class="secondary">This page cannot connect the phone for you. Only the app can.</p>
+</section>
+
+<section>
+<h2>If Android blocks a permission</h2>
+<p>After a download, Android does not let you turn on Accessibility and Notification access at first. To allow it:</p>
+<p><strong>Settings → Apps → Hey Computer → ⋮ → Allow restricted settings</strong></p>
+<p class="secondary">If the menu does not offer this, try to turn the permission on once and look again.</p>
+</section>
+
+<section>
+<h2>If a Samsung phone blocks the install</h2>
+<p>You may have to turn off <strong>Auto Blocker</strong>. It is in Settings under Security and privacy. You can turn it on again afterwards.</p>
+</section>
+
+<section>
+<h2>With a computer and a cable</h2>
+<p>If you install the app with <code>adb</code>, neither of these two blocks applies.</p>
+</section>
+</body>
+</html>
