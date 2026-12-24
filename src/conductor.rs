@@ -788,8 +788,12 @@ impl Ask {
     /// Whether this is a message to its conversation, which can wait behind
     /// a turn of it as a follow-up. What the daemon queues itself is none: a
     /// wakeup for a note, a retry on the deep profile, and a turn that was
-    /// parked or cut off and goes on. A turn that moved to another
-    /// conversation is a message to that one (`handle_attached_turn`).
+    /// parked or cut off and goes on.
+    ///
+    /// A turn that moved to another conversation is queued there as a
+    /// message (`handle_attached_turn`). It is one here unless it had been
+    /// parked or cut off before it moved: it keeps those counts, and so is
+    /// launched as it is.
     fn is_message(&self) -> bool {
         !self.wakeup
             && !self.escalated_once
