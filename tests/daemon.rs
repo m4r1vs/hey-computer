@@ -13304,7 +13304,9 @@ async fn stream_to_end(client: &mut Client) -> (String, usize, Reply) {
 /// text is taken back, since the step runs again, and a client can only take
 /// back everything: so the text from before the wait is sent once more. The
 /// agent has been restarted meanwhile and knows nothing of that text, so the
-/// prompt that runs the step again quotes it.
+/// prompt that runs the step again quotes it. It also says that nothing the
+/// model wrote after the wait has reached the user: a session that was not
+/// lost still has the text that was taken back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_text_before_a_wait_survives_a_step_that_is_run_again() {
     let plan = long_text("my plan");
@@ -13386,6 +13388,11 @@ async fn the_text_before_a_wait_survives_a_step_that_is_run_again() {
         .expect("the prompt that runs the step again");
     assert!(again.contains(&plan), "{log}");
     assert!(!again.contains(&lost), "{log}");
+    assert!(again.contains("is already shown to the user"), "{log}");
+    assert!(
+        again.contains("Anything you wrote after that wait did not reach the user"),
+        "{log}"
+    );
 
     h.stop().await;
 }

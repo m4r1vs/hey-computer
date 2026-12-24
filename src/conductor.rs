@@ -11800,8 +11800,12 @@ fn wait_limit_sentence(coding: &[String]) -> String {
 
 /// Said to the model with every prompt that follows text of its own turn
 /// which the user can read (`Ask::answer_prefix`), so that it goes on from
-/// that text and does not write it again.
-const KEPT_TEXT_NOTE: &str = "What you wrote in this turn before you waited is already shown to the user and is the beginning of your answer. Continue after it and do not repeat it.";
+/// that text and does not write it again. That text ends at the last wait.
+/// A prompt after it that the network failed may have written more, which
+/// was taken back from the user with a `Reset` and which the model still has
+/// in its session when the prompt runs again there: the last sentence is for
+/// that text.
+const KEPT_TEXT_NOTE: &str = "What you wrote in this turn before your last wait is already shown to the user and is the beginning of your answer. Continue after it and do not repeat it. Anything you wrote after that wait did not reach the user: write it again if it belongs to the answer.";
 
 /// What makes the text after `shown` a paragraph of its own: a blank line,
 /// less the line ends that `shown` already ends with.
