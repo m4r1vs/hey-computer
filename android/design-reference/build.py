@@ -74,6 +74,11 @@ class Box:
         x, y, w, h = self.rect
         return Box(self.tree, [x - by, y, w + by, h], self.node)
 
+    def as_card(self, padding):
+        """The card around it, which is not reported: as wide as the answer."""
+        x, _, w, _ = self.tree("Heading 1").rect
+        return Box(self.tree, [x, self.rect[1] - padding, w, self.rect[3] + 2 * padding], self.node)
+
     # Icons without a description are not reported: their place follows from the text beside them.
     def icon_left(self, size, gap, top=False):
         x, y, _, h = self.rect
