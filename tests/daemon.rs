@@ -6332,6 +6332,114 @@ async fn local_coding_is_refused_during_an_automated_turn_on_the_shared_agent() 
     h.stop().await;
 }
 
+fn follow_up_request(text: &str, reply_to: u64, automated: bool) -> Request {
+    let mut request = with_ask(ask_request(text), |_, auto, _, to| {
+        *auto = automated;
+        *to = Some(reply_to);
+    });
+    if let Request::Ask { new, .. } = &mut request {
+        *new = false;
+    }
+    request
+}
+
+/// Thread `thread` has answered and is idle. Another turn holds the only
+/// slot, a first follow-up to the thread waits in the queue and a second one
+/// behind it in the thread. Then the first is cancelled, so that it ends
+/// without having run, and the slot is given up. Returns the second
+/// follow-up, which is the one that must not be forgotten.
+async fn second_follow_up_after_the_first_ended_unrun(
+    h: &Harness,
+    thread: u64,
+    automated: bool,
+) -> (u64, Client) {
+    let (holder, mut held) = ipc::ask_request(&h.socket, &ask_request("slow"))
+        .await
+        .unwrap();
+    h.wait_thread_state(holder, ThreadRunState::Running).await;
+    let (first, mut first_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("and one more", thread, automated),
+    )
+    .await
+    .unwrap();
+    h.wait_thread_state(first, ThreadRunState::Queued).await;
+    let (second, second_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("and another", thread, automated),
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = h.status().await;
+        if status
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == first && t.queued_followups == 1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second follow-up never waited behind the first: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.cancel_turn(first).await;
+    let reply = first_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    h.cancel_turn(holder).await;
+    let reply = held.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    (second, second_client)
+}
+
+/// A follow-up waits in its thread for the turn before it. When that turn
+/// ends without having run, nobody is left to call the follow-up up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follow_up_is_answered_when_the_turn_before_it_ended_without_running() {
+    let h = Harness::start(SCRIPT, |c| c.threads.max_concurrent = 1).await;
+    let (thread, reply) = h.ask_with(&ask_request("plain")).await;
+    assert_eq!(answer(&reply), "Hello from the mock.");
+
+    let (second, mut client) =
+        second_follow_up_after_the_first_ended_unrun(&h, thread, false).await;
+    let reply = client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap_or_else(|e| panic!("follow-up #{second} was never answered: {e:#}"));
+    assert!(answer(&reply).ends_with("and another"), "{reply:?}");
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+/// The same for automated work, where the forgotten follow-up would also
+/// keep the owner's coding requests refused until the daemon restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_coding_passes_again_when_an_automated_follow_up_was_left_waiting() {
+    let h = Harness::start(SCRIPT, |c| c.threads.max_concurrent = 1).await;
+    let (thread, reply) = h.ask_with(&automated_request("plain")).await;
+    assert_eq!(answer(&reply), "Hello from the mock.");
+    assert_eq!(h.coding_refusal().await, None);
+
+    let (second, mut client) = second_follow_up_after_the_first_ended_unrun(&h, thread, true).await;
+    let reply = match client.next(Some(Duration::from_secs(10))).await {
+        Ok(reply) => reply,
+        Err(e) => panic!(
+            "follow-up #{second} was never answered ({e:#}); coding: {:?}",
+            h.coding_refusal().await
+        ),
+    };
+    assert!(answer(&reply).ends_with("and another"), "{reply:?}");
+    assert_eq!(h.coding_refusal().await, None);
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
     let script = r##"{

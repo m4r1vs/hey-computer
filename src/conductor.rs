@@ -3932,6 +3932,9 @@ impl Conductor {
                         }
                         self.thread_queue = kept;
                         self.publish_thread_state();
+                        // A follow-up that waited in its thread behind one of
+                        // these is queued by this, and gets a grace of its own.
+                        self.dispatch_ready().await;
                     }
                 }
                 message = self.inbox.recv() => match message {
@@ -4862,6 +4865,49 @@ impl Conductor {
         self.publish_thread_state();
     }
 
+    /// Queue the next item of every thread that has an inbox and no turn that
+    /// runs, is parked or is queued.
+    ///
+    /// What waits in a thread's inbox is called up when a turn of that thread
+    /// ends after it ran. A queued turn that ends without having run (cancelled
+    /// in the queue, failed on its way to the agent, failed behind a locked
+    /// keyring) calls nothing up. What waited behind it would wait for ever: a
+    /// person's follow-up without an answer, and an automated one in the way
+    /// of every coding request as well (module header). No thread is in this
+    /// state otherwise, so asking here covers every such end.
+    fn requeue_stranded_follow_ups(&mut self) {
+        let stranded: Vec<u64> = self
+            .threads
+            .iter()
+            .filter(|(cid, thread)| {
+                thread.running.is_none()
+                    && thread.suspended.is_none()
+                    && !thread.inbox.is_empty()
+                    && !self.has_queued_turn(**cid)
+            })
+            .map(|(&cid, _)| cid)
+            .collect();
+        if stranded.is_empty() {
+            return;
+        }
+        let mut next: Vec<Ask> = stranded
+            .into_iter()
+            .filter_map(|cid| self.pop_next_thread_inbox_item(cid))
+            .collect();
+        // To the front, as after a turn that ran, the one accepted first
+        // before the others.
+        next.sort_by_key(|ask| std::cmp::Reverse(ask.id));
+        for ask in next {
+            tracing::info!(
+                "thread #{} turn #{}: queued after the turn before it ended without running",
+                ask.conversation_id,
+                ask.id
+            );
+            self.thread_queue.push_front(ask);
+        }
+        self.publish_thread_state();
+    }
+
     async fn dispatch_ready(&mut self) {
         self.evict_cancelled_queued();
         if self.stop.reason().is_some() {
@@ -4905,6 +4951,9 @@ impl Conductor {
             if self.stop.reason().is_some() {
                 return;
             }
+            // In the loop: a turn that `launch_ask` ends before it runs leaves
+            // its thread like one that was cancelled in the queue.
+            self.requeue_stranded_follow_ups();
             let can_restricted = self.restricted_active.len()
                 < self.config.notifications.max_concurrent
                 && !self.restricted_queue.is_empty();
@@ -17518,5 +17567,168 @@ done
         end(&mut conductor, running_ask);
         assert!(!terminal_coding_refused(&handle));
         assert!(registered_turns(&handle).is_empty());
+    }
+
+    fn queued_turns(conductor: &Conductor) -> Vec<u64> {
+        conductor.thread_queue.iter().map(|ask| ask.id).collect()
+    }
+
+    fn waiting_in_thread(conductor: &Conductor, cid: u64) -> Vec<u64> {
+        conductor.threads[&cid]
+            .inbox
+            .iter()
+            .filter_map(|item| match item {
+                QueuedItem::UserFollowUp(ask) => Some(ask.id),
+                QueuedItem::Note { .. } => None,
+            })
+            .collect()
+    }
+
+    /// A thread that has had a turn and is idle, as after an answer.
+    async fn idle_thread(handle: &Handle, conductor: &mut Conductor, actor: Actor) -> u64 {
+        let root = accept_and_enqueue(handle, conductor, thread_params("hello", actor, None)).await;
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        conductor.threads.insert(root, live_thread(root, actor));
+        end(conductor, ask);
+        root
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_behind_a_turn_that_ended_without_running_is_queued_next() {
+        for actor in [Actor::Human, Actor::Automated] {
+            let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+            let root = idle_thread(&handle, &mut conductor, actor).await;
+            let follow_up = || thread_params("more", actor, Some(root));
+            let refused_by = || {
+                handle
+                    .authorize_coding_turn(None, false)
+                    .err()
+                    .and_then(|denied| denied.blocking_turn_id)
+            };
+
+            // The first is queued, the others wait behind it in the thread.
+            let first = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+            let second = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+            let third = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+            assert_eq!(queued_turns(&conductor), vec![first]);
+            assert_eq!(waiting_in_thread(&conductor, root), vec![second, third]);
+            // Nothing to do while a turn of the thread is queued.
+            conductor.requeue_stranded_follow_ups();
+            assert_eq!(queued_turns(&conductor), vec![first]);
+            assert_eq!(waiting_in_thread(&conductor, root), vec![second, third]);
+
+            // The queued turn is cancelled by its own id.
+            assert_eq!(
+                handle.cancel(Some(first), FailReason::Cancelled),
+                Some(first)
+            );
+            conductor.evict_cancelled_queued();
+            assert!(queued_turns(&conductor).is_empty());
+            assert_eq!(registered_turns(&handle), vec![second, third]);
+            conductor.requeue_stranded_follow_ups();
+            // One at a time, in the order they came.
+            assert_eq!(queued_turns(&conductor), vec![second]);
+            assert_eq!(waiting_in_thread(&conductor, root), vec![third]);
+
+            // The next one ends on its way to the agent, as `launch_ask` ends
+            // a turn whose agent does not start.
+            let ask = conductor.thread_queue.pop_front().unwrap();
+            conductor.finish_request(
+                ask,
+                Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+                None,
+                false,
+                Vec::new(),
+            );
+            if actor == Actor::Automated {
+                assert_eq!(refused_by(), Some(third));
+            }
+            conductor.requeue_stranded_follow_ups();
+            assert_eq!(queued_turns(&conductor), vec![third]);
+            assert!(waiting_in_thread(&conductor, root).is_empty());
+
+            // A turn that runs calls up what waits behind it when it ends:
+            // nothing is taken from under it.
+            let fourth = accept_and_enqueue(&handle, &mut conductor, follow_up()).await;
+            let running = conductor.thread_queue.pop_front().unwrap();
+            let handles = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+            conductor.threads.get_mut(&root).unwrap().running =
+                running_thread(&running, handles).running;
+            conductor.requeue_stranded_follow_ups();
+            assert!(queued_turns(&conductor).is_empty());
+            assert_eq!(waiting_in_thread(&conductor, root), vec![fourth]);
+
+            conductor.threads.get_mut(&root).unwrap().running = None;
+            end(&mut conductor, running);
+            conductor.requeue_stranded_follow_ups();
+            assert_eq!(queued_turns(&conductor), vec![fourth]);
+            let last = conductor.thread_queue.pop_front().unwrap();
+            end(&mut conductor, last);
+            assert!(registered_turns(&handle).is_empty(), "{actor:?}");
+            assert_eq!(refused_by(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_left_in_several_threads_is_queued_in_the_order_it_came() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let one = idle_thread(&handle, &mut conductor, Actor::Human).await;
+        let two = idle_thread(&handle, &mut conductor, Actor::Human).await;
+        let woken = idle_thread(&handle, &mut conductor, Actor::Human).await;
+        let other = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("new", Actor::Human, None),
+        )
+        .await;
+
+        // In each thread a turn was queued and has ended without running.
+        let mut left = Vec::new();
+        for cid in [two, one] {
+            let gone = accept_and_enqueue(
+                &handle,
+                &mut conductor,
+                thread_params("a", Actor::Human, Some(cid)),
+            )
+            .await;
+            left.push(
+                accept_and_enqueue(
+                    &handle,
+                    &mut conductor,
+                    thread_params("b", Actor::Human, Some(cid)),
+                )
+                .await,
+            );
+            assert_eq!(handle.cancel(Some(gone), FailReason::Cancelled), Some(gone));
+        }
+        conductor.evict_cancelled_queued();
+        // A message for an idle thread that asks to wake it is a turn as well.
+        conductor
+            .threads
+            .get_mut(&woken)
+            .unwrap()
+            .inbox
+            .push_back(QueuedItem::Note {
+                message: InboxMessage {
+                    at_ms: 0,
+                    from: "thread:#1".to_string(),
+                    text: "done".to_string(),
+                },
+                wake_if_idle: true,
+            });
+        assert_eq!(queued_turns(&conductor), vec![other]);
+
+        conductor.requeue_stranded_follow_ups();
+        let queued = queued_turns(&conductor);
+        assert_eq!(queued.len(), 4, "{queued:?}");
+        assert_eq!(queued[..2], left[..]);
+        assert_eq!(conductor.thread_queue[2].conversation_id, woken);
+        assert_eq!(queued[3], other);
+        assert!(
+            conductor
+                .threads
+                .values()
+                .all(|thread| thread.inbox.is_empty())
+        );
     }
 }
