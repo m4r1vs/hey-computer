@@ -60,7 +60,14 @@
 //! counts when it is the last the model said in the prompt, on a line of its
 //! own or as a message of its own after a thought. A thought, or a call that
 //! is no step of the work, may follow it; text or another call takes it back.
-//! The token itself never goes out (`TurnOutput::flush_but_wait_token_tail`).
+//! A token that may still end the prompt is held back
+//! (`TurnOutput::flush_but_wait_token_tail`), and so is the other token on
+//! the line after it, so the token that ends a prompt does not go out. One
+//! with text after it, on its line or on the next, is prose and goes out with
+//! that text. What was held back with a token and stands before it is the
+//! end of the text (the line that closes a code block looks like the
+//! beginning of a token in a block of its own): it goes out before the turn
+//! waits, and at a thought or a call that comes first.
 //!
 //! The text of a prompt that ended in a wait stays where its readers have it,
 //! and `Ask::answer_prefix` keeps it. The answer of the turn is that text and
@@ -12337,9 +12344,11 @@ impl TurnOutput {
 
     /// Streams the segment while the prompt still runs. An end of it that
     /// may yet become the wait token (`wait_token_tail`) stays in the
-    /// segment, until more text, a tool call or the end of the prompt shows
-    /// what it is: so the token never reaches a user. A segment can
-    /// therefore be flushed and not empty.
+    /// segment, until more text, a thought, a tool call or the end of the
+    /// prompt shows what it is: so the token that ends a prompt never
+    /// reaches a user. A token that text follows, on its line or on the
+    /// next, was prose and goes out with that text. A segment can therefore
+    /// be flushed and not empty.
     fn flush_but_wait_token_tail(&mut self, ctx: &TurnContext<'_>) {
         let at_line_start = !self.segment_flushed
             || self.after_boundary
