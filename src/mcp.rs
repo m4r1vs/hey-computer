@@ -796,6 +796,381 @@ pub enum PushSource {
     Content(String),
 }
 
+/// What a `hosts` call says, in the form in which the call the agent
+/// announced and the request that reached the socket are compared. Both sides
+/// reduce to it: the conductor from the announced arguments through
+/// [`parse_hosts_tool_args`], the daemon from the [`Request`] as it arrived.
+/// So trimming, defaults, `null` against absent and the order of keys agree by
+/// construction, and text is compared as decoded, with no normalisation.
+///
+/// It holds the arguments, hence no derived `Debug`: its own shows the tool.
+#[derive(Clone)]
+pub struct HostsCallKey(KeyForm);
+
+#[derive(Clone, PartialEq, Eq)]
+enum KeyForm {
+    /// `host_push_file`, whose two sides hold the contents differently.
+    Push {
+        host: String,
+        path: String,
+        contents: PushedContents,
+        overwrite: bool,
+        create_dirs: bool,
+        mode: Option<u32>,
+        caller_turn_id: Option<u64>,
+    },
+    /// Every other tool as it was parsed. Never `HostPushFile`.
+    Call(HostsToolCall),
+}
+
+/// What a pushed file is held to.
+#[derive(Clone, PartialEq, Eq)]
+enum PushedContents {
+    /// These bytes.
+    Digest { sha256: [u8; 32], len: u64 },
+    /// A call that named a `local_path`: `mcp-hosts` reads the file, and the
+    /// announcement has neither its bytes nor a hash of them. Any contents
+    /// pass.
+    Unbound,
+    /// A request whose base64 does not decode. Only an unbound call admits it,
+    /// and the host refuses it then, as it did before.
+    Undecodable,
+}
+
+impl PushedContents {
+    fn of(bytes: &[u8]) -> Self {
+        Self::Digest {
+            sha256: Sha256::digest(bytes).into(),
+            len: bytes.len() as u64,
+        }
+    }
+
+    fn admits(&self, request: &Self) -> bool {
+        match (self, request) {
+            (Self::Unbound, _) => true,
+            (Self::Digest { .. }, Self::Digest { .. }) => self == request,
+            (Self::Digest { .. } | Self::Undecodable, _) => false,
+        }
+    }
+}
+
+impl HostsCallKey {
+    /// The key of a call as the agent announced it.
+    pub fn from_call(call: HostsToolCall) -> Self {
+        Self(match call {
+            HostsToolCall::HostPushFile {
+                host,
+                path,
+                source,
+                overwrite,
+                create_dirs,
+                mode,
+                caller_turn_id,
+            } => KeyForm::Push {
+                host,
+                path,
+                contents: match source {
+                    PushSource::Content(text) => PushedContents::of(text.as_bytes()),
+                    PushSource::LocalPath(_) => PushedContents::Unbound,
+                },
+                overwrite,
+                create_dirs,
+                mode,
+                caller_turn_id,
+            },
+            other => KeyForm::Call(other),
+        })
+    }
+
+    /// The key of a request of `mcp-hosts`, or `None` for every other
+    /// request. Each field is named, and so is each variant: a new argument
+    /// or a new request does not compile until it is decided here.
+    pub fn from_request(request: &Request) -> Option<Self> {
+        let call = match request {
+            Request::HostList {
+                caller_turn_id,
+                // Who asks, not what is asked.
+                from_mcp: _,
+            } => HostsToolCall::ListHosts {
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostProbeContext {
+                host,
+                include_browser,
+                caller_turn_id,
+            } => HostsToolCall::ProbeHostContext {
+                host: host.clone(),
+                include_browser: *include_browser,
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostExec {
+                host,
+                command,
+                cwd,
+                timeout_secs,
+                caller_turn_id,
+            } => HostsToolCall::HostExec {
+                host: host.clone(),
+                command: command.clone(),
+                cwd: cwd.clone(),
+                timeout_secs: *timeout_secs,
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostReadFile {
+                host,
+                path,
+                caller_turn_id,
+            } => HostsToolCall::HostReadFile {
+                host: host.clone(),
+                path: path.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostPushFile {
+                host,
+                path,
+                data_base64,
+                overwrite,
+                create_dirs,
+                mode,
+                caller_turn_id,
+            } => {
+                // Decoded as the host decodes it, so that the bytes compared
+                // are the bytes written.
+                let contents = match crate::browser::base64_decode(&data_base64.0) {
+                    Ok(bytes) => PushedContents::of(&bytes),
+                    Err(_) => PushedContents::Undecodable,
+                };
+                return Some(Self(KeyForm::Push {
+                    host: host.clone(),
+                    path: path.clone(),
+                    contents,
+                    overwrite: *overwrite,
+                    create_dirs: *create_dirs,
+                    mode: *mode,
+                    caller_turn_id: *caller_turn_id,
+                }));
+            }
+            Request::HostAsk {
+                host,
+                prompt,
+                cwd,
+                profile,
+                new_session,
+                max_wait_secs,
+                caller_turn_id,
+            } => HostsToolCall::HostAsk {
+                host: host.clone(),
+                prompt: prompt.clone(),
+                cwd: cwd.clone(),
+                profile: profile.clone(),
+                new_session: *new_session,
+                max_wait_secs: *max_wait_secs,
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostPresent {
+                host,
+                title,
+                body,
+                speak,
+                caller_turn_id,
+            } => HostsToolCall::HostPresent {
+                host: host.clone(),
+                title: title.clone(),
+                body: body.clone(),
+                speak: *speak,
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostClipboardCopy {
+                host,
+                text,
+                caller_turn_id,
+            } => HostsToolCall::HostClipboardCopy {
+                host: host.clone(),
+                text: text.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::HostOpenUrl {
+                host,
+                url,
+                caller_turn_id,
+            } => HostsToolCall::HostOpenUrl {
+                host: host.clone(),
+                url: url.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::PhoneClock {
+                device,
+                action,
+                caller_turn_id,
+            } => HostsToolCall::PhoneClock {
+                device: device.clone(),
+                action: action.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::PhoneDevice {
+                device,
+                action,
+                caller_turn_id,
+            } => HostsToolCall::PhoneDevice {
+                device: device.clone(),
+                action: action.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::PhoneNotifications {
+                device,
+                action,
+                caller_turn_id,
+            } => HostsToolCall::PhoneNotifications {
+                device: device.clone(),
+                action: action.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::PhoneUi {
+                device,
+                action,
+                caller_turn_id,
+            } => HostsToolCall::PhoneUi {
+                device: device.clone(),
+                action: action.clone(),
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::PhoneScreenshot {
+                device,
+                max_width,
+                quality,
+                caller_turn_id,
+            } => HostsToolCall::PhoneScreenshot {
+                device: device.clone(),
+                max_width: *max_width,
+                quality: *quality,
+                caller_turn_id: *caller_turn_id,
+            },
+            Request::Ask { .. }
+            | Request::Attach { .. }
+            | Request::AnswerQuestion { .. }
+            | Request::ThreadNotify { .. }
+            | Request::ThreadList { .. }
+            | Request::ThreadRead { .. }
+            | Request::ThreadAttach { .. }
+            | Request::ThreadSendMessage { .. }
+            | Request::ThreadCheckInbox { .. }
+            | Request::ThreadCancel { .. }
+            | Request::ThreadWaitCoding { .. }
+            | Request::Cancel { .. }
+            | Request::Status
+            | Request::Speak { .. }
+            | Request::ReadAloud { .. }
+            | Request::ScheduleReload
+            | Request::ScheduleRun { .. }
+            | Request::MemoryReload
+            | Request::NotifyHold { .. }
+            | Request::DraftResume { .. }
+            | Request::TagConversationProject { .. }
+            | Request::ProjectsReload
+            | Request::CodingStart { .. }
+            | Request::CodingList { .. }
+            | Request::CodingOutput { .. }
+            | Request::CodingSend { .. }
+            | Request::CodingAnswer { .. }
+            | Request::CodingStatus { .. }
+            | Request::CodingWait { .. }
+            | Request::CodingTakeover { .. }
+            | Request::CodingHandback { .. }
+            | Request::CodingStop { .. }
+            | Request::HistoryFeed { .. }
+            | Request::TurnGet { .. }
+            | Request::ConversationGet { .. }
+            | Request::LastGet { .. }
+            | Request::RecallSearch { .. }
+            | Request::ScheduleList { .. }
+            | Request::ScheduleGet { .. }
+            | Request::ScheduleAdd { .. }
+            | Request::ScheduleSetEnabled { .. }
+            | Request::ScheduleRemove { .. }
+            | Request::DraftList { .. }
+            | Request::DraftGet { .. }
+            | Request::MemoryInspect
+            | Request::MemoryWrite { .. }
+            | Request::MemoryAppend { .. }
+            | Request::ProjectsList { .. }
+            | Request::ProjectGet { .. }
+            | Request::ProjectMemoryWrite { .. }
+            | Request::DeviceList
+            | Request::DeviceCreateEnrollToken { .. }
+            | Request::DeviceRevoke { .. }
+            | Request::PasskeyBootstrapCreate { .. }
+            | Request::ServerCaInfo
+            | Request::AuditList { .. } => return None,
+        };
+        Some(Self(KeyForm::Call(call)))
+    }
+
+    /// The tool's name in the `hosts` server.
+    pub fn tool_name(&self) -> &'static str {
+        match &self.0 {
+            KeyForm::Push { .. } | KeyForm::Call(HostsToolCall::HostPushFile { .. }) => {
+                "host_push_file"
+            }
+            KeyForm::Call(HostsToolCall::ListHosts { .. }) => "list_hosts",
+            KeyForm::Call(HostsToolCall::ProbeHostContext { .. }) => "probe_host_context",
+            KeyForm::Call(HostsToolCall::HostExec { .. }) => "host_exec",
+            KeyForm::Call(HostsToolCall::HostReadFile { .. }) => "host_read_file",
+            KeyForm::Call(HostsToolCall::HostAsk { .. }) => "host_ask",
+            KeyForm::Call(HostsToolCall::HostPresent { .. }) => "host_present",
+            KeyForm::Call(HostsToolCall::HostClipboardCopy { .. }) => "host_clipboard_copy",
+            KeyForm::Call(HostsToolCall::HostOpenUrl { .. }) => "host_open_url",
+            KeyForm::Call(HostsToolCall::PhoneClock { .. }) => "phone_clock",
+            KeyForm::Call(HostsToolCall::PhoneDevice { .. }) => "phone_device",
+            KeyForm::Call(HostsToolCall::PhoneNotifications { .. }) => "phone_notifications",
+            KeyForm::Call(HostsToolCall::PhoneUi { .. }) => "phone_ui",
+            KeyForm::Call(HostsToolCall::PhoneScreenshot { .. }) => "phone_screenshot",
+        }
+    }
+
+    /// Whether `request` is the request of this call: the same in every
+    /// argument, the turn it names included. A call that pushes a
+    /// `local_path` leaves the contents open, and nothing else.
+    pub fn admits(&self, request: &Self) -> bool {
+        match (&self.0, &request.0) {
+            (
+                KeyForm::Push {
+                    host,
+                    path,
+                    contents,
+                    overwrite,
+                    create_dirs,
+                    mode,
+                    caller_turn_id,
+                },
+                KeyForm::Push {
+                    host: r_host,
+                    path: r_path,
+                    contents: r_contents,
+                    overwrite: r_overwrite,
+                    create_dirs: r_create_dirs,
+                    mode: r_mode,
+                    caller_turn_id: r_caller_turn_id,
+                },
+            ) => {
+                host == r_host
+                    && path == r_path
+                    && overwrite == r_overwrite
+                    && create_dirs == r_create_dirs
+                    && mode == r_mode
+                    && caller_turn_id == r_caller_turn_id
+                    && contents.admits(r_contents)
+            }
+            (call, request) => call == request,
+        }
+    }
+}
+
+impl std::fmt::Debug for HostsCallKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostsCallKey({})", self.tool_name())
+    }
+}
+
 const MAX_HOST_CLIPBOARD_BYTES: usize = 256 * 1024;
 
 const MAX_HOST_PATH_BYTES: usize = 4096;
@@ -5393,5 +5768,730 @@ mod tests {
         );
         assert!(parse_hosts_tool_args("phone_screenshot", &json!({ "quality": 0 })).is_err());
         assert!(parse_hosts_tool_args("phone_screenshot", &json!({ "max_width": 0 })).is_err());
+    }
+
+    /// What `mcp-hosts` sends to the daemon for a call: the request that the
+    /// real `execute_hosts_call` writes to a socket, read back as the daemon
+    /// reads it.
+    async fn sent_hosts_request(
+        listener: &tokio::net::UnixListener,
+        socket: &Path,
+        call: HostsToolCall,
+    ) -> Request {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let daemon = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            tokio::io::BufReader::new(read)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let mut reply = serde_json::to_string(&Reply::Error {
+                message: "seen".to_string(),
+            })
+            .unwrap();
+            reply.push('\n');
+            write.write_all(reply.as_bytes()).await.unwrap();
+            serde_json::from_str::<Request>(line.trim()).unwrap()
+        };
+        let (_, request) = tokio::join!(execute_hosts_call(Some(socket), call), daemon);
+        request
+    }
+
+    /// A tool, complete arguments for it, and what to change in them: the
+    /// name of an argument and its other value, `null` to leave it out.
+    type HostsArgumentCase = (&'static str, Value, Vec<(&'static str, Value)>);
+
+    /// For each `hosts` tool: complete arguments, and then the same with one
+    /// argument changed or left out, once for every argument.
+    fn hosts_argument_cases() -> Vec<HostsArgumentCase> {
+        let absent = Value::Null;
+        vec![
+            (
+                "list_hosts",
+                json!({ "caller_turn_id": 7 }),
+                vec![
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "probe_host_context",
+                json!({ "host": "desk", "include_browser": true, "caller_turn_id": 7 }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("include_browser", json!(false)),
+                    ("include_browser", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_exec",
+                json!({
+                    "host": "desk", "command": "uptime", "cwd": "/srv", "timeout_secs": 30,
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("command", json!("uptime -s")),
+                    ("command", json!("uptime ")),
+                    ("command", json!("Uptime")),
+                    ("cwd", json!("/srv/a")),
+                    ("cwd", absent.clone()),
+                    ("timeout_secs", json!(31)),
+                    ("timeout_secs", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_read_file",
+                json!({ "host": "desk", "path": "~/a.png", "caller_turn_id": 7 }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("path", json!("~/b.png")),
+                    ("path", json!("~/a.png ")),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_push_file",
+                json!({
+                    "host": "desk", "path": "/srv/run.sh", "content": "echo one\n",
+                    "overwrite": true, "create_dirs": true, "mode": "0750", "caller_turn_id": 7
+                }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("path", json!("/srv/run2.sh")),
+                    // Of the same length, longer, and empty.
+                    ("content", json!("echo two\n")),
+                    ("content", json!("echo one\necho two\n")),
+                    ("content", json!("")),
+                    ("overwrite", json!(false)),
+                    ("overwrite", absent.clone()),
+                    ("create_dirs", json!(false)),
+                    ("create_dirs", absent.clone()),
+                    ("mode", json!("0755")),
+                    ("mode", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_ask",
+                json!({
+                    "host": "desk", "prompt": "list the logs", "cwd": "~/work",
+                    "profile": "deep", "new_session": true, "max_wait_secs": 60,
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("prompt", json!("delete the logs")),
+                    ("cwd", json!("~/other")),
+                    ("cwd", absent.clone()),
+                    ("profile", json!("fast")),
+                    ("profile", absent.clone()),
+                    ("new_session", json!(false)),
+                    ("new_session", absent.clone()),
+                    ("max_wait_secs", json!(0)),
+                    ("max_wait_secs", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_present",
+                json!({
+                    "host": "desk", "title": "Done", "body": "The build passed.", "speak": true,
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("title", json!("Failed")),
+                    ("body", json!("The build failed.")),
+                    ("speak", json!(false)),
+                    ("speak", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_clipboard_copy",
+                json!({ "host": "desk", "text": "größer 日本語", "caller_turn_id": 7 }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("text", json!("grösser 日本語")),
+                    // Text is compared as it is: no trimming here, and no
+                    // Unicode normalisation (u + combining diaeresis).
+                    ("text", json!("größer 日本語 ")),
+                    ("text", json!("gro\u{308}ßer 日本語")),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "host_open_url",
+                json!({ "host": "desk", "url": "https://example.org/a", "caller_turn_id": 7 }),
+                vec![
+                    ("host", json!("laptop")),
+                    ("url", json!("https://example.org/b")),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "phone_clock",
+                json!({
+                    "device": "pixel",
+                    "action": {
+                        "op": "set_alarm", "hour": 7, "minute": 30, "message": "up",
+                        "days": ["mon", "tue"], "vibrate": true, "skip_ui": true
+                    },
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("device", json!("tablet")),
+                    ("device", absent.clone()),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 8, "minute": 30, "message": "up",
+                            "days": ["mon", "tue"], "vibrate": true, "skip_ui": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 7, "minute": 31, "message": "up",
+                            "days": ["mon", "tue"], "vibrate": true, "skip_ui": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 7, "minute": 30, "message": "down",
+                            "days": ["mon", "tue"], "vibrate": true, "skip_ui": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 7, "minute": 30, "message": "up",
+                            "days": ["mon"], "vibrate": true, "skip_ui": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 7, "minute": 30, "message": "up",
+                            "days": ["mon", "tue"], "vibrate": false, "skip_ui": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "set_alarm", "hour": 7, "minute": 30, "message": "up",
+                            "days": ["mon", "tue"], "vibrate": true
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_alarm", "hour": 7, "minute": 30 }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "dismiss_alarm", "hour": 7, "minute": 30 }),
+                    ),
+                    ("action", json!({ "op": "dismiss_alarm" })),
+                    ("action", json!({ "op": "snooze_alarm" })),
+                    ("action", json!({ "op": "set_timer", "length_seconds": 60 })),
+                    ("action", json!({ "op": "set_timer", "length_seconds": 61 })),
+                    ("action", json!({ "op": "stopwatch", "command": "start" })),
+                    ("action", json!({ "op": "stopwatch", "command": "reset" })),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "phone_device",
+                json!({
+                    "device": "pixel",
+                    "action": { "op": "set_volume", "stream": "media", "level_percent": 40 },
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("device", json!("tablet")),
+                    ("device", absent.clone()),
+                    (
+                        "action",
+                        json!({ "op": "set_volume", "stream": "ring", "level_percent": 40 }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_volume", "stream": "media", "level_percent": 41 }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_volume", "stream": "media", "delta_steps": -1 }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_volume", "stream": "media", "mute": true }),
+                    ),
+                    ("action", json!({ "op": "get_state" })),
+                    ("action", json!({ "op": "set_flashlight", "enabled": true })),
+                    (
+                        "action",
+                        json!({ "op": "set_flashlight", "enabled": false }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "launch_app", "package_name": "org.example.a" }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "launch_app", "app_name": "org.example.a" }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "open_intent", "action": "android.intent.action.VIEW",
+                            "uri": "https://example.org/a", "extras": { "k": "v" }
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "open_intent", "action": "android.intent.action.VIEW",
+                            "uri": "https://example.org/a", "extras": { "k": "w" }
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "open_intent", "action": "android.intent.action.VIEW",
+                            "uri": "https://example.org/b", "extras": { "k": "v" }
+                        }),
+                    ),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "phone_notifications",
+                json!({
+                    "device": "pixel",
+                    "action": { "op": "reply", "key": "n1", "text": "yes" },
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("device", json!("tablet")),
+                    ("device", absent.clone()),
+                    (
+                        "action",
+                        json!({ "op": "reply", "key": "n2", "text": "yes" }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "reply", "key": "n1", "text": "no" }),
+                    ),
+                    ("action", json!({ "op": "dismiss", "key": "n1" })),
+                    ("action", json!({ "op": "dismiss_all" })),
+                    ("action", json!({ "op": "list" })),
+                    (
+                        "action",
+                        json!({ "op": "list", "package_name": "org.example.a" }),
+                    ),
+                    ("action", json!({ "op": "list", "limit": 5 })),
+                    (
+                        "action",
+                        json!({ "op": "invoke_action", "key": "n1", "action_index": 0 }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "invoke_action", "key": "n1", "action_index": 1 }),
+                    ),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "phone_ui",
+                json!({
+                    "device": "pixel",
+                    "action": { "op": "set_text", "index": 3, "text": "hello", "submit": true },
+                    "caller_turn_id": 7
+                }),
+                vec![
+                    ("device", json!("tablet")),
+                    ("device", absent.clone()),
+                    (
+                        "action",
+                        json!({ "op": "set_text", "index": 4, "text": "hello", "submit": true }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_text", "index": 3, "text": "bye", "submit": true }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_text", "index": 3, "text": "hello", "submit": false }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "set_text", "index": 3, "text": "hello" }),
+                    ),
+                    ("action", json!({ "op": "click_node", "index": 3 })),
+                    (
+                        "action",
+                        json!({ "op": "click_node", "index": 3, "long_click": true }),
+                    ),
+                    ("action", json!({ "op": "tap", "x": 10, "y": 20 })),
+                    ("action", json!({ "op": "tap", "x": 10, "y": 21 })),
+                    ("action", json!({ "op": "tap", "x": -10, "y": 20 })),
+                    (
+                        "action",
+                        json!({
+                            "op": "swipe", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4
+                        }),
+                    ),
+                    (
+                        "action",
+                        json!({
+                            "op": "swipe", "start_x": 1, "start_y": 2, "end_x": 3, "end_y": 5
+                        }),
+                    ),
+                    ("action", json!({ "op": "global_action", "action": "home" })),
+                    ("action", json!({ "op": "global_action", "action": "back" })),
+                    (
+                        "action",
+                        json!({ "op": "scroll_node", "direction": "down" }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "scroll_node", "index": 2, "direction": "down" }),
+                    ),
+                    ("action", json!({ "op": "capture_tree" })),
+                    ("action", json!({ "op": "capture_tree", "max_nodes": 50 })),
+                    ("action", json!({ "op": "screenshot" })),
+                    (
+                        "action",
+                        json!({ "op": "wait_for_ui", "text_contains": "OK" }),
+                    ),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent.clone()),
+                ],
+            ),
+            (
+                "phone_screenshot",
+                json!({ "device": "pixel", "max_width": 720, "quality": 80, "caller_turn_id": 7 }),
+                vec![
+                    ("device", json!("tablet")),
+                    ("device", absent.clone()),
+                    ("max_width", json!(721)),
+                    ("max_width", absent.clone()),
+                    ("quality", json!(81)),
+                    ("quality", absent.clone()),
+                    ("caller_turn_id", json!(8)),
+                    ("caller_turn_id", absent),
+                ],
+            ),
+        ]
+    }
+
+    /// The false-refusal guard, and the reason the comparison is worth
+    /// having: for every tool, the request that `mcp-hosts` really sends is
+    /// admitted by the key of the arguments it was called with, and by the
+    /// key of no call that differs in one argument.
+    #[tokio::test]
+    async fn a_hosts_request_is_admitted_by_its_own_call_and_by_no_other() {
+        let dir = std::env::temp_dir().join(format!("hc-mcp-hosts-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("hosts.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let cases = hosts_argument_cases();
+        let schemas = hosts_tool_schemas();
+        let tools: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools.len(), 14);
+        assert_eq!(
+            cases.iter().map(|(tool, ..)| *tool).collect::<Vec<_>>(),
+            tools,
+            "every tool of the server has its cases"
+        );
+
+        for (tool, complete, changes) in cases {
+            // Every argument of the schema is in the complete call, so a new
+            // one cannot be forgotten here.
+            let schema = schemas
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .unwrap();
+            for argument in schema["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                // The file to push is `content` here, and `local_path` below.
+                if argument != "local_path" {
+                    assert!(complete.get(argument).is_some(), "{tool}: {argument}");
+                    assert!(
+                        changes.iter().any(|(changed, _)| changed == argument),
+                        "{tool}: `{argument}` is never changed"
+                    );
+                }
+            }
+
+            let mut variants = vec![complete.clone()];
+            for (argument, value) in changes {
+                let mut variant = complete.clone();
+                if value.is_null() {
+                    variant.as_object_mut().unwrap().remove(argument);
+                } else {
+                    variant[argument] = value;
+                }
+                variants.push(variant);
+            }
+
+            let mut parsed = Vec::new();
+            let mut announced = Vec::new();
+            let mut requested = Vec::new();
+            for arguments in &variants {
+                let call = parse_hosts_tool_args(tool, arguments)
+                    .unwrap_or_else(|e| panic!("{tool} {arguments}: {e}"));
+                // Each change is one: no variant is the complete call again.
+                assert!(
+                    parsed.first().is_none_or(|complete| *complete != call),
+                    "{tool}: {arguments} changes nothing"
+                );
+                parsed.push(call.clone());
+                let request = sent_hosts_request(&listener, &socket, call.clone()).await;
+                let key = HostsCallKey::from_request(&request)
+                    .unwrap_or_else(|| panic!("{tool}: no key for its request"));
+                assert_eq!(key.tool_name(), tool);
+                requested.push(key);
+                announced.push(HostsCallKey::from_call(call));
+            }
+            for (i, call) in announced.iter().enumerate() {
+                assert_eq!(call.tool_name(), tool);
+                for (j, request) in requested.iter().enumerate() {
+                    // Two variants may be one call (a flag left out and the
+                    // same flag `false`); every other pair differs.
+                    assert_eq!(
+                        call.admits(request),
+                        parsed[i] == parsed[j],
+                        "{tool}: the call {} against the request of {}",
+                        variants[i],
+                        variants[j]
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Spellings that `mcp-hosts` reads as one call are one call here too,
+    /// because both sides go through the same parser.
+    #[tokio::test]
+    async fn spellings_of_one_hosts_call_admit_each_other() {
+        let dir = std::env::temp_dir().join(format!("hc-mcp-hosts-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("hosts.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        for (tool, one, other) in [
+            (
+                "host_exec",
+                json!({ "host": "desk", "command": "uptime" }),
+                json!({
+                    "host": " desk ", "command": "uptime", "cwd": "  ", "timeout_secs": null,
+                    "caller_turn_id": null
+                }),
+            ),
+            (
+                "probe_host_context",
+                json!({ "host": "desk" }),
+                json!({ "include_browser": false, "host": "desk" }),
+            ),
+            (
+                "host_ask",
+                json!({ "host": "desk", "prompt": "list the logs" }),
+                json!({
+                    "host": "desk", "prompt": " list the logs\n", "cwd": null, "profile": "",
+                    "new_session": false
+                }),
+            ),
+            (
+                "host_push_file",
+                json!({ "host": "desk", "path": "/srv/a", "content": "a" }),
+                json!({
+                    "host": "desk", "path": "/srv/a", "content": "a", "local_path": null,
+                    "overwrite": false, "create_dirs": null, "mode": null
+                }),
+            ),
+            ("list_hosts", json!({}), json!({ "caller_turn_id": null })),
+            (
+                "phone_screenshot",
+                json!({}),
+                json!({ "device": " ", "max_width": null }),
+            ),
+            (
+                "phone_clock",
+                json!({ "action": { "op": "set_timer", "length_seconds": 60 } }),
+                json!({ "action": { "length_seconds": 60, "op": "set_timer" }, "device": null }),
+            ),
+        ] {
+            let announced = HostsCallKey::from_call(parse_hosts_tool_args(tool, &one).unwrap());
+            let call = parse_hosts_tool_args(tool, &other).unwrap();
+            let request = sent_hosts_request(&listener, &socket, call).await;
+            assert!(
+                announced.admits(&HostsCallKey::from_request(&request).unwrap()),
+                "{tool}: {one} and {other}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A call that pushes a `local_path` announces neither the file's bytes
+    /// nor a hash of them, so its key leaves the contents open. Everything
+    /// else of the call is held as for any other.
+    #[tokio::test]
+    async fn a_pushed_local_path_binds_all_but_the_contents() {
+        let dir = std::env::temp_dir().join(format!("hc-mcp-hosts-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("hosts.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (one, two) = (dir.join("one.bin"), dir.join("two.bin"));
+        std::fs::write(&one, b"\x00\xffone").unwrap();
+        std::fs::write(&two, b"two, and longer").unwrap();
+
+        let push = |change: Value| {
+            let mut arguments = json!({
+                "host": "desk", "path": "/srv/a.bin", "local_path": one, "overwrite": true,
+                "mode": "0600", "caller_turn_id": 7
+            });
+            for (argument, value) in change.as_object().unwrap() {
+                if value.is_null() {
+                    arguments.as_object_mut().unwrap().remove(argument);
+                } else {
+                    arguments[argument] = value.clone();
+                }
+            }
+            parse_hosts_tool_args("host_push_file", &arguments).unwrap()
+        };
+        let mut request_of = Vec::new();
+        for change in [
+            json!({}),
+            json!({ "local_path": two }),
+            json!({ "local_path": null, "content": "typed in" }),
+            json!({ "host": "laptop" }),
+            json!({ "path": "/srv/b.bin" }),
+            json!({ "overwrite": null }),
+            json!({ "create_dirs": true }),
+            json!({ "mode": "0644" }),
+            json!({ "mode": null }),
+            json!({ "caller_turn_id": 8 }),
+            json!({ "caller_turn_id": null }),
+        ] {
+            let request = sent_hosts_request(&listener, &socket, push(change.clone())).await;
+            request_of.push((change, HostsCallKey::from_request(&request).unwrap()));
+        }
+
+        let from_path = HostsCallKey::from_call(push(json!({})));
+        for (i, (change, request)) in request_of.iter().enumerate() {
+            // The first three differ from the call in the contents alone.
+            assert_eq!(from_path.admits(request), i < 3, "{change}");
+        }
+
+        // A call that wrote the text into itself holds the bytes, whichever
+        // way a request came by them.
+        let typed = |text: &str| {
+            HostsCallKey::from_call(push(json!({ "local_path": null, "content": text })))
+        };
+        assert!(typed("typed in").admits(&request_of[2].1));
+        assert!(!typed("typed on").admits(&request_of[2].1));
+        assert!(typed("two, and longer").admits(&request_of[1].1));
+        assert!(!typed("two, and longer").admits(&request_of[0].1));
+
+        // Base64 that does not decode is no contents a call announced. An
+        // open call lets it through to the host, which refuses it.
+        let undecodable = HostsCallKey::from_request(&Request::HostPushFile {
+            host: "desk".to_string(),
+            path: "/srv/a.bin".to_string(),
+            data_base64: Base64Data("!!!!".to_string()),
+            overwrite: true,
+            create_dirs: false,
+            mode: Some(0o600),
+            caller_turn_id: Some(7),
+        })
+        .unwrap();
+        assert!(from_path.admits(&undecodable));
+        let typed_same_call = HostsCallKey::from_call(push(json!({
+            "local_path": null, "content": ""
+        })));
+        assert!(!typed_same_call.admits(&undecodable));
+        // And a request never admits anything by being open itself.
+        assert!(!request_of[0].1.admits(&from_path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hosts_call_key_shows_its_tool_and_never_an_argument() {
+        let canary = "ARGUMENT_CANARY";
+        for (tool, arguments) in [
+            (
+                "host_exec",
+                json!({ "host": canary, "command": canary, "cwd": canary }),
+            ),
+            (
+                "host_push_file",
+                json!({ "host": canary, "path": canary, "content": canary }),
+            ),
+            (
+                "host_push_file",
+                json!({ "host": canary, "path": canary, "local_path": canary }),
+            ),
+            (
+                "host_ask",
+                json!({ "host": canary, "prompt": canary, "profile": canary }),
+            ),
+            (
+                "phone_ui",
+                json!({ "device": canary, "action": { "op": "set_text", "index": 1, "text": canary } }),
+            ),
+        ] {
+            let key = HostsCallKey::from_call(parse_hosts_tool_args(tool, &arguments).unwrap());
+            for shown in [
+                format!("{key:?}"),
+                format!("{key:#?}"),
+                format!("{:?}", Some(&key)),
+            ] {
+                assert!(shown.contains(tool), "{shown}");
+                assert!(!shown.contains(canary), "{shown}");
+            }
+        }
+
+        // No request but a `hosts` one has a key.
+        assert!(HostsCallKey::from_request(&Request::Status).is_none());
+        assert!(
+            HostsCallKey::from_request(&Request::ThreadCheckInbox {
+                caller_turn_id: Some(7)
+            })
+            .is_none()
+        );
     }
 }
