@@ -4437,6 +4437,18 @@ where
     }
 }
 
+/// The row of a turn once its end is written to it. The store writes behind
+/// the reply, so the row of a turn that has just answered may still be that
+/// of a turn that runs.
+async fn finished_row(rig: &HostAskRig, turn_id: u64) -> store::TurnRecord {
+    eventually("the end of the turn in its row", || async {
+        store::get_turn(&rig.srv.state_dir, turn_id)
+            .unwrap()
+            .filter(|row| row.finished_at_ms.is_some())
+    })
+    .await
+}
+
 struct HostAskRig {
     srv: ServerHarness,
     dev_a: String,
@@ -5864,10 +5876,7 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
     assert_eq!(seen.shown, long);
     let task_id = rig.started_task(early_id).await;
     rig.wait_cancelled_on_node(&task_id).await;
-    let row = store::get_turn(&rig.srv.state_dir, early_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.answer, told);
+    assert_eq!(finished_row(&rig, early_id).await.answer, told);
 
     let (talk_id, mut talk) = rig.ask("talk and stop").await;
     assert_eq!(turn_end(&mut talk).await.answer(), told);
@@ -6101,10 +6110,7 @@ async fn a_plan_said_before_the_token_stays_and_the_turn_waits() {
         assert_eq!(late.answer(), answer);
         assert_eq!(late.shown, answer);
     }
-    let row = store::get_turn(&rig.srv.state_dir, turn_id)
-        .unwrap()
-        .expect("the turn's row");
-    assert_eq!(row.answer, answer);
+    assert_eq!(finished_row(&rig, turn_id).await.answer, answer);
 
     // The model was told that its plan is on the screen already, and got the
     // result once. The task was never stopped.
@@ -6192,9 +6198,7 @@ async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
         let seen = turn_end(&mut client).await;
         assert_eq!(seen.answer(), plan, "{request}");
         assert_eq!(seen.shown, plan, "{request}");
-        let row = store::get_turn(&rig.srv.state_dir, turn_id)
-            .unwrap()
-            .expect("the turn's row");
+        let row = finished_row(&rig, turn_id).await;
         assert_eq!(row.status, store::TurnStatus::Completed, "{request}");
         assert_eq!(row.answer, plan, "{request}");
     }
@@ -6229,9 +6233,7 @@ async fn a_turn_that_waits_with_text_ends_without_an_answer_when_it_is_stopped()
     // The plan stays where it was read, and nothing is taken back.
     assert_eq!(seen.shown, plan);
     rig.wait_cancelled_on_node(&task_id).await;
-    let row = store::get_turn(&rig.srv.state_dir, cancel_id)
-        .unwrap()
-        .expect("the turn's row");
+    let row = finished_row(&rig, cancel_id).await;
     assert_eq!(row.status, store::TurnStatus::Cancelled);
     assert_eq!(row.answer, "");
 
