@@ -25,6 +25,12 @@
 //! its turn ends, so checking only idle targets lets two busy threads wake each
 //! other forever.
 //!
+//! A wake-up is queued only for a conversation that has no turn that runs, is
+//! parked or waits in the queue: launched beside one, it would be prompted on
+//! the session of that conversation at the same time. A thread message may
+//! name its target by a turn in it, so the conversation is found first and
+//! every check is about that (`handle_thread_send_message`).
+//!
 //! A turn that yields to wait for something else is parked in
 //! `LiveThread::suspended` and gives its slot back. Everything it waits for is
 //! in one `WaitSet`, which the waiting tools add to while the turn runs, and
@@ -9155,6 +9161,42 @@ impl Conductor {
         ))
     }
 
+    /// The conversation of a turn that the queue or a thread holds, and
+    /// whether the turn is one that a thread message may be sent to: a
+    /// person's, not hidden, and in no other lane. A turn that waits is
+    /// asked about itself, because the conversation is then judged by
+    /// another turn, the one that runs or is first in the queue.
+    fn live_turn(&self, turn_id: u64) -> Option<(u64, bool)> {
+        let takes_messages = |ask: &Ask| {
+            !ask.hidden && !ask.restricted && !ask.is_caller() && ask.actor == Actor::Human
+        };
+        if let Some(ask) = self.thread_queue.iter().find(|ask| ask.id == turn_id) {
+            return Some((ask.conversation_id, takes_messages(ask)));
+        }
+        self.threads.iter().find_map(|(&conversation_id, thread)| {
+            if let Some(running) = &thread.running
+                && running.turn_id == turn_id
+            {
+                let takes_messages = !running.hidden
+                    && !running.restricted
+                    && !running.is_caller
+                    && running.actor == Actor::Human;
+                return Some((conversation_id, takes_messages));
+            }
+            if let Some(parked) = &thread.suspended
+                && parked.ask.id == turn_id
+            {
+                return Some((conversation_id, takes_messages(&parked.ask)));
+            }
+            thread.inbox.iter().find_map(|item| match item {
+                QueuedItem::UserFollowUp(ask) if ask.id == turn_id => {
+                    Some((conversation_id, takes_messages(ask)))
+                }
+                QueuedItem::UserFollowUp(_) | QueuedItem::Note { .. } => None,
+            })
+        })
+    }
+
     async fn handle_thread_send_message(
         &mut self,
         target_conversation_id: u64,
@@ -9184,6 +9226,46 @@ impl Conductor {
         // (module header).
         if wake_if_idle && caller_hop >= 1 {
             return Err("cross-thread wakeup hop limit exceeded (max thread_hop = 1)".to_string());
+        }
+
+        // The target is named by the id of its conversation or of a turn in
+        // it, and threads and queued turns are kept by conversation. So the
+        // id is brought to its conversation first, and everything below asks
+        // about that. Asked about as it came, the id of a turn in a busy
+        // conversation found nothing that runs, was read from the store as
+        // an idle thread, and the wakeup for it was prompted on the session
+        // of that conversation beside the turn that ran there.
+        let named_id = target_conversation_id;
+        let refused = "cannot send message to hidden, restricted, or automated thread";
+        let mut found_in_store = false;
+        let target_conversation_id = if self.threads.contains_key(&named_id)
+            || self
+                .thread_queue
+                .iter()
+                .any(|a| a.conversation_id == named_id)
+        {
+            named_id
+        } else if let Some((conversation_id, takes_messages)) = self.live_turn(named_id) {
+            if !takes_messages {
+                return Err(refused.to_string());
+            }
+            conversation_id
+        } else if let Some(sd) = self.state_dir.clone() {
+            let rec = tokio::task::spawn_blocking(move || store::get_turn(&sd, named_id))
+                .await
+                .map_err(|e| format!("reading target thread #{named_id}: {e}"))?
+                .map_err(|e| format!("reading target thread #{named_id}: {e:#}"))?
+                .ok_or_else(|| format!("target thread #{named_id} not found"))?;
+            if rec.hidden || rec.lane == Lane::Restricted || turn_is_automated(&rec) {
+                return Err(refused.to_string());
+            }
+            found_in_store = true;
+            rec.conversation_id
+        } else {
+            return Err(format!("target thread #{named_id} not found"));
+        };
+        if target_conversation_id == caller_conv_id {
+            return Err("cannot send a cross-thread message to self".to_string());
         }
 
         let target_is_running = self
@@ -9311,27 +9393,18 @@ impl Conductor {
             return Ok(format!("queued message for pending thread #{target_cid}"));
         }
 
-        // Target is idle (warm or in history.db).
+        // Target is idle: warm, or in history.db, where it was looked up above.
         let target_cid = if let Some(warm) = self.threads.get(&target_conversation_id) {
             if warm.actor != Actor::Human {
                 return Err("cannot send message to automated thread".to_string());
             }
             warm.conversation_id
-        } else if let Some(sd) = self.state_dir.clone() {
-            let rec =
-                tokio::task::spawn_blocking(move || store::get_turn(&sd, target_conversation_id))
-                    .await
-                    .map_err(|e| format!("reading target thread #{target_conversation_id}: {e}"))?
-                    .map_err(|e| format!("reading target thread #{target_conversation_id}: {e:#}"))?
-                    .ok_or_else(|| format!("target thread #{target_conversation_id} not found"))?;
-            if rec.hidden || rec.lane == Lane::Restricted || turn_is_automated(&rec) {
-                return Err(
-                    "cannot send message to hidden, restricted, or automated thread".to_string(),
-                );
-            }
-            rec.conversation_id
+        } else if found_in_store {
+            target_conversation_id
         } else {
-            return Err(format!("target thread #{target_conversation_id} not found"));
+            // Nothing above lets such a target come this far: no wakeup for
+            // one whose record was not looked at.
+            return Err(format!("target thread #{named_id} not found"));
         };
 
         if !wake_if_idle {
@@ -20104,5 +20177,106 @@ done
         assert_eq!(waiting_in_thread(&conductor, cid), vec![message]);
         assert!(conductor.threads[&cid].suspended.is_some());
         assert_eq!(registered_turns(&handle), vec![turn, message]);
+    }
+
+    async fn send_note(
+        conductor: &mut Conductor,
+        from_turn: u64,
+        to: u64,
+    ) -> std::result::Result<String, String> {
+        conductor
+            .handle_thread_send_message(to, "hello".to_string(), true, Some(from_turn))
+            .await
+    }
+
+    fn notes_in_thread(conductor: &Conductor, cid: u64) -> usize {
+        conductor.threads[&cid]
+            .inbox
+            .iter()
+            .filter(|item| matches!(item, QueuedItem::Note { .. }))
+            .count()
+    }
+
+    /// The target of a thread message can be named by a turn in it. Only the
+    /// first turn of a conversation has the id of the conversation.
+    #[tokio::test]
+    async fn a_thread_message_to_a_turn_is_for_the_conversation_of_that_turn() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (sender, _sender_handles) = running_human_turn(&handle, &mut conductor).await;
+        let (target, _target_handles) = running_human_turn(&handle, &mut conductor).await;
+        let (sender_cid, target_cid) = (sender.conversation_id, target.conversation_id);
+        let refused = "cannot send message to hidden, restricted, or automated thread";
+
+        // A follow-up that waits in the thread of the target: the turn of
+        // that conversation runs, so the note waits there for its end, and
+        // no wakeup is queued beside it.
+        let waiting = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("more", Actor::Human, Some(target_cid)),
+        )
+        .await;
+        assert_eq!(waiting_in_thread(&conductor, target_cid), vec![waiting]);
+        assert_eq!(
+            send_note(&mut conductor, sender.id, waiting).await,
+            Ok(format!("queued message for running thread #{target_cid}"))
+        );
+        assert!(queued_turns(&conductor).is_empty());
+        assert_eq!(notes_in_thread(&conductor, target_cid), 1);
+
+        // An automated one is refused for what it is, although the turn that
+        // runs is a person's.
+        let automated = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Automated, Some(target_cid)),
+        )
+        .await;
+        assert_eq!(
+            send_note(&mut conductor, sender.id, automated).await,
+            Err(refused.to_string())
+        );
+        assert_eq!(notes_in_thread(&conductor, target_cid), 1);
+
+        // A turn of the sender's own conversation.
+        let own = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("mine", Actor::Human, Some(sender_cid)),
+        )
+        .await;
+        assert_eq!(
+            send_note(&mut conductor, sender.id, own).await,
+            Err("cannot send a cross-thread message to self".to_string())
+        );
+        assert_eq!(notes_in_thread(&conductor, sender_cid), 0);
+
+        // A turn that waits in the queue behind the first of a conversation
+        // that has no thread yet.
+        let first = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("first", Actor::Human, None),
+        )
+        .await;
+        let second = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("second", Actor::Human, Some(first)),
+        )
+        .await;
+        assert_eq!(queued_turns(&conductor), vec![first, second]);
+        assert_eq!(
+            send_note(&mut conductor, sender.id, second).await,
+            Ok(format!("queued message for pending thread #{first}"))
+        );
+        assert_eq!(queued_turns(&conductor), vec![first, second]);
+        assert_eq!(notes_in_thread(&conductor, first), 1);
+
+        // An id that names nothing.
+        assert_eq!(
+            send_note(&mut conductor, sender.id, second + 100).await,
+            Err(format!("target thread #{} not found", second + 100))
+        );
     }
 }

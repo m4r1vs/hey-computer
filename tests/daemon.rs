@@ -6908,6 +6908,67 @@ async fn two_messages_sent_while_the_keyring_is_locked_are_answered_one_after_th
     h.stop().await;
 }
 
+/// A thread message names its target by the id of the conversation or of a
+/// turn in it. A follow-up that runs has an id of its own, and a message
+/// sent to that id is for the thread that runs: it must not wake the
+/// conversation beside its own turn, on the session of that turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_message_to_a_turn_that_runs_waits_for_the_end_of_that_turn() {
+    // #1 is the conversation, #2 the turn in it that is held back and that
+    // the message names, #3 the conversation that sends it.
+    let script = r##"{
+      "turns": [
+        {"match": "SEED_TARGET", "steps": [{"chunk": "ready"}]},
+        {"match": "HELD_BACK", "steps": [{"wait_for": "go"}, {"chunk": "held back no more"}]},
+        {"match": "LET_IT_GO", "steps": [{"signal": "go"}, {"chunk": "ok"}]},
+        {"match": "TELL_THE_TURN", "steps": [{"mcp_threads": {
+          "tool": "send_thread_message",
+          "arguments": {
+            "conversation_id": 2,
+            "message": "NOTE_FOR_THE_TURN",
+            "wake_if_idle": true,
+            "caller_turn_id": "$TURN_ID"
+          },
+          "echo_result": true
+        }}]}
+      ],
+      "default": ["echo"]
+    }"##;
+    let h = Harness::start(script, |_| {}).await;
+    h.wait_log("new mock-1").await;
+
+    let seeded = h.ask("SEED_TARGET", true).await;
+    assert_eq!(answer(&seeded), "ready");
+    let (turn, mut turn_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("HELD_BACK", 1, false))
+            .await
+            .unwrap();
+    assert_eq!(turn, 2, "the script names the turn by this id");
+    h.wait_thread_state(turn, ThreadRunState::Running).await;
+    h.wait_log("HELD_BACK").await;
+
+    let told = h.ask("TELL_THE_TURN", true).await;
+    assert!(
+        answer(&told).contains("queued message for running thread #1"),
+        "{told:?}\n{}",
+        h.log_lines().join("\n")
+    );
+    // The thread is told when its turn has ended, and not beside it.
+    assert_eq!(h.log_count("NOTE_FOR_THE_TURN"), 0);
+    delegate_signal(&h.socket, "LET_IT_GO").await;
+    let reply = next_reply(&mut turn_client, "the turn that was held back", &h).await;
+    assert_eq!(answer(&reply), "held back no more");
+    h.wait_log("NOTE_FOR_THE_TURN").await;
+    assert_answered_in_turn_by_one_agent(&h, &["HELD_BACK", "NOTE_FOR_THE_TURN"]);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.status().await.active_threads.is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", h.status().await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
     let script = r##"{
