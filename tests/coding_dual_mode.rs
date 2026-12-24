@@ -3056,10 +3056,10 @@ async fn unattributed_coding_refused(socket: &Path) -> bool {
 
 #[tokio::test]
 async fn local_coding_is_refused_while_the_api_key_agent_starts() {
-    // The API-key agent takes three seconds to start. For that long the
-    // automated turn is neither queued nor running.
+    // The API-key agent does not finish its start before the test lets it.
+    // For that long the automated turn is neither queued nor running.
     let script = r#"{
-        "init_delay_ms_with_key": 3000,
+        "init_gate_with_key": "start-gate",
         "turns": [{"match": "SLOW_START", "steps": [{"chunk": "started late"}]}],
         "default": ["echo"]
     }"#;
@@ -3176,14 +3176,16 @@ async fn local_coding_is_refused_while_the_api_key_agent_starts() {
             ),
         }
     }
-    // Both were answered inside the window, not after it.
+    // Both were answered inside the window, which is still open.
     let status = daemon_status(&h.socket).await;
     assert!(
         in_window(&status),
         "the API-key agent finished starting before the requests were answered: {status:?}"
     );
 
-    // The turn ends, and the owner's requests pass again.
+    // The agent is let through. The turn ends, and the owner's requests pass
+    // again.
+    std::fs::write(h.dir.join("start-gate"), "").unwrap();
     let reply = auto_stream
         .next(Some(Duration::from_secs(20)))
         .await

@@ -6269,7 +6269,7 @@ async fn local_coding_passes_again_when_the_api_key_agent_cannot_start_or_open_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_coding_passes_again_after_a_cancel_while_the_api_key_agent_starts() {
     let script = r##"{
-      "init_delay_ms_with_key": 1500,
+      "init_gate_with_key": "start-gate",
       "default": ["echo"]
     }"##;
     let h = Harness::start(script, with_proxy).await;
@@ -6290,6 +6290,13 @@ async fn local_coding_passes_again_after_a_cancel_while_the_api_key_agent_starts
     assert!(refusal.contains(&format!("#{id}")), "{refusal}");
 
     h.cancel_turn(id).await;
+    // The start is not over, so neither is the turn.
+    let refusal = h
+        .coding_refusal()
+        .await
+        .expect("refused until the start ends");
+    assert!(refusal.contains(&format!("#{id}")), "{refusal}");
+    std::fs::write(h.dir.join("start-gate"), "").unwrap();
     let reply = client.next(Some(Duration::from_secs(15))).await.unwrap();
     assert_eq!(failure(&reply).0, FailReason::Cancelled);
     assert_eq!(h.coding_refusal().await, None);

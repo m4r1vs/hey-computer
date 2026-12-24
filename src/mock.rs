@@ -52,6 +52,10 @@ pub struct Script {
     /// Like `init_delay_ms`, only for a mock started with `GEMINI_API_KEY`
     /// (an API-key agent slow to start beside a quick OAuth one).
     pub init_delay_ms_with_key: u64,
+    /// Answer `initialize` of a mock started with `GEMINI_API_KEY` only once
+    /// a file of this name exists beside the script. The start then lasts
+    /// until the test ends it, where a delay is a race against the clock.
+    pub init_gate_with_key: Option<String>,
     /// Fail `initialize` with this message.
     pub init_error: Option<String>,
     /// Fail every `session/new` with this message, as an expired login does.
@@ -268,6 +272,8 @@ impl Identity {
 struct Mock {
     identity: Identity,
     script: Script,
+    /// `Script::init_gate_with_key` as a path, for a mock it applies to.
+    init_gate: Option<PathBuf>,
     log: Logger,
     out: mpsc::UnboundedSender<String>,
     state: Mutex<State>,
@@ -276,6 +282,7 @@ struct Mock {
 }
 
 pub async fn run(script: &Path, log: Option<PathBuf>, identity: Identity) -> Result<()> {
+    let script_dir = script.parent().map(Path::to_path_buf).unwrap_or_default();
     let text =
         std::fs::read_to_string(script).with_context(|| format!("reading {}", script.display()))?;
     let script: Script =
@@ -294,9 +301,15 @@ pub async fn run(script: &Path, log: Option<PathBuf>, identity: Identity) -> Res
         }
     });
 
+    let init_gate = script
+        .init_gate_with_key
+        .as_ref()
+        .filter(|_| identity.key)
+        .map(|name| script_dir.join(name));
     let mock = Arc::new(Mock {
         identity,
         script,
+        init_gate,
         log: Logger(log),
         out,
         state: Mutex::new(State::default()),
@@ -394,6 +407,11 @@ impl Mock {
                 let id = id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
+                    if let Some(gate) = &self.init_gate {
+                        while !gate.exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
                     let capabilities = if self.script.advertise_system_prompt_append {
                         json!({
                             "loadSession": false,
