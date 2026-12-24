@@ -1008,8 +1008,11 @@ pub enum HostsArgumentCheck {
     Enforce,
 }
 
-/// The stage in force. A constant and no configuration key: it is a step of
-/// a rollout, and nothing a deployment should be able to turn back.
+/// The stage in force. A constant, and neither a configuration key nor a
+/// value that anything can set while the daemon runs: it is a step of a
+/// rollout, and nothing a deployment should be able to turn back. The stage
+/// that is not in force is tested through [`Handle::authorize_host_call`],
+/// which takes it as an argument.
 pub const HOSTS_ARGUMENT_CHECK: HostsArgumentCheck = HostsArgumentCheck::LogOnly;
 
 /// What the agent has said of the arguments of a call in flight. The last
@@ -1626,9 +1629,6 @@ struct Shared {
     /// auth turn tables change, so `Handle::authorize_host_rpc` can bridge
     /// transient MCP-before-ACP IPC ordering races without polling.
     hosts_inflight_notify: Arc<Notify>,
-    /// The stage of the comparison of arguments, [`HOSTS_ARGUMENT_CHECK`]
-    /// unless a test set another.
-    hosts_argument_check: HostsArgumentCheck,
     /// Total running and `waiting_coding` threads (including hidden) per
     /// conductor for active-work lockfile maintenance.
     human_running_all: usize,
@@ -3465,27 +3465,14 @@ impl Handle {
         caller_turn_id: Option<u64>,
         request: Option<&HostsCallKey>,
     ) -> std::result::Result<NodeExecAuth, HostAuthDenied> {
-        let check = self
-            .shared
-            .lock()
-            .map_or(HOSTS_ARGUMENT_CHECK, |shared| shared.hosts_argument_check);
         self.authorize_host_call(
             tool_name,
             caller_turn_id,
             request,
             HOST_RPC_ACP_RACE_GRACE,
-            check,
+            HOSTS_ARGUMENT_CHECK,
         )
         .await
-    }
-
-    /// For tests of the stage that is not in force: the stage is
-    /// [`HOSTS_ARGUMENT_CHECK`], a constant on purpose.
-    #[doc(hidden)]
-    pub fn set_hosts_argument_check(&self, check: HostsArgumentCheck) {
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.hosts_argument_check = check;
-        }
     }
 
     /// Return the server-authenticated `origin_device_id` recorded for `turn_id`, if any.
@@ -3844,7 +3831,6 @@ pub fn spawn_with_full_deps(
         human_host_auth: Vec::new(),
         automated_host_auth: Vec::new(),
         hosts_inflight_notify: Arc::clone(&hosts_inflight_notify),
-        hosts_argument_check: HOSTS_ARGUMENT_CHECK,
         human_running_all: 0,
         automated_running_all: 0,
         human_suspended: 0,
@@ -15148,7 +15134,6 @@ mod tests {
             human_host_auth: Vec::new(),
             automated_host_auth: Vec::new(),
             hosts_inflight_notify: Arc::new(Notify::new()),
-            hosts_argument_check: HOSTS_ARGUMENT_CHECK,
             human_running_all: 0,
             automated_running_all: 0,
             human_suspended: 0,
@@ -19472,11 +19457,7 @@ done
             denied.waited
         );
 
-        // The stage in force is the constant, until a test says otherwise.
-        assert_eq!(
-            rig.handle.shared.lock().unwrap().hosts_argument_check,
-            HOSTS_ARGUMENT_CHECK
-        );
+        // What the daemon calls has the stage of the constant.
         for id in ["tc-2", "tc-3"] {
             announce(
                 &running,
@@ -19485,24 +19466,19 @@ done
                 Some(exec_arguments("echo real", Some(590))),
             );
         }
-        rig.handle
-            .set_hosts_argument_check(HostsArgumentCheck::Enforce);
         let forged = exec_request("echo forged", Some(590));
-        let denied = rig
+        let in_force = rig
             .handle
             .authorize_host_rpc("host_exec", Some(590), Some(&forged))
-            .await
-            .expect_err("enforced");
-        assert_eq!(denied.reason, HostAuthRefusal::ArgsMismatch);
-        assert!(denied.message.contains("call with these arguments"));
-        rig.handle
-            .set_hosts_argument_check(HostsArgumentCheck::LogOnly);
-        assert!(
-            rig.handle
-                .authorize_host_rpc("host_exec", Some(590), Some(&forged))
-                .await
-                .is_ok()
-        );
+            .await;
+        match HOSTS_ARGUMENT_CHECK {
+            HostsArgumentCheck::LogOnly => assert!(in_force.is_ok()),
+            HostsArgumentCheck::Enforce => {
+                let denied = in_force.expect_err("no call announced this");
+                assert_eq!(denied.reason, HostAuthRefusal::ArgsMismatch);
+                assert!(denied.message.contains("call with these arguments"));
+            }
+        }
     }
 
     #[tokio::test]
