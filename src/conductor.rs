@@ -12612,7 +12612,7 @@ impl TurnOutput {
             let text = self.current_segment.trim_end().len();
             self.current_segment.truncate(text);
         }
-        if !self.current_segment.is_empty() {
+        if !self.segment_flushed && !self.current_segment.is_empty() {
             strip_leading_wait_sentinels(&mut self.current_segment);
             strip_trailing_wait_sentinels(&mut self.current_segment);
         }
@@ -13711,7 +13711,10 @@ async fn turn(
     {
         out.take_wait_token();
         let mut said_token = out.said_wait_token;
-        if !out.current_segment.is_empty() {
+        // The end of a text that went out has lost its token by now, if it
+        // ended with one. A token line that is still in it has text after
+        // it, and is prose.
+        if !out.segment_flushed && !out.current_segment.is_empty() {
             said_token |= strip_leading_wait_sentinels(&mut out.current_segment);
             said_token |= strip_trailing_wait_sentinels(&mut out.current_segment);
         }
@@ -16752,6 +16755,18 @@ done
             assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
             out.push_chunk("e go on.", &ctx);
             assert_eq!(sent_chunks(&mut rx), ["\nWAIT_HOST\nWe go on."]);
+
+            // So does one that the prompt ends in: the token is not the
+            // last the model said.
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            out.push_chunk("\nWAIT_HOST", &ctx);
+            out.push_chunk("\nW", &ctx);
+            assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+            assert!(!out.take_wait_token());
+            out.finalize(false, false, &ctx);
+            assert_eq!(sent_chunks(&mut rx), ["\nWAIT_HOST\nW"]);
+            assert_eq!(out.answer, format!("{STREAMED_TEXT}\nWAIT_HOST\nW"));
         }
     }
 

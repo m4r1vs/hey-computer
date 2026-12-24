@@ -6493,6 +6493,38 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
     rig.stop().await;
 }
 
+/// The token and then one more line that is none, at the end of a step. Both
+/// lines were held back, since the second could have become the other token.
+/// The token is not the last the model said, so the two lines are text: the
+/// turn has answered, and does not wait.
+#[tokio::test]
+async fn a_token_with_a_line_after_it_ends_the_turn_as_text() {
+    let plan = long_text("my plan");
+    let rig = HostAskRig::start(
+        vec![serde_json::json!({
+            "match": "one more line",
+            "steps": [
+                host_ask_step("task slow", serde_json::json!({ "max_wait_secs": 0 }), false),
+                {"chunk": plan},
+                {"chunk": "\nWAIT_HOST"},
+                {"chunk": "\nW"}
+            ]
+        })],
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("one more line").await;
+    let seen = turn_end(&mut client).await;
+    let text = format!("{plan}\nWAIT_HOST\nW");
+    assert_eq!(seen.answer(), format!("{text}\n\n{TASK_CANCELLED}"));
+    assert_eq!(seen.shown, text);
+    let task_id = rig.started_task(turn_id).await;
+    rig.wait_cancelled_on_node(&task_id).await;
+
+    rig.stop().await;
+}
+
 /// A text that ends with a code block, and then the token. The line that
 /// closes the block looks like the beginning of a token in a block of its
 /// own, and is the end of the text all the same: the turn waits, and the
