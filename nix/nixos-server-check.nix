@@ -545,6 +545,13 @@ in
       nativeBuildInputs = [pkgs.jq] ++ lib.optionals testSigning [pkgs.apksigner pkgs.openssl];
     } ''
       set -euo pipefail
+      # `set -e` ignores a failing `! command`.
+      refuse() {
+        if "$@"; then
+          echo "must fail: $*" >&2
+          exit 1
+        fi
+      }
       hc=${lib.getExe package}
 
       # Default server package is headless: provides hey-computer and hc-sandbox-runner without desktop viewer.
@@ -553,10 +560,10 @@ in
       test ! -e ${package}/bin/hey-computer-viewer
 
       # Rendered systemd units contain zero %U specifiers.
-      ! grep -q '%U' ${pinnedKeyringUnit}
-      ! grep -q '%U' ${pinnedMainUnit}
-      ! grep -q '%U' ${unpinnedKeyringUnit}
-      ! grep -q '%U' ${unpinnedMainUnit}
+      refuse grep -q '%U' ${pinnedKeyringUnit}
+      refuse grep -q '%U' ${pinnedMainUnit}
+      refuse grep -q '%U' ${unpinnedKeyringUnit}
+      refuse grep -q '%U' ${unpinnedMainUnit}
 
       # Unpinned ExecStart wrappers resolve runtime UID via id -u and exec cleanly.
       grep -q 'id -u' ${unpinnedKeyringSvc.serviceConfig.ExecStart}
@@ -589,19 +596,11 @@ in
       sed "s|/var/lib/hey-computer/state|$TMPDIR/state|g" ${configFile} > "$TMPDIR/server.toml"
       $hc --config "$TMPDIR/server.toml" server init-pki --export-ca "$TMPDIR/public-ca/ca.crt" > /dev/null
       grep -q 'BEGIN CERTIFICATE' "$TMPDIR/public-ca/ca.crt"
-      ! grep -q 'PRIVATE KEY' "$TMPDIR/public-ca/ca.crt"
+      refuse grep -q 'PRIVATE KEY' "$TMPDIR/public-ca/ca.crt"
 
       # Android reads the fingerprint in upper case with colons.
       jq -e '.[0].target.sha256_cert_fingerprints == ["${lib.concatStringsSep ":" (lib.genList (_: "A1") 32)}"]' \
         ${dashVhost.locations."= /.well-known/assetlinks.json".alias} > /dev/null
-
-      # `set -e` ignores a failing `! command`.
-      refuse() {
-        if "$@"; then
-          echo "must fail: $*" >&2
-          exit 1
-        fi
-      }
 
       # The download page has no script and loads nothing from elsewhere.
       refuse grep -qiE '<script|https?:|url\(|[[:space:]]on[a-z]+=' ${./pair.html}

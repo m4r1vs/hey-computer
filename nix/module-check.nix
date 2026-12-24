@@ -989,6 +989,13 @@
 in
   assert evaluated;
     pkgs.runCommand "hey-computer-module-check" {} ''
+      # `set -e` ignores a failing `! command`.
+      refuse() {
+        if "$@"; then
+          echo "must fail: $*" >&2
+          exit 1
+        fi
+      }
       set -euo pipefail
       hc=${lib.getExe package}
       test -x "${package}/bin/hey-computer-viewer" || { echo "missing hey-computer-viewer binary" >&2; exit 1; }
@@ -1035,7 +1042,7 @@ in
       test -f "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md" || { echo "missing restricted-enrich-workspace AGENTS.md" >&2; exit 1; }
       grep -q "hey-computer-bridge" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
       grep -q "run_command" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
-      ! grep -q "Personal desktop assistant" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
+      refuse grep -q "Personal desktop assistant" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
       grep -q "Alice's Notes" $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
       grep -q "Prefer metric units." $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
       grep -q "report the failure plainly" $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
@@ -1073,7 +1080,7 @@ in
       test -n "$agent_path"
       grep -qx 'Environment=TMUX_TMPDIR=%t' ${secureTmuxUnit}
       test -n "$(sed -n 's/^Environment=PATH=//p' ${secureTmuxUnit})"
-      ! grep -q 'XDG_RUNTIME_DIR' ${secureTmuxUnit}
+      refuse grep -q 'XDG_RUNTIME_DIR' ${secureTmuxUnit}
 
       # The agent's PATH: the shim first, then openhue, agy, bridge, the extras and the basics.
       PATH=$agent_path
