@@ -18444,4 +18444,30 @@ done
         assert_eq!(queued_turns(&conductor), vec![later]);
         assert!(marked_as_cancelled(&handle).is_empty());
     }
+
+    #[tokio::test]
+    async fn the_mark_stays_for_a_turn_that_the_other_conductor_holds() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+
+        // The turn is registered in `Shared`, which both conductors use, and
+        // this conductor has neither a thread nor a queued turn of it: what
+        // it sees of a turn that the other conductor runs.
+        let turn = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Human, None),
+        )
+        .await;
+        let held_elsewhere = conductor.thread_queue.pop_front().unwrap();
+        assert!(conductor.threads.is_empty());
+
+        handle.cancel(Some(turn), FailReason::Cancelled);
+        conductor.evict_cancelled_queued();
+        assert_eq!(marked_as_cancelled(&handle), vec![turn]);
+
+        // Once that turn has ended, nothing is left that the mark is for.
+        end(&mut conductor, held_elsewhere);
+        conductor.evict_cancelled_queued();
+        assert!(marked_as_cancelled(&handle).is_empty());
+    }
 }
