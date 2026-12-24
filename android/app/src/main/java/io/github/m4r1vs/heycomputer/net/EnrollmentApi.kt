@@ -7,6 +7,7 @@ import io.github.m4r1vs.heycomputer.wire.EnrollResponse
 import io.github.m4r1vs.heycomputer.wire.InboundJson
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
@@ -185,6 +186,9 @@ class EnrollmentApi(
     private suspend fun executeRaw(client: OkHttpClient, request: Request): RawResponse =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
+            // The mTLS client has no read timeout, for the WebSocket's sake. Without a limit here a
+            // silent server would hold up an enrollment or a renewal for ever.
+            call.timeout().timeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -235,6 +239,7 @@ class EnrollmentApi(
         if (message.isBlank()) "" else " $message"
 
     private companion object {
+        const val CALL_TIMEOUT_SECONDS = 45L
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

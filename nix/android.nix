@@ -191,7 +191,8 @@
     gradleBuildTask = "assembleDebug";
     gradleCheckTask = "testDebugUnitTest";
     doCheck = true;
-    gradleUpdateTask = "${finalAttrs.gradleBuildTask} ${finalAttrs.gradleCheckTask}";
+    # `deps.json` serves the release build as well.
+    gradleUpdateTask = "assembleDebug assembleRelease ${finalAttrs.gradleCheckTask}";
 
     env = {
       JAVA_HOME = "${jdk}";
@@ -244,6 +245,26 @@
       ];
     };
   });
+
+  # The APK for a phone that belongs to one server: its `https://<appLinkHost>/pair` links open the
+  # app. Unsigned, because the key is not Nix's business. `apk` runs the unit tests.
+  mkRelease = appLinkHost:
+  # Android compares the host of a link case-sensitively and without its port.
+    assert lib.assertMsg (builtins.match "[a-z0-9-]+(\\.[a-z0-9-]+)+" appLinkHost != null)
+    "mkAndroidRelease: appLinkHost must be a lower-case host name without scheme, port or path, not '${appLinkHost}'";
+      apk.overrideAttrs (old: {
+        pname = "hey-computer-android-release";
+        gradleBuildTask = "assembleRelease";
+        gradleFlags = old.gradleFlags ++ ["-PhcAppLinkHost=${appLinkHost}"];
+        doCheck = false;
+        installPhase = ''
+          runHook preInstall
+          install -Dm644 app/build/outputs/apk/release/app-release-unsigned.apk "$out/hey-computer-release-unsigned.apk"
+          runHook postInstall
+        '';
+        # A server that serves this APK must not receive the SDK with it.
+        allowedReferences = [];
+      });
 
   normalizeAndroidHome = ''
     if [ -z "''${ANDROID_USER_HOME:-}" ]; then
@@ -563,5 +584,5 @@
     '';
   };
 in {
-  inherit apk jniLibs avdCreate emulator keystoreInit sign install devShell;
+  inherit apk mkRelease jniLibs avdCreate emulator keystoreInit sign install devShell;
 }

@@ -59,7 +59,9 @@ class MtlsHttpClientProvider(
         for (key in keysToRemove) {
             val client = mtlsClients.remove(key) ?: continue
             client.dispatcher.cancelAll()
-            client.connectionPool.evictAll()
+            // Closing a TLS connection writes to it, which Android refuses on the main thread by
+            // throwing. The callers are there, halfway through replacing a key.
+            client.dispatcher.executorService.execute { client.connectionPool.evictAll() }
         }
     }
 }

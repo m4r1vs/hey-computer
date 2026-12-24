@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -33,9 +34,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SettingsVoice
@@ -129,6 +133,7 @@ fun SetupScreen(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
+    onPairingCode: (String) -> Unit,
     haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val context = LocalContext.current
@@ -136,10 +141,11 @@ fun SetupScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     var dashboardUrl by remember { mutableStateOf(enrollmentState.dashboardBaseUrl) }
-    var apiUrl by remember { mutableStateOf(enrollmentState.apiBaseUrl) }
-    var apiUrlManuallyEdited by remember { mutableStateOf(enrollmentState.apiBaseUrl.isNotBlank()) }
+    var apiUrl by remember { mutableStateOf(customApiUrl(enrollmentState)) }
     var token by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
+    var showManualEntry by remember { mutableStateOf(false) }
+    var scannerUnavailable by remember { mutableStateOf(false) }
 
     var isEnrolling by remember { mutableStateOf(false) }
     var enrollError by remember { mutableStateOf<String?>(null) }
@@ -159,12 +165,10 @@ fun SetupScreen(
         preferredLocaleInput = enrollmentState.preferredLanguageTag
     }
     LaunchedEffect(enrollmentState.dashboardBaseUrl, enrollmentState.apiBaseUrl) {
-        if (dashboardUrl.isBlank() && enrollmentState.dashboardBaseUrl.isNotBlank()) {
+        // Together, so that an API URL never stays behind for another server's dashboard.
+        if (enrollmentState.dashboardBaseUrl.isNotBlank()) {
             dashboardUrl = enrollmentState.dashboardBaseUrl
-        }
-        if (apiUrl.isBlank() && enrollmentState.apiBaseUrl.isNotBlank()) {
-            apiUrl = enrollmentState.apiBaseUrl
-            apiUrlManuallyEdited = true
+            apiUrl = customApiUrl(enrollmentState)
         }
     }
 
@@ -172,6 +176,18 @@ fun SetupScreen(
     var downloadProgress by remember { mutableStateOf<Int?>(null) }
     var downloadStatusText by remember { mutableStateOf<String?>(null) }
     var downloadIsError by remember { mutableStateOf(false) }
+
+    val startScan: () -> Unit = {
+        scannerUnavailable = false
+        scanQrCode(
+            context = context,
+            onText = onPairingCode,
+            onUnavailable = {
+                scannerUnavailable = true
+                showManualEntry = true
+            },
+        )
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -239,116 +255,155 @@ fun SetupScreen(
                             )
                         } else {
                             Text(
+                                text = "Create an enrollment for this phone in the server's dashboard and scan its QR code.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        Button(
+                            onClick = startScan,
+                            enabled = !isEnrolling,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Scan QR code")
+                        }
+
+                        if (scannerUnavailable) {
+                            StatusBanner(
+                                text = "The QR code scanner is not ready on this phone; try again in a moment or enter the details below.",
+                                isError = true,
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { showManualEntry = !showManualEntry },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Enter manually")
+                            Icon(
+                                imageVector = if (showManualEntry) {
+                                    Icons.Rounded.ExpandLess
+                                } else {
+                                    Icons.Rounded.ExpandMore
+                                },
+                                contentDescription = if (showManualEntry) "Hide fields" else "Show fields",
+                            )
+                        }
+
+                        if (showManualEntry) {
+                            Text(
                                 text = "Mint a single-use mobile token on your server with:\nhey-computer server enroll-token --name \"S24 Ultra\" --role mobile",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        }
 
-                        OutlinedTextField(
-                            value = dashboardUrl,
-                            onValueChange = { newValue ->
-                                dashboardUrl = newValue
-                                if (!apiUrlManuallyEdited) {
-                                    apiUrl = UrlNormalizer.suggestApiUrl(newValue)
-                                }
-                                enrollError = null
-                            },
-                            label = { Text("Dashboard URL") },
-                            placeholder = { Text("https://hc.example.com") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                            OutlinedTextField(
+                                value = dashboardUrl,
+                                onValueChange = { newValue ->
+                                    dashboardUrl = newValue
+                                    enrollError = null
+                                },
+                                label = { Text("Dashboard URL") },
+                                placeholder = { Text("https://hc.example.com") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
 
-                        OutlinedTextField(
-                            value = apiUrl,
-                            onValueChange = { newValue ->
-                                apiUrl = newValue
-                                apiUrlManuallyEdited = newValue.isNotBlank()
-                                enrollError = null
-                            },
-                            label = { Text("API URL") },
-                            placeholder = { Text("https://api.hc.example.com") },
-                            supportingText = {
-                                Text("Auto-suggested from Dashboard URL unless edited.")
-                            },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                            OutlinedTextField(
+                                value = apiUrl,
+                                onValueChange = { newValue ->
+                                    apiUrl = newValue
+                                    enrollError = null
+                                },
+                                label = { Text("API URL (optional)") },
+                                placeholder = { Text("https://api.hc.example.com") },
+                                supportingText = {
+                                    Text("Leave empty to use api.<dashboard host>.")
+                                },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
 
-                        OutlinedTextField(
-                            value = token,
-                            onValueChange = {
-                                token = it
-                                enrollError = null
-                            },
-                            label = { Text("Enrollment Token (single-use)") },
-                            singleLine = true,
-                            visualTransformation = if (showToken) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { showToken = !showToken }) {
-                                    Icon(
-                                        imageVector = if (showToken) {
-                                            Icons.Rounded.VisibilityOff
-                                        } else {
-                                            Icons.Rounded.Visibility
-                                        },
-                                        contentDescription = if (showToken) "Hide token" else "Show token",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        if (enrollError != null) {
-                            StatusBanner(text = enrollError!!, isError = true)
-                        }
-
-                        Button(
-                            onClick = {
-                                isEnrolling = true
-                                enrollError = null
-                                testResult = null
-                                renewResult = null
-                                scope.launch {
-                                    val result = repository.enroll(
-                                        dashboardUrl = dashboardUrl,
-                                        apiUrl = apiUrl,
-                                        token = token,
-                                    )
-                                    isEnrolling = false
-                                    result.onSuccess {
-                                        token = ""
-                                        testResult = "Enrolled as ${it.name} (${it.role.name.lowercase(Locale.ROOT)})."
-                                        testIsError = false
-                                        onRefreshReadiness()
-                                    }.onFailure { error ->
-                                        enrollError = error.message ?: "Enrollment failed"
+                            OutlinedTextField(
+                                value = token,
+                                onValueChange = {
+                                    token = it
+                                    enrollError = null
+                                },
+                                label = { Text("Enrollment Token (single-use)") },
+                                singleLine = true,
+                                visualTransformation = if (showToken) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { showToken = !showToken }) {
+                                        Icon(
+                                            imageVector = if (showToken) {
+                                                Icons.Rounded.VisibilityOff
+                                            } else {
+                                                Icons.Rounded.Visibility
+                                            },
+                                            contentDescription = if (showToken) "Hide token" else "Show token",
+                                        )
                                     }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            if (enrollError != null) {
+                                StatusBanner(text = enrollError!!, isError = true)
+                            }
+
+                            Button(
+                                onClick = {
+                                    isEnrolling = true
+                                    enrollError = null
+                                    testResult = null
+                                    renewResult = null
+                                    scope.launch {
+                                        val result = repository.enroll(
+                                            dashboardUrl = dashboardUrl,
+                                            apiUrl = apiUrl,
+                                            token = token,
+                                        )
+                                        isEnrolling = false
+                                        result.onSuccess {
+                                            token = ""
+                                            testResult = "Enrolled as ${it.name} (${it.role.name.lowercase(Locale.ROOT)})."
+                                            testIsError = false
+                                            onRefreshReadiness()
+                                        }.onFailure { error ->
+                                            enrollError = error.message ?: "Enrollment failed"
+                                        }
+                                    }
+                                },
+                                enabled = !isEnrolling &&
+                                    dashboardUrl.isNotBlank() &&
+                                    token.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (isEnrolling) {
+                                    CircularWavyProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text("Enrolling…")
+                                } else {
+                                    Text("Enroll Device")
                                 }
-                            },
-                            enabled = !isEnrolling &&
-                                dashboardUrl.isNotBlank() &&
-                                apiUrl.isNotBlank() &&
-                                token.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            if (isEnrolling) {
-                                CircularWavyProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text("Enrolling…")
-                            } else {
-                                Text("Enroll Device")
                             }
                         }
                     } else {
@@ -399,6 +454,12 @@ fun SetupScreen(
                         }
                         if (renewResult != null) {
                             StatusBanner(text = renewResult!!, isError = renewIsError)
+                        }
+                        if (scannerUnavailable) {
+                            StatusBanner(
+                                text = "The QR code scanner is not ready on this phone; try again in a moment.",
+                                isError = true,
+                            )
                         }
 
                         FlowRow(
@@ -464,6 +525,10 @@ fun SetupScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                 }
                                 Text("Renew Cert Now")
+                            }
+
+                            FilledTonalButton(onClick = startScan) {
+                                Text("Scan QR code")
                             }
 
                             OutlinedButton(
@@ -888,6 +953,8 @@ fun SetupScreen(
                         }
                     }
 
+                    val installedFromFile = remember { isInstalledFromFile(context) }
+
                     // 1. Clock & Alarms
                     ReadinessItem(
                         icon = Icons.Rounded.Alarm,
@@ -910,13 +977,16 @@ fun SetupScreen(
                             "Off — needed for Stopwatch & UI automation"
                         },
                         state = if (permissionsStatus.accessibilityEnabled) CheckState.OK else CheckState.PENDING,
-                        detail = "Tip: installing with nix run .#android-install avoids Android Restricted Settings.",
+                        detail = RESTRICTED_SETTINGS_HELP.takeIf {
+                            installedFromFile && !permissionsStatus.accessibilityEnabled
+                        },
                         action = {
-                            FilledTonalButton(
-                                onClick = { openSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
-                            ) {
-                                Text("Open Settings")
-                            }
+                            RestrictedSettingActions(
+                                showAppInfo = installedFromFile && !permissionsStatus.accessibilityEnabled,
+                                onOpenSettings = {
+                                    openSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                },
+                            )
                         },
                     )
 
@@ -930,14 +1000,16 @@ fun SetupScreen(
                             "Off — needed for notifications & media control"
                         },
                         state = if (permissionsStatus.notificationListenerEnabled) CheckState.OK else CheckState.PENDING,
+                        detail = RESTRICTED_SETTINGS_HELP.takeIf {
+                            installedFromFile && !permissionsStatus.notificationListenerEnabled
+                        },
                         action = {
-                            FilledTonalButton(
-                                onClick = {
+                            RestrictedSettingActions(
+                                showAppInfo = installedFromFile && !permissionsStatus.notificationListenerEnabled,
+                                onOpenSettings = {
                                     openSettingsAction(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                                 },
-                            ) {
-                                Text("Open Settings")
-                            }
+                            )
                         },
                     )
 
@@ -1022,7 +1094,6 @@ fun SetupScreen(
                             repository.unenroll()
                             testResult = null
                             renewResult = null
-                            apiUrlManuallyEdited = false
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1041,6 +1112,10 @@ fun SetupScreen(
         )
     }
 }
+
+/** The API URL to show for editing: empty when it is the one derived from the dashboard's. */
+private fun customApiUrl(state: EnrollmentState): String =
+    state.apiBaseUrl.takeIf { it != UrlNormalizer.suggestApiUrl(state.dashboardBaseUrl) }.orEmpty()
 
 private enum class CheckState { OK, WARN, PENDING }
 
@@ -1236,6 +1311,22 @@ private fun ReadinessItem(
     }
 }
 
+/** For the two settings that Android restricts in an app installed from a file. */
+@Composable
+private fun RestrictedSettingActions(showAppInfo: Boolean, onOpenSettings: () -> Unit) {
+    val context = LocalContext.current
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showAppInfo) {
+            OutlinedButton(onClick = { openAppInfo(context) }) {
+                Text("App info")
+            }
+        }
+        FilledTonalButton(onClick = onOpenSettings) {
+            Text("Open Settings")
+        }
+    }
+}
+
 @Composable
 private fun KeyValueRow(
     label: String,
@@ -1424,9 +1515,28 @@ private fun openNotificationPromotionSettings(context: Context) {
     }
 }
 
+// Android offers "Allow restricted settings" only after it has refused the switch once.
+private const val RESTRICTED_SETTINGS_HELP =
+    "Installed from a file, so Android restricts this setting. If the switch is refused, go to " +
+        "Settings → Apps → Hey Computer → ⋮ → Allow restricted settings, then try again."
+
+private fun isInstalledFromFile(context: Context): Boolean {
+    val source = context.packageManager.getInstallSourceInfo(context.packageName).packageSource
+    return source == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE ||
+        source == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE
+}
+
 private fun openWriteSettings(context: Context) {
+    openAppSettings(context, Settings.ACTION_MANAGE_WRITE_SETTINGS)
+}
+
+private fun openAppInfo(context: Context) {
+    openAppSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+}
+
+private fun openAppSettings(context: Context, action: String) {
     val intent = Intent(
-        Settings.ACTION_MANAGE_WRITE_SETTINGS,
+        action,
         Uri.parse("package:${context.packageName}"),
     ).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

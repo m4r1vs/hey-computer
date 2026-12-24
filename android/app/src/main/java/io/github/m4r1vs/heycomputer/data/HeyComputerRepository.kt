@@ -21,6 +21,7 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 data class ActiveTurnSnapshot(
     val turnId: Long? = null,
@@ -74,6 +76,7 @@ interface HeyComputerBackend {
 
     suspend fun fetchStatus(): Result<Reply.Status>
 
+    /** A blank [apiUrl] is derived from [dashboardUrl]. */
     suspend fun enroll(dashboardUrl: String, apiUrl: String, token: String): Result<DeviceRecord>
 
     suspend fun verifyConnection(): Result<DeviceRecord>
@@ -360,14 +363,26 @@ class HeyComputerRepository(
     ): Result<DeviceRecord> {
         val normDash = UrlNormalizer.normalizeBaseUrl(dashboardUrl)
             .getOrElse { return Result.failure(it) }
-        val normApi = UrlNormalizer.normalizeBaseUrl(apiUrl)
+        val normApi = UrlNormalizer.normalizeBaseUrl(apiUrl.ifBlank { UrlNormalizer.suggestApiUrl(normDash) })
             .getOrElse { return Result.failure(it) }
         val trimmedToken = token.trim()
         if (trimmedToken.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enrollment token cannot be empty"))
         }
+        // A renewal that finished later would write the old server's certificate over the new
+        // enrollment.
+        return renewMutex.withLock { enrollWithNewKey(normDash, normApi, trimmedToken) }
+    }
 
-        val previousAlias = store.state.value.activeKeyAlias
+    /**
+     * Nothing is stored before the server has accepted the new certificate, so a failure at any point
+     * leaves an existing enrollment as it was.
+     */
+    private suspend fun enrollWithNewKey(
+        dashboardUrl: String,
+        apiUrl: String,
+        token: String,
+    ): Result<DeviceRecord> {
         val staging = try {
             keyProvider.generateStagingKeyPair()
         } catch (e: Throwable) {
@@ -378,62 +393,64 @@ class HeyComputerRepository(
         try {
             val csrPem = keyProvider.buildCsrPem(staging.alias)
             val response = enrollmentApi.enroll(
-                dashboardBaseUrl = normDash,
+                dashboardBaseUrl = dashboardUrl,
                 request = EnrollRequest(
-                    token = trimmedToken,
+                    token = token,
                     csrPem = csrPem,
                     platform = "android",
                 ),
-            ).getOrElse { error ->
-                safeDeleteKey(staging.alias)
-                return Result.failure(error)
-            }
-
-            store.saveEnrollment(
-                dashboardBaseUrl = normDash,
-                apiBaseUrl = normApi,
-                deviceId = response.deviceId,
-                deviceName = deviceModel,
-                activeKeyAlias = staging.alias,
-                certPem = response.certPem,
-                caCertPem = response.caCertPem,
-                caFingerprint = response.caFingerprint,
-                expiresAtMs = response.expiresAtMs,
-            )
-            saved = true
+            ).getOrElse { return Result.failure(it) }
 
             val client = httpClientProvider.mtlsClientFor(staging.alias, response.certPem)
-            return when (val whoamiResult = enrollmentApi.whoami(normApi, client)) {
-                is ApiResult.Success -> {
-                    val record = whoamiResult.value
-                    if (record.name.isNotBlank()) {
-                        store.updateDeviceName(record.name)
-                    }
-                    wsClient.reconnectWith(UrlNormalizer.deriveWsUrl(normApi), client)
-                    if (previousAlias.isNotBlank() && previousAlias != staging.alias) {
-                        httpClientProvider.evictMtlsClient(previousAlias)
-                        safeDeleteKey(previousAlias)
-                    }
-                    nextRenewAllowedAtMs = 0L
-                    Result.success(record)
-                }
-
-                is ApiResult.Revoked -> {
-                    handleRevocation()
-                    Result.failure(DeviceRevokedException(whoamiResult.message))
-                }
-
-                is ApiResult.Unauthorized -> Result.failure(IOException(whoamiResult.message))
-                is ApiResult.Failure -> Result.failure(IOException(whoamiResult.message))
+            val record = when (val whoami = enrollmentApi.whoami(apiUrl, client)) {
+                is ApiResult.Success -> whoami.value
+                is ApiResult.Revoked -> return enrollmentNotConfirmed(apiUrl, whoami.message)
+                is ApiResult.Unauthorized -> return enrollmentNotConfirmed(apiUrl, whoami.message)
+                is ApiResult.Failure -> return enrollmentNotConfirmed(apiUrl, whoami.message)
             }
+
+            // A cancellation between these steps could leave settings that name a deleted key.
+            withContext(NonCancellable) {
+                val previousAlias = store.state.value.activeKeyAlias
+                store.saveEnrollment(
+                    dashboardBaseUrl = dashboardUrl,
+                    apiBaseUrl = apiUrl,
+                    deviceId = response.deviceId,
+                    deviceName = record.name.ifBlank { deviceModel },
+                    activeKeyAlias = staging.alias,
+                    certPem = response.certPem,
+                    caCertPem = response.caCertPem,
+                    caFingerprint = response.caFingerprint,
+                    expiresAtMs = response.expiresAtMs,
+                )
+                saved = true
+                // Nothing asked of the previous server may still be sent to this one.
+                clearActiveTurn()
+                wsClient.stop()
+                wsClient.reconnectWith(UrlNormalizer.deriveWsUrl(apiUrl), client)
+                if (previousAlias.isNotBlank()) {
+                    httpClientProvider.evictMtlsClient(previousAlias)
+                    safeDeleteKey(previousAlias)
+                }
+                nextRenewAllowedAtMs = 0L
+            }
+            return Result.success(record)
         } catch (e: CancellationException) {
-            if (!saved) safeDeleteKey(staging.alias)
             throw e
         } catch (e: Throwable) {
-            if (!saved) safeDeleteKey(staging.alias)
             return Result.failure(e)
+        } finally {
+            if (!saved) {
+                httpClientProvider.evictMtlsClient(staging.alias)
+                safeDeleteKey(staging.alias)
+            }
         }
     }
+
+    private fun enrollmentNotConfirmed(apiUrl: String, message: String): Result<DeviceRecord> =
+        Result.failure(
+            IOException("$apiUrl did not confirm the enrollment ($message). The token is used up; create a new one."),
+        )
 
     override suspend fun verifyConnection(): Result<DeviceRecord> {
         val state = store.state.value

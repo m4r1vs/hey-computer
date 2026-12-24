@@ -22,6 +22,12 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+
+        // The one host whose /pair links open the app. `.invalid` never resolves, so a build without
+        // a host is never verified for anything.
+        manifestPlaceholders["hcAppLinkHost"] =
+            providers.gradleProperty("hcAppLinkHost").orNull?.takeIf { it.isNotBlank() }
+                ?: "hey-computer.invalid"
     }
 
     signingConfigs {
@@ -53,6 +59,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Every supported phone is arm64; the libraries also bring other architectures.
+            ndk { abiFilters += "arm64-v8a" }
+            // The commit would make each build of an unchanged app a different APK.
+            vcsInfo.include = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -67,6 +77,11 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        // Lint would need its own set of artifacts in deps.json.
+        checkReleaseBuilds = false
     }
 
     testOptions {
@@ -92,6 +107,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(platform(libs.okhttp.bom))
     implementation(libs.okhttp)
+    implementation(libs.play.services.code.scanner)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

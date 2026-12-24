@@ -93,6 +93,10 @@ object UrlNormalizer {
         return if (wsBase.endsWith("/v1/ws")) wsBase else "$wsBase/v1/ws"
     }
 
+    /** How the app names a server to the user: host, and port if it has one. */
+    fun serverName(baseUrl: String): String =
+        baseUrl.substringAfter("://").substringBefore('/')
+
     fun suggestApiUrl(dashboardBaseUrl: String): String {
         val trimmed = dashboardBaseUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return ""
