@@ -13173,6 +13173,114 @@ async fn the_text_before_a_wait_is_in_the_answer_without_a_stream() {
     h.stop().await;
 }
 
+/// A spoken turn says its plan and waits. The utterance ends there, so that
+/// its last sentence is spoken and the user's media is not kept turned down
+/// for the whole wait. What comes after the wait is an utterance of its own:
+/// the plan is not spoken twice, and the notification has the whole answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spoken_turn_waits_after_its_text_and_speaks_each_part_once() {
+    let plan = long_text("my spoken plan");
+    let script = serde_json::json!({
+        "turns": [
+            {
+                "match": "<coding_sessions_completed>", "match_raw": true,
+                "steps": [{"chunk": "The session is done."}]
+            },
+            says_and_waits("plan_voice", &plan, "armed_voice"),
+            opens("unblock_voice", "armed_voice"),
+        ],
+        "default": ["echo"]
+    })
+    .to_string();
+    let h = Harness::start(&script, |cfg| {
+        let mock_agy = write_gated_mock_agy(&cfg.state_dir().unwrap());
+        cfg.coding.agy_bin = mock_agy.to_string_lossy().into_owned();
+    })
+    .await;
+    h.wait_log("new mock-1").await;
+
+    let (turn_id, _client) = ipc::ask_request(
+        &h.socket,
+        &Request::Ask {
+            text: "plan_voice".to_string(),
+            wait: false,
+            new: true,
+            profile: None,
+            suppress_token: None,
+            attachments: vec![],
+            source: InputSource::Voice,
+            reply_to: None,
+            interrupt: false,
+            stream: false,
+            distill: false,
+            schedule_id: None,
+            automated: false,
+            project: None,
+            caller: None,
+            caller_cwd: None,
+            depth: 0,
+            thread_hop: 0,
+            orchestrated_session_id: None,
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    h.wait_log("plan_voice").await;
+
+    // What the presenter got for this turn, in its order.
+    let presented = |h: &Harness| -> Vec<String> {
+        h.recorder
+            .items()
+            .into_iter()
+            .filter_map(|p| match p {
+                Presentation::SpeechStart { id, .. } if id == turn_id => Some("start".to_string()),
+                Presentation::SpeechChunk { id, delta } if id == turn_id => {
+                    Some(format!("chunk {delta}"))
+                }
+                Presentation::SpeechFinish { id, full_text, .. } if id == turn_id => {
+                    Some(format!("finish {full_text}"))
+                }
+                Presentation::ThreadComplete {
+                    turn_id: id, text, ..
+                } if id == turn_id => Some(format!("complete {text}")),
+                _ => None,
+            })
+            .collect()
+    };
+    let first_utterance = vec![
+        "start".to_string(),
+        format!("chunk {plan}"),
+        format!("finish {plan}"),
+    ];
+
+    let gate = h.dir.join("gate_voice");
+    park_on_coding_session(&h, turn_id, &gate, "unblock_voice").await;
+    assert_eq!(presented(&h), first_utterance);
+
+    std::fs::write(&gate, "done").unwrap();
+    h.eventually("the notification", || {
+        presented(&h).iter().any(|p| p.starts_with("complete "))
+    })
+    .await;
+    let mut whole = first_utterance;
+    whole.extend([
+        "start".to_string(),
+        "chunk The session is done.".to_string(),
+        "finish The session is done.".to_string(),
+        format!("complete {plan}\n\nThe session is done."),
+    ]);
+    assert_eq!(presented(&h), whole);
+    // Nothing was cut off.
+    assert!(
+        !h.recorder.stopped_speech().contains(&Some(turn_id)),
+        "{:?}",
+        h.recorder.stopped_speech()
+    );
+
+    h.stop().await;
+}
+
 /// Reads a streaming ask to its end. Returns the text that a client has on
 /// screen then (the chunks since the last `Reset`), how often the text was
 /// taken back, and the reply that ended the turn.

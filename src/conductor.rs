@@ -74,6 +74,12 @@
 //! with a `Reset`, which takes back all that a client has, so the kept text
 //! is sent again after it.
 //!
+//! A turn that is spoken speaks each prompt as an utterance of its own. The
+//! one before a wait is finished when the turn is parked: speech that is not
+//! finished holds its last sentence back and keeps the user's media turned
+//! down. At the end only the text of the last prompt is given to speech, not
+//! the joined answer, of which it would speak the beginning again.
+//!
 //! A host task belongs to its turn. `finish_request_inner` cancels what a
 //! turn and the turns it absorbed still have running, with every outcome, and
 //! every way of ending a turn for good goes through it. A suspension is not an
@@ -6368,6 +6374,21 @@ impl Conductor {
 
             if can_suspend {
                 let snapshot = taken_snapshot.take().expect("checked above");
+                if end.speech_started {
+                    // The utterance ends with its prompt. Speech that is not
+                    // finished keeps its last sentence back and the media of
+                    // the user turned down, for as long as the wait lasts.
+                    // The next prompt begins an utterance of its own.
+                    let spoken = match &end.outcome {
+                        Outcome::Answer { text, .. } => text.clone(),
+                        Outcome::Failed { .. } => String::new(),
+                    };
+                    self.presenter.present(Presentation::SpeechFinish {
+                        id: ask.id,
+                        full_text: spoken,
+                        has_widgets: false,
+                    });
+                }
                 ask.project = effective_project.clone();
                 let status_text = waiting_for.status_text();
                 let note = StatusNote {
@@ -13556,7 +13577,6 @@ async fn turn(
         && clean_stop
         && widgets.is_empty()
         && denied.is_empty()
-        && !out.speech_started
     {
         out.take_wait_token();
         let mut said_token = out.said_wait_token;
