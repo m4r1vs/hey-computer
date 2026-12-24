@@ -13177,6 +13177,8 @@ async fn the_text_before_a_wait_is_in_the_answer_without_a_stream() {
 /// its last sentence is spoken and the user's media is not kept turned down
 /// for the whole wait. What comes after the wait is an utterance of its own:
 /// the plan is not spoken twice, and the notification has the whole answer.
+/// The utterance before the wait says that more follows, and only the last
+/// one does not: the two are one speech, with one sound for its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spoken_turn_waits_after_its_text_and_speaks_each_part_once() {
     let plan = long_text("my spoken plan");
@@ -13238,9 +13240,16 @@ async fn a_spoken_turn_waits_after_its_text_and_speaks_each_part_once() {
                 Presentation::SpeechChunk { id, delta } if id == turn_id => {
                     Some(format!("chunk {delta}"))
                 }
-                Presentation::SpeechFinish { id, full_text, .. } if id == turn_id => {
-                    Some(format!("finish {full_text}"))
-                }
+                Presentation::SpeechFinish {
+                    id,
+                    full_text,
+                    more_follows,
+                    ..
+                } if id == turn_id => Some(if more_follows {
+                    format!("finish, more follows: {full_text}")
+                } else {
+                    format!("finish {full_text}")
+                }),
                 Presentation::ThreadComplete {
                     turn_id: id, text, ..
                 } if id == turn_id => Some(format!("complete {text}")),
@@ -13251,7 +13260,7 @@ async fn a_spoken_turn_waits_after_its_text_and_speaks_each_part_once() {
     let first_utterance = vec![
         "start".to_string(),
         format!("chunk {plan}"),
-        format!("finish {plan}"),
+        format!("finish, more follows: {plan}"),
     ];
 
     let gate = h.dir.join("gate_voice");
