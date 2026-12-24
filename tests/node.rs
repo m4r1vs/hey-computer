@@ -6172,26 +6172,40 @@ async fn the_text_of_every_step_that_waited_is_in_the_answer_once() {
 }
 
 /// A model that has nothing to add after the wait ends its step with
-/// nothing, or with the token for a silent end. The plan was read already,
-/// so it is the answer: it is not lost with a turn that "finished without an
-/// answer", and not hidden behind "Done.".
+/// nothing, or with the token for a silent end, or after a remark about a
+/// call it makes. The plan was read already, so it is the answer: it is not
+/// lost with a turn that "finished without an answer", not hidden behind
+/// "Done.", and the remark is no part of it.
 #[tokio::test]
 async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
     let plan = long_text("my plan");
     let mut node_turns = gated_task("one").to_vec();
     node_turns.extend(gated_task("two"));
+    node_turns.extend(gated_task("three"));
     let rig = HostAskRig::start(
         vec![
             on_result("one", serde_json::json!([])),
             on_result("two", serde_json::json!([{"chunk": "SILENT_OK"}])),
+            on_result(
+                "three",
+                serde_json::json!([
+                    {"chunk": "Let me read the result."},
+                    {"tool_call": {"kind": "read", "title": "Read the result"}}
+                ]),
+            ),
             says_and_waits("then nothing", &plan, "task one"),
             says_and_waits("then silence", &plan, "task two"),
+            says_and_waits("then a remark", &plan, "task three"),
         ],
         node_turns,
     )
     .await;
 
-    for (request, task) in [("then nothing", "one"), ("then silence", "two")] {
+    for (request, task) in [
+        ("then nothing", "one"),
+        ("then silence", "two"),
+        ("then a remark", "three"),
+    ] {
         let (turn_id, mut client) = rig.ask(request).await;
         rig.wait_parked(turn_id, "Waiting for node-a…").await;
         rig.open(task).await;

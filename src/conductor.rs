@@ -12598,10 +12598,13 @@ impl TurnOutput {
         if self.answer.trim().is_empty()
             && !has_widgets
             && !has_denied
+            && !ctx.after_kept_text
             && let Some(last) = self.promoted_notes.last()
         {
             // Safety fallback: if a turn ONLY emitted a brief narration note before
             // running tools and produced no text afterwards, return it rather than FailReason::Empty.
+            // A turn with kept text has an answer, and a remark about a call
+            // is no part of it.
             let text = last.text.clone();
             let silent_match = ctx
                 .silent_token
@@ -16846,6 +16849,25 @@ done
         out.finalize(false, false, &ctx);
         assert!(sent_chunks(&mut rx).is_empty());
         assert_eq!(running.snapshot.lock().unwrap().text_so_far, "The plan.");
+
+        // Nor does one that only says what it does before a call. Without
+        // kept text that remark is the answer of a turn that has no other.
+        // Here the turn has one, and the remark is no part of it.
+        for after_kept_text in [true, false] {
+            ctx.after_kept_text = after_kept_text;
+            let mut out = TurnOutput::new();
+            out.push_chunk("Let me read the result.", &ctx);
+            out.on_tool_start(false, &[], &mut None, &mut 0, &ctx);
+            assert_eq!(out.promoted_notes.len(), 1);
+            out.finalize(false, false, &ctx);
+            if after_kept_text {
+                assert_eq!(out.answer, "");
+                assert!(sent_chunks(&mut rx).is_empty());
+            } else {
+                assert_eq!(out.answer, "Let me read the result.");
+                assert_eq!(sent_chunks(&mut rx), ["Let me read the result."]);
+            }
+        }
 
         // Without kept text nothing is put before the first text.
         let (tx, mut rx) = mpsc::unbounded_channel();
