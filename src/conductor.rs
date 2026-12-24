@@ -4891,6 +4891,13 @@ impl Conductor {
     }
 
     fn evict_cancelled_queued(&mut self) {
+        // The conversations that are cancelled as a whole, as this pass finds
+        // them: what it ends may be the last that such a mark is for.
+        let cancelled_convs: HashSet<u64> = self
+            .shared
+            .lock()
+            .map(|shared| shared.cancelled_convs.clone())
+            .unwrap_or_default();
         let mut remaining_threads = VecDeque::with_capacity(self.thread_queue.len());
         while let Some(ask) = self.thread_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -4979,6 +4986,27 @@ impl Conductor {
                     }
                 }
             }
+
+            // A conversation that was cancelled as a whole takes its notes
+            // with it. The end of its running or parked turn does that, here
+            // above and in `handle_finished`. A thread with neither had only
+            // work that waited, and a note left in it would be called up as
+            // a wakeup turn of the conversation that was just cancelled.
+            let holds_nothing = cancelled_convs.contains(&cid)
+                && self.threads.get_mut(&cid).is_some_and(|thread| {
+                    if thread.running.is_some() || thread.suspended.is_some() {
+                        return false;
+                    }
+                    thread
+                        .inbox
+                        .retain(|item| matches!(item, QueuedItem::UserFollowUp(_)));
+                    thread.inbox.is_empty() && thread.session.is_none() && thread.turns == 0
+                });
+            // `send_thread_message` makes a thread for a queued turn only to
+            // keep the note in.
+            if holds_nothing && !self.has_queued_turn(cid) {
+                self.threads.remove(&cid);
+            }
         }
 
         let mut remaining_restricted = VecDeque::with_capacity(self.restricted_queue.len());
@@ -5002,6 +5030,29 @@ impl Conductor {
             }
         }
         self.caller_queue = remaining_callers;
+
+        // The mark of a cancelled conversation is for the end of its turn
+        // that runs or is parked, which takes it off. The cancel that set it
+        // also cancelled the token of every turn the conversation had, so a
+        // mark without a registered turn whose token is cancelled is for
+        // nothing: those turns waited, or ended on their way to a session.
+        // Left in place it would end the next turn of the conversation as
+        // cancelled. The turns are the ones both conductors register, so
+        // this takes no mark that a turn of the other conductor needs.
+        if !cancelled_convs.is_empty()
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            let Shared {
+                cancelled_convs,
+                thread_turns,
+                ..
+            } = &mut *shared;
+            cancelled_convs.retain(|cid| {
+                thread_turns
+                    .values()
+                    .any(|turn| turn.conv_id == *cid && turn.token.reason().is_some())
+            });
+        }
 
         self.publish_thread_state();
     }
@@ -18197,5 +18248,191 @@ done
         assert_eq!(ask.id, id);
         assert!(conductor.done_rx.try_recv().is_err());
         end(&mut conductor, ask);
+    }
+
+    /// A note that asks to wake its thread, as `send_thread_message` leaves
+    /// it in the inbox of a thread that is not idle.
+    fn wake_note(text: &str) -> QueuedItem {
+        QueuedItem::Note {
+            message: InboxMessage {
+                at_ms: 0,
+                from: "thread:#1".to_string(),
+                text: text.to_string(),
+            },
+            wake_if_idle: true,
+        }
+    }
+
+    fn marked_as_cancelled(handle: &Handle) -> Vec<u64> {
+        let mut conversations: Vec<u64> = handle
+            .shared
+            .lock()
+            .unwrap()
+            .cancelled_convs
+            .iter()
+            .copied()
+            .collect();
+        conversations.sort_unstable();
+        conversations
+    }
+
+    #[tokio::test]
+    async fn a_note_does_not_wake_a_conversation_that_was_cancelled() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+
+        // The first turn of a new conversation waits in the queue. Another
+        // thread has sent it a note, for which `send_thread_message` made a
+        // thread that has no session yet.
+        let queued = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Human, None),
+        )
+        .await;
+        let mut thread = live_thread(queued, Actor::Human);
+        thread.session = None;
+        thread.inbox.push_back(wake_note("are you there"));
+        conductor.threads.insert(queued, thread);
+
+        // The first turn has the id of its conversation, so this cancels the
+        // conversation.
+        assert_eq!(
+            handle.cancel(Some(queued), FailReason::Cancelled),
+            Some(queued)
+        );
+        assert_eq!(marked_as_cancelled(&handle), vec![queued]);
+        conductor.evict_cancelled_queued();
+        conductor.requeue_stranded_follow_ups();
+
+        assert!(
+            queued_turns(&conductor).is_empty(),
+            "the note started a turn"
+        );
+        assert!(registered_turns(&handle).is_empty());
+        // The thread held nothing but the note, and nothing is left that
+        // would end the next turn of the conversation as cancelled.
+        assert!(!conductor.threads.contains_key(&queued));
+        assert!(marked_as_cancelled(&handle).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_cancelled_while_all_its_work_waits_starts_none_of_it() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let root = idle_thread(&handle, &mut conductor, Actor::Human).await;
+        let first = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("one", Actor::Human, Some(root)),
+        )
+        .await;
+        let second = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("two", Actor::Human, Some(root)),
+        )
+        .await;
+        assert_eq!(queued_turns(&conductor), vec![first]);
+        assert_eq!(waiting_in_thread(&conductor, root), vec![second]);
+        conductor
+            .threads
+            .get_mut(&root)
+            .unwrap()
+            .inbox
+            .push_back(wake_note("wake up"));
+
+        assert!(handle.cancel(Some(root), FailReason::Cancelled).is_some());
+        conductor.evict_cancelled_queued();
+        conductor.requeue_stranded_follow_ups();
+
+        assert!(queued_turns(&conductor).is_empty());
+        assert!(registered_turns(&handle).is_empty());
+        // The thread has a session and stays, without the note.
+        assert!(conductor.threads[&root].inbox.is_empty());
+        assert!(marked_as_cancelled(&handle).is_empty());
+
+        // What is asked of the conversation after the cancel is new work.
+        let later = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("three", Actor::Human, Some(root)),
+        )
+        .await;
+        conductor.evict_cancelled_queued();
+        assert_eq!(queued_turns(&conductor), vec![later]);
+    }
+
+    #[tokio::test]
+    async fn the_mark_of_a_cancelled_conversation_stays_for_its_turn_that_runs() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, _handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("more", Actor::Human, Some(turn)),
+        )
+        .await;
+        conductor
+            .threads
+            .get_mut(&cid)
+            .unwrap()
+            .inbox
+            .push_back(wake_note("wake up"));
+
+        assert_eq!(handle.cancel(Some(cid), FailReason::Cancelled), Some(cid));
+        conductor.evict_cancelled_queued();
+        conductor.requeue_stranded_follow_ups();
+
+        // The follow-up is gone. The rest is for the end of the turn that
+        // runs: it reads the mark and takes the thread and its note away.
+        assert_eq!(registered_turns(&handle), vec![turn]);
+        assert_eq!(marked_as_cancelled(&handle), vec![cid]);
+        assert_eq!(conductor.threads[&cid].inbox.len(), 1);
+        assert!(queued_turns(&conductor).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mark_that_no_turn_is_left_for_is_taken_off() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+
+        // A new conversation: no thread of it exists while its turn waits.
+        let queued = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Human, None),
+        )
+        .await;
+        handle.cancel(Some(queued), FailReason::Cancelled);
+        // The cancelled turn ends elsewhere than in the queue, as when
+        // `launch_ask` finds it cancelled.
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        end(&mut conductor, ask);
+        assert_eq!(marked_as_cancelled(&handle), vec![queued]);
+        conductor.evict_cancelled_queued();
+        assert!(marked_as_cancelled(&handle).is_empty());
+
+        // A conversation that was marked while nothing of it was registered.
+        handle.shared.lock().unwrap().cancelled_convs.insert(77);
+        conductor.evict_cancelled_queued();
+        assert!(marked_as_cancelled(&handle).is_empty());
+
+        // A turn asked for after the cancel does not keep the mark: its
+        // token is not cancelled, and the mark is not for it.
+        let first = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Human, None),
+        )
+        .await;
+        handle.cancel(Some(first), FailReason::Cancelled);
+        let later = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("again", Actor::Human, Some(first)),
+        )
+        .await;
+        conductor.evict_cancelled_queued();
+        assert_eq!(queued_turns(&conductor), vec![later]);
+        assert!(marked_as_cancelled(&handle).is_empty());
     }
 }

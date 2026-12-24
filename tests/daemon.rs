@@ -6447,6 +6447,201 @@ async fn local_coding_passes_again_when_an_automated_follow_up_was_left_waiting(
     h.stop().await;
 }
 
+// The words are ones that the preface of a caller's turn does not have: the
+// signal is sent by one.
+const CANCELLED_CONVERSATION_SCRIPT: &str = r##"{
+  "turns": [
+    {"match": "HELD_BACK", "steps": [{"wait_for": "go"}, {"chunk": "held back no more"}]},
+    {"match": "LET_IT_GO", "steps": [{"signal": "go"}, {"chunk": "ok"}]},
+    {"match": "ORDINARY", "steps": [{"chunk": "Hello from the mock."}]},
+    {"match": "slow", "steps": [{"chunk": "thinking"}, "hang"]}
+  ],
+  "default": ["echo"]
+}"##;
+
+async fn wait_for_follow_ups_behind(h: &Harness, turn: u64, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = h.status().await;
+        if status
+            .active_threads
+            .iter()
+            .any(|t| t.turn_id == turn && t.queued_followups == count)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "turn #{turn} never had {count} follow-up(s) behind it: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A sentinel: with one slot it runs after everything that was queued before
+/// it, so what the mock has not been asked by now it was never asked.
+async fn everything_queued_has_run(h: &Harness) {
+    let (_, reply) = h.ask_with(&ask_request("ORDINARY")).await;
+    assert_eq!(answer(&reply), "Hello from the mock.");
+}
+
+/// A note that asks to wake its thread waits in the thread while the thread
+/// is busy. A conversation that is cancelled as a whole takes the note with
+/// it, also when its only turn was still in the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_does_not_wake_a_conversation_that_was_cancelled_in_the_queue() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |c| {
+        c.threads.max_concurrent = 1;
+    })
+    .await;
+    let (holder, mut held) = ipc::ask_request(&h.socket, &ask_request("slow"))
+        .await
+        .unwrap();
+    h.wait_thread_state(holder, ThreadRunState::Running).await;
+    let (queued, mut queued_client) = ipc::ask_request(&h.socket, &ask_request("second in line"))
+        .await
+        .unwrap();
+    h.wait_thread_state(queued, ThreadRunState::Queued).await;
+    let sent = ipc::request(
+        &h.socket,
+        &Request::ThreadSendMessage {
+            target_conversation_id: queued,
+            message: "NOTE_TO_WAKE_UP_FOR".to_string(),
+            wake_if_idle: true,
+            caller_turn_id: Some(holder),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&sent, Reply::Ok { message } if message.contains("queued message")),
+        "{sent:?}"
+    );
+
+    // The first turn has the id of its conversation, so this cancels the
+    // conversation.
+    h.cancel_turn(queued).await;
+    let reply = queued_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    h.cancel_turn(holder).await;
+    let reply = held.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+
+    // A turn that the note started would have been first in the queue.
+    everything_queued_has_run(&h).await;
+    assert_eq!(
+        h.log_count("NOTE_TO_WAKE_UP_FOR"),
+        0,
+        "the note started a turn in the cancelled conversation:\n{}",
+        h.log_lines().join("\n")
+    );
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+/// Thread `thread` is idle and another turn holds the only slot. A follow-up
+/// to the thread waits in the queue and a second one behind it in the thread.
+/// Then the conversation is cancelled as a whole, and the slot is given up.
+async fn cancel_a_conversation_whose_work_all_waits(h: &Harness, thread: u64) {
+    let (holder, mut held) = ipc::ask_request(&h.socket, &ask_request("slow"))
+        .await
+        .unwrap();
+    h.wait_thread_state(holder, ThreadRunState::Running).await;
+    let (first, mut first_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("FIRST_THAT_WAITED", thread, false),
+    )
+    .await
+    .unwrap();
+    h.wait_thread_state(first, ThreadRunState::Queued).await;
+    let (_, mut second_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("SECOND_THAT_WAITED", thread, false),
+    )
+    .await
+    .unwrap();
+    wait_for_follow_ups_behind(h, first, 1).await;
+
+    h.cancel_turn(thread).await;
+    for client in [&mut first_client, &mut second_client] {
+        let reply = client.next(Some(Duration::from_secs(10))).await.unwrap();
+        assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    }
+    h.cancel_turn(holder).await;
+    let reply = held.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_cancelled_while_all_its_work_waits_starts_none_of_it() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |c| {
+        c.threads.max_concurrent = 1;
+    })
+    .await;
+    let (thread, reply) = h.ask_with(&ask_request("ORDINARY")).await;
+    assert_eq!(answer(&reply), "Hello from the mock.");
+
+    cancel_a_conversation_whose_work_all_waits(&h, thread).await;
+    everything_queued_has_run(&h).await;
+    assert_eq!(
+        h.log_count("THAT_WAITED"),
+        0,
+        "{}",
+        h.log_lines().join("\n")
+    );
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+/// The cancel of a conversation is for the turns it has then. The turn that
+/// is asked of it next ends as any other: what waits behind it is called up,
+/// not failed as cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_turn_of_a_conversation_cancelled_in_the_queue_ends_as_any_other() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |c| {
+        c.threads.max_concurrent = 1;
+    })
+    .await;
+    let (thread, reply) = h.ask_with(&ask_request("ORDINARY")).await;
+    assert_eq!(answer(&reply), "Hello from the mock.");
+    cancel_a_conversation_whose_work_all_waits(&h, thread).await;
+
+    let (next, mut next_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("HELD_BACK", thread, false))
+            .await
+            .unwrap();
+    h.wait_thread_state(next, ThreadRunState::Running).await;
+    let (behind, mut behind_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("and then this", thread, false),
+    )
+    .await
+    .unwrap();
+    wait_for_follow_ups_behind(&h, next, 1).await;
+    delegate_signal(&h.socket, "LET_IT_GO").await;
+
+    let reply = next_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "turn #{next} was never answered: {e:#}\n{}",
+                h.log_lines().join("\n")
+            )
+        });
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = behind_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap_or_else(|e| panic!("follow-up #{behind} was never answered: {e:#}"));
+    assert!(answer(&reply).ends_with("and then this"), "{reply:?}");
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caller_lane_is_isolated_hidden_and_enforces_guards() {
     let script = r##"{
