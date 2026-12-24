@@ -922,13 +922,18 @@ async fn dispatch_request_inner(
     let scheduler = &svc.scheduler;
     // What a request of `mcp-hosts` says, in the form in which the call that
     // the agent announced is compared with it. Taken here, before any arm
-    // clamps or defaults a field. A pushed file is decoded and hashed for it
-    // (about 2 ms per MiB, optimized), and the wait for its call starts after.
-    let hosts_call = match &trust {
-        CallerTrust::LocalUnix => crate::mcp::HostsCallKey::from_request(&request),
+    // clamps or defaults a field.
+    let (request, hosts_call) = match &trust {
+        CallerTrust::LocalUnix => match hosts_call_of(request).await {
+            Ok(keyed) => keyed,
+            Err(e) => {
+                let message = format!("reading the request failed: {e}");
+                return send_reply(&reply_tx, Reply::Error { message }).await;
+            }
+        },
         // Refused by every arm that would ask for it, so a pushed file is
         // not decoded and hashed for them.
-        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => None,
+        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => (request, None),
     };
     match request {
         Request::Status => {
@@ -3999,6 +4004,29 @@ async fn audit_host_denied(
 ) {
     let meta = serde_json::json!({ "reason": reason });
     audit_host_refusal(svc, trust, turn_id, event_type, reason, meta).await;
+}
+
+/// A pushed file above this is decoded and hashed on a blocking thread. The
+/// two take about 2 ms per MiB when optimized, which a worker of the runtime
+/// should not spend on one request.
+const HASH_ON_WORKER_MAX: usize = 64 * 1024;
+
+/// A request from the local socket with its [`crate::mcp::HostsCallKey`],
+/// which only a request of `mcp-hosts` has. The wait for its call starts
+/// after the key is made.
+async fn hosts_call_of(
+    request: Request,
+) -> std::result::Result<(Request, Option<crate::mcp::HostsCallKey>), tokio::task::JoinError> {
+    let keyed = |request: Request| {
+        let key = crate::mcp::HostsCallKey::from_request(&request);
+        (request, key)
+    };
+    match &request {
+        Request::HostPushFile { data_base64, .. } if data_base64.0.len() > HASH_ON_WORKER_MAX => {
+            tokio::task::spawn_blocking(move || keyed(request)).await
+        }
+        _ => Ok(keyed(request)),
+    }
 }
 
 /// A refusal of [`conductor::Handle::authorize_host_rpc`]: `unauthorized_lane`

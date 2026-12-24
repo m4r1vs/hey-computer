@@ -826,30 +826,29 @@ enum KeyForm {
 /// What a pushed file is held to.
 #[derive(Clone, PartialEq, Eq)]
 enum PushedContents {
-    /// These bytes.
-    Digest { sha256: [u8; 32], len: u64 },
+    /// These bytes, as their SHA-256.
+    Digest([u8; 32]),
     /// A call that named a `local_path`: `mcp-hosts` reads the file, and the
     /// announcement has neither its bytes nor a hash of them. Any contents
-    /// pass.
+    /// that a host takes pass.
     Unbound,
-    /// A request whose base64 does not decode. Only an unbound call admits it,
-    /// and the host refuses it then, as it did before.
-    Undecodable,
+    /// A request with contents that no host takes: base64 that does not
+    /// decode, or more than the limit. No call announced that, so none
+    /// admits it, an unbound one neither.
+    Unmatched,
 }
 
 impl PushedContents {
     fn of(bytes: &[u8]) -> Self {
-        Self::Digest {
-            sha256: Sha256::digest(bytes).into(),
-            len: bytes.len() as u64,
-        }
+        Self::Digest(Sha256::digest(bytes).into())
     }
 
     fn admits(&self, request: &Self) -> bool {
         match (self, request) {
-            (Self::Unbound, _) => true,
-            (Self::Digest { .. }, Self::Digest { .. }) => self == request,
-            (Self::Digest { .. } | Self::Undecodable, _) => false,
+            (Self::Unbound, Self::Digest(_)) => true,
+            (Self::Digest(announced), Self::Digest(sent)) => announced == sent,
+            // A request is never unbound itself.
+            (Self::Unbound | Self::Digest(_) | Self::Unmatched, _) => false,
         }
     }
 }
@@ -934,11 +933,17 @@ impl HostsCallKey {
                 mode,
                 caller_turn_id,
             } => {
-                // Decoded as the host decodes it, so that the bytes compared
-                // are the bytes written.
-                let contents = match crate::browser::base64_decode(&data_base64.0) {
-                    Ok(bytes) => PushedContents::of(&bytes),
-                    Err(_) => PushedContents::Undecodable,
+                // The measure by which the daemon refuses a push as too
+                // large. Above it nothing is decoded or hashed.
+                let contents = if data_base64.decoded_len() > MAX_HOST_FILE_BYTES {
+                    PushedContents::Unmatched
+                } else {
+                    // Decoded as the host decodes it, so that the bytes
+                    // compared are the bytes written.
+                    match crate::browser::base64_decode(&data_base64.0) {
+                        Ok(bytes) => PushedContents::of(&bytes),
+                        Err(_) => PushedContents::Unmatched,
+                    }
                 };
                 return Some(Self(KeyForm::Push {
                     host: host.clone(),
@@ -6427,23 +6432,40 @@ mod tests {
         assert!(typed("two, and longer").admits(&request_of[1].1));
         assert!(!typed("two, and longer").admits(&request_of[0].1));
 
-        // Base64 that does not decode is no contents a call announced. An
-        // open call lets it through to the host, which refuses it.
-        let undecodable = HostsCallKey::from_request(&Request::HostPushFile {
+        // Base64 that does not decode, and more than a host takes, are no
+        // contents a call announced: no call admits them, and an open one
+        // does not either.
+        let typed_same_call = HostsCallKey::from_call(push(json!({
+            "local_path": null, "content": ""
+        })));
+        let too_large = "A".repeat(crate::protocol::base64_len(MAX_HOST_FILE_BYTES) + 4);
+        for contents in ["!!!!".to_string(), too_large] {
+            let unmatched = HostsCallKey::from_request(&Request::HostPushFile {
+                host: "desk".to_string(),
+                path: "/srv/a.bin".to_string(),
+                data_base64: Base64Data(contents),
+                overwrite: true,
+                create_dirs: false,
+                mode: Some(0o600),
+                caller_turn_id: Some(7),
+            })
+            .unwrap();
+            assert!(!from_path.admits(&unmatched));
+            assert!(!typed_same_call.admits(&unmatched));
+        }
+        // The largest that a host takes is still compared.
+        let largest = vec![b'x'; MAX_HOST_FILE_BYTES];
+        let largest_sent = HostsCallKey::from_request(&Request::HostPushFile {
             host: "desk".to_string(),
             path: "/srv/a.bin".to_string(),
-            data_base64: Base64Data("!!!!".to_string()),
+            data_base64: Base64Data::encode(&largest),
             overwrite: true,
             create_dirs: false,
             mode: Some(0o600),
             caller_turn_id: Some(7),
         })
         .unwrap();
-        assert!(from_path.admits(&undecodable));
-        let typed_same_call = HostsCallKey::from_call(push(json!({
-            "local_path": null, "content": ""
-        })));
-        assert!(!typed_same_call.admits(&undecodable));
+        assert!(from_path.admits(&largest_sent));
         // And a request never admits anything by being open itself.
         assert!(!request_of[0].1.admits(&from_path));
         let _ = std::fs::remove_dir_all(&dir);

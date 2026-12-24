@@ -170,7 +170,7 @@
 //! tool in flight, and a call authorizes one request. The request is also
 //! compared with what the call announced (`mcp::HostsCallKey`): the tool and
 //! every argument, in the form `mcp-hosts` gives them, and a pushed text as
-//! SHA-256 and length. What a `local_path` holds is not compared, since the
+//! SHA-256. What a `local_path` holds is not compared, since the
 //! daemon never opens a path that a call named: there the host, the path and
 //! the flags are held to the call, the contents are not. Where the
 //! comparison decides, a request that differs from every call, or whose call

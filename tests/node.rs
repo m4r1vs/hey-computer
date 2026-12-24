@@ -4030,6 +4030,16 @@ struct ExecInFlight {
 
 impl ExecInFlight {
     async fn start(check: hey_computer::conductor::HostsArgumentCheck) -> Self {
+        let arguments = serde_json::json!({"host": "node-a", "command": "echo REAL_CANARY"});
+        Self::start_call(check, "host_exec", arguments).await
+    }
+
+    /// The same with another call of a `hosts` tool in flight.
+    async fn start_call(
+        check: hey_computer::conductor::HostsArgumentCheck,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Self {
         let script = serde_json::json!({
             "turns": [{
                 "match": "run it",
@@ -4040,11 +4050,11 @@ impl ExecInFlight {
                         "name": "call_mcp_tool",
                         "kind": "other",
                         "status": "in_progress",
-                        "title": "MCP Tool host_exec",
+                        "title": format!("MCP Tool {tool}"),
                         "rawInput": {
                             "ServerName": "hosts",
-                            "ToolName": "host_exec",
-                            "Arguments": {"host": "node-a", "command": "echo REAL_CANARY"}
+                            "ToolName": tool,
+                            "Arguments": arguments
                         }
                     }},
                     // Formatted, so that it goes out at once: when the client
@@ -4253,6 +4263,45 @@ async fn log_only_lets_a_hosts_request_with_other_arguments_run_and_says_so() {
     let (ran, causes) = rig.audit();
     assert_eq!(ran, 1);
     assert_eq!(causes, ["already_used"]);
+    rig.stop().await;
+}
+
+/// A push above the size limit is not compared with any call. In the stage
+/// that only logs it still ends as it did: the name lets it in, and the
+/// daemon refuses it for its size.
+#[tokio::test]
+async fn log_only_refuses_a_push_above_the_limit_for_its_size() {
+    use hey_computer::conductor::HostsArgumentCheck;
+    let logs = InfoLog::start();
+    let rig = ExecInFlight::start_call(
+        HostsArgumentCheck::LogOnly,
+        "host_push_file",
+        serde_json::json!({"host": "node-a", "path": "/srv/file", "local_path": "/srv/source"}),
+    )
+    .await;
+
+    let too_large = "A".repeat(hey_computer::protocol::base64_len(MAX_HOST_FILE_BYTES) + 4);
+    let request = Request::HostPushFile {
+        host: "node-a".to_string(),
+        path: "/srv/file".to_string(),
+        data_base64: Base64Data(too_large),
+        overwrite: false,
+        create_dirs: false,
+        mode: None,
+        caller_turn_id: None,
+    };
+    match ipc::request(&rig.srv.socket, &request).await.unwrap() {
+        Reply::Error { message } => assert_eq!(
+            message,
+            format!("the file is larger than the limit of {MAX_HOST_FILE_BYTES} bytes")
+        ),
+        other => panic!("{other:?}"),
+    }
+    // The call named a `local_path` and so left the contents open, but not
+    // to this.
+    let lines = logs.rule_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("(args_mismatch)"), "{lines:?}");
     rig.stop().await;
 }
 
