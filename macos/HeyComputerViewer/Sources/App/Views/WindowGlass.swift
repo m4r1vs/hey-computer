@@ -10,7 +10,7 @@ struct WindowGlass: View {
     var body: some View {
         ZStack {
             BehindWindowBlur()
-            FlexokiPalette.paperBackground(isDark: isDark).opacity(0.85)
+            FlexokiPalette.paperBackground(isDark: isDark).opacity(0.8)
         }
     }
 }
