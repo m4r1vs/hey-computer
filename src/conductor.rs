@@ -11807,6 +11807,18 @@ fn wait_token_tail(text: &str, at_line_start: bool) -> usize {
     text.len()
 }
 
+/// Where the wait token begins that ends `text`, the end of a text that
+/// `wait_token_tail` held back: the first of its lines from which on there
+/// is nothing but the token. `None` when `text` does not end with one. What
+/// is before that line was held back with the token and is text: the line
+/// that closes a code block looks like the beginning of a token in a block
+/// of its own.
+fn trailing_wait_token(text: &str) -> Option<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .find(|&start| is_wait_sentinel(&text[start..]))
+}
+
 /// Strip one or more leading standalone `WAIT_CODING` lines from
 /// `text` in place. Returns `true` if at least one sentinel line was removed.
 pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
@@ -12185,15 +12197,24 @@ impl TurnOutput {
         self.after_boundary = true;
     }
 
-    /// Takes the wait token out of the segment when the segment is nothing
-    /// else, and says whether it was. After text that went out, the white
-    /// space that was held back with the token stays: more text may follow.
+    /// Takes the wait token out of the segment, and says whether it was
+    /// there. A segment that begins a message must be nothing else. After
+    /// text that went out the segment is the end of that text which was held
+    /// back, and the token ends it (`trailing_wait_token`): what is before
+    /// the token stays, for whoever sends the text on, and so does the white
+    /// space that was held back with it: more text may follow.
     fn take_wait_token(&mut self) -> bool {
-        if !is_wait_sentinel(&self.current_segment) {
+        let from = if self.segment_flushed {
+            trailing_wait_token(&self.current_segment)
+        } else {
+            is_wait_sentinel(&self.current_segment).then_some(0)
+        };
+        let Some(from) = from else {
             return false;
-        }
+        };
         let kept = if self.segment_flushed {
-            self.current_segment.len() - self.current_segment.trim_start().len()
+            let token = &self.current_segment[from..];
+            from + token.len() - token.trim_start().len()
         } else {
             0
         };
@@ -12482,7 +12503,8 @@ impl TurnOutput {
     ) {
         if self.take_wait_token() {
             // Nothing follows it, so the white space before it ends the text.
-            self.current_segment.clear();
+            let text = self.current_segment.trim_end().len();
+            self.current_segment.truncate(text);
         }
         if !self.current_segment.is_empty() {
             strip_leading_wait_sentinels(&mut self.current_segment);
@@ -13599,6 +13621,13 @@ async fn turn(
             // The text is the answer.
         } else if trailing.is_empty() {
             out.current_segment.clear();
+            waiting_for = Some(armed);
+        } else if out.segment_flushed && said_token {
+            // What was held back before the token is the end of the text
+            // that went out, and no remark.
+            let text = out.current_segment.trim_end().len();
+            out.current_segment.truncate(text);
+            out.flush_segment(ctx);
             waiting_for = Some(armed);
         } else if remark_is_narration
             && let Some(max_chars) = ctx.narration_max_chars
@@ -16451,6 +16480,54 @@ done
                 out.push_chunk(delta, &ctx);
             }
             assert_eq!(sent_chunks(&mut rx), deltas);
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_code_block_is_text_before_the_wait_token() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let block = format!("{STREAMED_TEXT}\n```sh\nls\n```");
+        let short = "The first is done:\n```\nok\n```";
+
+        for narration in [Some(240), None] {
+            for (text, deltas) in [
+                (
+                    &*block,
+                    vec![STREAMED_TEXT, "\n```sh\nls\n```", "\n\nWAIT_HOST"],
+                ),
+                (&*block, vec![&*block, "\n", "\n", "WAIT_", "HOST\n"]),
+                (&*block, vec![&*format!("{block}\n\nWAIT_HOST")]),
+                (short, vec![&*format!("{short}\n\nWAIT_HOST")]),
+                (short, vec![short, "\nWAIT_HOST."]),
+                // A token in a block of its own after the block of the text.
+                (
+                    &*block,
+                    vec![STREAMED_TEXT, "\n```sh\nls\n```", "\n```\nWAIT_HOST\n```"],
+                ),
+            ] {
+                let case = format!("{deltas:?} {narration:?}");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                for delta in &deltas {
+                    out.push_chunk(delta, &ctx);
+                }
+                assert!(!sent_chunks(&mut rx).concat().contains("WAIT"), "{case}");
+                // The end of the prompt finds the token, and before it only
+                // what is left of the text.
+                assert!(out.take_wait_token(), "{case}");
+                assert!(out.said_wait_token, "{case}");
+                assert!(
+                    matches!(out.current_segment.trim(), "" | "```"),
+                    "{case}: {:?}",
+                    out.current_segment
+                );
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer.trim_end(), text, "{case}");
+            }
         }
     }
 

@@ -6325,6 +6325,77 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
     rig.stop().await;
 }
 
+/// A text that ends with a code block, and then the token. The line that
+/// closes the block looks like the beginning of a token in a block of its
+/// own, and is the end of the text all the same: the turn waits, and the
+/// block is whole for whoever reads it.
+#[tokio::test]
+async fn the_token_after_a_code_block_makes_the_turn_wait() {
+    let plan = format!("{}\n```sh\nls\n```", long_text("my plan"));
+    let short = "The first is done:\n```\nok\n```";
+    let cases: [(&str, &str, Vec<String>); 4] = [
+        (
+            "one",
+            &plan,
+            vec![
+                long_text("my plan"),
+                "\n```sh\nls\n```".to_string(),
+                "\n\nWAIT_HOST".to_string(),
+            ],
+        ),
+        ("two", &plan, vec![format!("{plan}\n\nWAIT_HOST")]),
+        ("three", short, vec![format!("{short}\n\nWAIT_HOST")]),
+        // The token in a block of its own, after the block of the text.
+        (
+            "four",
+            &plan,
+            vec![plan.clone(), "\n```\nWAIT_HOST\n```".to_string()],
+        ),
+    ];
+    let mut node_turns = Vec::new();
+    let mut server_turns = Vec::new();
+    for (name, _, chunks) in &cases {
+        node_turns.extend(gated_task(name));
+        server_turns.push(on_result(
+            name,
+            serde_json::json!([{"chunk": format!("Done with {name}.")}]),
+        ));
+        let mut steps = vec![host_ask_step(
+            &format!("task {name}"),
+            serde_json::json!({ "max_wait_secs": 0 }),
+            false,
+        )];
+        steps.extend(
+            chunks
+                .iter()
+                .map(|chunk| serde_json::json!({ "chunk": chunk })),
+        );
+        server_turns.push(serde_json::json!({
+            "match": format!("block {name}"), "steps": steps
+        }));
+    }
+    let rig = HostAskRig::start(server_turns, node_turns).await;
+
+    for (name, text, _) in &cases {
+        let (turn_id, mut client) = rig.ask(&format!("block {name}")).await;
+        rig.wait_parked(turn_id, "Waiting for node-a…").await;
+        let parked = shown_so_far(&rig, turn_id)
+            .await
+            .expect("the turn is parked");
+        assert_eq!(parked.trim_end(), *text, "{name}");
+        rig.open(name).await;
+        let seen = turn_end(&mut client).await;
+        assert_eq!(
+            seen.answer(),
+            format!("{text}\n\nDone with {name}."),
+            "{name}"
+        );
+        assert_eq!(seen.shown, seen.answer(), "{name}");
+    }
+
+    rig.stop().await;
+}
+
 /// With `threads.narration_max_chars = 0` no text is held back for a status
 /// note, so every text before the call is streamed, however short. The token
 /// is held back all the same.
