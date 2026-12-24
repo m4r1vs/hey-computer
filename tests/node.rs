@@ -6335,28 +6335,47 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
 async fn the_token_after_a_code_block_makes_the_turn_wait() {
     let plan = format!("{}\n```sh\nls\n```", long_text("my plan"));
     let short = "The first is done:\n```\nok\n```";
-    let cases: [(&str, &str, Vec<String>); 4] = [
+    let chunk = |text: &str| serde_json::json!({ "chunk": text });
+    let cases: [(&str, &str, Vec<serde_json::Value>); 5] = [
         (
             "one",
             &plan,
             vec![
-                long_text("my plan"),
-                "\n```sh\nls\n```".to_string(),
-                "\n\nWAIT_HOST".to_string(),
+                chunk(&long_text("my plan")),
+                chunk("\n```sh\nls\n```"),
+                chunk("\n\nWAIT_HOST"),
             ],
         ),
-        ("two", &plan, vec![format!("{plan}\n\nWAIT_HOST")]),
-        ("three", short, vec![format!("{short}\n\nWAIT_HOST")]),
+        ("two", &plan, vec![chunk(&format!("{plan}\n\nWAIT_HOST"))]),
+        (
+            "three",
+            short,
+            vec![chunk(&format!("{short}\n\nWAIT_HOST"))],
+        ),
         // The token in a block of its own, after the block of the text.
         (
             "four",
             &plan,
-            vec![plan.clone(), "\n```\nWAIT_HOST\n```".to_string()],
+            vec![chunk(&plan), chunk("\n```\nWAIT_HOST\n```")],
+        ),
+        // The token after a thought is a message of its own, and not the
+        // rest of the line that closes the block.
+        (
+            "five",
+            &plan,
+            vec![
+                chunk(&plan),
+                serde_json::json!({"update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Now I wait."}
+                }}),
+                chunk("WAIT_HOST"),
+            ],
         ),
     ];
     let mut node_turns = Vec::new();
     let mut server_turns = Vec::new();
-    for (name, _, chunks) in &cases {
+    for (name, _, said) in &cases {
         node_turns.extend(gated_task(name));
         server_turns.push(on_result(
             name,
@@ -6367,11 +6386,7 @@ async fn the_token_after_a_code_block_makes_the_turn_wait() {
             serde_json::json!({ "max_wait_secs": 0 }),
             false,
         )];
-        steps.extend(
-            chunks
-                .iter()
-                .map(|chunk| serde_json::json!({ "chunk": chunk })),
-        );
+        steps.extend(said.iter().cloned());
         server_turns.push(serde_json::json!({
             "match": format!("block {name}"), "steps": steps
         }));

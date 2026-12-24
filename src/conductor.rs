@@ -12192,9 +12192,22 @@ impl TurnOutput {
         }
     }
 
-    fn on_thought_boundary(&mut self) {
+    fn on_thought_boundary(&mut self, ctx: &TurnContext<'_>) {
         self.take_wait_token();
+        self.flush_held_text(ctx);
         self.after_boundary = true;
+    }
+
+    /// Sends the end of a text that was held back as a possible wait token
+    /// and is none, where a thought or a call ends the message it is in.
+    /// What the model writes next is a message of its own and no
+    /// continuation of that end: left there, the two would be read as one
+    /// line. White space stays, it is no text yet.
+    fn flush_held_text(&mut self, ctx: &TurnContext<'_>) {
+        if self.segment_flushed && !self.current_segment.trim().is_empty() {
+            let held = std::mem::take(&mut self.current_segment);
+            self.flush_text(held, ctx);
+        }
     }
 
     /// Takes the wait token out of the segment, and says whether it was
@@ -12235,7 +12248,11 @@ impl TurnOutput {
             return;
         }
         self.saw_flushed_text = true;
-        self.after_boundary = false;
+        if !text.trim().is_empty() {
+            // White space after a thought or a call is no line that the
+            // token could stand in the middle of.
+            self.after_boundary = false;
+        }
         self.answer.push_str(&text);
         if ctx.emit_speech
             && let Some(sp) = ctx.presenter
@@ -12454,6 +12471,7 @@ impl TurnOutput {
             strip_trailing_wait_sentinels(&mut self.current_segment);
         }
         if is_exempt {
+            self.flush_held_text(ctx);
             self.saw_exempt_tool_since_chunk = true;
             self.after_boundary = true;
             return;
@@ -12960,7 +12978,7 @@ async fn turn(
                 } else {
                     match update.get("sessionUpdate").and_then(Value::as_str) {
                         Some("agent_thought_chunk") => {
-                            out.on_thought_boundary();
+                            out.on_thought_boundary(ctx);
                         }
                         Some("tool_call") => {
                             let is_new = match acp::tool_call_id(&update) {
@@ -16148,7 +16166,7 @@ done
             out.push_chunk("_CODING", &ctx);
             assert!(!out.speech_started && recorder.items().is_empty());
             assert!(rx.try_recv().is_err());
-            out.on_thought_boundary();
+            out.on_thought_boundary(&ctx);
             out.push_chunk("Coding session done.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "Coding session done.");
@@ -16433,7 +16451,7 @@ done
             if exempt_call {
                 tool_start(&mut out, true, &ctx);
             } else {
-                out.on_thought_boundary();
+                out.on_thought_boundary(&ctx);
             }
             out.push_chunk("WAIT_", &ctx);
             out.push_chunk("HOST", &ctx);
@@ -16532,6 +16550,74 @@ done
     }
 
     #[test]
+    fn a_held_end_that_is_no_token_goes_out_before_the_next_message() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let block = format!("{STREAMED_TEXT}\n```sh\nls\n```");
+
+        for exempt_call in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+            let boundary = |out: &mut TurnOutput| {
+                if exempt_call {
+                    out.on_tool_start(true, &[], &mut None, &mut 0, &ctx);
+                } else {
+                    out.on_thought_boundary(&ctx);
+                }
+            };
+
+            // The line that closes a code block, and a letter that began
+            // like the token: the token after the thought or the call is a
+            // message of its own, and not the rest of that line.
+            for (text, held) in [(&*block, "\n```"), ("\nW", "\nW")] {
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.push_chunk(text.strip_prefix(STREAMED_TEXT).unwrap_or(text), &ctx);
+                assert_eq!(out.current_segment, held);
+                boundary(&mut out);
+                let sent = sent_chunks(&mut rx).concat();
+                assert!(sent.ends_with(held), "{sent:?}");
+                assert!(!out.said_wait_token);
+                out.push_chunk("WAIT_HOST", &ctx);
+                assert!(sent_chunks(&mut rx).is_empty());
+                assert!(out.take_wait_token());
+                assert!(out.current_segment.is_empty());
+            }
+
+            // The token is taken at the thought or the call, and the end of
+            // the text before it goes out there.
+            let mut out = TurnOutput::new();
+            out.push_chunk(&block, &ctx);
+            out.push_chunk("\n\nWAIT_HOST", &ctx);
+            boundary(&mut out);
+            assert_eq!(sent_chunks(&mut rx).concat().trim_end(), block);
+            assert!(out.said_wait_token);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer.trim_end(), block);
+            assert!(sent_chunks(&mut rx).concat().trim().is_empty());
+
+            // White space before the token does not make the token the
+            // middle of a line.
+            for blank in [" ", "\n", " \n "] {
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                boundary(&mut out);
+                out.push_chunk(blank, &ctx);
+                out.push_chunk("WAIT_", &ctx);
+                out.push_chunk("HOST", &ctx);
+                assert_eq!(
+                    sent_chunks(&mut rx).concat().trim_end(),
+                    STREAMED_TEXT,
+                    "{blank:?}"
+                );
+                assert!(out.take_wait_token(), "{blank:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_wait_token_counts_until_text_or_a_step_of_the_work_follows() {
         let policy = LanePolicy::standard(&[]);
         let icons = IconResolver::from_config(&Config::default(), None);
@@ -16544,7 +16630,7 @@ done
             out.push_chunk(STREAMED_TEXT, &ctx);
             out.push_chunk("\n\nWAIT_HOST", &ctx);
             assert!(!out.said_wait_token, "it is still in the segment");
-            out.on_thought_boundary();
+            out.on_thought_boundary(&ctx);
             assert!(out.said_wait_token);
             then(&mut out);
             out.said_wait_token
@@ -16554,7 +16640,7 @@ done
         };
 
         assert!(said(&|_| {}));
-        assert!(said(&|out| out.on_thought_boundary()));
+        assert!(said(&|out| out.on_thought_boundary(&ctx)));
         assert!(said(&|out| out.push_chunk("\n", &ctx)));
         assert!(said(&|out| tool_start(out, true)));
         assert!(!said(&|out| out.push_chunk("One more thing.", &ctx)));
@@ -16570,7 +16656,7 @@ done
         let mut out = TurnOutput::new();
         out.push_chunk(STREAMED_TEXT, &ctx);
         out.push_chunk("\n\nWAIT_HO", &ctx);
-        out.on_thought_boundary();
+        out.on_thought_boundary(&ctx);
         assert!(!out.said_wait_token);
     }
 
