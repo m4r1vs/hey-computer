@@ -3257,16 +3257,10 @@ async fn dispatch_request_inner(
                     return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
-            let target_info = match svc.nodes.resolve_device(&host) {
+            let target_info = match named_or_origin_device(svc, host.as_deref(), auth.turn_id) {
                 Ok(info) => info,
-                Err(code) => {
-                    return send_reply(
-                        &reply_tx,
-                        Reply::Error {
-                            message: format!("host `{host}` unavailable: {code:?}"),
-                        },
-                    )
-                    .await;
+                Err(message) => {
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
                 }
             };
             let reply = match svc
@@ -3289,7 +3283,10 @@ async fn dispatch_request_inner(
                     message: format!("unexpected node reply for host_clipboard_copy: {other:?}"),
                 },
                 Err(code) => Reply::Error {
-                    message: format!("host `{host}` clipboard copy failed: {code:?}"),
+                    message: format!(
+                        "host `{}` clipboard copy failed: {code:?}",
+                        target_info.name
+                    ),
                 },
             };
             send_reply(&reply_tx, reply).await
@@ -3335,16 +3332,10 @@ async fn dispatch_request_inner(
                     return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
-            let target_info = match svc.nodes.resolve_device(&host) {
+            let target_info = match named_or_origin_device(svc, host.as_deref(), auth.turn_id) {
                 Ok(info) => info,
-                Err(code) => {
-                    return send_reply(
-                        &reply_tx,
-                        Reply::Error {
-                            message: format!("host `{host}` unavailable: {code:?}"),
-                        },
-                    )
-                    .await;
+                Err(message) => {
+                    return send_reply(&reply_tx, Reply::Error { message }).await;
                 }
             };
             let reply = match svc
@@ -3367,7 +3358,7 @@ async fn dispatch_request_inner(
                     message: format!("unexpected node reply for host_open_url: {other:?}"),
                 },
                 Err(code) => Reply::Error {
-                    message: format!("host `{host}` open URL failed: {code:?}"),
+                    message: format!("host `{}` open URL failed: {code:?}", target_info.name),
                 },
             };
             send_reply(&reply_tx, reply).await
@@ -3849,6 +3840,29 @@ fn unexpected_file_result(
         ),
     };
     Reply::Error { message }
+}
+
+/// The device for a tool whose `host` may be left out, or the error that tells
+/// the agent to name one.
+fn named_or_origin_device(
+    svc: &DaemonServices,
+    host: Option<&str>,
+    turn_id: u64,
+) -> std::result::Result<protocol::HostSummary, String> {
+    use crate::protocol::NodeErrorCode;
+
+    let origin = svc.handle.turn_origin_device_id(turn_id);
+    svc.nodes
+        .resolve_named_or_origin(host, origin.as_deref())
+        .map_err(|code| match (host, code) {
+            (Some(host), code) => format!("host `{host}` unavailable: {code:?}"),
+            (None, NodeErrorCode::InvalidArgument) => {
+                "this request came from no connected device: pass `host`".to_string()
+            }
+            (None, code) => format!(
+                "the device this request came from is unavailable ({code:?}): pass another `host`"
+            ),
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

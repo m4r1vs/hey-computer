@@ -747,12 +747,12 @@ pub enum HostsToolCall {
         caller_turn_id: Option<u64>,
     },
     HostClipboardCopy {
-        host: String,
+        host: Option<String>,
         text: String,
         caller_turn_id: Option<u64>,
     },
     HostOpenUrl {
-        host: String,
+        host: Option<String>,
         url: String,
         caller_turn_id: Option<u64>,
     },
@@ -902,18 +902,19 @@ fn parse_required_non_empty(
     Ok(trimmed.to_string())
 }
 
-fn parse_optional_device(args: &Value) -> std::result::Result<Option<String>, String> {
-    match args.get("device") {
+/// The `host` or `device` a tool may leave out.
+fn parse_optional_target(args: &Value, field: &str) -> std::result::Result<Option<String>, String> {
+    match args.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let s = v
                 .as_str()
-                .ok_or_else(|| "`device` must be a string".to_string())?;
+                .ok_or_else(|| format!("`{field}` must be a string"))?;
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 Ok(None)
             } else if trimmed.len() > 128 {
-                Err("`device` exceeds 128 bytes".to_string())
+                Err(format!("`{field}` exceeds 128 bytes"))
             } else {
                 Ok(Some(trimmed.to_string()))
             }
@@ -1102,7 +1103,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "host_clipboard_copy" => {
-            let host = parse_required_non_empty(args, "host", 128)?;
+            let host = parse_optional_target(args, "host")?;
             let text = args
                 .get("text")
                 .and_then(Value::as_str)
@@ -1120,7 +1121,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "host_open_url" => {
-            let host = parse_required_non_empty(args, "host", 128)?;
+            let host = parse_optional_target(args, "host")?;
             let url = parse_required_non_empty(args, "url", 2048)?;
             Ok(HostsToolCall::HostOpenUrl {
                 host,
@@ -1129,7 +1130,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "phone_clock" => {
-            let device = parse_optional_device(args)?;
+            let device = parse_optional_target(args, "device")?;
             let action: PhoneClockAction = parse_action(args, "phone_clock")?;
             validate_clock_action(&action)?;
             Ok(HostsToolCall::PhoneClock {
@@ -1139,7 +1140,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "phone_device" => {
-            let device = parse_optional_device(args)?;
+            let device = parse_optional_target(args, "device")?;
             let action: PhoneDeviceAction = parse_action(args, "phone_device")?;
             validate_device_action(&action)?;
             Ok(HostsToolCall::PhoneDevice {
@@ -1149,7 +1150,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "phone_notifications" => {
-            let device = parse_optional_device(args)?;
+            let device = parse_optional_target(args, "device")?;
             let action: PhoneNotificationAction = parse_action(args, "phone_notifications")?;
             Ok(HostsToolCall::PhoneNotifications {
                 device,
@@ -1158,7 +1159,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "phone_ui" => {
-            let device = parse_optional_device(args)?;
+            let device = parse_optional_target(args, "device")?;
             let action: PhoneUiAction = parse_action(args, "phone_ui")?;
             Ok(HostsToolCall::PhoneUi {
                 device,
@@ -1167,7 +1168,7 @@ pub fn parse_hosts_tool_args(
             })
         }
         "phone_screenshot" => {
-            let device = parse_optional_device(args)?;
+            let device = parse_optional_target(args, "device")?;
             let max_width = match args.get("max_width") {
                 None | Some(Value::Null) => None,
                 Some(v) => v
@@ -1712,6 +1713,10 @@ fn hosts_tool_schemas() -> Value {
         "type": "string",
         "description": "Optional target mobile device name or device_id. When omitted, auto-selects the originating phone or sole connected mobile device."
     });
+    let origin_host_prop = json!({
+        "type": "string",
+        "description": "Optional target host or phone, by name or device_id. When omitted, the device the request came from."
+    });
     let inline_schema = |t: schemars::Schema| -> Value {
         serde_json::to_value(t).expect("schemars Schema always serializes")
     };
@@ -1819,28 +1824,28 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "host_clipboard_copy",
-            "description": "Copy text to the clipboard of a connected host node (interactive human threads only).",
+            "description": "Copy text to the clipboard of a connected host or mobile device, by default the one the request came from (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "host": origin_host_prop.clone(),
                     "text": { "type": "string", "description": "UTF-8 text to place on the remote clipboard." },
                     "caller_turn_id": caller_turn_id_prop.clone()
                 },
-                "required": ["host", "text"]
+                "required": ["text"]
             }
         },
         {
             "name": "host_open_url",
-            "description": "Open an http:// or https:// URL in the default browser on a connected host or mobile device (interactive human threads only).",
+            "description": "Open an http:// or https:// URL in the default browser of a connected host or mobile device, by default the one the request came from (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "host": { "type": "string", "description": "Target host name or device_id." },
+                    "host": origin_host_prop,
                     "url": { "type": "string", "description": "Absolute http:// or https:// URL to open." },
                     "caller_turn_id": caller_turn_id_prop.clone()
                 },
-                "required": ["host", "url"]
+                "required": ["url"]
             }
         },
         {
@@ -5144,6 +5149,36 @@ mod tests {
             .is_err()
         );
         assert!(parse_hosts_tool_args("unknown_tool", &json!({})).is_err());
+
+        for (args, host) in [
+            (json!({ "url": "https://example.org" }), None),
+            (json!({ "url": "https://example.org", "host": " " }), None),
+            (
+                json!({ "url": "https://example.org", "host": "desk" }),
+                Some("desk".to_string()),
+            ),
+        ] {
+            assert_eq!(
+                parse_hosts_tool_args("host_open_url", &args).unwrap(),
+                HostsToolCall::HostOpenUrl {
+                    host,
+                    url: "https://example.org".to_string(),
+                    caller_turn_id: None,
+                }
+            );
+        }
+        assert_eq!(
+            parse_hosts_tool_args("host_clipboard_copy", &json!({ "text": "x" })).unwrap(),
+            HostsToolCall::HostClipboardCopy {
+                host: None,
+                text: "x".to_string(),
+                caller_turn_id: None,
+            }
+        );
+        assert!(
+            parse_hosts_tool_args("host_open_url", &json!({ "url": "https://a.b", "host": 5 }))
+                .is_err()
+        );
 
         assert_eq!(
             parse_hosts_tool_args(

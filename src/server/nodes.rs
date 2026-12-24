@@ -558,6 +558,27 @@ impl NodeRegistry {
             .ok_or(NodeErrorCode::Offline)
     }
 
+    /// Resolve the device to act on: the named one, or without a name the one the
+    /// request came from (`InvalidArgument` when it came from none). An origin that
+    /// is offline stays `Offline`: which device to use instead is for the agent to
+    /// decide and to say, so it is never picked here.
+    pub fn resolve_named_or_origin(
+        &self,
+        target: Option<&str>,
+        origin_device_id: Option<&str>,
+    ) -> Result<HostSummary, NodeErrorCode> {
+        if let Some(name) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.resolve_device(name);
+        }
+        let origin_id = origin_device_id.ok_or(NodeErrorCode::InvalidArgument)?;
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        guard
+            .by_id
+            .get(origin_id)
+            .map(LiveNode::summary)
+            .ok_or(NodeErrorCode::Offline)
+    }
+
     /// Resolve a live mobile device (`DeviceRole::Mobile`):
     /// 1. Explicit non-empty `target` (by `device_id` or case-insensitive `name`).
     /// 2. Originating `origin_device_id` if it matches a connected `Mobile`.
@@ -2210,6 +2231,22 @@ mod tests {
             reg.resolve_mobile(Some("Desk"), None),
             Err(NodeErrorCode::Offline)
         );
+        // Without a name, the origin is taken whatever its role, and nothing instead of it.
+        for (target, origin, expected) in [
+            (None, Some("mob-a"), Ok("mob-a")),
+            (Some(" "), Some("host-1"), Ok("host-1")),
+            (Some("desk"), Some("mob-a"), Ok("host-1")),
+            (Some("gone"), Some("mob-a"), Err(NodeErrorCode::Offline)),
+            (None, Some("gone"), Err(NodeErrorCode::Offline)),
+            (None, None, Err(NodeErrorCode::InvalidArgument)),
+        ] {
+            let got = reg.resolve_named_or_origin(target, origin);
+            assert_eq!(
+                got.map(|h| h.device_id),
+                expected.map(str::to_string),
+                "{target:?} from {origin:?}"
+            );
+        }
         assert_eq!(reg.list_hosts().len(), 1);
         assert_eq!(reg.list_mobile().len(), 2);
         assert_eq!(reg.list_all_devices().len(), 3);

@@ -1122,16 +1122,20 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
-    /// Internal `mcp-hosts`: copy text to the clipboard of a connected host node.
+    /// Internal `mcp-hosts`: copy text to the clipboard of a connected device,
+    /// without `host` the one the turn came from.
     HostClipboardCopy {
-        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
-    /// Internal `mcp-hosts`: open an http/https URL on a connected host node.
+    /// Internal `mcp-hosts`: open an http/https URL on a connected device,
+    /// without `host` the one the turn came from.
     HostOpenUrl {
-        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
@@ -4082,12 +4086,12 @@ mod tests {
                 caller_turn_id: Some(7),
             },
             Request::HostClipboardCopy {
-                host: "desk-node".to_string(),
+                host: None,
                 text: "copied".to_string(),
                 caller_turn_id: None,
             },
             Request::HostOpenUrl {
-                host: "desk-node".to_string(),
+                host: Some("desk-node".to_string()),
                 url: "https://example.com".to_string(),
                 caller_turn_id: Some(9),
             },

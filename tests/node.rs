@@ -949,12 +949,12 @@ async fn server_to_node_typed_rpcs_and_offline_failure() {
             caller_turn_id: None,
         },
         Request::HostClipboardCopy {
-            host: "node-a".to_string(),
+            host: Some("node-a".to_string()),
             text: "x".to_string(),
             caller_turn_id: None,
         },
         Request::HostOpenUrl {
-            host: "node-a".to_string(),
+            host: Some("node-a".to_string()),
             url: "https://example.org".to_string(),
             caller_turn_id: None,
         },
@@ -1044,12 +1044,12 @@ async fn double_enforced_lane_blocking_server_and_node() {
             caller_turn_id: None,
         },
         Request::HostClipboardCopy {
-            host: "node-a".to_string(),
+            host: Some("node-a".to_string()),
             text: "secret-clip".to_string(),
             caller_turn_id: None,
         },
         Request::HostOpenUrl {
-            host: "node-a".to_string(),
+            host: Some("node-a".to_string()),
             url: "https://example.org/secret".to_string(),
             caller_turn_id: None,
         },
@@ -3760,6 +3760,160 @@ async fn host_file_tools_copy_between_the_agent_and_a_host() {
     let _ = std::fs::remove_dir_all(&files);
 }
 
+/// Without `host`, a URL opens on the device the request came from, here a phone,
+/// although a computer is online too. Nothing else is picked in its place.
+#[tokio::test]
+async fn host_open_url_defaults_to_the_device_the_request_came_from() {
+    let open = |name: &str, host: Option<&str>| {
+        let mut arguments = serde_json::json!({
+            "url": format!("https://example.org/{name}"),
+            "caller_turn_id": "$TURN_ID",
+        });
+        if let Some(host) = host {
+            arguments["host"] = host.into();
+        }
+        serde_json::json!({
+            "match": name,
+            "steps": [
+                {"mcp_hosts": {
+                    "tool": "host_open_url",
+                    "arguments": arguments,
+                    "echo_result": true
+                }},
+                {"chunk": " | done"}
+            ]
+        })
+    };
+    let script = serde_json::json!({
+        "turns": [
+            open("unnamed", None),
+            open("elsewhere", Some("node-a")),
+            open("nowhere", None),
+            open("vanished", None),
+        ],
+        "default": ["echo"]
+    });
+
+    let srv = ServerHarness::start_with_script_and_config(&script.to_string(), |_| {}).await;
+    let cert_a = srv.dir.join("node-a-pki");
+    let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+    let platform = Arc::new(MockPlatform::new("lab", None));
+    let cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+    let (mut handle_a, sd_a, task_a) = start_node(cfg_a, None, platform.clone()).await;
+    wait_connected(&mut handle_a, true).await;
+    wait_host_present(&srv, &dev_a).await;
+
+    let cert_m = srv.dir.join("mobile-pki");
+    let phone = srv.enroll("pixel", DeviceRole::Mobile, &cert_m).await;
+    let mut ws = connect_mobile_ws(&srv, &cert_m).await;
+    let presence = WsClientFrame::NodePresence {
+        presence: NodePresence {
+            capabilities: NodeCapabilities::allowed_for_role(DeviceRole::Mobile),
+            ..Default::default()
+        },
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&presence).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let reg = srv.handles.node_registry();
+    eventually("the phone's presence", || async {
+        reg.resolve_device(&phone)
+            .ok()
+            .filter(|m| m.capabilities.open_url)
+    })
+    .await;
+
+    let on_phone = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&on_phone);
+    let responder = tokio::spawn(async move {
+        while let Some(Ok(message)) = ws.next().await {
+            let WsMessage::Text(text) = message else {
+                continue;
+            };
+            let WsServerFrame::NodeRpcRequest { rpc_id, rpc } =
+                serde_json::from_str(&text).unwrap()
+            else {
+                continue;
+            };
+            let NodeRpc::OpenUrl { url } = *rpc else {
+                panic!("unexpected RPC on the phone: {rpc:?}");
+            };
+            seen.lock().unwrap().push(url);
+            let answer = WsClientFrame::NodeRpcResponse {
+                rpc_id,
+                result: Box::new(NodeRpcResult::Ok),
+            };
+            ws.send(WsMessage::Text(
+                serde_json::to_string(&answer).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+
+    for (text, origin, expected) in [
+        ("unnamed", Some(phone.as_str()), "opened URL on `pixel`"),
+        ("elsewhere", Some(phone.as_str()), "opened URL on `node-a`"),
+        ("nowhere", None, "came from no connected device"),
+        ("vanished", Some("dev-gone"), "is unavailable (Offline)"),
+    ] {
+        let mut client = ipc::Client::send(
+            &srv.socket,
+            &Request::Ask {
+                text: text.to_string(),
+                wait: true,
+                new: true,
+                profile: None,
+                suppress_token: None,
+                attachments: Vec::new(),
+                source: hey_computer::protocol::InputSource::Cli,
+                reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
+                stream: false,
+                distill: false,
+                schedule_id: None,
+                automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
+                origin: origin.map(|id| hey_computer::protocol::OriginContext {
+                    device_id: Some(id.to_string()),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let answer = loop {
+            match client.next(Some(Duration::from_secs(20))).await.unwrap() {
+                Reply::Answer { text, .. } => break text,
+                Reply::Failed { message, .. } => panic!("{text} failed: {message}"),
+                _ => {}
+            }
+        };
+        assert!(answer.contains(expected), "{text}: {answer}");
+    }
+
+    assert_eq!(
+        *on_phone.lock().unwrap(),
+        ["https://example.org/unnamed".to_string()]
+    );
+    assert_eq!(
+        *platform.opened_urls.lock().unwrap(),
+        ["https://example.org/elsewhere".to_string()]
+    );
+
+    responder.abort();
+    let _ = sd_a.send(());
+    task_a.await.unwrap().unwrap();
+    srv.stop().await;
+}
+
 /// tungstenite's default limit is 16 MiB per frame, below `MAX_REQUEST_LINE`.
 #[tokio::test]
 async fn frames_above_16_mib_pass_in_both_directions() {
@@ -3807,7 +3961,7 @@ async fn frames_above_16_mib_pass_in_both_directions() {
     let client = RemoteClient::new(&srv.api_url, &cli_cert, Some(&srv.server_ca_cert)).unwrap();
     let mut stream = client
         .send_stream(&Request::HostClipboardCopy {
-            host: "node-a".to_string(),
+            host: Some("node-a".to_string()),
             text: large,
             caller_turn_id: None,
         })

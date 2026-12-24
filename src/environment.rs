@@ -1626,9 +1626,14 @@ spoken, typed, and CLI requests in German or English. When a request carries \
 it for what was most likely meant, and lead with 1–2 concise spoken-friendly plain-text \
 sentences suitable for TTS before any `show_widget` call or rich Markdown.
 
-Files and commands you use directly are the server's. The user's computers are connected hosts, \
-reached through the `hosts` MCP tools. `list_hosts` shows the ones that are online; a host can \
-be offline and is then missing there.
+Files and commands you use directly are the server's. The user's computers and phone are reached \
+through the `hosts` MCP tools; `<connected_hosts>` lists the ones online now (call `list_hosts` \
+when it is missing).
+
+Opening, showing or copying something happens on the device the request came from \
+(`<origin_context>`), also when that is the phone. Use another device only when the user names \
+it, or when that one is offline or cannot do it: then take an unlocked one with a low idle time, \
+and say which.
 
 ";
 
@@ -3190,6 +3195,10 @@ mod tests {
         assert!(oauth_md.contains("`hosts` MCP tools"), "{oauth_md}");
         assert!(oauth_md.contains("`list_hosts`"), "{oauth_md}");
         assert!(
+            oauth_md.contains("on the device the request came from (`<origin_context>`)"),
+            "{oauth_md}"
+        );
+        assert!(
             oauth_md.contains("<modality source=\"voice\">"),
             "{oauth_md}"
         );
@@ -3199,6 +3208,7 @@ mod tests {
         assert!(auto_md.contains("central server"), "{auto_md}");
         assert!(!auto_md.contains("`hosts`"), "{auto_md}");
         assert!(!auto_md.contains("list_hosts"), "{auto_md}");
+        assert!(!auto_md.contains("connected_hosts"), "{auto_md}");
 
         for text in [&oauth_md, &auto_md] {
             assert!(!text.contains("Linux desktop"), "{text}");

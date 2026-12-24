@@ -8263,7 +8263,7 @@
       },
       "RequestHostClipboardCopy": {
         "additionalProperties": false,
-        "description": "Internal `mcp-hosts`: copy text to the clipboard of a connected host node.",
+        "description": "Internal `mcp-hosts`: copy text to the clipboard of a connected device,\nwithout `host` the one the turn came from.",
         "properties": {
           "caller_turn_id": {
             "format": "int64",
@@ -8274,7 +8274,10 @@
             ]
           },
           "host": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "text": {
             "type": "string"
@@ -8286,7 +8289,6 @@
         },
         "required": [
           "type",
-          "host",
           "text"
         ],
         "type": "object"
@@ -8362,7 +8364,7 @@
       },
       "RequestHostOpenUrl": {
         "additionalProperties": false,
-        "description": "Internal `mcp-hosts`: open an http/https URL on a connected host node.",
+        "description": "Internal `mcp-hosts`: open an http/https URL on a connected device,\nwithout `host` the one the turn came from.",
         "properties": {
           "caller_turn_id": {
             "format": "int64",
@@ -8373,7 +8375,10 @@
             ]
           },
           "host": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "type": {
             "const": "host_open_url",
@@ -8385,7 +8390,6 @@
         },
         "required": [
           "type",
-          "host",
           "url"
         ],
         "type": "object"
