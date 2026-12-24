@@ -270,6 +270,21 @@ fn assert_security_headers(headers: &reqwest::header::HeaderMap) {
     );
 }
 
+/// The row of a turn in the store. The store is written through a channel,
+/// so the row can come a moment after the answer the client has seen.
+async fn stored_turn(state_dir: &std::path::Path, id: u64) -> store::TurnRecord {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(turn) = store::get_turn(state_dir, id).unwrap() {
+                break turn;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("turn #{id} did not reach the store"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sec1_direct_mtls_enrollment_ws_renewal_and_revocation() {
     let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -461,7 +476,7 @@ async fn sec1_direct_mtls_enrollment_ws_renewal_and_revocation() {
         }
         other => panic!("expected Answer, got {other:?}"),
     };
-    let turn_rec = store::get_turn(&h.state_dir, turn_id).unwrap().unwrap();
+    let turn_rec = stored_turn(&h.state_dir, turn_id).await;
     assert_eq!(
         turn_rec.origin_device_id.as_deref(),
         Some(device_id.as_str())
@@ -1388,7 +1403,7 @@ async fn m1c_thin_cli_and_transport_work_with_zero_local_state() {
     assert!(ask_out.contains("image:image/png"), "{ask_out}");
 
     // Verify server persisted OriginContext with server-stamped device_id.
-    let turn = store::get_turn(&h.state_dir, 1).unwrap().unwrap();
+    let turn = stored_turn(&h.state_dir, 1).await;
     assert_eq!(turn.origin_device_id.as_deref(), Some(device_id.as_str()));
     assert_eq!(turn.origin_host.as_deref(), Some("thin-laptop"));
     assert_eq!(turn.origin_location.as_deref(), Some("travel"));
