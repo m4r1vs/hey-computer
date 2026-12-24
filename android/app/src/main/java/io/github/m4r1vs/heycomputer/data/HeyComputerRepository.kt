@@ -326,8 +326,10 @@ class HeyComputerRepository(
             }
         }
 
+    // Without `includeHidden` the server stops at the turn with this id, which is the first one of the
+    // conversation. Hidden turns never come back for a visible one.
     override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> =
-        singleReplyRequest(Request.ConversationGet(id = conversationId)) { reply ->
+        singleReplyRequest(Request.ConversationGet(id = conversationId, includeHidden = true)) { reply ->
             when (reply) {
                 is Reply.Conversation -> Result.success(reply.turns)
                 is Reply.Error -> Result.failure(IOException(reply.message))
@@ -670,6 +672,12 @@ class HeyComputerRepository(
                     turnId = reply.id ?: current.turnId,
                     isStreaming = false,
                     failReason = FailReason.CANCELLED,
+                )
+
+                // A refused request: no other reply follows.
+                is Reply.Error -> current.copy(
+                    isStreaming = false,
+                    errorMessage = reply.message,
                 )
 
                 else -> current
