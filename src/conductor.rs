@@ -63,22 +63,40 @@
 //!
 //! A coding request from the local socket (`authorize_coding_turn`, `SEC-4`)
 //! is refused for as long as an automated thread turn, a restricted task or a
-//! caller task exists. Each one is in `Shared` by id from the moment
-//! `Handle::ask` accepts it until it has ended, so the refusal also holds
-//! while the turn is in the inbox, waits for its agent to start, or is
-//! parked: in those states it is neither queued nor running, and a count of
-//! what runs reads zero. In return, every way a thread turn ends has to take
-//! its entry out of `thread_turns`. `finish_request_inner` does that, and so
-//! do the three places that drop an ask without it (a failed send in
-//! `Handle::ask`, a follow-up that answered a question, a follow-up that a
-//! running turn absorbed). An entry left behind would keep the owner's own
+//! caller task exists. Each one is in `Shared` by id from the moment it is
+//! registered (`Handle::ask`, and `build_internal_wakeup_ask` for a wakeup)
+//! until it has ended. The counts of queued and running work are not what
+//! decides, because they miss turns: a turn whose agent is still starting is
+//! in none of them, and when the OAuth agent runs automated work as well
+//! (`[automation] auth = "oauth"`) its counts do not tell an automated turn
+//! from a person's.
+//!
+//! Whether a thread turn is automated is in its entry in `thread_turns`, and
+//! work that came from an automated ask keeps the mark where it goes: a turn
+//! that takes in an automated follow-up is automated from then on
+//! (`absorb_thread_turn`), and an automated follow-up is not used as the
+//! answer to the question of a person's turn. No automated ask can be parked
+//! on a wait, but a person's turn that carries the mark can.
+//!
+//! In return, every way a thread turn ends has to take its entry out of
+//! `thread_turns`. `finish_request_inner` does that, and so do the three
+//! places that drop an ask without it (a failed send in `Handle::ask`, a
+//! follow-up that answered a question, a follow-up that a running turn
+//! absorbed). A turn whose task panicked is reported by its `TurnAsk` and
+//! ends like any other. An entry left behind would keep the owner's own
 //! coding requests refused until the daemon restarts.
 //!
 //! This refusal keeps a turn that is being steered by what it read from
 //! reaching for a coding session while it exists. It does not tell processes
 //! apart: every process of the user reaches the socket as `LocalUnix`. One
-//! that waits until no such turn exists, or that sends an `Ask` of its own as
-//! a person, is not stopped by it.
+//! that waits until no such turn exists is not stopped by it, and neither is
+//! one whose own `Ask` counts as a person's. For an `Ask` from the socket,
+//! whether it is automated is what its client says
+//! (`protocol::automated_from_env`). Under the API-key agent the client says
+//! so, because that agent's environment does. Under an OAuth agent that runs
+//! automated work as well the environment says `human`, so an ask sent from
+//! within an automated turn is a person's there. The CLI refuses an `ask`
+//! inside an agent turn, and that is a check in the client as well.
 //!
 //! What agy does, which this code depends on (measured on agy 1.5.13):
 //!
@@ -1510,10 +1528,10 @@ impl Shared {
     /// lowest id, when one exists.
     ///
     /// This asks for the turns themselves and not for the counts that the
-    /// conductors publish: a turn is in these maps from `Handle::ask` to
-    /// `finish_request_inner`, while a count of what is queued or running
-    /// reads zero for a turn whose agent is still starting. The counts add
-    /// nothing: every turn they count is in one of the maps.
+    /// conductors publish: a turn is in these maps from the moment it is
+    /// registered until it has ended, while no count has a turn whose agent
+    /// is still starting (module header). The counts add nothing: every turn
+    /// they count is in one of the maps.
     fn untrusted_turn(&self) -> Option<UntrustedTurn> {
         let automated = self
             .thread_turns
@@ -2991,7 +3009,7 @@ impl Handle {
     }
 
     /// True while an automated thread turn, a restricted task or a caller
-    /// task exists, from the moment it is accepted until it has ended.
+    /// task exists, from the moment it is registered until it has ended.
     pub fn has_active_untrusted_turn(&self) -> bool {
         // Without the state nothing can be shown to be absent.
         self.shared
@@ -17600,7 +17618,9 @@ done
             conductor.evict_cancelled_queued();
             assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
 
-            // Cancelled while parked.
+            // Cancelled while parked. No automated ask gets there, but a
+            // person's turn that took in an automated follow-up does, and the
+            // entry is released in the same way.
             let id =
                 accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
             let ask = conductor.thread_queue.pop_front().unwrap();
