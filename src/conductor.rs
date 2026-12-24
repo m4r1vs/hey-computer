@@ -84,8 +84,12 @@
 //! A turn that is spoken speaks each prompt as an utterance of its own. The
 //! one before a wait is finished when the turn is parked: speech that is not
 //! finished holds its last sentence back and keeps the user's media turned
-//! down. At the end only the text of the last prompt is given to speech, not
-//! the joined answer, of which it would speak the beginning again.
+//! down. It is finished as one that more follows
+//! (`Presentation::SpeechFinish::more_follows`): the sound for the end of
+//! speech comes after the last utterance, and the next one goes behind what
+//! is still being spoken of this one. At the end only the text of the last
+//! prompt is given to speech, not the joined answer, of which it would speak
+//! the beginning again.
 //!
 //! A host task belongs to its turn. `finish_request_inner` cancels what a
 //! turn and the turns it absorbed still have running, with every outcome, and
@@ -6388,7 +6392,8 @@ impl Conductor {
                     // The utterance ends with its prompt. Speech that is not
                     // finished keeps its last sentence back and the media of
                     // the user turned down, for as long as the wait lasts.
-                    // The next prompt begins an utterance of its own.
+                    // The next prompt begins an utterance of its own, so
+                    // this is not the end of the turn's speech.
                     let spoken = match &end.outcome {
                         Outcome::Answer { text, .. } => text.clone(),
                         Outcome::Failed { .. } => String::new(),
@@ -6397,6 +6402,7 @@ impl Conductor {
                         id: ask.id,
                         full_text: spoken,
                         has_widgets: false,
+                        more_follows: true,
                     });
                 }
                 ask.project = effective_project.clone();
@@ -6901,6 +6907,7 @@ impl Conductor {
                 id: ask.id,
                 full_text: spoken,
                 has_widgets: !widgets.is_empty(),
+                more_follows: false,
             });
             speech_started = false;
         }
@@ -11437,6 +11444,7 @@ fn present_outcome(
                     id: turn_id,
                     full_text: text.clone(),
                     has_widgets: !widgets.is_empty(),
+                    more_follows: false,
                 });
             }
             presenter.present(Presentation::ThreadComplete {

@@ -108,6 +108,9 @@ pub enum Presentation {
         id: u64,
         full_text: String,
         has_widgets: bool,
+        /// The turn waits and speaks again when it goes on: this ends an
+        /// utterance, and not the speech of the turn.
+        more_follows: bool,
     },
     Failure {
         conversation_id: u64,
@@ -831,13 +834,22 @@ impl Presenter for Desktop {
                 if !self.speech.can_speak_for(force) {
                     return;
                 }
-                self.speech.kill_active_pgid();
-                let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                self.speech
-                    .active_turn_forced
-                    .store(force, Ordering::SeqCst);
-                self.speech.active_turn_id.store(id, Ordering::SeqCst);
-                self.speech.speaking.store(false, Ordering::SeqCst);
+                // A turn that waited goes on speaking. What is still being
+                // spoken of it is not cut off: the actor puts the new
+                // utterance behind it, which it can only do in the epoch of
+                // the first one.
+                let epoch = if self.speech.active_turn_id.load(Ordering::SeqCst) == id {
+                    self.speech.epoch.load(Ordering::SeqCst)
+                } else {
+                    self.speech.kill_active_pgid();
+                    let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.speech
+                        .active_turn_forced
+                        .store(force, Ordering::SeqCst);
+                    self.speech.active_turn_id.store(id, Ordering::SeqCst);
+                    self.speech.speaking.store(false, Ordering::SeqCst);
+                    epoch
+                };
                 if let Ok(q) = self.speech_queue.lock()
                     && let Some(tx) = q.as_ref()
                 {
@@ -863,6 +875,7 @@ impl Presenter for Desktop {
                 id,
                 full_text,
                 has_widgets,
+                more_follows,
             } => {
                 if self.speech.active_turn_id.load(Ordering::SeqCst) != id {
                     return;
@@ -875,6 +888,7 @@ impl Presenter for Desktop {
                         id,
                         full_text,
                         has_widgets,
+                        more_follows,
                         epoch,
                     });
                 }
@@ -3207,6 +3221,7 @@ enum SpeechCmd {
         id: u64,
         full_text: String,
         has_widgets: bool,
+        more_follows: bool,
         epoch: u64,
     },
     ReadAloud {
@@ -3230,6 +3245,9 @@ struct TurnSpeech {
     emitted_sentences: usize,
     spoke_any: bool,
     finishing: bool,
+    /// The utterance that is finishing is not the last of its turn
+    /// (`Presentation::SpeechFinish::more_follows`).
+    more_follows: bool,
     lead_capped: bool,
     is_read_aloud: bool,
     done: Option<oneshot::Sender<()>>,
@@ -3260,6 +3278,9 @@ enum DuckState {
 
 async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedReceiver<SpeechCmd>) {
     let mut turn: Option<TurnSpeech> = None;
+    // The turn whose last utterance was spoken to its end and was not its
+    // last one: it waits, and its next utterance is no new speech.
+    let mut waiting_turn: Option<u64> = None;
     let mut running_tts: Option<RunningTts> = None;
     let mut duck_state = DuckState::Idle;
     let mut rx_closed = false;
@@ -3306,7 +3327,16 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                         continue;
                     }
                 } else if t.finishing {
-                    completed_turn = Some((t.id, t.epoch, t.spoke_any && !t.is_read_aloud));
+                    // The sound for the end of speech comes after the last
+                    // utterance of a turn, and not while the turn waits.
+                    completed_turn = Some((
+                        t.id,
+                        t.epoch,
+                        t.spoke_any && !t.is_read_aloud && !t.more_follows,
+                    ));
+                    if t.more_follows {
+                        waiting_turn = Some(t.id);
+                    }
                 } else if rx_closed {
                     completed_turn = Some((t.id, t.epoch, false));
                 }
@@ -3347,6 +3377,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
                             &shared,
                             cmd,
                             &mut turn,
+                            &mut waiting_turn,
                             &mut running_tts,
                             &mut duck_state,
                         )
@@ -3388,6 +3419,7 @@ async fn handle_speech_cmd(
     shared: &SpeechShared,
     cmd: SpeechCmd,
     turn: &mut Option<TurnSpeech>,
+    waiting_turn: &mut Option<u64>,
     running_tts: &mut Option<RunningTts>,
     duck_state: &mut DuckState,
 ) {
@@ -3397,9 +3429,36 @@ async fn handle_speech_cmd(
             if epoch != current_epoch || !shared.can_speak_for(force) {
                 return;
             }
+            let goes_on = waiting_turn.take() == Some(id);
+            if let Some(t) = turn.as_mut()
+                && t.id == id
+                && t.epoch == epoch
+                && !t.is_read_aloud
+            {
+                // The turn goes on while its last utterance is still being
+                // spoken: the new one comes behind what is queued, and is
+                // measured as an utterance of its own.
+                t.accumulator = SentenceAccumulator::default();
+                t.emitted_sentences = 0;
+                t.finishing = false;
+                t.more_follows = false;
+                t.lead_capped = false;
+                return;
+            }
             kill_running_tts(shared, running_tts).await;
             shared.speaking.store(false, Ordering::SeqCst);
-            if !shared.config.earcon_start.is_empty() {
+            // `Desktop::present` took this for the turn that still speaks,
+            // and its utterance ended before the command came here. The
+            // turn is taken up again, or its text would be dropped on the
+            // way to this actor.
+            if shared
+                .active_turn_id
+                .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                shared.active_turn_forced.store(force, Ordering::SeqCst);
+            }
+            if !goes_on && !shared.config.earcon_start.is_empty() {
                 spawn_earcon_detached(&shared.config.earcon_start);
             }
             *turn = Some(TurnSpeech {
@@ -3411,6 +3470,7 @@ async fn handle_speech_cmd(
                 emitted_sentences: 0,
                 spoke_any: false,
                 finishing: false,
+                more_follows: false,
                 lead_capped: false,
                 is_read_aloud: false,
                 done: None,
@@ -3438,6 +3498,7 @@ async fn handle_speech_cmd(
                 emitted_sentences: count,
                 spoke_any: false,
                 finishing: true,
+                more_follows: false,
                 lead_capped: false,
                 is_read_aloud: true,
                 done: Some(done),
@@ -3476,6 +3537,7 @@ async fn handle_speech_cmd(
             id,
             full_text,
             has_widgets,
+            more_follows,
             epoch,
         } => {
             if epoch != current_epoch {
@@ -3493,6 +3555,7 @@ async fn handle_speech_cmd(
             if t.id != id || t.epoch != epoch {
                 return;
             }
+            t.more_follows = more_follows;
             if t.lead_capped || has_widgets || !is_short(&full_text, shared.limits) {
                 t.lead_capped = true;
                 if t.emitted_sentences == 0 && t.sentences.is_empty() && running_tts.is_none() {
@@ -6078,6 +6141,178 @@ mod tests {
         );
     }
 
+    /// A turn that waits speaks twice: its text before the wait, and what it
+    /// says when it goes on. The second utterance goes behind what is still
+    /// being spoken of the first, the sound for the end of speech comes once,
+    /// after the last one, and a stop by the user stops all of it.
+    #[tokio::test]
+    async fn a_turn_that_waits_speaks_two_utterances_as_one_speech() {
+        let dir = std::env::temp_dir().join(format!("hc-speech-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |script: String| {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                script,
+                "sh".to_string(),
+            ]
+        };
+        // A sentence is being spoken for as long as the gate is shut.
+        let desktop_for = |name: &str| {
+            let (log, gate) = (
+                dir.join(format!("{name}.log")),
+                dir.join(format!("{name}.gate")),
+            );
+            let earcon = |sound: &str| sh(format!("echo earcon:{sound} >> '{}'", log.display()));
+            let mut config = PresentConfig {
+                notifications: false,
+                ..PresentConfig::default()
+            };
+            config.speak = SpeakConfig {
+                enabled: true,
+                voice_only: true,
+                command: sh(format!(
+                    "text=$(cat); echo \"begin:$text\" >> '{log}'; \
+                     while [ ! -e '{gate}' ]; do sleep 0.01; done; \
+                     echo \"end:$text\" >> '{log}'",
+                    log = log.display(),
+                    gate = gate.display()
+                )),
+                command_de: Vec::new(),
+                command_en: Vec::new(),
+                earcon_start: earcon("start"),
+                earcon_done: earcon("done"),
+                earcon_cancel: earcon("cancel"),
+                media_duck: MediaDuck::None,
+                pronunciations: BTreeMap::new(),
+            };
+            let desktop = Desktop::spawn(&config, dir.join(format!("answers-{name}")));
+            (desktop, log, gate)
+        };
+        let say = |desktop: &Desktop, id: u64, text: &str, more_follows: bool| {
+            desktop.present(Presentation::SpeechStart { id, force: false });
+            desktop.present(Presentation::SpeechChunk {
+                id,
+                delta: text.to_string(),
+            });
+            desktop.present(Presentation::SpeechFinish {
+                id,
+                full_text: text.to_string(),
+                has_widgets: false,
+                more_follows,
+            });
+        };
+        let lines = |log: &Path| -> Vec<String> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // The sound for the start is played beside the speech, so only how
+        // often it comes is certain, and not where.
+        let without_start = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|line| *line != "earcon:start")
+                .cloned()
+                .collect()
+        };
+        let count = |lines: &[String], line: &str| lines.iter().filter(|l| *l == line).count();
+        let (plan, report) = ("The plan is made. I ask the host now.", "The host is done.");
+
+        // 1. The turn goes on while its first utterance is still spoken.
+        let (desktop, log, gate) = desktop_for("quick");
+        say(&desktop, 5, plan, true);
+        until("the first sentence", || {
+            lines(&log).contains(&"begin:The plan is made.".to_string())
+        })
+        .await;
+        say(&desktop, 5, report, false);
+        std::fs::write(&gate, "").unwrap();
+        desktop.finish().await;
+        let heard = lines(&log);
+        assert_eq!(
+            without_start(&heard),
+            [
+                "begin:The plan is made.",
+                "end:The plan is made.",
+                "begin:I ask the host now.",
+                "end:I ask the host now.",
+                "begin:The host is done.",
+                "end:The host is done.",
+                "earcon:done",
+            ],
+            "{heard:?}"
+        );
+        assert_eq!(count(&heard, "earcon:start"), 1, "{heard:?}");
+
+        // 2. The turn goes on after its first utterance was spoken to the
+        // end. While it waits nothing is spoken, and there is nothing to
+        // stop.
+        let (desktop, log, gate) = desktop_for("late");
+        std::fs::write(&gate, "").unwrap();
+        say(&desktop, 6, plan, true);
+        until("the end of the first utterance", || {
+            lines(&log).contains(&"end:I ask the host now.".to_string())
+                && desktop.speech.active_turn_id.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        assert_eq!(count(&lines(&log), "earcon:done"), 0);
+        assert_eq!(desktop.stop_speech(None), None);
+        say(&desktop, 6, report, false);
+        desktop.finish().await;
+        let heard = lines(&log);
+        assert_eq!(
+            without_start(&heard),
+            [
+                "begin:The plan is made.",
+                "end:The plan is made.",
+                "begin:I ask the host now.",
+                "end:I ask the host now.",
+                "begin:The host is done.",
+                "end:The host is done.",
+                "earcon:done",
+            ],
+            "{heard:?}"
+        );
+        assert_eq!(count(&heard, "earcon:start"), 1, "{heard:?}");
+
+        // 3. A stop by the user ends both utterances: the sentence that is
+        // being spoken, and all that wait behind it.
+        let (desktop, log, gate) = desktop_for("stopped");
+        say(&desktop, 7, plan, true);
+        until("the first sentence", || {
+            lines(&log).contains(&"begin:The plan is made.".to_string())
+        })
+        .await;
+        say(&desktop, 7, report, false);
+        assert_eq!(desktop.stop_speech(None), Some(7));
+        assert_eq!(desktop.stop_speech(None), None);
+        std::fs::write(&gate, "").unwrap();
+        desktop.finish().await;
+        until("the sound for a stop", || {
+            lines(&log).contains(&"earcon:cancel".to_string())
+        })
+        .await;
+        let heard = lines(&log);
+        assert_eq!(
+            without_start(&heard),
+            ["begin:The plan is made.", "earcon:cancel"],
+            "{heard:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn speech_actor_streams_sentences_latches_language_and_cuts_off_on_rich_or_cancel() {
         let dir = std::env::temp_dir().join(format!("hc-speech-{}", std::process::id()));
@@ -6156,6 +6391,7 @@ mod tests {
             id: 10,
             full_text: "Es ist 14:32 Uhr. OK, **done** via [link](https://x.test).".to_string(),
             has_widgets: false,
+            more_follows: false,
         });
         desktop.finish().await;
 
@@ -6203,6 +6439,7 @@ mod tests {
             full_text: "Here is the snippet you asked for. \n```rust\nfn main() {}\n```\nAnd more trailing text."
                 .to_string(),
             has_widgets: false,
+            more_follows: false,
         });
         desktop2.finish().await;
         let c_log = std::fs::read_to_string(&cutoff_log).unwrap_or_default();
@@ -6240,6 +6477,7 @@ mod tests {
             id: 25,
             full_text: "Here is your **day plan** for today. You have three meetings.\n\n| Time | Event |\n|---|---|\n| 10:00 | Standup |".to_string(),
             has_widgets: true,
+            more_follows: false,
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !widget_started.exists() {
@@ -6303,6 +6541,7 @@ mod tests {
             id: 77,
             full_text: "First spoken sentence. Second spoken sentence.".to_string(),
             has_widgets: false,
+            more_follows: false,
         });
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -6500,6 +6739,7 @@ Video
             id: 91,
             full_text: "Es ist 19 Uhr 52.".to_string(),
             has_widgets: false,
+            more_follows: false,
         });
         desktop_f.finish().await;
         let f_out = std::fs::read_to_string(&force_log).unwrap_or_default();
