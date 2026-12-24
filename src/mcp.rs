@@ -804,7 +804,8 @@ pub enum PushSource {
 /// construction, and text is compared as decoded, with no normalisation.
 ///
 /// It holds the arguments, hence no derived `Debug`: its own shows the tool.
-#[derive(Clone)]
+/// Equal is the same form on one side, which is not [`Self::admits`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostsCallKey(KeyForm);
 
 #[derive(Clone, PartialEq, Eq)]

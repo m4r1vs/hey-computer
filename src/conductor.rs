@@ -174,7 +174,10 @@
 //! daemon never opens a path that a call named: there the host, the path and
 //! the flags are held to the call, the contents are not. Where the
 //! comparison decides, a request that differs from every call, or whose call
-//! has not said its arguments, uses up none of them.
+//! has not said its arguments, uses up none of them. A call that is announced
+//! again before its request is held to the later arguments, unless their
+//! shape is not read: then the earlier ones stand. Either is an `info` line
+//! (`InflightArguments::revise`).
 //!
 //! `HOSTS_ARGUMENT_CHECK` says whether the comparison decides. In `LogOnly`
 //! it does not: the name of the tool authorizes as it did before, with the
@@ -1015,8 +1018,7 @@ pub enum HostsArgumentCheck {
 /// which takes it as an argument.
 pub const HOSTS_ARGUMENT_CHECK: HostsArgumentCheck = HostsArgumentCheck::LogOnly;
 
-/// What the agent has said of the arguments of a call in flight. The last
-/// notification that says anything wins, for as long as no request is bound.
+/// What the agent has said of the arguments of a call in flight.
 #[derive(Debug)]
 enum InflightArguments {
     /// Nothing yet.
@@ -1025,6 +1027,68 @@ enum InflightArguments {
     /// Something that is no call of this tool. `mcp-hosts` parses the same
     /// way and refuses it, so no request belongs to it.
     Unreadable,
+}
+
+impl InflightArguments {
+    /// Take what a later notification says, for as long as no request is
+    /// bound to the call.
+    ///
+    /// Other arguments of the tool replace the known ones: the notification
+    /// is the agent's latest account of what it calls, and a request cannot
+    /// write one. A shape that is not read replaces nothing that is known,
+    /// since it says nothing of what the call does and would only refuse the
+    /// call's own request. agy 1.6.2 was seen to repeat a call's arguments
+    /// and never to change them, so both are said in the log.
+    fn revise(&mut self, later: Self) -> Option<ArgumentsRevised> {
+        match (&*self, &later) {
+            (Self::Known(_), Self::Pending) => None,
+            (Self::Known(_), Self::Unreadable) => Some(ArgumentsRevised::KeptOverUnreadable),
+            (Self::Known(before), Self::Known(now)) if before != now => {
+                *self = later;
+                Some(ArgumentsRevised::Replaced)
+            }
+            (Self::Pending | Self::Known(_) | Self::Unreadable, _) => {
+                *self = later;
+                None
+            }
+        }
+    }
+}
+
+/// A notification that said something else of a call's arguments than an
+/// earlier one had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgumentsRevised {
+    Replaced,
+    KeptOverUnreadable,
+}
+
+impl ArgumentsRevised {
+    /// The line for the log: the turn, the tool and the call, and nothing
+    /// of either set of arguments.
+    fn line(self, turn_id: u64, tool: &str, call: &str) -> String {
+        let call = call_label(call);
+        match self {
+            Self::Replaced => format!(
+                "request {turn_id}: hosts/{tool}{call} was announced again with other \
+                 arguments; the later ones count"
+            ),
+            Self::KeptOverUnreadable => format!(
+                "request {turn_id}: hosts/{tool}{call} was announced again in a shape that is \
+                 not read; its arguments stand"
+            ),
+        }
+    }
+}
+
+/// ` call <id>` for a line of the log, or nothing for a call without a tool
+/// call id, which `record_hosts_inflight` keeps under a name of its own.
+fn call_label(id: &str) -> String {
+    if id == "__hosts_call" {
+        String::new()
+    } else {
+        format!(" call {id}")
+    }
 }
 
 /// One of the two rules a request is authorized by. Each keeps its own count
@@ -1141,6 +1205,8 @@ struct RunningHandles {
     inflight_threads_calls: Arc<Mutex<VecDeque<(String, String)>>>,
     inflight_hosts_calls: Arc<Mutex<VecDeque<InflightHostsCall>>>,
     hosts_inflight_notify: Arc<Notify>,
+    /// For the lines that the recording of those calls writes to the log.
+    turn_id: u64,
     /// What the turn has armed so far, or `None`. `turn` takes it when the prompt ends.
     pending_wait: Arc<Mutex<Option<WaitSet>>>,
     snapshot: Arc<Mutex<LiveTurnBuffer>>,
@@ -6093,6 +6159,7 @@ impl Conductor {
                 inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
                 inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
                 hosts_inflight_notify,
+                turn_id: ask.id,
                 pending_wait: Arc::new(Mutex::new(self.carried_wait(&ask))),
                 snapshot,
             };
@@ -13345,6 +13412,7 @@ fn record_hosts_inflight(
             );
             (hc, arguments)
         });
+    let mut revised = None;
     let changed = {
         let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
             return;
@@ -13367,7 +13435,10 @@ fn record_hosts_inflight(
                 if let Some(arguments) = arguments
                     && !existing.bound
                 {
-                    existing.arguments = arguments;
+                    revised = existing
+                        .arguments
+                        .revise(arguments)
+                        .map(|revised| revised.line(r.turn_id, &existing.tool, &existing.id));
                 }
             } else {
                 calls.push_back(InflightHostsCall {
@@ -13398,6 +13469,9 @@ fn record_hosts_inflight(
             }
         }
     };
+    if let Some(line) = revised {
+        tracing::info!("{line}");
+    }
     if changed {
         r.hosts_inflight_notify.notify_waiters();
     }
@@ -18472,6 +18546,7 @@ done
             inflight_threads_calls: Arc::new(Mutex::new(VecDeque::new())),
             inflight_hosts_calls: Arc::new(Mutex::new(VecDeque::new())),
             hosts_inflight_notify,
+            turn_id: 0,
             pending_wait: Arc::new(Mutex::new(None)),
             snapshot,
         }
@@ -18955,8 +19030,8 @@ done
         assert_eq!(auth.turn_id, 530);
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // The last notification that says anything wins, while no request
-        // is bound: a stub of `{}`, then the arguments, then others.
+        // While no request is bound, a later notification counts: a stub of
+        // `{}`, then the arguments, then others.
         announce(&running, "tc-2", "host_exec", Some(json!({})));
         assert_eq!(
             rig.strict("echo two", Some(530)).await,
@@ -18974,6 +19049,11 @@ done
             "host_exec",
             Some(exec_arguments("echo two", Some(530))),
         );
+        // But one that is not read takes nothing away that is known, and
+        // one without arguments does not either.
+        announce(&running, "tc-2", "host_exec", Some(json!("echo two")));
+        announce(&running, "tc-2", "host_exec", Some(json!({})));
+        announce(&running, "tc-2", "host_exec", None);
         assert_eq!(
             rig.strict("echo one", Some(530)).await,
             Err(HostAuthRefusal::ArgsMismatch)
@@ -19018,6 +19098,66 @@ done
         assert_eq!(
             rig.strict("echo odd", Some(530)).await,
             Err(HostAuthRefusal::ArgsUnreadable)
+        );
+    }
+
+    #[test]
+    fn a_later_announcement_revises_the_arguments_and_the_log_says_so() {
+        let known = |command: &str| {
+            let parsed =
+                crate::mcp::parse_hosts_tool_args("host_exec", &exec_arguments(command, None))
+                    .unwrap();
+            InflightArguments::Known(HostsCallKey::from_call(parsed))
+        };
+        let is_known = |arguments: &InflightArguments, command: &str| {
+            matches!(arguments, InflightArguments::Known(key)
+                if key.admits(&exec_request(command, None)))
+        };
+
+        // Nothing is said of the first time, of a repetition, or of what
+        // fills a gap.
+        let mut arguments = InflightArguments::Pending;
+        assert_eq!(arguments.revise(known("echo ARGUMENT_CANARY")), None);
+        assert_eq!(arguments.revise(known("echo ARGUMENT_CANARY")), None);
+        assert_eq!(arguments.revise(InflightArguments::Pending), None);
+        assert!(is_known(&arguments, "echo ARGUMENT_CANARY"));
+
+        // A shape that is not read replaces nothing that is known.
+        assert_eq!(
+            arguments.revise(InflightArguments::Unreadable),
+            Some(ArgumentsRevised::KeptOverUnreadable)
+        );
+        assert!(is_known(&arguments, "echo ARGUMENT_CANARY"));
+
+        // Other arguments of the tool do.
+        assert_eq!(
+            arguments.revise(known("echo OTHER_CANARY")),
+            Some(ArgumentsRevised::Replaced)
+        );
+        assert!(is_known(&arguments, "echo OTHER_CANARY"));
+
+        // What was not read is replaced by anything, and nothing is lost.
+        let mut unread = InflightArguments::Unreadable;
+        assert_eq!(unread.revise(InflightArguments::Unreadable), None);
+        assert_eq!(unread.revise(known("echo now")), None);
+        assert!(is_known(&unread, "echo now"));
+
+        // The lines name the turn, the tool and the call.
+        assert_eq!(
+            ArgumentsRevised::Replaced.line(530, "host_exec", "tc-2"),
+            "request 530: hosts/host_exec call tc-2 was announced again with other arguments; \
+             the later ones count"
+        );
+        assert_eq!(
+            ArgumentsRevised::KeptOverUnreadable.line(530, "host_exec", "tc-2"),
+            "request 530: hosts/host_exec call tc-2 was announced again in a shape that is not \
+             read; its arguments stand"
+        );
+        // A call that agy gave no id has none to show.
+        assert_eq!(
+            ArgumentsRevised::Replaced.line(530, "host_exec", "__hosts_call"),
+            "request 530: hosts/host_exec was announced again with other arguments; the later \
+             ones count"
         );
     }
 
