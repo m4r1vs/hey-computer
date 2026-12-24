@@ -11777,6 +11777,37 @@ fn join_kept_text(kept: &str, last: &str) -> String {
         .to_string()
 }
 
+/// Whether `text` is wait tokens and nothing else: one, plain or wrapped as
+/// `is_wait_sentinel` accepts it, or one on each of its lines. A model that
+/// waits for a coding session and for a host task now and then writes both.
+fn is_wait_token_lines(text: &str) -> bool {
+    if is_wait_sentinel(text) {
+        return true;
+    }
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let mut any = false;
+    lines.all(|line| {
+        any = true;
+        is_wait_sentinel(line)
+    }) && any
+}
+
+/// Whether `text`, which begins a line, may still become wait tokens and
+/// nothing else: lines that are a token each, and a last one that is the
+/// beginning of one.
+fn could_be_wait_token_lines(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        if could_be_wait_sentinel_prefix(rest) {
+            return true;
+        }
+        match rest.trim_start().split_once('\n') {
+            Some((line, more)) if is_wait_sentinel(line) => rest = more,
+            _ => return false,
+        }
+    }
+}
+
 /// More than the longest spelling of a wait token (in a fence that names a
 /// language) with a few blank lines around it. An end of a text that is
 /// longer than this is not looked at as a token.
@@ -11785,7 +11816,8 @@ const WAIT_TOKEN_TAIL_MAX: usize = 96;
 /// Where the end of `text` begins that may still become a wait token, with
 /// the white space before it: the last lines, when they are so far the
 /// beginning of a token on a line of its own, plain or wrapped as
-/// `is_wait_sentinel` accepts it. `text.len()` when there is no such end. A
+/// `is_wait_sentinel` accepts it, or of several such lines
+/// (`could_be_wait_token_lines`). `text.len()` when there is no such end. A
 /// token in the middle of a line is prose, so the first line of `text` counts
 /// only with `at_line_start`. An end that is blank is not held: white space
 /// is streamed as it comes.
@@ -11800,7 +11832,7 @@ fn wait_token_tail(text: &str, at_line_start: bool) -> usize {
         .map(|(at, _)| window + at + 1);
     for start in first_line.into_iter().chain(later_lines) {
         let rest = &text[start..];
-        if !rest.trim().is_empty() && could_be_wait_sentinel_prefix(rest) {
+        if !rest.trim().is_empty() && could_be_wait_token_lines(rest) {
             return text[..start].trim_end().len();
         }
     }
@@ -11809,14 +11841,14 @@ fn wait_token_tail(text: &str, at_line_start: bool) -> usize {
 
 /// Where the wait token begins that ends `text`, the end of a text that
 /// `wait_token_tail` held back: the first of its lines from which on there
-/// is nothing but the token. `None` when `text` does not end with one. What
-/// is before that line was held back with the token and is text: the line
-/// that closes a code block looks like the beginning of a token in a block
-/// of its own.
+/// is nothing but the token, once or on several lines. `None` when `text`
+/// does not end with one. What is before that line was held back with the
+/// token and is text: the line that closes a code block looks like the
+/// beginning of a token in a block of its own.
 fn trailing_wait_token(text: &str) -> Option<usize> {
     std::iter::once(0)
         .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-        .find(|&start| is_wait_sentinel(&text[start..]))
+        .find(|&start| is_wait_token_lines(&text[start..]))
 }
 
 /// Strip one or more leading standalone `WAIT_CODING` lines from
@@ -16614,6 +16646,53 @@ done
                 );
                 assert!(out.take_wait_token(), "{blank:?}");
             }
+        }
+    }
+
+    #[test]
+    fn wait_tokens_on_lines_of_their_own_are_held_back_together() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+
+        for narration in [Some(240), None] {
+            for tokens in [
+                vec!["\n\nWAIT_CODING", "\nWAIT_HOST"],
+                vec!["\n\nWAIT_CODING\nWAIT_HOST"],
+                vec!["\nWAIT_HOST.\n", "\n", "`WAIT_", "CODING`\n"],
+                vec!["\n", "WAIT_HOST\n", "WAIT_", "HOST\n", "WAIT_CODING"],
+            ] {
+                let case = format!("{tokens:?} {narration:?}");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                for delta in &tokens {
+                    out.push_chunk(delta, &ctx);
+                }
+                assert_eq!(
+                    sent_chunks(&mut rx).concat().trim_end(),
+                    STREAMED_TEXT,
+                    "{case}"
+                );
+                assert!(out.take_wait_token(), "{case}");
+                assert!(out.current_segment.trim().is_empty(), "{case}");
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer.trim_end(), STREAMED_TEXT, "{case}");
+                assert!(sent_chunks(&mut rx).concat().trim().is_empty(), "{case}");
+            }
+
+            // A line after the token that is none makes both lines text.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+            let mut out = TurnOutput::new();
+            out.push_chunk(STREAMED_TEXT, &ctx);
+            out.push_chunk("\nWAIT_HOST", &ctx);
+            out.push_chunk("\nW", &ctx);
+            assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+            out.push_chunk("e go on.", &ctx);
+            assert_eq!(sent_chunks(&mut rx), ["\nWAIT_HOST\nWe go on."]);
         }
     }
 

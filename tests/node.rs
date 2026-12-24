@@ -6258,13 +6258,14 @@ async fn a_turn_that_waits_with_text_ends_without_an_answer_when_it_is_stopped()
 
 /// Where the token stands does not matter, as long as it ends the step: in
 /// one message with the text, in a message of its own after it, or before a
-/// thought. It never reaches the user.
+/// thought. Nor does it matter that the model writes both tokens, one on
+/// each line. It never reaches the user.
 #[tokio::test]
 async fn the_token_ends_a_step_with_text_wherever_it_stands() {
     let plan = long_text("my plan");
     let yield_now = serde_json::json!({ "max_wait_secs": 0 });
     let mut node_turns = Vec::new();
-    for name in ["one", "two", "three"] {
+    for name in ["one", "two", "three", "four"] {
         node_turns.extend(gated_task(name));
     }
     let mut then_thinks = says_and_waits("think after", &plan, "task one");
@@ -6296,10 +6297,23 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
             serde_json::json!({
                 "match": "own message",
                 "steps": [
-                    host_ask_step("task three", yield_now, false),
+                    host_ask_step("task three", yield_now.clone(), false),
                     {"chunk": format!("{plan}\n\n")},
                     {"chunk": "WAIT_"},
                     {"chunk": "HOST\n"}
+                ]
+            }),
+            on_result(
+                "four",
+                serde_json::json!([{"chunk": "The fourth is done."}]),
+            ),
+            serde_json::json!({
+                "match": "both tokens",
+                "steps": [
+                    host_ask_step("task four", yield_now, false),
+                    {"chunk": plan},
+                    {"chunk": "\n\nWAIT_CODING"},
+                    {"chunk": "\nWAIT_HOST"}
                 ]
             }),
         ],
@@ -6311,6 +6325,7 @@ async fn the_token_ends_a_step_with_text_wherever_it_stands() {
         ("think after", "one", "The first is done."),
         ("one message", "two", "The second is done."),
         ("own message", "three", "The third is done."),
+        ("both tokens", "four", "The fourth is done."),
     ] {
         let (turn_id, mut client) = rig.ask(ask).await;
         rig.wait_parked(turn_id, "Waiting for node-a…").await;
