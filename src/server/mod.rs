@@ -102,6 +102,7 @@ pub struct ServerHandles {
     pairing: Arc<pairing::PairingManager>,
     health_cache: Arc<health::HealthCache>,
     host_agents: Arc<host_agent::HostAgentManager>,
+    conductor: crate::conductor::Handle,
 }
 
 impl std::fmt::Debug for ServerHandles {
@@ -149,6 +150,13 @@ impl ServerHandles {
     #[doc(hidden)]
     pub fn host_agents(&self) -> Arc<host_agent::HostAgentManager> {
         Arc::clone(&self.host_agents)
+    }
+
+    /// For tests of the stage of the `hosts` argument comparison that is not
+    /// in force.
+    #[doc(hidden)]
+    pub fn set_hosts_argument_check(&self, check: crate::conductor::HostsArgumentCheck) {
+        self.conductor.set_hosts_argument_check(check);
     }
 }
 
@@ -254,6 +262,7 @@ pub(crate) async fn spawn(
             pairing: Arc::clone(&svc.pairing),
             health_cache: Arc::clone(&svc.health_cache),
             host_agents: Arc::clone(&svc.host_agents),
+            conductor: svc.handle.clone(),
         },
         supervisor,
     ))

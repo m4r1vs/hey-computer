@@ -920,6 +920,16 @@ async fn dispatch_request_inner(
 
     let handle = &svc.handle;
     let scheduler = &svc.scheduler;
+    // What a request of `mcp-hosts` says, in the form in which the call that
+    // the agent announced is compared with it. Taken here, before any arm
+    // clamps or defaults a field. A pushed file is decoded and hashed for it
+    // (about 2 ms per MiB, optimized), and the wait for its call starts after.
+    let hosts_call = match &trust {
+        CallerTrust::LocalUnix => crate::mcp::HostsCallKey::from_request(&request),
+        // Refused by every arm that would ask for it, so a pushed file is
+        // not decoded and hashed for them.
+        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => None,
+    };
     match request {
         Request::Status => {
             let mut status = handle.status();
@@ -2839,20 +2849,20 @@ async fn dispatch_request_inner(
                 .await;
             }
             if (from_mcp || caller_turn_id.is_some())
-                && let Err(reason) = svc
+                && let Err(denied) = svc
                     .handle
-                    .authorize_host_rpc("list_hosts", caller_turn_id, false)
+                    .authorize_host_rpc("list_hosts", caller_turn_id, hosts_call.as_ref())
                     .await
             {
-                audit_host_denied(
-                    svc,
-                    &trust,
-                    caller_turn_id,
-                    "node.list_hosts",
-                    "unauthorized_lane",
+                audit_host_unauthorized(svc, &trust, caller_turn_id, "node.list_hosts", &denied)
+                    .await;
+                return send_reply(
+                    &reply_tx,
+                    Reply::Error {
+                        message: denied.message,
+                    },
                 )
                 .await;
-                return send_reply(&reply_tx, Reply::Error { message: reason }).await;
             }
             let mut hosts = svc.nodes.list_all_devices();
             if !from_mcp && caller_turn_id.is_none() {
@@ -2887,20 +2897,26 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("probe_host_context", caller_turn_id, false)
+                .authorize_host_rpc("probe_host_context", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
+                Err(denied) => {
+                    audit_host_unauthorized(
                         svc,
                         &trust,
                         caller_turn_id,
                         "node.gather_context",
-                        "unauthorized_lane",
+                        &denied,
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             let target_info = match svc.nodes.resolve_host(&host) {
@@ -2964,20 +2980,20 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("host_exec", caller_turn_id, true)
+                .authorize_host_rpc("host_exec", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
-                        svc,
-                        &trust,
-                        caller_turn_id,
-                        "node.exec",
-                        "unauthorized_lane",
+                Err(denied) => {
+                    audit_host_unauthorized(svc, &trust, caller_turn_id, "node.exec", &denied)
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
             let target_info = match svc.nodes.resolve_host(&host) {
@@ -3048,6 +3064,7 @@ async fn dispatch_request_inner(
                 "node.read_file",
                 &host,
                 caller_turn_id,
+                hosts_call.as_ref(),
                 |auth| Ok(protocol::NodeRpc::ReadFile { path, auth }),
             )
             .await;
@@ -3091,6 +3108,7 @@ async fn dispatch_request_inner(
                 "node.write_file",
                 &host,
                 caller_turn_id,
+                hosts_call.as_ref(),
                 |auth| {
                     if data_base64.decoded_len() > protocol::MAX_HOST_FILE_BYTES {
                         return Err(format!(
@@ -3142,11 +3160,12 @@ async fn dispatch_request_inner(
                 max_wait_secs,
                 caller_turn_id,
             };
-            let reply = match handle_host_ask(svc, &trust, &reply_tx, ask).await {
-                Some(reply) => reply,
-                // The caller is gone, and the task is cancelled.
-                None => return Ok(()),
-            };
+            let reply =
+                match handle_host_ask(svc, &trust, &reply_tx, ask, hosts_call.as_ref()).await {
+                    Some(reply) => reply,
+                    // The caller is gone, and the task is cancelled.
+                    None => return Ok(()),
+                };
             send_reply(&reply_tx, reply).await
         }
         Request::HostPresent {
@@ -3176,20 +3195,20 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("host_present", caller_turn_id, true)
+                .authorize_host_rpc("host_present", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
-                        svc,
-                        &trust,
-                        caller_turn_id,
-                        "node.present",
-                        "unauthorized_lane",
+                Err(denied) => {
+                    audit_host_unauthorized(svc, &trust, caller_turn_id, "node.present", &denied)
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
             let target_info = match svc.nodes.resolve_host(&host) {
@@ -3257,20 +3276,26 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("host_clipboard_copy", caller_turn_id, true)
+                .authorize_host_rpc("host_clipboard_copy", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
+                Err(denied) => {
+                    audit_host_unauthorized(
                         svc,
                         &trust,
                         caller_turn_id,
                         "node.clipboard_copy",
-                        "unauthorized_lane",
+                        &denied,
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
+                    )
+                    .await;
                 }
             };
             let target_info = match named_or_origin_device(svc, host.as_deref(), auth.turn_id) {
@@ -3336,20 +3361,20 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("host_open_url", caller_turn_id, true)
+                .authorize_host_rpc("host_open_url", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
-                        svc,
-                        &trust,
-                        caller_turn_id,
-                        "node.open_url",
-                        "unauthorized_lane",
+                Err(denied) => {
+                    audit_host_unauthorized(svc, &trust, caller_turn_id, "node.open_url", &denied)
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
             let target_info = match named_or_origin_device(svc, host.as_deref(), auth.turn_id) {
@@ -3420,6 +3445,7 @@ async fn dispatch_request_inner(
                 "node.phone_clock",
                 device.as_deref(),
                 caller_turn_id,
+                hosts_call.as_ref(),
                 Duration::from_secs(20),
                 |auth| crate::protocol::NodeRpc::PhoneClock { action, auth },
             )
@@ -3459,6 +3485,7 @@ async fn dispatch_request_inner(
                 "node.phone_device",
                 device.as_deref(),
                 caller_turn_id,
+                hosts_call.as_ref(),
                 Duration::from_secs(20),
                 |auth| crate::protocol::NodeRpc::PhoneDevice { action, auth },
             )
@@ -3499,6 +3526,7 @@ async fn dispatch_request_inner(
                 "node.phone_notifications",
                 device.as_deref(),
                 caller_turn_id,
+                hosts_call.as_ref(),
                 Duration::from_secs(20),
                 |auth| crate::protocol::NodeRpc::PhoneNotifications { action, auth },
             )
@@ -3538,6 +3566,7 @@ async fn dispatch_request_inner(
                 "node.phone_ui",
                 device.as_deref(),
                 caller_turn_id,
+                hosts_call.as_ref(),
                 Duration::from_secs(25),
                 |auth| crate::protocol::NodeRpc::PhoneUi { action, auth },
             )
@@ -3573,20 +3602,20 @@ async fn dispatch_request_inner(
             }
             let auth = match svc
                 .handle
-                .authorize_host_rpc("phone_screenshot", caller_turn_id, true)
+                .authorize_host_rpc("phone_screenshot", caller_turn_id, hosts_call.as_ref())
                 .await
             {
                 Ok(auth) => auth,
-                Err(reason) => {
-                    audit_host_denied(
-                        svc,
-                        &trust,
-                        caller_turn_id,
-                        "node.phone_ui",
-                        "unauthorized_lane",
+                Err(denied) => {
+                    audit_host_unauthorized(svc, &trust, caller_turn_id, "node.phone_ui", &denied)
+                        .await;
+                    return send_reply(
+                        &reply_tx,
+                        Reply::Error {
+                            message: denied.message,
+                        },
                     )
                     .await;
-                    return send_reply(&reply_tx, Reply::Error { message: reason }).await;
                 }
             };
             let origin_dev = svc.handle.turn_origin_device_id(auth.turn_id);
@@ -3682,6 +3711,7 @@ async fn handle_host_ask(
     trust: &CallerTrust,
     reply_tx: &tokio::sync::mpsc::Sender<Reply>,
     ask: HostAsk,
+    hosts_call: Option<&crate::mcp::HostsCallKey>,
 ) -> Option<Reply> {
     const EVENT: &str = "node.agent_start";
     let received = std::time::Instant::now();
@@ -3695,13 +3725,13 @@ async fn handle_host_ask(
     }
     let auth = match svc
         .handle
-        .authorize_host_rpc("host_ask", ask.caller_turn_id, true)
+        .authorize_host_rpc("host_ask", ask.caller_turn_id, hosts_call)
         .await
     {
         Ok(auth) => auth,
-        Err(reason) => {
-            audit_host_denied(svc, trust, ask.caller_turn_id, EVENT, "unauthorized_lane").await;
-            return error(reason);
+        Err(denied) => {
+            audit_host_unauthorized(svc, trust, ask.caller_turn_id, EVENT, &denied).await;
+            return error(denied.message);
         }
     };
     if ask.prompt.trim().is_empty() {
@@ -3797,6 +3827,7 @@ const HOST_FILE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The checks and the call that `host_read_file` and `host_push_file` share.
 /// Fails with the message for the agent.
+#[allow(clippy::too_many_arguments)]
 async fn call_host_file_rpc(
     svc: &DaemonServices,
     trust: &CallerTrust,
@@ -3804,6 +3835,7 @@ async fn call_host_file_rpc(
     event_type: &str,
     host: &str,
     caller_turn_id: Option<u64>,
+    hosts_call: Option<&crate::mcp::HostsCallKey>,
     build_rpc: impl FnOnce(protocol::NodeExecAuth) -> std::result::Result<protocol::NodeRpc, String>,
 ) -> std::result::Result<(protocol::HostSummary, protocol::NodeRpcResult), String> {
     match trust {
@@ -3817,13 +3849,13 @@ async fn call_host_file_rpc(
     }
     let auth = match svc
         .handle
-        .authorize_host_rpc(tool_name, caller_turn_id, true)
+        .authorize_host_rpc(tool_name, caller_turn_id, hosts_call)
         .await
     {
         Ok(auth) => auth,
-        Err(reason) => {
-            audit_host_denied(svc, trust, caller_turn_id, event_type, "unauthorized_lane").await;
-            return Err(reason);
+        Err(denied) => {
+            audit_host_unauthorized(svc, trust, caller_turn_id, event_type, &denied).await;
+            return Err(denied.message);
         }
     };
     let target = svc
@@ -3897,6 +3929,7 @@ async fn dispatch_phone_json_rpc<F>(
     event_type: &str,
     device: Option<&str>,
     caller_turn_id: Option<u64>,
+    hosts_call: Option<&crate::mcp::HostsCallKey>,
     timeout: Duration,
     build_rpc: F,
 ) -> Reply
@@ -3905,13 +3938,15 @@ where
 {
     let auth = match svc
         .handle
-        .authorize_host_rpc(tool_name, caller_turn_id, true)
+        .authorize_host_rpc(tool_name, caller_turn_id, hosts_call)
         .await
     {
         Ok(auth) => auth,
-        Err(reason) => {
-            audit_host_denied(svc, trust, caller_turn_id, event_type, "unauthorized_lane").await;
-            return Reply::Error { message: reason };
+        Err(denied) => {
+            audit_host_unauthorized(svc, trust, caller_turn_id, event_type, &denied).await;
+            return Reply::Error {
+                message: denied.message,
+            };
         }
     };
     let origin_dev = svc.handle.turn_origin_device_id(auth.turn_id);
@@ -3953,6 +3988,17 @@ where
             message: format!("mobile `{}` {tool_name} failed: {code:?}", target_info.name),
         },
     }
+}
+
+/// A refusal of [`conductor::Handle::authorize_host_rpc`].
+async fn audit_host_unauthorized(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    turn_id: Option<u64>,
+    event_type: &str,
+    _denied: &conductor::HostAuthDenied,
+) {
+    audit_host_denied(svc, trust, turn_id, event_type, "unauthorized_lane").await;
 }
 
 async fn audit_host_denied(

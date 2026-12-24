@@ -165,6 +165,31 @@
 //! within an automated turn is a person's there. The CLI refuses an `ask`
 //! inside an agent turn, and that is a check in the client as well.
 //!
+//! A request of `mcp-hosts` from the local socket (`authorize_host_rpc`,
+//! `SEC-4`) runs under a person's thread turn whose agent has a call of that
+//! tool in flight, and a call authorizes one request. The request is also
+//! compared with what the call announced (`mcp::HostsCallKey`): the tool and
+//! every argument, in the form `mcp-hosts` gives them, and a pushed text as
+//! SHA-256 and length. What a `local_path` holds is not compared, since the
+//! daemon never opens a path that a call named: there the host, the path and
+//! the flags are held to the call, the contents are not. Where the
+//! comparison decides, a request that differs from every call, or whose call
+//! has not said its arguments, uses up none of them.
+//!
+//! `HOSTS_ARGUMENT_CHECK` says whether the comparison decides. In `LogOnly`
+//! it does not: the name of the tool authorizes as it did before, with the
+//! same wait, and one `info` line per request says where the arguments would
+//! have decided otherwise (`host_rules_differ`: the turn, the tool, a reason,
+//! a time, and never an argument). The comparison keeps its own count of the
+//! calls there (`InflightHostsCall::bound`), so that the line says what
+//! `Enforce` would do and not what the name rule left over.
+//!
+//! What this does not stop, in either stage: a process of the same user can
+//! send an `Ask` of its own as a person and let that turn's agent make the
+//! call, and it can send the very request that a call in flight announced,
+//! before `mcp-hosts` does. The comparison only keeps it from choosing the
+//! arguments of a call that a person's turn made.
+//!
 //! What agy does, which this code depends on (measured on agy 1.5.13):
 //!
 //! - One process serves concurrent `session/prompt` calls on distinct sessions
@@ -183,6 +208,18 @@
 //!   a scheduled restart, so the next request starts a fresh one.
 //! - Ordinary turns have no inactivity, tool-count or repeat caps of ours;
 //!   only the latency-bound lanes (notifications, triage) have deadlines.
+//! - A call of a `hosts` tool is announced by a `tool_call` with the status
+//!   `in_progress`, whose `rawInput` has exactly the keys `ServerName`,
+//!   `ToolName` and `Arguments` (measured on agy 1.6.2 with always-proceed).
+//!   `Arguments` is an object and whole in that first notification: `{}` for
+//!   a call without arguments, no key added, an optional that was left out
+//!   absent, an integer an integer. A `content` of 2.3 kB and text with
+//!   umlauts and Japanese arrived whole, and the `tool_call_update` that ends
+//!   in `completed` repeats the same. Not measured: tens of kB, how many ms
+//!   lie between the notification and the request on the socket, a retry
+//!   under one `toolCallId`, calls in parallel. So what was not seen is a
+//!   reason of its own (`args_pending`, `args_unreadable`) and refuses
+//!   nothing while the stage is `LogOnly`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -207,7 +244,9 @@ use crate::context::{self, ContextProvider, SystemContext};
 use crate::environment::{self, Credential, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
-use crate::mcp::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER};
+use crate::mcp::{
+    HostsCallKey, INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER, INTERNAL_UI_MCP_SERVER,
+};
 use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
 use crate::present::{Presentation, Presenter};
 use crate::protocol::{
@@ -959,16 +998,134 @@ struct PendingQuestionSlot {
     tx: oneshot::Sender<PendingAnswer>,
 }
 
+/// How a request of `mcp-hosts` is held to the call that the agent announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostsArgumentCheck {
+    /// The tool's name decides, as it did before the arguments were compared.
+    /// They are compared all the same, and the log says where the two differ.
+    LogOnly,
+    /// The arguments decide.
+    Enforce,
+}
+
+/// The stage in force. A constant and no configuration key: it is a step of
+/// a rollout, and nothing a deployment should be able to turn back.
+pub const HOSTS_ARGUMENT_CHECK: HostsArgumentCheck = HostsArgumentCheck::LogOnly;
+
+/// What the agent has said of the arguments of a call in flight. The last
+/// notification that says anything wins, for as long as no request is bound.
+#[derive(Debug)]
+enum InflightArguments {
+    /// Nothing yet.
+    Pending,
+    Known(HostsCallKey),
+    /// Something that is no call of this tool. `mcp-hosts` parses the same
+    /// way and refuses it, so no request belongs to it.
+    Unreadable,
+}
+
+/// One of the two rules a request is authorized by. Each keeps its own count
+/// of the calls it has used, so that in [`HostsArgumentCheck::LogOnly`] the
+/// arguments are judged as they would be alone, whatever the name let pass.
+#[derive(Clone, Copy)]
+enum HostRule<'a> {
+    /// A call of this tool that has not authorized a request yet.
+    Name,
+    /// A call that announced the arguments of this request, which is `None`
+    /// when the request has no comparable form.
+    Arguments(Option<&'a HostsCallKey>),
+}
+
 /// A call of a `hosts` tool that the turn's agent has in flight.
 #[derive(Debug)]
 struct InflightHostsCall {
     /// The ACP tool call id.
     id: String,
     tool: String,
+    arguments: InflightArguments,
     /// It has authorized its request. A tool sends one, so whatever else asks
     /// under this name is not this call. The entry stays until the call is
     /// over, because each status update of it is recorded again.
     used: bool,
+    /// The same under [`HostRule::Arguments`].
+    bound: bool,
+}
+
+impl InflightHostsCall {
+    fn admits(&self, request: Option<&HostsCallKey>) -> bool {
+        match (&self.arguments, request) {
+            (InflightArguments::Known(announced), Some(request)) => announced.admits(request),
+            _ => false,
+        }
+    }
+
+    /// Whether this call authorizes a request for `tool_name` under `rule`.
+    fn opens(&self, tool_name: &str, rule: HostRule<'_>) -> bool {
+        self.tool == tool_name
+            && match rule {
+                HostRule::Name => !self.used,
+                HostRule::Arguments(request) => !self.bound && self.admits(request),
+            }
+    }
+
+    fn take(&mut self, rule: HostRule<'_>) {
+        match rule {
+            HostRule::Name => self.used = true,
+            HostRule::Arguments(_) => self.bound = true,
+        }
+    }
+}
+
+/// What stands in the way when no call authorizes a request.
+#[derive(Default)]
+struct NoHostCall {
+    same_tool: bool,
+    spent: bool,
+    pending: bool,
+    differs: bool,
+    unreadable: bool,
+}
+
+impl NoHostCall {
+    fn note(&mut self, calls: &VecDeque<InflightHostsCall>, tool_name: &str, rule: HostRule<'_>) {
+        for call in calls.iter().filter(|c| c.tool == tool_name) {
+            self.same_tool = true;
+            match rule {
+                HostRule::Name => self.spent |= call.used,
+                HostRule::Arguments(request) => match &call.arguments {
+                    // Another request's call, unless it was this one's.
+                    _ if call.bound => self.spent |= call.admits(request),
+                    InflightArguments::Pending => self.pending = true,
+                    InflightArguments::Known(_) => self.differs = true,
+                    InflightArguments::Unreadable => self.unreadable = true,
+                },
+            }
+        }
+    }
+
+    /// The most telling reason: a call of these arguments that is spent
+    /// before one that may still learn its arguments, before one that differs.
+    fn reason(&self, rule: HostRule<'_>) -> HostAuthRefusal {
+        if !self.same_tool {
+            return HostAuthRefusal::NoCall;
+        }
+        if self.spent {
+            return HostAuthRefusal::AlreadyUsed;
+        }
+        match rule {
+            // An unused call would have authorized the request, so it came
+            // between that look and this one.
+            HostRule::Name => HostAuthRefusal::NoCall,
+            HostRule::Arguments(None) => HostAuthRefusal::ArgsUnreadable,
+            HostRule::Arguments(Some(_)) if self.pending => HostAuthRefusal::ArgsPending,
+            HostRule::Arguments(Some(_)) if self.unreadable && !self.differs => {
+                HostAuthRefusal::ArgsUnreadable
+            }
+            // Calls that announced other arguments, or that are bound to
+            // the requests which had them.
+            HostRule::Arguments(Some(_)) => HostAuthRefusal::ArgsMismatch,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1469,6 +1626,9 @@ struct Shared {
     /// auth turn tables change, so `Handle::authorize_host_rpc` can bridge
     /// transient MCP-before-ACP IPC ordering races without polling.
     hosts_inflight_notify: Arc<Notify>,
+    /// The stage of the comparison of arguments, [`HOSTS_ARGUMENT_CHECK`]
+    /// unless a test set another.
+    hosts_argument_check: HostsArgumentCheck,
     /// Total running and `waiting_coding` threads (including hidden) per
     /// conductor for active-work lockfile maintenance.
     human_running_all: usize,
@@ -1779,10 +1939,111 @@ enum AutomatedRoute {
 /// event has not yet been recorded (MCP-before-ACP IPC ordering race).
 const HOST_RPC_ACP_RACE_GRACE: Duration = Duration::from_millis(500);
 
+/// Why [`Handle::authorize_host_rpc`] refused a request, for the audit log
+/// and the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAuthRefusal {
+    StateUnavailable,
+    RestrictedLane,
+    CallerLane,
+    TurnNotRunning,
+    /// The turn it names is no person's own visible thread turn.
+    NotHumanThread,
+    /// It names no turn, and no person's thread turn is running.
+    NoHumanTurn,
+    /// The turn has no call of this tool in flight.
+    NoCall,
+    /// The call has not said its arguments yet.
+    ArgsPending,
+    /// What the call said of its arguments, or what the request says, has no
+    /// comparable form.
+    ArgsUnreadable,
+    /// The call announced other arguments.
+    ArgsMismatch,
+    /// The call has authorized its request already.
+    AlreadyUsed,
+    /// It names no turn, and the calls of more than one would do.
+    Ambiguous,
+    /// The arguments are those of another turn's call. Only the log of
+    /// [`HostsArgumentCheck::LogOnly`] says this.
+    OtherTurn,
+}
+
+impl HostAuthRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StateUnavailable => "state_unavailable",
+            Self::RestrictedLane => "restricted_lane",
+            Self::CallerLane => "caller_lane",
+            Self::TurnNotRunning => "turn_not_running",
+            Self::NotHumanThread => "not_human_thread",
+            Self::NoHumanTurn => "no_human_turn",
+            Self::NoCall => "no_call",
+            Self::ArgsPending => "args_pending",
+            Self::ArgsUnreadable => "args_unreadable",
+            Self::ArgsMismatch => "args_mismatch",
+            Self::AlreadyUsed => "already_used",
+            Self::Ambiguous => "ambiguous",
+            Self::OtherTurn => "other_turn",
+        }
+    }
+}
+
+/// A request of `mcp-hosts` that was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAuthDenied {
+    pub reason: HostAuthRefusal,
+    /// What the agent is told.
+    pub message: String,
+    /// How long the request waited for its call to be announced.
+    pub waited: Duration,
+}
+
+/// A refusal before it is known how long the request waited.
+type HostRefusal = (HostAuthRefusal, String);
+
 enum HostAuthCheck {
     Authorized(NodeExecAuth),
-    Denied(String),
-    PendingAcp { fallback_err: String },
+    Denied(HostRefusal),
+    PendingAcp(HostRefusal),
+}
+
+/// What [`HostsArgumentCheck::LogOnly`] writes when the two rules differ
+/// about a request: ids, the tool's name, a reason and a time, and never an
+/// argument. `None` when they agree.
+fn host_rules_differ(
+    tool_name: &str,
+    by_name: &std::result::Result<NodeExecAuth, HostRefusal>,
+    by_arguments: &HostAuthCheck,
+    waited: Duration,
+) -> Option<String> {
+    let ms = waited.as_millis();
+    match (by_name, by_arguments) {
+        (Ok(name), HostAuthCheck::Authorized(arguments)) if name.turn_id == arguments.turn_id => {
+            None
+        }
+        (Ok(name), by_arguments) => {
+            let reason = match by_arguments {
+                HostAuthCheck::Authorized(_) => HostAuthRefusal::OtherTurn,
+                HostAuthCheck::Denied((reason, _)) | HostAuthCheck::PendingAcp((reason, _)) => {
+                    *reason
+                }
+            };
+            Some(format!(
+                "request {}: hosts/{tool_name} allowed; the argument rule would refuse it ({}) \
+                 after {ms} ms",
+                name.turn_id,
+                reason.as_str()
+            ))
+        }
+        (Err((reason, _)), HostAuthCheck::Authorized(arguments)) => Some(format!(
+            "request {}: hosts/{tool_name} refused ({}); the argument rule would allow it after \
+             {ms} ms",
+            arguments.turn_id,
+            reason.as_str()
+        )),
+        (Err(_), HostAuthCheck::Denied(_) | HostAuthCheck::PendingAcp(_)) => None,
+    }
 }
 
 #[derive(Clone)]
@@ -2918,10 +3179,14 @@ impl Handle {
         &self,
         tool_name: &str,
         caller_turn_id: Option<u64>,
+        rule: HostRule<'_>,
     ) -> HostAuthCheck {
         let (is_restricted_tid, is_caller_tid, all_turns) = {
             let Ok(shared) = self.shared.lock() else {
-                return HostAuthCheck::Denied("conductor shared state unavailable".to_string());
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::StateUnavailable,
+                    "conductor shared state unavailable".to_string(),
+                ));
             };
             let is_restricted_tid =
                 caller_turn_id.is_some_and(|tid| shared.restricted_tasks.contains_key(&tid));
@@ -2945,40 +3210,67 @@ impl Handle {
         let has_inflight_call = |t: &ActiveTurnAuth| -> bool {
             t.inflight_hosts_calls
                 .lock()
-                .is_ok_and(|calls| calls.iter().any(|c| c.tool == tool_name && !c.used))
+                .is_ok_and(|calls| calls.iter().any(|c| c.opens(tool_name, rule)))
+        };
+        // Why none of these turns has a call for the request.
+        let no_call = |turns: &[&ActiveTurnAuth]| -> HostAuthRefusal {
+            let mut why = NoHostCall::default();
+            for turn in turns {
+                if let Ok(calls) = turn.inflight_hosts_calls.lock() {
+                    why.note(&calls, tool_name, rule);
+                }
+            }
+            why.reason(rule)
+        };
+        // The name rule's words are those of before the arguments counted.
+        let call = match rule {
+            HostRule::Name => "call",
+            HostRule::Arguments(_) => "call with these arguments",
         };
 
         let target = if let Some(tid) = caller_turn_id {
             if is_restricted_tid {
-                return HostAuthCheck::Denied(format!(
-                    "`{tool_name}` is denied on restricted lane turn #{tid}"
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::RestrictedLane,
+                    format!("`{tool_name}` is denied on restricted lane turn #{tid}"),
                 ));
             }
             if is_caller_tid {
-                return HostAuthCheck::Denied(format!(
-                    "`{tool_name}` is denied on caller lane turn #{tid}"
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::CallerLane,
+                    format!("`{tool_name}` is denied on caller lane turn #{tid}"),
                 ));
             }
             let Some(turn) = all_turns.iter().find(|t| t.turn_id == tid) else {
-                return HostAuthCheck::Denied(format!("turn #{tid} is not currently running"));
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::TurnNotRunning,
+                    format!("turn #{tid} is not currently running"),
+                ));
             };
             if turn.restricted || turn.is_caller {
-                return HostAuthCheck::Denied(format!(
-                    "`{tool_name}` is denied on {:?} lane",
-                    turn.lane
+                let reason = if turn.restricted {
+                    HostAuthRefusal::RestrictedLane
+                } else {
+                    HostAuthRefusal::CallerLane
+                };
+                return HostAuthCheck::Denied((
+                    reason,
+                    format!("`{tool_name}` is denied on {:?} lane", turn.lane),
                 ));
             }
             if !is_eligible(turn) {
-                return HostAuthCheck::Denied(format!(
-                    "`{tool_name}` requires an interactive human thread turn (SEC-4)"
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::NotHumanThread,
+                    format!("`{tool_name}` requires an interactive human thread turn (SEC-4)"),
                 ));
             }
             if !has_inflight_call(turn) {
-                return HostAuthCheck::PendingAcp {
-                    fallback_err: format!(
-                        "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)"
+                return HostAuthCheck::PendingAcp((
+                    no_call(&[turn]),
+                    format!(
+                        "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` {call} (SEC-4)"
                     ),
-                };
+                ));
             }
             turn
         } else {
@@ -2993,15 +3285,18 @@ impl Handle {
                 matching[0]
             } else if matching.is_empty() {
                 let fallback_err = format!(
-                    "`{tool_name}` requires an active ACP-approved `hosts/{tool_name}` call on an interactive human thread turn (SEC-4)"
+                    "`{tool_name}` requires an active ACP-approved `hosts/{tool_name}` {call} on an interactive human thread turn (SEC-4)"
                 );
                 if eligible.is_empty() {
-                    return HostAuthCheck::Denied(fallback_err);
+                    return HostAuthCheck::Denied((HostAuthRefusal::NoHumanTurn, fallback_err));
                 }
-                return HostAuthCheck::PendingAcp { fallback_err };
+                return HostAuthCheck::PendingAcp((no_call(&eligible), fallback_err));
             } else {
-                return HostAuthCheck::Denied(format!(
-                    "ambiguous caller for `{tool_name}`: pass caller_turn_id from [Turn metadata: ...]"
+                return HostAuthCheck::Denied((
+                    HostAuthRefusal::Ambiguous,
+                    format!(
+                        "ambiguous caller for `{tool_name}`: pass caller_turn_id from [Turn metadata: ...]"
+                    ),
                 ));
             }
         };
@@ -3011,17 +3306,18 @@ impl Handle {
         let used_up = target.inflight_hosts_calls.lock().is_ok_and(|mut calls| {
             calls
                 .iter_mut()
-                .find(|c| c.tool == tool_name && !c.used)
-                .map(|c| c.used = true)
+                .find(|c| c.opens(tool_name, rule))
+                .map(|c| c.take(rule))
                 .is_some()
         });
         if !used_up {
-            return HostAuthCheck::PendingAcp {
-                fallback_err: format!(
-                    "`{tool_name}` denied: turn #{} has no active ACP-approved `hosts/{tool_name}` call (SEC-4)",
+            return HostAuthCheck::PendingAcp((
+                no_call(&[target]),
+                format!(
+                    "`{tool_name}` denied: turn #{} has no active ACP-approved `hosts/{tool_name}` {call} (SEC-4)",
                     target.turn_id
                 ),
-            };
+            ));
         }
 
         HostAuthCheck::Authorized(NodeExecAuth {
@@ -3032,16 +3328,19 @@ impl Handle {
         })
     }
 
-    async fn authorize_host_rpc_with_grace(
+    /// Wait for a call that authorizes the request under `rule`, at most
+    /// `grace`.
+    async fn wait_host_rpc(
         &self,
         tool_name: &str,
         caller_turn_id: Option<u64>,
+        rule: HostRule<'_>,
         grace: Duration,
-    ) -> std::result::Result<NodeExecAuth, String> {
-        match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+    ) -> std::result::Result<NodeExecAuth, HostRefusal> {
+        match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
             HostAuthCheck::Authorized(auth) => return Ok(auth),
             HostAuthCheck::Denied(err) => return Err(err),
-            HostAuthCheck::PendingAcp { .. } => {}
+            HostAuthCheck::PendingAcp(_) => {}
         }
 
         let deadline = Instant::now() + grace;
@@ -3050,10 +3349,10 @@ impl Handle {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let fallback_err = match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+            let fallback_err = match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
                 HostAuthCheck::Authorized(auth) => return Ok(auth),
                 HostAuthCheck::Denied(err) => return Err(err),
-                HostAuthCheck::PendingAcp { fallback_err } => fallback_err,
+                HostAuthCheck::PendingAcp(fallback_err) => fallback_err,
             };
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3064,14 +3363,82 @@ impl Handle {
             tokio::select! {
                 _ = &mut notified => continue,
                 _ = tokio::time::sleep(remaining) => {
-                    return match self.try_authorize_host_rpc(tool_name, caller_turn_id) {
+                    return match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
                         HostAuthCheck::Authorized(auth) => Ok(auth),
                         HostAuthCheck::Denied(err) => Err(err),
-                        HostAuthCheck::PendingAcp { fallback_err } => Err(fallback_err),
+                        HostAuthCheck::PendingAcp(fallback_err) => Err(fallback_err),
                     };
                 }
             }
         }
+    }
+
+    /// [`Self::authorize_host_rpc`] with the grace and the stage given.
+    ///
+    /// In [`HostsArgumentCheck::LogOnly`] the name rule runs as it always
+    /// did, with its own wait and its own count of the calls, and its answer
+    /// is the answer. The argument rule is asked once, when the name rule has
+    /// answered, so it costs the request no time. It is asked on its own
+    /// count: a call the name gave away is still there for the request whose
+    /// arguments it announced, and the log shows what
+    /// [`HostsArgumentCheck::Enforce`] would do, not what is left over.
+    ///
+    /// Because it does not wait, the line can say that the arguments would
+    /// refuse a request which `Enforce` would have let through a moment
+    /// later: one that the name allowed on another call of its tool before
+    /// its own call was announced.
+    async fn authorize_host_call(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        request: Option<&HostsCallKey>,
+        grace: Duration,
+        check: HostsArgumentCheck,
+    ) -> std::result::Result<NodeExecAuth, HostAuthDenied> {
+        let started = Instant::now();
+        let by_arguments = HostRule::Arguments(request);
+        let outcome = match check {
+            HostsArgumentCheck::Enforce => {
+                self.wait_host_rpc(tool_name, caller_turn_id, by_arguments, grace)
+                    .await
+            }
+            HostsArgumentCheck::LogOnly => {
+                let by_name = self
+                    .wait_host_rpc(tool_name, caller_turn_id, HostRule::Name, grace)
+                    .await;
+                let would = self.try_authorize_host_rpc(tool_name, caller_turn_id, by_arguments);
+                if let Some(line) =
+                    host_rules_differ(tool_name, &by_name, &would, started.elapsed())
+                {
+                    tracing::info!("{line}");
+                }
+                by_name
+            }
+        };
+        outcome.map_err(|(reason, message)| HostAuthDenied {
+            reason,
+            message,
+            waited: started.elapsed(),
+        })
+    }
+
+    /// The name rule alone, for the tests that are older than the arguments.
+    #[cfg(test)]
+    async fn authorize_host_rpc_with_grace(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        grace: Duration,
+    ) -> std::result::Result<NodeExecAuth, String> {
+        self.authorize_host_call(
+            tool_name,
+            caller_turn_id,
+            None,
+            grace,
+            HostsArgumentCheck::LogOnly,
+        )
+        .await
+        .map_err(|denied| denied.message)
     }
 
     /// Authoritatively authorize a host-node MCP RPC (`mcp-hosts`) strictly
@@ -3083,6 +3450,11 @@ impl Handle {
     /// minutes, and for that long any other process of this user could
     /// otherwise have its own request run under the turn's name.
     ///
+    /// `request` is what the request says ([`HostsCallKey::from_request`]).
+    /// Under [`HostsArgumentCheck::Enforce`] a call authorizes only the
+    /// request whose arguments it announced. A call that announced others, or
+    /// none yet, is left for its own request and is not used up.
+    ///
     /// When an eligible interactive human thread turn is actively running but
     /// the ACP `tool_call` / permission event has not yet been recorded (an
     /// MCP-before-ACP IPC ordering race), waits up to
@@ -3091,11 +3463,29 @@ impl Handle {
         &self,
         tool_name: &str,
         caller_turn_id: Option<u64>,
-        require_human_exec: bool,
-    ) -> std::result::Result<NodeExecAuth, String> {
-        let _ = require_human_exec;
-        self.authorize_host_rpc_with_grace(tool_name, caller_turn_id, HOST_RPC_ACP_RACE_GRACE)
-            .await
+        request: Option<&HostsCallKey>,
+    ) -> std::result::Result<NodeExecAuth, HostAuthDenied> {
+        let check = self
+            .shared
+            .lock()
+            .map_or(HOSTS_ARGUMENT_CHECK, |shared| shared.hosts_argument_check);
+        self.authorize_host_call(
+            tool_name,
+            caller_turn_id,
+            request,
+            HOST_RPC_ACP_RACE_GRACE,
+            check,
+        )
+        .await
+    }
+
+    /// For tests of the stage that is not in force: the stage is
+    /// [`HOSTS_ARGUMENT_CHECK`], a constant on purpose.
+    #[doc(hidden)]
+    pub fn set_hosts_argument_check(&self, check: HostsArgumentCheck) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.hosts_argument_check = check;
+        }
     }
 
     /// Return the server-authenticated `origin_device_id` recorded for `turn_id`, if any.
@@ -3454,6 +3844,7 @@ pub fn spawn_with_full_deps(
         human_host_auth: Vec::new(),
         automated_host_auth: Vec::new(),
         hosts_inflight_notify: Arc::clone(&hosts_inflight_notify),
+        hosts_argument_check: HOSTS_ARGUMENT_CHECK,
         human_running_all: 0,
         automated_running_all: 0,
         human_suspended: 0,
@@ -12907,6 +13298,36 @@ fn clear_hosts_inflight(running: Option<&RunningHandles>, tc_id: Option<&str>) {
     }
 }
 
+/// What a notification says of the arguments of the `hosts` call `id`, or
+/// `None` when it says nothing, or nothing that can still matter.
+fn announced_hosts_arguments(
+    calls: &Mutex<VecDeque<InflightHostsCall>>,
+    id: &str,
+    tool_name: &str,
+    call: &Value,
+    known_lazy_call: bool,
+) -> Option<InflightArguments> {
+    let arguments = match acp::extract_mcp_hosts_arguments(call, known_lazy_call) {
+        acp::McpArguments::Absent => return None,
+        acp::McpArguments::Unreadable => return Some(InflightArguments::Unreadable),
+        acp::McpArguments::Present(arguments) => arguments,
+    };
+    // Every update of a call repeats them. Once its request is through they
+    // are of no use, and a pushed file is megabytes to hash.
+    let bound = calls
+        .lock()
+        .is_ok_and(|calls| calls.iter().any(|c| c.id == id && c.bound));
+    if bound {
+        return None;
+    }
+    Some(
+        match crate::mcp::parse_hosts_tool_args(tool_name, &arguments) {
+            Ok(parsed) => InflightArguments::Known(HostsCallKey::from_call(parsed)),
+            Err(_) => InflightArguments::Unreadable,
+        },
+    )
+}
+
 fn record_hosts_inflight(
     running: Option<&RunningHandles>,
     allows_hosts: bool,
@@ -12918,30 +13339,57 @@ fn record_hosts_inflight(
     let Some(r) = running else {
         return;
     };
+    let effective = call.get("toolCall").unwrap_or(call);
+    let tc_id = tc_id_override
+        .or_else(|| acp::tool_call_id(call))
+        .or_else(|| acp::tool_call_id(effective));
+    let over = matches!(status, Some("completed" | "failed" | "cancelled"));
+    // Read before the lock that a request's authorization waits behind: the
+    // arguments are parsed here, and a pushed text is hashed.
+    let announced = (!over && allows_hosts)
+        .then(|| acp::extract_mcp_hosts_call_for_lazy(call, known_lazy_call))
+        .flatten()
+        .map(|hc| {
+            let arguments = announced_hosts_arguments(
+                &r.inflight_hosts_calls,
+                tc_id.unwrap_or("__hosts_call"),
+                &hc.tool_name,
+                call,
+                known_lazy_call,
+            );
+            (hc, arguments)
+        });
     let changed = {
         let Some(mut calls) = r.inflight_hosts_calls.lock().ok() else {
             return;
         };
-        let effective = call.get("toolCall").unwrap_or(call);
-        let tc_id = tc_id_override
-            .or_else(|| acp::tool_call_id(call))
-            .or_else(|| acp::tool_call_id(effective));
-        if matches!(status, Some("completed" | "failed" | "cancelled")) {
+        if over {
             let key = tc_id.unwrap_or("__hosts_call");
             let before = calls.len();
             calls.retain(|c| c.id != key);
             calls.len() != before
         } else if !allows_hosts {
             false
-        } else if let Some(hc) = acp::extract_mcp_hosts_call_for_lazy(call, known_lazy_call) {
+        } else if let Some((hc, arguments)) = announced {
             let key = tc_id.unwrap_or("__hosts_call").to_string();
             if let Some(existing) = calls.iter_mut().find(|c| c.id == key) {
+                if existing.tool != hc.tool_name {
+                    // What was known belonged to the other tool.
+                    existing.arguments = InflightArguments::Pending;
+                }
                 existing.tool = hc.tool_name;
+                if let Some(arguments) = arguments
+                    && !existing.bound
+                {
+                    existing.arguments = arguments;
+                }
             } else {
                 calls.push_back(InflightHostsCall {
                     id: key,
                     tool: hc.tool_name,
+                    arguments: arguments.unwrap_or(InflightArguments::Pending),
                     used: false,
+                    bound: false,
                 });
             }
             true
@@ -14700,6 +15148,7 @@ mod tests {
             human_host_auth: Vec::new(),
             automated_host_auth: Vec::new(),
             hosts_inflight_notify: Arc::new(Notify::new()),
+            hosts_argument_check: HOSTS_ARGUMENT_CHECK,
             human_running_all: 0,
             automated_running_all: 0,
             human_suspended: 0,
@@ -18271,6 +18720,789 @@ done
                 );
             }
         }
+    }
+
+    /// A `hosts` call as agy announces it: the arguments whole, in the first
+    /// notification. `None` is a call that has not said them yet.
+    fn hosts_call_update(id: &str, tool: &str, arguments: Option<Value>) -> Value {
+        let mut input = json!({ "ServerName": "hosts", "ToolName": tool });
+        if let Some(arguments) = arguments {
+            input["Arguments"] = arguments;
+        }
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "name": "call_mcp_tool",
+            "status": "in_progress",
+            "rawInput": input,
+        })
+    }
+
+    fn announce(running: &RunningHandles, id: &str, tool: &str, arguments: Option<Value>) {
+        let call = hosts_call_update(id, tool, arguments);
+        record_hosts_inflight(Some(running), true, &call, None, Some("in_progress"), false);
+    }
+
+    fn exec_arguments(command: &str, turn_id: Option<u64>) -> Value {
+        let mut arguments = json!({ "host": "node-a", "command": command });
+        if let Some(turn_id) = turn_id {
+            arguments["caller_turn_id"] = json!(turn_id);
+        }
+        arguments
+    }
+
+    /// What reaches the daemon when `mcp-hosts` runs `host_exec` with
+    /// [`exec_arguments`].
+    fn exec_request(command: &str, turn_id: Option<u64>) -> HostsCallKey {
+        HostsCallKey::from_request(&crate::protocol::Request::HostExec {
+            host: "node-a".to_string(),
+            command: command.to_string(),
+            cwd: None,
+            timeout_secs: None,
+            caller_turn_id: turn_id,
+        })
+        .unwrap()
+    }
+
+    /// One human thread turn with its calls, and the two stages to ask.
+    struct HostAuthRig {
+        handle: Handle,
+        _conductor: Conductor,
+    }
+
+    impl HostAuthRig {
+        fn new() -> Self {
+            let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+            Self { handle, _conductor }
+        }
+
+        fn turn(&self, turn_id: u64) -> RunningHandles {
+            let running = make_test_running_handles(Arc::clone(&self.handle.hosts_inflight_notify));
+            register_active_host_auth(
+                &self.handle,
+                turn_id,
+                turn_id / 10,
+                Actor::Human,
+                Lane::Thread,
+                &running,
+            );
+            running
+        }
+
+        /// `host_exec` under the stage `check`, with a grace short enough to
+        /// wait out.
+        async fn exec(
+            &self,
+            check: HostsArgumentCheck,
+            command: &str,
+            named: Option<u64>,
+        ) -> std::result::Result<u64, HostAuthRefusal> {
+            self.handle
+                .authorize_host_call(
+                    "host_exec",
+                    named,
+                    Some(&exec_request(command, named)),
+                    Duration::from_millis(40),
+                    check,
+                )
+                .await
+                .map(|auth| auth.turn_id)
+                .map_err(|denied| denied.reason)
+        }
+
+        async fn strict(
+            &self,
+            command: &str,
+            named: Option<u64>,
+        ) -> std::result::Result<u64, HostAuthRefusal> {
+            self.exec(HostsArgumentCheck::Enforce, command, named).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_authorizes_the_request_it_announced_and_no_other() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(510);
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo real", Some(510))),
+        );
+
+        // Another command, another host, a missing turn id, or another tool
+        // under the turn's name: none of them is this call, and none of them
+        // uses it up.
+        assert_eq!(
+            rig.strict("echo forged", Some(510)).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(
+            rig.strict("echo real", None).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        let other_host = HostsCallKey::from_request(&crate::protocol::Request::HostExec {
+            host: "node-b".to_string(),
+            command: "echo real".to_string(),
+            cwd: None,
+            timeout_secs: None,
+            caller_turn_id: Some(510),
+        })
+        .unwrap();
+        let other_tool = HostsCallKey::from_request(&crate::protocol::Request::HostReadFile {
+            host: "node-a".to_string(),
+            path: "/etc/hostname".to_string(),
+            caller_turn_id: Some(510),
+        })
+        .unwrap();
+        for (tool, request, reason) in [
+            (
+                "host_exec",
+                Some(&other_host),
+                HostAuthRefusal::ArgsMismatch,
+            ),
+            // A request under this tool's name that says another tool.
+            (
+                "host_exec",
+                Some(&other_tool),
+                HostAuthRefusal::ArgsMismatch,
+            ),
+            ("host_read_file", Some(&other_tool), HostAuthRefusal::NoCall),
+            // A request the daemon could not reduce to a key.
+            ("host_exec", None, HostAuthRefusal::ArgsUnreadable),
+        ] {
+            let denied = rig
+                .handle
+                .authorize_host_call(
+                    tool,
+                    Some(510),
+                    request,
+                    Duration::from_millis(40),
+                    HostsArgumentCheck::Enforce,
+                )
+                .await
+                .expect_err("not the call's request");
+            assert_eq!(denied.reason, reason, "{tool}");
+            assert!(
+                denied.waited >= Duration::from_millis(30),
+                "it waits for its call: {:?}",
+                denied.waited
+            );
+        }
+
+        // The real one runs, once.
+        assert_eq!(rig.strict("echo real", Some(510)).await, Ok(510));
+        assert_eq!(
+            rig.strict("echo real", Some(510)).await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+        // Each status update of the call is recorded again and opens nothing.
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo real", Some(510))),
+        );
+        assert_eq!(
+            rig.strict("echo real", Some(510)).await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_calls_with_the_same_arguments_authorize_a_request_each() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(520);
+        for id in ["tc-1", "tc-2"] {
+            announce(
+                &running,
+                id,
+                "host_exec",
+                Some(exec_arguments("uptime", Some(520))),
+            );
+        }
+        let (one, two) = tokio::join!(
+            rig.strict("uptime", Some(520)),
+            rig.strict("uptime", Some(520))
+        );
+        assert_eq!((one, two), (Ok(520), Ok(520)));
+        assert_eq!(
+            rig.strict("uptime", Some(520)).await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_arguments_that_a_later_update_brings() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(530);
+
+        // The call is known, its arguments are not.
+        announce(&running, "tc-1", "host_exec", None);
+        assert_eq!(
+            rig.strict("echo late", Some(530)).await,
+            Err(HostAuthRefusal::ArgsPending)
+        );
+
+        let running_bg = running.clone();
+        let update = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            announce(
+                &running_bg,
+                "tc-1",
+                "host_exec",
+                Some(exec_arguments("echo late", Some(530))),
+            );
+        });
+        let started = Instant::now();
+        let auth = rig
+            .handle
+            .authorize_host_call(
+                "host_exec",
+                Some(530),
+                Some(&exec_request("echo late", Some(530))),
+                Duration::from_secs(2),
+                HostsArgumentCheck::Enforce,
+            )
+            .await
+            .expect("the update brought the arguments");
+        update.await.unwrap();
+        assert_eq!(auth.turn_id, 530);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // The last notification that says anything wins, while no request
+        // is bound: a stub of `{}`, then the arguments, then others.
+        announce(&running, "tc-2", "host_exec", Some(json!({})));
+        assert_eq!(
+            rig.strict("echo two", Some(530)).await,
+            Err(HostAuthRefusal::ArgsUnreadable)
+        );
+        announce(
+            &running,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo one", Some(530))),
+        );
+        announce(
+            &running,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo two", Some(530))),
+        );
+        assert_eq!(
+            rig.strict("echo one", Some(530)).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(rig.strict("echo two", Some(530)).await, Ok(530));
+        // Bound, the call keeps the arguments its request had.
+        announce(
+            &running,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo three", Some(530))),
+        );
+        assert_eq!(
+            rig.strict("echo three", Some(530)).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(
+            rig.strict("echo two", Some(530)).await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+
+        // A permission request has the call one level down, and may be the
+        // first to say the arguments.
+        let asked = json!({
+            "sessionId": "s1",
+            "toolCall": hosts_call_update(
+                "tc-3",
+                "host_exec",
+                Some(exec_arguments("echo asked", Some(530))),
+            ),
+        });
+        record_hosts_inflight(Some(&running), true, &asked, Some("tc-3"), None, false);
+        assert_eq!(rig.strict("echo asked", Some(530)).await, Ok(530));
+
+        // Shapes that were not seen from agy are refused, not guessed at.
+        for (i, odd) in [json!("host=node-a"), json!(["echo odd"]), json!(7)]
+            .into_iter()
+            .enumerate()
+        {
+            announce(&running, &format!("tc-odd-{i}"), "host_exec", Some(odd));
+        }
+        assert_eq!(
+            rig.strict("echo odd", Some(530)).await,
+            Err(HostAuthRefusal::ArgsUnreadable)
+        );
+    }
+
+    #[tokio::test]
+    async fn two_turns_are_told_apart_by_their_arguments() {
+        let rig = HostAuthRig::new();
+        let (one, two) = (rig.turn(540), rig.turn(550));
+
+        // Without a turn id: by name alone this is ambiguous.
+        announce(
+            &one,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo one", None)),
+        );
+        announce(
+            &two,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo two", None)),
+        );
+        let by_name = rig
+            .handle
+            .wait_host_rpc("host_exec", None, HostRule::Name, Duration::from_millis(40))
+            .await
+            .expect_err("two turns have a call of this name");
+        assert_eq!(by_name.0, HostAuthRefusal::Ambiguous);
+        assert_eq!(rig.strict("echo two", None).await, Ok(550));
+        assert_eq!(rig.strict("echo one", None).await, Ok(540));
+
+        // The same request from both stays ambiguous, and neither is used.
+        announce(
+            &one,
+            "tc-3",
+            "host_exec",
+            Some(exec_arguments("uptime", None)),
+        );
+        announce(
+            &two,
+            "tc-4",
+            "host_exec",
+            Some(exec_arguments("uptime", None)),
+        );
+        assert_eq!(
+            rig.strict("uptime", None).await,
+            Err(HostAuthRefusal::Ambiguous)
+        );
+        for turn in [&one, &two] {
+            let calls = turn.inflight_hosts_calls.lock().unwrap();
+            let open = calls.iter().filter(|c| !c.bound).count();
+            assert_eq!((calls.len(), open), (2, 1));
+        }
+        // A turn that names itself in the call is found by it.
+        announce(
+            &one,
+            "tc-5",
+            "host_exec",
+            Some(exec_arguments("uptime", Some(540))),
+        );
+        announce(
+            &two,
+            "tc-6",
+            "host_exec",
+            Some(exec_arguments("uptime", Some(550))),
+        );
+        assert_eq!(rig.strict("uptime", Some(550)).await, Ok(550));
+        assert_eq!(rig.strict("uptime", Some(540)).await, Ok(540));
+        // A request cannot name another turn than its call did, or none.
+        announce(
+            &one,
+            "tc-7",
+            "host_exec",
+            Some(exec_arguments("id", Some(540))),
+        );
+        assert_eq!(
+            rig.strict("id", Some(550)).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(
+            rig.strict("id", Some(999)).await,
+            Err(HostAuthRefusal::TurnNotRunning)
+        );
+        assert_eq!(
+            rig.strict("id", None).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(rig.strict("id", Some(540)).await, Ok(540));
+        // Nor a turn where its call named none.
+        announce(
+            &one,
+            "tc-8",
+            "host_exec",
+            Some(exec_arguments("date", None)),
+        );
+        assert_eq!(
+            rig.strict("date", Some(540)).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(rig.strict("date", None).await, Ok(540));
+    }
+
+    #[tokio::test]
+    async fn a_pushed_file_is_hashed_until_its_request_is_through() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(560);
+        let push =
+            |content: &str| json!({ "host": "node-a", "path": "/srv/a", "content": content });
+        let request = |content: &str| {
+            HostsCallKey::from_request(&crate::protocol::Request::HostPushFile {
+                host: "node-a".to_string(),
+                path: "/srv/a".to_string(),
+                data_base64: crate::protocol::Base64Data::encode(content.as_bytes()),
+                overwrite: false,
+                create_dirs: false,
+                mode: None,
+                caller_turn_id: None,
+            })
+            .unwrap()
+        };
+        let ask = |key: HostsCallKey| {
+            let handle = rig.handle.clone();
+            async move {
+                handle
+                    .authorize_host_call(
+                        "host_push_file",
+                        None,
+                        Some(&key),
+                        Duration::from_millis(40),
+                        HostsArgumentCheck::Enforce,
+                    )
+                    .await
+                    .map(|auth| auth.turn_id)
+                    .map_err(|denied| denied.reason)
+            }
+        };
+
+        announce(
+            &running,
+            "tc-1",
+            "host_push_file",
+            Some(push("größer 日本語\n")),
+        );
+        assert_eq!(
+            ask(request("grösser 日本語\n")).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        assert_eq!(ask(request("größer 日本語\n")).await, Ok(560));
+        // The update that ends in `completed` repeats the arguments. They are
+        // not read again: the entry is as it was.
+        announce(
+            &running,
+            "tc-1",
+            "host_push_file",
+            Some(push("something else")),
+        );
+        assert_eq!(
+            ask(request("something else")).await,
+            Err(HostAuthRefusal::ArgsMismatch)
+        );
+        let calls = running.inflight_hosts_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].bound && !calls[0].used);
+        // Nothing of a call's arguments is in what `{:?}` shows of it.
+        let shown = format!("{:?}", *calls);
+        assert!(shown.contains("HostsCallKey(host_push_file)"), "{shown}");
+        assert!(
+            !shown.contains("srv") && !shown.contains("node-a"),
+            "{shown}"
+        );
+    }
+
+    thread_local! {
+        /// What the thread that owns it has logged, while it captures.
+        static CAPTURED_LOG: std::cell::RefCell<Option<Vec<u8>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            CAPTURED_LOG.with(|log| {
+                if let Some(log) = log.borrow_mut().as_mut() {
+                    log.extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Everything logged on this thread while it lives, at every level.
+    ///
+    /// One subscriber for the whole test binary, which writes to the thread
+    /// that logs. A subscriber per test (`set_default`) loses events: while
+    /// it is the only one, a call site that another test's thread reaches
+    /// first is recorded as not interesting to anybody.
+    struct LogCapture;
+
+    impl LogCapture {
+        fn start() -> Self {
+            use tracing_subscriber::Layer;
+            use tracing_subscriber::layer::SubscriberExt;
+            static INSTALLED: std::sync::Once = std::sync::Once::new();
+            INSTALLED.call_once(|| {
+                let capturing = tracing_subscriber::filter::dynamic_filter_fn(|_, _| {
+                    CAPTURED_LOG.with(|log| log.borrow().is_some())
+                });
+                let layer = tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(|| ThreadLog)
+                    .with_filter(capturing);
+                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+                    .expect("no other test installs a subscriber");
+            });
+            CAPTURED_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+            Self
+        }
+
+        fn text(&self) -> String {
+            CAPTURED_LOG.with(|log| {
+                String::from_utf8_lossy(log.borrow().as_deref().unwrap_or_default()).into_owned()
+            })
+        }
+        /// The lines of the comparison, without what the formatter puts in
+        /// front and with every time as `N ms`.
+        fn rule_lines(&self) -> Vec<String> {
+            self.text()
+                .lines()
+                .filter(|line| line.contains("the argument rule would"))
+                .map(|line| {
+                    let line = &line[line.find("request ").expect("starts with the turn")..];
+                    let (head, tail) = line.rsplit_once(" after ").expect("ends with the wait");
+                    let ms = tail.strip_suffix(" ms").expect("in ms");
+                    assert!(ms.parse::<u64>().is_ok(), "{line}");
+                    format!("{head} after N ms")
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for LogCapture {
+        fn drop(&mut self) {
+            CAPTURED_LOG.with(|log| *log.borrow_mut() = None);
+        }
+    }
+
+    #[tokio::test]
+    async fn log_only_decides_by_name_and_says_what_the_arguments_would_do() {
+        let logs = LogCapture::start();
+        let rig = HostAuthRig::new();
+        let running = rig.turn(570);
+        let log_only =
+            |command: &'static str| rig.exec(HostsArgumentCheck::LogOnly, command, Some(570));
+
+        // A real call and its request agree, and nothing is said.
+        announce(
+            &running,
+            "tc-0",
+            "host_exec",
+            Some(exec_arguments("echo AGREE_CANARY", Some(570))),
+        );
+        assert_eq!(log_only("echo AGREE_CANARY").await, Ok(570));
+        assert_eq!(logs.rule_lines(), Vec::<String>::new());
+
+        // The forged request of the strict test, here: it runs under the
+        // turn's name, as it did before this check existed, and the real
+        // request that comes after it is refused, as it was. The log has
+        // both, and what the arguments say of each.
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo REAL_CANARY", Some(570))),
+        );
+        assert_eq!(log_only("echo FORGED_CANARY").await, Ok(570));
+        assert_eq!(
+            log_only("echo REAL_CANARY").await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+        // A second identical request has no call left under either rule.
+        assert_eq!(
+            log_only("echo REAL_CANARY").await,
+            Err(HostAuthRefusal::AlreadyUsed)
+        );
+        assert_eq!(
+            logs.rule_lines(),
+            [
+                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
+                 (args_mismatch) after N ms",
+                "request 570: hosts/host_exec refused (already_used); the argument rule would \
+                 allow it after N ms",
+            ]
+        );
+
+        // A call in a shape that was not seen before, and one that has not
+        // said its arguments: allowed by name, and named in the log.
+        announce(&running, "tc-2", "host_exec", Some(json!("SHAPE_CANARY")));
+        assert_eq!(log_only("echo ODD_CANARY").await, Ok(570));
+        announce(&running, "tc-3", "host_exec", None);
+        assert_eq!(log_only("echo PENDING_CANARY").await, Ok(570));
+        assert_eq!(
+            logs.rule_lines()[2..],
+            [
+                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
+                 (args_unreadable) after N ms",
+                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
+                 (args_pending) after N ms",
+            ]
+        );
+
+        // Nothing that was logged, at any level, has an argument in it.
+        let text = logs.text();
+        assert!(text.contains("the argument rule would"), "{text}");
+        for argument in ["CANARY", "echo", "node-a"] {
+            assert!(!text.contains(argument), "`{argument}` in the log: {text}");
+        }
+    }
+
+    /// The stage that only logs must not change what happens. The name rule
+    /// keeps its own count of the calls, whatever the arguments are asked,
+    /// and a request takes as long as it did.
+    #[tokio::test]
+    async fn log_only_changes_no_outcome_and_adds_no_wait() {
+        // The same requests against the name rule alone and against the
+        // stage, call for call.
+        let steps = [
+            ("echo b", Some(580)),
+            ("echo forged", Some(580)),
+            ("echo a", Some(580)),
+            ("echo a", None),
+            ("echo c", Some(999)),
+        ];
+        let mut outcomes = Vec::new();
+        for staged in [false, true] {
+            let rig = HostAuthRig::new();
+            let running = rig.turn(580);
+            for (id, command) in [("tc-a", "echo a"), ("tc-b", "echo b")] {
+                announce(
+                    &running,
+                    id,
+                    "host_exec",
+                    Some(exec_arguments(command, Some(580))),
+                );
+            }
+            let mut seen = Vec::new();
+            for (command, named) in steps {
+                let key = exec_request(command, named);
+                let grace = Duration::from_millis(40);
+                seen.push(if staged {
+                    rig.handle
+                        .authorize_host_call(
+                            "host_exec",
+                            named,
+                            Some(&key),
+                            grace,
+                            HostsArgumentCheck::LogOnly,
+                        )
+                        .await
+                        .map(|auth| auth.turn_id)
+                        .map_err(|denied| (denied.reason, denied.message))
+                } else {
+                    rig.handle
+                        .wait_host_rpc("host_exec", named, HostRule::Name, grace)
+                        .await
+                        .map(|auth| auth.turn_id)
+                });
+            }
+            let used: Vec<bool> = running
+                .inflight_hosts_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.used)
+                .collect();
+            outcomes.push((seen, used));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        // Two calls, so two requests ran, whatever they asked for.
+        assert_eq!(
+            outcomes[1].0.iter().map(|o| o.is_ok()).collect::<Vec<_>>(),
+            [true, true, false, false, false]
+        );
+        assert!(outcomes[1].0[2].as_ref().is_err_and(|(reason, message)| {
+            *reason == HostAuthRefusal::AlreadyUsed
+                && message
+                    == "`host_exec` denied: turn #580 has no active ACP-approved \
+                        `hosts/host_exec` call (SEC-4)"
+        }));
+
+        // A request that the name allows is not kept waiting for arguments
+        // that differ or are not there yet.
+        let rig = HostAuthRig::new();
+        let running = rig.turn(590);
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo real", Some(590))),
+        );
+        announce(&running, "tc-2", "host_exec", None);
+        for command in ["echo forged", "echo early"] {
+            let started = Instant::now();
+            let auth = rig
+                .handle
+                .authorize_host_call(
+                    "host_exec",
+                    Some(590),
+                    Some(&exec_request(command, Some(590))),
+                    Duration::from_secs(5),
+                    HostsArgumentCheck::LogOnly,
+                )
+                .await;
+            assert!(auth.is_ok(), "{command}");
+            assert!(started.elapsed() < Duration::from_secs(1), "{command}");
+        }
+        // And one that the name refuses waits its grace once, not twice.
+        let grace = Duration::from_millis(1200);
+        let denied = rig
+            .handle
+            .authorize_host_call(
+                "host_exec",
+                Some(590),
+                Some(&exec_request("echo late", Some(590))),
+                grace,
+                HostsArgumentCheck::LogOnly,
+            )
+            .await
+            .expect_err("both calls are used");
+        // Half a grace of room for a machine that is busy.
+        assert!(
+            denied.waited >= grace - Duration::from_millis(10) && denied.waited < grace * 3 / 2,
+            "{:?}",
+            denied.waited
+        );
+
+        // The stage in force is the constant, until a test says otherwise.
+        assert_eq!(
+            rig.handle.shared.lock().unwrap().hosts_argument_check,
+            HOSTS_ARGUMENT_CHECK
+        );
+        for id in ["tc-2", "tc-3"] {
+            announce(
+                &running,
+                id,
+                "host_exec",
+                Some(exec_arguments("echo real", Some(590))),
+            );
+        }
+        rig.handle
+            .set_hosts_argument_check(HostsArgumentCheck::Enforce);
+        let forged = exec_request("echo forged", Some(590));
+        let denied = rig
+            .handle
+            .authorize_host_rpc("host_exec", Some(590), Some(&forged))
+            .await
+            .expect_err("enforced");
+        assert_eq!(denied.reason, HostAuthRefusal::ArgsMismatch);
+        assert!(denied.message.contains("call with these arguments"));
+        rig.handle
+            .set_hosts_argument_check(HostsArgumentCheck::LogOnly);
+        assert!(
+            rig.handle
+                .authorize_host_rpc("host_exec", Some(590), Some(&forged))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
