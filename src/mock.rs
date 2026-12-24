@@ -55,6 +55,8 @@ pub struct Script {
     /// Answer `initialize` of a mock started with `GEMINI_API_KEY` only once
     /// a file of this name exists beside the script. The start then lasts
     /// until the test ends it, where a delay is a race against the clock.
+    /// A mock that never sees the file gives up after `INIT_GATE_LIMIT`
+    /// without an answer.
     pub init_gate_with_key: Option<String>,
     /// Fail `initialize` with this message.
     pub init_error: Option<String>,
@@ -269,6 +271,24 @@ impl Identity {
     }
 }
 
+/// How long a mock waits for the file of `init_gate_with_key`. The daemon
+/// gives up on a start after a minute, so no test waits this long. A mock
+/// whose test was killed does: its task would hold the mock, and with it the
+/// process, for ever.
+const INIT_GATE_LIMIT: Duration = Duration::from_secs(120);
+
+/// Wait for `gate` to exist. False when `limit` ran out first.
+async fn gate_opened(gate: &Path, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !gate.exists() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
 struct Mock {
     identity: Identity,
     script: Script,
@@ -407,10 +427,12 @@ impl Mock {
                 let id = id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    if let Some(gate) = &self.init_gate {
-                        while !gate.exists() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
+                    if let Some(gate) = &self.init_gate
+                        && !gate_opened(gate, INIT_GATE_LIMIT).await
+                    {
+                        // No answer: the start that asked is long over.
+                        self.log.line("initialize gate never opened");
+                        return;
                     }
                     let capabilities = if self.script.advertise_system_prompt_append {
                         json!({
@@ -1324,5 +1346,21 @@ fn resolve_placeholders(val: Value, cid: Option<u64>, tid: Option<u64>) -> Value
                 .collect(),
         ),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_wait_for_the_gate_file_ends_without_the_file() {
+        let dir = std::env::temp_dir().join(format!("hc-mock-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = dir.join("gate");
+        assert!(!gate_opened(&gate, Duration::from_millis(30)).await);
+        std::fs::write(&gate, "").unwrap();
+        assert!(gate_opened(&gate, Duration::from_millis(30)).await);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
