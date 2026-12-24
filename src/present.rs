@@ -3243,6 +3243,12 @@ struct TurnSpeech {
     lang: Option<&'static str>,
     sentences: VecDeque<String>,
     emitted_sentences: usize,
+    /// How many sentences at the head of `sentences` are of an earlier
+    /// utterance of the turn, which was still being spoken when the turn
+    /// went on.
+    earlier_queued: usize,
+    /// The sentence that is being spoken is of such an earlier utterance.
+    speaking_earlier: bool,
     spoke_any: bool,
     finishing: bool,
     /// The utterance that is finishing is not the last of its turn
@@ -3251,6 +3257,29 @@ struct TurnSpeech {
     lead_capped: bool,
     is_read_aloud: bool,
     done: Option<oneshot::Sender<()>>,
+}
+
+impl TurnSpeech {
+    /// The utterance is too long or too rich to be spoken whole, so only its
+    /// lead is: two sentences. Drops what waits of the utterance beyond
+    /// them, and returns whether nothing of it is on its way yet, so that
+    /// the lead is to be taken from its text. `speaking` says whether a
+    /// sentence is being spoken. Only this utterance is counted: what an
+    /// earlier one of the turn still has to say is not its lead, and is not
+    /// dropped for it.
+    fn cap_at_lead(&mut self, speaking: bool) -> bool {
+        self.lead_capped = true;
+        let speaking_own = speaking && !self.speaking_earlier;
+        if self.emitted_sentences == 0
+            && self.sentences.len() <= self.earlier_queued
+            && !speaking_own
+        {
+            return true;
+        }
+        let own = if speaking_own { 1 } else { 2 };
+        self.sentences.truncate(self.earlier_queued + own);
+        false
+    }
 }
 
 impl Drop for TurnSpeech {
@@ -3302,6 +3331,8 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
             let mut completed_turn: Option<(u64, u64, bool)> = None;
             if let Some(t) = &mut turn {
                 if let Some(raw_sentence) = t.sentences.pop_front() {
+                    t.speaking_earlier = t.earlier_queued > 0;
+                    t.earlier_queued = t.earlier_queued.saturating_sub(1);
                     let lang = *t
                         .lang
                         .get_or_insert_with(|| detect_speech_lang(&raw_sentence));
@@ -3438,6 +3469,8 @@ async fn handle_speech_cmd(
                 // The turn goes on while its last utterance is still being
                 // spoken: the new one comes behind what is queued, and is
                 // measured as an utterance of its own.
+                t.earlier_queued = t.sentences.len();
+                t.speaking_earlier = running_tts.is_some();
                 t.accumulator = SentenceAccumulator::default();
                 t.emitted_sentences = 0;
                 t.finishing = false;
@@ -3468,6 +3501,8 @@ async fn handle_speech_cmd(
                 lang: None,
                 sentences: VecDeque::new(),
                 emitted_sentences: 0,
+                earlier_queued: 0,
+                speaking_earlier: false,
                 spoke_any: false,
                 finishing: false,
                 more_follows: false,
@@ -3496,6 +3531,8 @@ async fn handle_speech_cmd(
                 lang: Some(lang),
                 sentences: sentences.into(),
                 emitted_sentences: count,
+                earlier_queued: 0,
+                speaking_earlier: false,
                 spoke_any: false,
                 finishing: true,
                 more_follows: false,
@@ -3516,17 +3553,11 @@ async fn handle_speech_cmd(
             }
             let newly_ready = t.accumulator.push_delta(&delta);
             if t.accumulator.should_cutoff(shared.limits) {
-                t.lead_capped = true;
-                if t.emitted_sentences == 0 && t.sentences.is_empty() && running_tts.is_none() {
+                if t.cap_at_lead(running_tts.is_some()) {
                     let lead =
                         extract_spoken_lead(&t.accumulator.accumulated, shared.limits.max_chars);
                     t.emitted_sentences += lead.len();
                     t.sentences.extend(lead);
-                } else {
-                    let max_remaining = if running_tts.is_some() { 1 } else { 2 };
-                    while t.sentences.len() > max_remaining {
-                        t.sentences.pop_back();
-                    }
                 }
                 return;
             }
@@ -3557,16 +3588,10 @@ async fn handle_speech_cmd(
             }
             t.more_follows = more_follows;
             if t.lead_capped || has_widgets || !is_short(&full_text, shared.limits) {
-                t.lead_capped = true;
-                if t.emitted_sentences == 0 && t.sentences.is_empty() && running_tts.is_none() {
+                if t.cap_at_lead(running_tts.is_some()) {
                     let lead = extract_spoken_lead(&full_text, shared.limits.max_chars);
                     t.emitted_sentences += lead.len();
                     t.sentences.extend(lead);
-                } else {
-                    let max_remaining = if running_tts.is_some() { 1 } else { 2 };
-                    while t.sentences.len() > max_remaining {
-                        t.sentences.pop_back();
-                    }
                 }
                 t.finishing = true;
                 return;
@@ -6141,6 +6166,241 @@ mod tests {
         );
     }
 
+    /// A desktop that speaks with a command which says a sentence for as
+    /// long as its gate is shut: until the file `gate` is there, or the one
+    /// with the number of the sentence behind its name (`gate.0` for the
+    /// first that is spoken). The command and the sounds write what they do
+    /// into `log`. Returns the desktop, `log` and `gate`.
+    fn gated_speech(dir: &Path, name: &str) -> (Arc<Desktop>, PathBuf, PathBuf) {
+        let sh = |script: String| {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                script,
+                "sh".to_string(),
+            ]
+        };
+        let (log, gate) = (
+            dir.join(format!("{name}.log")),
+            dir.join(format!("{name}.gate")),
+        );
+        let earcon = |sound: &str| sh(format!("echo earcon:{sound} >> '{}'", log.display()));
+        let mut config = PresentConfig {
+            notifications: false,
+            ..PresentConfig::default()
+        };
+        config.speak = SpeakConfig {
+            enabled: true,
+            voice_only: true,
+            command: sh(format!(
+                "text=$(cat); n=0; \
+                 while read -r line; do case $line in begin:*) n=$((n+1));; esac; done \
+                 2>/dev/null < '{log}'; \
+                 echo \"begin:$text\" >> '{log}'; \
+                 while [ ! -e '{gate}' ] && [ ! -e '{gate}'.$n ]; do sleep 0.01; done; \
+                 echo \"end:$text\" >> '{log}'",
+                log = log.display(),
+                gate = gate.display()
+            )),
+            command_de: Vec::new(),
+            command_en: Vec::new(),
+            earcon_start: earcon("start"),
+            earcon_done: earcon("done"),
+            earcon_cancel: earcon("cancel"),
+            media_duck: MediaDuck::None,
+            pronunciations: BTreeMap::new(),
+        };
+        let desktop = Desktop::spawn(&config, dir.join(format!("answers-{name}")));
+        (desktop, log, gate)
+    }
+
+    fn speech_log(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A turn goes on with a long text while what it said before the wait is
+    /// still being spoken. Of a long text the lead is spoken, and the lead is
+    /// counted for that text alone: what the earlier utterance still has to
+    /// say is not its lead, and is not cut for it. So of the text the same is
+    /// heard as when it is spoken alone, behind all that was to be heard of
+    /// the earlier one.
+    #[tokio::test]
+    async fn a_long_utterance_behind_one_that_is_still_spoken_keeps_its_lead() {
+        const ID: u64 = 5;
+        let dir = std::env::temp_dir().join(format!("hc-speech-lead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = |desktop: &Desktop| {
+            desktop.present(Presentation::SpeechStart {
+                id: ID,
+                force: false,
+            });
+        };
+        let chunks = |desktop: &Desktop, deltas: &[&str]| {
+            for delta in deltas {
+                desktop.present(Presentation::SpeechChunk {
+                    id: ID,
+                    delta: delta.to_string(),
+                });
+            }
+        };
+        let finish = |desktop: &Desktop, deltas: &[&str], more_follows: bool| {
+            desktop.present(Presentation::SpeechFinish {
+                id: ID,
+                full_text: deltas.concat(),
+                has_widgets: false,
+                more_follows,
+            });
+        };
+        let say = |desktop: &Desktop, deltas: &[&str], more_follows: bool| {
+            start(desktop);
+            chunks(desktop, deltas);
+            finish(desktop, deltas, more_follows);
+        };
+        async fn until_heard(log: &Path, line: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !speech_log(log).iter().any(|heard| heard == line) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {line:?}: {:?}",
+                    speech_log(log)
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // These sentences one after the other, and the sound for the end of
+        // speech once, after the last.
+        let spoken = |sentences: &[&str]| -> Vec<String> {
+            sentences
+                .iter()
+                .flat_map(|sentence| [format!("begin:{sentence}"), format!("end:{sentence}")])
+                .chain(["earcon:done".to_string()])
+                .collect()
+        };
+        // The sound for the start is played beside the speech, so only how
+        // often it comes is certain, and not where.
+        let heard = |log: &Path| -> (Vec<String>, usize) {
+            let (starts, rest): (Vec<String>, Vec<String>) = speech_log(log)
+                .into_iter()
+                .partition(|line| line == "earcon:start");
+            (rest, starts.len())
+        };
+
+        // Four short sentences, and with the fifth the text is too long to
+        // be spoken whole.
+        let report: &[&str] = &[
+            "The host has answered. ",
+            "Its state is the same as last week. ",
+            "Two services differ. ",
+            "Both are small. ",
+            "The first of them is the mail queue, which holds four hundred messages that are older \
+             than a day, and the second is the backup job, which has not run since Tuesday and \
+             says that its target is full, so that nothing has been saved since then. ",
+            "I would empty the queue first.",
+        ];
+        let lead = [
+            "The host has answered.",
+            "Its state is the same as last week.",
+        ];
+        let limits = PresentConfig::default();
+        assert!(report[..4].concat().chars().count() < limits.max_chars);
+        assert!(report.concat().chars().count() > limits.max_chars);
+
+        let long_plan: &[&str] = &[
+            "The plan has three parts. ",
+            "First I ask the host for its state. ",
+            "Then I compare it with the note from last week. ",
+            "After that I write down what has changed since then, in a table that has one row for \
+             each service and one column for each of the two dates, so that every difference can \
+             be seen at a glance. ",
+            "Last I tell you what I would do about each of them.",
+        ];
+        assert!(long_plan.concat().chars().count() > limits.max_chars);
+        let three: &[&str] = &[
+            "I ask the host. ",
+            "Then I tell you what it said. ",
+            "That is all.",
+        ];
+        let three_spoken = [
+            "I ask the host.",
+            "Then I tell you what it said.",
+            "That is all.",
+        ];
+        let one: &[&str] = &["I ask the host."];
+        let again: &[&str] = &["It wants to know more. ", "I ask again."];
+
+        // What the turn said before, each utterance one that a wait
+        // followed, and what is spoken of it. Its first sentence is still
+        // being spoken when the whole report is there.
+        let cases = [
+            ("alone", vec![], vec![]),
+            (
+                "after a long text",
+                vec![long_plan],
+                vec![
+                    "The plan has three parts.",
+                    "First I ask the host for its state.",
+                ],
+            ),
+            ("after three sentences", vec![three], three_spoken.to_vec()),
+            ("after one sentence", vec![one], vec!["I ask the host."]),
+            (
+                "after two waits",
+                vec![one, again],
+                vec!["I ask the host.", "It wants to know more.", "I ask again."],
+            ),
+        ];
+        for (case, earlier, earlier_spoken) in &cases {
+            // The report as the model streams it, and as one text.
+            for in_one_delta in [false, true] {
+                let name = format!("{}-{in_one_delta}", case.replace(' ', "-"));
+                let (desktop, log, gate) = gated_speech(&dir, &name);
+                for (n, utterance) in earlier.iter().enumerate() {
+                    say(&desktop, utterance, true);
+                    if n == 0 {
+                        until_heard(&log, &format!("begin:{}", earlier_spoken[0])).await;
+                    }
+                }
+                if in_one_delta {
+                    say(&desktop, &[&report.concat()], false);
+                } else {
+                    say(&desktop, report, false);
+                }
+                std::fs::write(&gate, "").unwrap();
+                desktop.finish().await;
+                let mut all = earlier_spoken.clone();
+                all.extend(lead);
+                assert_eq!(heard(&log), (spoken(&all), 1), "{name}");
+            }
+        }
+
+        // The report comes in while the earlier utterance is spoken to its
+        // end, and after it the first sentence of the report: from there on
+        // it is counted as a text that is spoken alone.
+        let (desktop, log, gate) = gated_speech(&dir, "meanwhile");
+        say(&desktop, three, true);
+        until_heard(&log, "begin:I ask the host.").await;
+        start(&desktop);
+        chunks(&desktop, &report[..1]);
+        for sentence in 0..three.len() {
+            std::fs::write(format!("{}.{sentence}", gate.display()), "").unwrap();
+        }
+        until_heard(&log, "begin:The host has answered.").await;
+        chunks(&desktop, &report[1..]);
+        finish(&desktop, report, false);
+        std::fs::write(&gate, "").unwrap();
+        desktop.finish().await;
+        let mut all = three_spoken.to_vec();
+        all.extend(lead);
+        assert_eq!(heard(&log), (spoken(&all), 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A turn that waits speaks twice: its text before the wait, and what it
     /// says when it goes on. The second utterance goes behind what is still
     /// being spoken of the first, the sound for the end of speech comes once,
@@ -6150,46 +6410,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hc-speech-wait-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let sh = |script: String| {
-            vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                script,
-                "sh".to_string(),
-            ]
-        };
-        // A sentence is being spoken for as long as the gate is shut.
-        let desktop_for = |name: &str| {
-            let (log, gate) = (
-                dir.join(format!("{name}.log")),
-                dir.join(format!("{name}.gate")),
-            );
-            let earcon = |sound: &str| sh(format!("echo earcon:{sound} >> '{}'", log.display()));
-            let mut config = PresentConfig {
-                notifications: false,
-                ..PresentConfig::default()
-            };
-            config.speak = SpeakConfig {
-                enabled: true,
-                voice_only: true,
-                command: sh(format!(
-                    "text=$(cat); echo \"begin:$text\" >> '{log}'; \
-                     while [ ! -e '{gate}' ]; do sleep 0.01; done; \
-                     echo \"end:$text\" >> '{log}'",
-                    log = log.display(),
-                    gate = gate.display()
-                )),
-                command_de: Vec::new(),
-                command_en: Vec::new(),
-                earcon_start: earcon("start"),
-                earcon_done: earcon("done"),
-                earcon_cancel: earcon("cancel"),
-                media_duck: MediaDuck::None,
-                pronunciations: BTreeMap::new(),
-            };
-            let desktop = Desktop::spawn(&config, dir.join(format!("answers-{name}")));
-            (desktop, log, gate)
-        };
+        let desktop_for = |name: &str| gated_speech(&dir, name);
         let say = |desktop: &Desktop, id: u64, text: &str, more_follows: bool| {
             desktop.present(Presentation::SpeechStart { id, force: false });
             desktop.present(Presentation::SpeechChunk {
@@ -6203,13 +6424,7 @@ mod tests {
                 more_follows,
             });
         };
-        let lines = |log: &Path| -> Vec<String> {
-            std::fs::read_to_string(log)
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        };
+        let lines = speech_log;
         async fn until(what: &str, done: impl Fn() -> bool) {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !done() {
