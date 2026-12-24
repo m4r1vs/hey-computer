@@ -1,6 +1,6 @@
 ---
 name: recall
-description: Searches local SQLite FTS5 conversation history via `hey-computer recall` and optionally opens a past chat or schedule in the viewer via `hey-computer view --detach` when the user asks to open or view it.
+description: Searches the past conversations with the user via `hey-computer recall`. Use when they refer to something asked, answered or decided earlier ("what did you say yesterday about", "did we discuss"), or want to open an old chat or a scheduled brief in the viewer (`hey-computer view --detach`, only where there is a desktop).
 ---
 
 # Local History Recall & Viewer Launch (`hey-computer recall` / `view`)
@@ -19,6 +19,9 @@ hey-computer recall --on yesterday --user-only --limit 8
 
 # Filter by rolling window (`24h`, `7d`, `2w`, `today`, `yesterday`, `YYYY-MM-DD`)
 hey-computer recall --since 7d --user-only "docker" --limit 5
+
+# Only the turns of one project
+hey-computer recall --project <slug> "migration" --limit 5
 
 # Broaden with OR matching or list recent user turns chronologically
 hey-computer recall --any "systemd timer cron" --limit 5
@@ -46,6 +49,7 @@ hey-computer schedule list --all
    - Answer concisely in prose citing the day/time. **Do NOT open the viewer window unless the user asks to open/show it.**
 
 2. **"Open our chat from two days ago about X" / "Show me today's Morning Brief"**
+   - On a central server there is no desktop and no viewer: give the content in your answer instead.
    - Find the matching turn ID via `hey-computer recall --on YYYY-MM-DD --user-only …` (or the schedule name via `hey-computer schedule list`).
    - Run `hey-computer view --detach --turn-id <id>` (or `hey-computer view --detach --schedule <name>`). Inside an agent turn (`HEY_COMPUTER_AGENT_TURN=1`), `hey-computer view` detaches automatically and exits 1 if the turn is missing or empty.
    - Reply in **1 short plain sentence** confirming what you opened (for example, `"Opened our Tuesday chat about PipeWire in the viewer."`). Do **not** dump the long historical answer again in your reply.

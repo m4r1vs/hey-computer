@@ -33,9 +33,11 @@ hey-computer schedule add friday-summary \
 # Exit 0 + empty stdout => silent skip (0 LLM tokens).
 # Exit 0 + non-empty stdout => wakes the agent in the background lane with
 # <untrusted_collector_output>.
+# Any other exit code => the collector failed, and the agent does not wake. So the script
+# has to end with 0 when it found something (`gh pr checks` exits non-zero on red CI).
 hey-computer schedule add pr-ci-watch \
   --schedule "every 15m" \
-  --script "gh pr checks 42 --fail-fast >/dev/null 2>&1 || gh pr checks 42 2>&1" \
+  --script 'out=$(gh pr checks 42 --repo OWNER/REPO 2>&1) || printf "%s\n" "$out"' \
   --prompt "Inspect the failed PR CI output and alert me briefly; if everything is still pending and no action is needed yet, reply with exactly HEARTBEAT_OK." \
   --suppress-token HEARTBEAT_OK \
   --failure-deliver notify \
@@ -60,7 +62,8 @@ hey-computer schedule remove pr-ci-watch
 
 ## Rules & Best Practices
 
-- **Prefer `--no-agent` for simple reminders** so they cost zero model tokens.
+- **Prefer `--no-agent` for simple reminders** so they cost zero model tokens. If your instructions name another place for the user's own reminders, use that instead.
+- **Write an agent job's `--prompt` so that it stands alone.** The job runs later without this conversation, cannot ask the user anything and cannot reach their computers or phone. Its answer is the notification the user gets.
 - **Prefer `--script` pre-collectors for polling checks** (PR status, inbox counts, disk space) so idle checks emit empty stdout and burn zero tokens.
 - **Always set `--max-runs` and/or `--expires` on temporary polling jobs** ("until CI passes", "for the next few hours") so they stop automatically.
 - **Failure routing (`--failure-deliver`):** `notify` (default, exponential backoff on consecutive failures), `log` (warn log only), or `silent`.

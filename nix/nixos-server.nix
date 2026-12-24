@@ -22,10 +22,11 @@
     then cfg.vaultDir
     else cfg.obsidianSync.vaultDir;
 
-  # From obsidian-skills, the ones that require no npm tools.
+  # From obsidian-skills, the ones that require no npm tools. Not obsidian-cli:
+  # it talks to a running Obsidian, and there is none on a server.
   obsidianSkillDirs =
     map (name: "${obsidian-skills}/plugins/obsidian/skills/${name}")
-    ["obsidian-cli" "obsidian-markdown" "obsidian-bases" "json-canvas"];
+    ["obsidian-markdown" "obsidian-bases" "json-canvas"];
 
   skillDirs =
     lib.optionals cfg.skills.enable (
