@@ -58,16 +58,24 @@
 //! text only the token makes the turn wait, whatever is armed: an end with
 //! nothing more is the end of a turn that gave its answer early. The token
 //! counts when it is the last the model said in the prompt, on a line of its
-//! own or as a message of its own after a thought. A thought, or a call that
-//! is no step of the work, may follow it; text or another call takes it back.
+//! own or as a message of its own after a thought: a thought ends the message
+//! before it, be that text that went out or a short remark that is still held
+//! back. A thought, or a call that is no step of the work, may follow the
+//! token; text or another call takes it back.
 //! A token that may still end the prompt is held back
 //! (`TurnOutput::flush_but_wait_token_tail`), and so is the other token on
-//! the line after it, so the token that ends a prompt does not go out. One
-//! with text after it, on its line or on the next, is prose and goes out with
-//! that text. What was held back with a token and stands before it is the
-//! end of the text (the line that closes a code block looks like the
-//! beginning of a token in a block of its own): it goes out before the turn
-//! waits, and at a thought or a call that comes first.
+//! the line after it, so the token that ends a prompt does not go out. White
+//! space is not held back, so a line that has nothing else yet is still at
+//! its beginning for the token. After text that went out, a token with more
+//! text after it in the same message, on its line or on the next, is prose
+//! and goes out with that text. A token line that begins the text of a
+//! prompt, or the text after a call that is a step of the work, is dropped,
+//! and what follows it goes out without it; and a token that a thought or a
+//! call came after does not go out any more, whatever follows. What was held
+//! back with a token and stands before it is the end of the text (the line
+//! that closes a code block looks like the beginning of a token in a block of
+//! its own): it goes out before the turn waits, and at a thought or a call
+//! that comes first.
 //!
 //! The text of a prompt that ended in a wait stays where its readers have it,
 //! and `Ask::answer_prefix` keeps it. The answer of the turn is that text and
@@ -12413,9 +12421,9 @@ impl TurnOutput {
     /// may yet become the wait token (`wait_token_tail`) stays in the
     /// segment, until more text, a thought, a tool call or the end of the
     /// prompt shows what it is: so the token that ends a prompt never
-    /// reaches a user. A token that text follows, on its line or on the
-    /// next, was prose and goes out with that text. A segment can therefore
-    /// be flushed and not empty.
+    /// reaches a user. A token that more text of the same message follows,
+    /// on its line or on the next, was prose and goes out with that text. A
+    /// segment can therefore be flushed and not empty.
     fn flush_but_wait_token_tail(&mut self, ctx: &TurnContext<'_>) {
         // White space went out as it came, so a line that has nothing else
         // yet is still at its beginning.
