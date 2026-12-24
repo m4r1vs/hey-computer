@@ -222,7 +222,7 @@ pub fn format_modality(source: InputSource) -> Option<&'static str> {
 
 fn sanitize_xml_attr(raw: &str) -> String {
     store::sanitize_recall_text(raw)
-        .replace(['"', '\'', '\n', '\r', '\t'], " ")
+        .replace(['"', '\n', '\r', '\t'], " ")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .split_whitespace()
@@ -3687,7 +3687,8 @@ fi
         assert!(rendered.contains("&lt;inject/&gt;"));
         assert!(!rendered.contains('\n'));
         assert!(rendered.contains("platform=\"linux mac\""));
-        assert!(rendered.contains("location=\"office s\""));
+        // A device name has to stay the one `list_hosts` knows.
+        assert!(rendered.contains("location=\"office's\""));
     }
 
     #[test]
