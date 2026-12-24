@@ -4995,13 +4995,6 @@ impl Conductor {
     }
 
     fn evict_cancelled_queued(&mut self) {
-        // The conversations that are cancelled as a whole, as this pass finds
-        // them: what it ends may be the last that such a mark is for.
-        let cancelled_convs: HashSet<u64> = self
-            .shared
-            .lock()
-            .map(|shared| shared.cancelled_convs.clone())
-            .unwrap_or_default();
         let mut remaining_threads = VecDeque::with_capacity(self.thread_queue.len());
         while let Some(ask) = self.thread_queue.pop_front() {
             if let Some(reason) = ask.token.reason() {
@@ -5096,7 +5089,17 @@ impl Conductor {
             // above and in `handle_finished`. A thread with neither had only
             // work that waited, and a note left in it would be called up as
             // a wakeup turn of the conversation that was just cancelled.
-            let holds_nothing = cancelled_convs.contains(&cid)
+            //
+            // Whether it was cancelled is asked now, and not once when the
+            // pass began. A cancel can come while the pass ends other turns.
+            // It has then cancelled the turns of its conversation, which the
+            // pass ends as well, and the note would be all that stays.
+            let cancelled_as_a_whole = self
+                .shared
+                .lock()
+                .ok()
+                .is_some_and(|s| s.cancelled_convs.contains(&cid));
+            let holds_nothing = cancelled_as_a_whole
                 && self.threads.get_mut(&cid).is_some_and(|thread| {
                     if thread.running.is_some() || thread.suspended.is_some() {
                         return false;
@@ -5143,8 +5146,8 @@ impl Conductor {
         // Left in place it would end the next turn of the conversation as
         // cancelled. The turns are the ones both conductors register, so
         // this takes no mark that a turn of the other conductor needs.
-        if !cancelled_convs.is_empty()
-            && let Ok(mut shared) = self.shared.lock()
+        if let Ok(mut shared) = self.shared.lock()
+            && !shared.cancelled_convs.is_empty()
         {
             let Shared {
                 cancelled_convs,
@@ -20326,5 +20329,73 @@ done
         conductor.route_messages_behind_their_turn().await;
         assert!(queued_turns(&conductor).is_empty());
         assert_eq!(waiting_in_thread(&conductor, first), vec![moved]);
+    }
+
+    /// Cancels a conversation when something is presented: a cancel that
+    /// comes while the conductor is at work on something else.
+    struct CancelsWhilePresenting {
+        cancel: Mutex<Option<(Handle, u64)>>,
+    }
+
+    impl Presenter for CancelsWhilePresenting {
+        fn present(&self, _item: Presentation) {
+            if let Some((handle, conversation)) = self.cancel.lock().unwrap().take() {
+                handle.cancel(Some(conversation), FailReason::Cancelled);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_cancelled_while_cancelled_turns_are_ended_keeps_no_note() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        // A turn of another conversation waits in the queue.
+        accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("other", Actor::Human, None),
+        )
+        .await;
+        // Behind it the first turn of a conversation, for which a thread
+        // holds a note, as in `a_note_does_not_wake_a_conversation_that_was_cancelled`.
+        let queued = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Human, None),
+        )
+        .await;
+        let mut thread = live_thread(queued, Actor::Human);
+        thread.session = None;
+        thread.inbox.push_back(wake_note("are you there"));
+        conductor.threads.insert(queued, thread);
+
+        // The other turn is cancelled on its own. Its end is presented, and
+        // the cancel of the conversation comes then: after the pass has
+        // begun, and before it reaches the turn and the thread of that
+        // conversation.
+        let presenter = Arc::new(CancelsWhilePresenting {
+            cancel: Mutex::new(Some((handle.clone(), queued))),
+        });
+        conductor.presenter = presenter.clone();
+        assert!(
+            conductor.thread_queue[0]
+                .token
+                .cancel(FailReason::Cancelled)
+        );
+        assert!(marked_as_cancelled(&handle).is_empty());
+        conductor.evict_cancelled_queued();
+        assert!(
+            presenter.cancel.lock().unwrap().is_none(),
+            "the end of the other turn was not presented"
+        );
+
+        assert!(queued_turns(&conductor).is_empty());
+        assert!(registered_turns(&handle).is_empty());
+        conductor.requeue_stranded_follow_ups();
+        assert!(
+            queued_turns(&conductor).is_empty(),
+            "the note started a turn"
+        );
+        assert!(!conductor.threads.contains_key(&queued));
+        assert!(marked_as_cancelled(&handle).is_empty());
     }
 }
