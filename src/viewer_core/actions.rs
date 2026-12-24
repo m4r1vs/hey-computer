@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, DEFAULT_REMARKABLE_DIR, Present};
 use crate::policy::Policy;
+use crate::protocol::{Reply, Request};
 use crate::render::{
     ExportDocument, ExportFormat, render_export_html, render_export_markdown,
     render_export_plain_text,
@@ -1407,6 +1408,117 @@ pub fn approve_distill_changes(
         project_slug,
         message: summary_parts.join("; "),
     })
+}
+
+/// [`approve_distill_changes`] when the memory is on the central server: the
+/// server reads and writes the file, and `rpc` sends it a request. The server
+/// only writes its own memory files, so a target that is none of them is refused
+/// here with a reason.
+pub fn approve_distill_changes_remote(
+    rpc: impl Fn(&Request) -> Result<Reply>,
+    payload: &Value,
+    fallback_widget_data: Option<&Value>,
+) -> Result<DistillApproveOutcome> {
+    let field = |camel: &str, snake: &str| {
+        [Some(payload), fallback_widget_data]
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.get(camel).or_else(|| v.get(snake)))
+    };
+    let raw_target = field("targetFile", "target_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .context("distill_diff is missing targetFile")?;
+    let accepted_hunks = resolve_accepted_hunks(payload, fallback_widget_data)?;
+
+    let inspect_global = || match rpc(&Request::MemoryInspect)? {
+        Reply::MemorySnapshot { snapshot } => Ok(snapshot),
+        Reply::Error { message } => bail!("{message}"),
+        other => bail!("unexpected memory reply: {other:?}"),
+    };
+    let inspect_project = |slug: &str| {
+        let request = Request::ProjectGet {
+            slug: slug.to_string(),
+        };
+        match rpc(&request)? {
+            Reply::ProjectDetail { detail: Some(d) } => Ok(d.memory),
+            Reply::ProjectDetail { detail: None } => bail!("project `{slug}` not found"),
+            Reply::Error { message } => bail!("{message}"),
+            other => bail!("unexpected project reply: {other:?}"),
+        }
+    };
+
+    let project_slug = project_slug_of_memory_path(raw_target);
+    let snapshot = match project_slug.as_deref() {
+        Some(slug) => inspect_project(slug)?,
+        None => inspect_global()?,
+    };
+    if !is_server_path(raw_target, &snapshot.target_file) {
+        bail!("`{raw_target}` is not a memory file that the server can change");
+    }
+
+    let (mut combined_chars, mut max_chars) = (snapshot.combined_used_chars, snapshot.max_chars);
+    if !accepted_hunks.is_empty() {
+        let content = apply_distill_hunks(&snapshot.target_content, &accepted_hunks)?;
+        let request = match project_slug.clone() {
+            Some(slug) => Request::ProjectMemoryWrite { slug, content },
+            None => Request::MemoryWrite { content },
+        };
+        match rpc(&request)? {
+            Reply::MemoryWritten {
+                total_chars,
+                max_chars: max,
+                ..
+            } => (combined_chars, max_chars) = (total_chars, max),
+            Reply::Error { message } => bail!("{message}"),
+            other => bail!("unexpected memory write reply: {other:?}"),
+        }
+    }
+
+    let mut message = if accepted_hunks.is_empty() {
+        "No distillation changes selected".to_string()
+    } else {
+        format!(
+            "Applied {} hunk(s) to {} on the server ({combined_chars}/{max_chars} chars)",
+            accepted_hunks.len(),
+            snapshot.target_file.display()
+        )
+    };
+    let include_skill = payload
+        .get("includeSkill")
+        .or_else(|| payload.get("include_skill"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if include_skill && resolve_skill_draft(payload, fallback_widget_data).is_some() {
+        message.push_str("; the skill draft was not saved, the server takes none from here");
+    }
+    Ok(DistillApproveOutcome {
+        target_file: snapshot.target_file,
+        applied_hunks: accepted_hunks.len(),
+        combined_chars,
+        max_chars,
+        skill_saved_path: None,
+        project_slug,
+        message,
+    })
+}
+
+/// The project of a `…/projects/<slug>/memory.md`, going by the text alone: the
+/// file is on another machine.
+fn project_slug_of_memory_path(raw: &str) -> Option<String> {
+    let dir = raw.strip_suffix("/memory.md")?;
+    let (parent, slug) = dir.rsplit_once('/')?;
+    (parent.ends_with("/projects") && crate::projects::validate_slug(slug).is_ok())
+        .then(|| slug.to_string())
+}
+
+/// Whether `raw`, as the agent on the server wrote it, is the server's `target`.
+fn is_server_path(raw: &str, target: &Path) -> bool {
+    ["$HEY_COMPUTER_STATE_DIR/", "$XDG_STATE_HOME/hey-computer/"]
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))
+        .map_or_else(|| Path::new(raw) == target, |rest| target.ends_with(rest))
 }
 
 fn resolve_accepted_hunks(
@@ -2959,6 +3071,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_remote_distill_approval_changes_only_the_servers_memory_files() {
+        use std::cell::RefCell;
+        let snapshot = |file: &str| crate::memory::MemorySnapshot {
+            read_only: Vec::new(),
+            target_file: PathBuf::from(file),
+            target_content: "## Notes\n- old\n".to_string(),
+            target_used_chars: 15,
+            target_max_chars: 100,
+            combined_used_chars: 15,
+            max_chars: 100,
+        };
+        let written = RefCell::new(Vec::new());
+        let rpc = |request: &Request| {
+            Ok(match request {
+                Request::MemoryInspect => Reply::MemorySnapshot {
+                    snapshot: snapshot("/srv/state/memory.md"),
+                },
+                Request::MemoryWrite { content } => {
+                    written.borrow_mut().push(content.clone());
+                    Reply::MemoryWritten {
+                        bytes_written: content.len(),
+                        total_chars: 22,
+                        max_chars: 100,
+                    }
+                }
+                other => Reply::Error {
+                    message: format!("unexpected {other:?}"),
+                },
+            })
+        };
+        let hunks = serde_json::json!([
+            {"id": "h1", "kind": "add", "section": "## Notes", "after": "- new"}
+        ]);
+        let payload = |target: &str| serde_json::json!({"targetFile": target, "hunks": hunks});
+
+        for target in ["/srv/state/memory.md", "$HEY_COMPUTER_STATE_DIR/memory.md"] {
+            let out = approve_distill_changes_remote(rpc, &payload(target), None).unwrap();
+            assert_eq!((out.applied_hunks, out.combined_chars), (1, 22));
+            let content = written.borrow_mut().pop().unwrap();
+            assert!(
+                content.contains("- old") && content.contains("- new"),
+                "{content}"
+            );
+        }
+        for target in ["/etc/passwd", "/srv/state/projects/demo/memory.md", ""] {
+            assert!(
+                approve_distill_changes_remote(rpc, &payload(target), None).is_err(),
+                "{target}"
+            );
+        }
+        assert!(written.borrow().is_empty());
     }
 
     #[test]

@@ -57,12 +57,13 @@ use webkit6::{
 
 use self::actions::{
     REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, allocate_unique_export_path,
-    approve_distill_changes, check_snippet_denied, copy_to_clipboard_persistent,
-    execute_snippet_with_timeout, export_text_document_to_dir, format_snippet_confirm_preview,
-    is_remarkable_available, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
-    open_path_with_xdg, plan_openhue_commands, resolve_downloads_dir, run_album_play,
-    run_album_spin, run_openhue_plan, save_skill_files, save_to_vault, save_viewer_resume_state,
-    send_url_to_remarkable, toggle_vault_journal_task, validate_remarkable_url,
+    approve_distill_changes, approve_distill_changes_remote, check_snippet_denied,
+    copy_to_clipboard_persistent, execute_snippet_with_timeout, export_text_document_to_dir,
+    format_snippet_confirm_preview, is_remarkable_available, load_viewer_resume_state,
+    normalize_lexical, open_obsidian_note, open_path_with_xdg, plan_openhue_commands,
+    resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
+    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
+    validate_remarkable_url,
 };
 use self::instance::{
     FocusRequest, ViewerInstanceHandle, ViewerTarget, focus_hyprland_window_by_pid,
@@ -5233,10 +5234,22 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
             let state_dir = state.state_dir.clone();
             let skills_dir = state.skills_dir.clone();
             let socket = state.socket.clone();
+            let is_remote_mode = state.is_remote_mode();
+            let transport = state.effective_transport();
             let wv = webview.clone();
 
             glib::spawn_future_local(async move {
                 let outcome = gio::spawn_blocking(move || {
+                    if is_remote_mode {
+                        let Some(t) = transport else {
+                            anyhow::bail!("No remote transport available");
+                        };
+                        return approve_distill_changes_remote(
+                            |request| stream::send_rpc_blocking(&t, request),
+                            &p,
+                            fallback_data.as_ref(),
+                        );
+                    }
                     let out = approve_distill_changes(
                         &cfg,
                         state_dir.as_deref(),
