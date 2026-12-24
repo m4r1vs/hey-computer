@@ -3548,6 +3548,86 @@ struct TurnFinished {
     end: TurnEnd,
 }
 
+/// The ask of a turn, for as long as the task of the turn has it.
+///
+/// The conductor keeps a turn as running until its task sends
+/// `TurnFinished`, which gives the ask back. A task that ends without that,
+/// because it panicked, would leave the turn and all it holds in place until
+/// the daemon restarts: its thread busy, its client waiting, and for an
+/// automated turn every coding request refused (module header). So the task
+/// holds the ask in here, and a drop that finds it still there reports the
+/// turn as failed. `handle_finished` then releases it like any other, on
+/// every lane.
+///
+/// Nobody follows the prompt any more and it was not cancelled, so it may
+/// still run in the agent. That is what `wedged` stands for: the session is
+/// closed and the agent restarted.
+struct TurnAsk {
+    ask: Option<Ask>,
+    session: String,
+    used_profile: Option<String>,
+    started: Instant,
+    done_tx: mpsc::UnboundedSender<TurnFinished>,
+}
+
+impl TurnAsk {
+    /// The ask, to report the end of the turn with.
+    fn release(mut self) -> Ask {
+        self.ask.take().expect("held until the turn is reported")
+    }
+}
+
+impl std::ops::Deref for TurnAsk {
+    type Target = Ask;
+
+    fn deref(&self) -> &Ask {
+        self.ask.as_ref().expect("held until the turn is reported")
+    }
+}
+
+impl std::ops::DerefMut for TurnAsk {
+    fn deref_mut(&mut self) -> &mut Ask {
+        self.ask.as_mut().expect("held until the turn is reported")
+    }
+}
+
+impl Drop for TurnAsk {
+    fn drop(&mut self) {
+        let Some(ask) = self.ask.take() else {
+            return;
+        };
+        tracing::error!(
+            "request {}: the task of the turn ended without a result",
+            ask.id
+        );
+        let _ = self.done_tx.send(TurnFinished {
+            ask,
+            session: std::mem::take(&mut self.session),
+            used_profile: self.used_profile.take(),
+            started: self.started,
+            end: TurnEnd {
+                outcome: Outcome::failed(
+                    FailReason::AgentDown,
+                    "The request stopped because of an internal error.",
+                ),
+                tool_icons: Vec::new(),
+                status_notes: Vec::new(),
+                speech_started: false,
+                attach_target: None,
+                waiting_for: None,
+                steer_cancelled: false,
+                alive: true,
+                wedged: true,
+                broken: true,
+                auth_required: false,
+                soft_network_banner: false,
+                saw_flushed_text: false,
+                saw_tool_calls: false,
+            },
+        });
+    }
+}
+
 struct Conductor {
     /// Which agent this conductor runs: the OAuth login or the API-key agent.
     credential: Credential,
@@ -5548,6 +5628,14 @@ impl Conductor {
             (Vec::new(), HashSet::new())
         };
 
+        // From here the turn is over only when its task says so (`TurnAsk`).
+        let mut ask = TurnAsk {
+            ask: Some(ask),
+            session: session.clone(),
+            used_profile: used_profile.clone(),
+            started,
+            done_tx: done_tx.clone(),
+        };
         tokio::spawn(async move {
             let token = Arc::clone(&ask.token);
             let interrupts = Interrupts {
@@ -5659,7 +5747,7 @@ impl Conductor {
                             header = context_provider.gather(&time_only) => header,
                             reason = interrupts.wait() => {
                                 let _ = done_tx.send(TurnFinished {
-                                    ask,
+                                    ask: ask.release(),
                                     session,
                                     used_profile,
                                     started,
@@ -5700,7 +5788,7 @@ impl Conductor {
                                 header = context_provider.gather(effective_ctx) => header,
                                 reason = interrupts.wait() => {
                                     let _ = done_tx.send(TurnFinished {
-                                        ask,
+                                        ask: ask.release(),
                                         session,
                                         used_profile,
                                         started,
@@ -5869,7 +5957,7 @@ impl Conductor {
             };
             let end = turn(&client, subscription, &session, blocks, interrupts, &ctx).await;
             let _ = done_tx.send(TurnFinished {
-                ask,
+                ask: ask.release(),
                 session,
                 used_profile,
                 started,
@@ -17915,5 +18003,133 @@ done
         handle.shared.lock().unwrap().needs_attention.clear();
         assert!(local().unwrap_err().message.contains("--turn-id"));
         assert!(device().unwrap().1.is_some());
+    }
+
+    /// What `launch_ask` gives the task of a turn in place of the ask.
+    fn held_by_its_task(conductor: &Conductor, ask: Ask) -> TurnAsk {
+        TurnAsk {
+            ask: Some(ask),
+            session: "sess-of-the-turn".to_string(),
+            used_profile: None,
+            started: Instant::now(),
+            done_tx: conductor.done_tx.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_whose_task_panics_ends_as_failed_and_is_released() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+
+        // An automated thread turn runs, and a client waits for it.
+        let (tx, mut answer) = oneshot::channel();
+        let turn = handle
+            .ask(automated_thread_params("job"), Sink::Client(tx))
+            .unwrap();
+        let ask = take_ask(&mut conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        conductor.enqueue(ask).await;
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        let cid = ask.conversation_id;
+        let handles = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        conductor.threads.insert(cid, running_thread(&ask, handles));
+        conductor.publish_thread_state();
+        // A follow-up waits behind it.
+        let (follow_tx, mut follow_answer) = oneshot::channel();
+        handle
+            .ask(
+                thread_params("more", Actor::Automated, Some(turn)),
+                Sink::Client(follow_tx),
+            )
+            .unwrap();
+        let follow_up = take_ask(&mut conductor);
+        conductor.mark_ask_accepted_from_inbox(&follow_up);
+        conductor.enqueue(follow_up).await;
+        assert_eq!(coding_refused_by(&handle), Some(turn));
+
+        let held = held_by_its_task(&conductor, ask);
+        let task = tokio::spawn(async move {
+            // The task reads its ask through what holds it.
+            assert_eq!(held.id, turn);
+            panic!("a fault in the task of turn #{}", held.id);
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        let finished = conductor
+            .done_rx
+            .recv()
+            .await
+            .expect("the turn is reported");
+        assert_eq!(finished.ask.id, turn);
+        conductor.handle_finished(finished).await;
+
+        // The client has its answer, the thread is not busy for ever, the
+        // follow-up is not left waiting, and nothing is in the way of coding.
+        assert!(matches!(
+            answer.try_recv(),
+            Ok(Reply::Failed {
+                reason: FailReason::AgentDown,
+                ..
+            })
+        ));
+        assert!(matches!(follow_answer.try_recv(), Ok(Reply::Failed { .. })));
+        assert!(!conductor.threads.contains_key(&cid));
+        assert!(!conductor.has_active_turns());
+        assert!(registered_turns(&handle).is_empty());
+        assert_eq!(coding_refused_by(&handle), None);
+        assert!(handle.shared.lock().unwrap().automated_host_auth.is_empty());
+        assert!(handle.shared.lock().unwrap().human_host_auth.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restricted_turn_whose_task_panics_is_released_as_well() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (tx, mut answer) = oneshot::channel();
+        let turn = handle
+            .ask(
+                AskParams {
+                    restricted: true,
+                    ..automated_thread_params("triage")
+                },
+                Sink::Client(tx),
+            )
+            .unwrap();
+        let ask = take_ask(&mut conductor);
+        assert!(ask.is_restricted());
+        // As `launch_ask` counts it.
+        conductor.restricted_active.insert(ask.id);
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(turn));
+
+        let held = held_by_its_task(&conductor, ask);
+        let task = tokio::spawn(async move {
+            panic!("a fault in the task of turn #{}", held.id);
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        let finished = conductor
+            .done_rx
+            .recv()
+            .await
+            .expect("the turn is reported");
+        conductor.handle_finished(finished).await;
+
+        assert!(matches!(answer.try_recv(), Ok(Reply::Failed { .. })));
+        assert!(conductor.restricted_active.is_empty());
+        assert!(handle.shared.lock().unwrap().restricted_tasks.is_empty());
+        assert_eq!(coding_refused_by(&handle), None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_is_reported_is_reported_once() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        let ask = take_ask(&mut conductor);
+        let id = ask.id;
+        let held = held_by_its_task(&conductor, ask);
+        // The task ends as it should: it takes the ask out and reports it.
+        let ask = held.release();
+        assert_eq!(ask.id, id);
+        assert!(conductor.done_rx.try_recv().is_err());
+        end(&mut conductor, ask);
     }
 }
