@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -952,6 +953,8 @@ fun SetupScreen(
                         }
                     }
 
+                    val installedFromFile = remember { isInstalledFromFile(context) }
+
                     // 1. Clock & Alarms
                     ReadinessItem(
                         icon = Icons.Rounded.Alarm,
@@ -974,13 +977,16 @@ fun SetupScreen(
                             "Off — needed for Stopwatch & UI automation"
                         },
                         state = if (permissionsStatus.accessibilityEnabled) CheckState.OK else CheckState.PENDING,
-                        detail = "Tip: installing with nix run .#android-install avoids Android Restricted Settings.",
+                        detail = RESTRICTED_SETTINGS_HELP.takeIf {
+                            installedFromFile && !permissionsStatus.accessibilityEnabled
+                        },
                         action = {
-                            FilledTonalButton(
-                                onClick = { openSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) },
-                            ) {
-                                Text("Open Settings")
-                            }
+                            RestrictedSettingActions(
+                                showAppInfo = installedFromFile && !permissionsStatus.accessibilityEnabled,
+                                onOpenSettings = {
+                                    openSettingsAction(context, Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                },
+                            )
                         },
                     )
 
@@ -994,14 +1000,16 @@ fun SetupScreen(
                             "Off — needed for notifications & media control"
                         },
                         state = if (permissionsStatus.notificationListenerEnabled) CheckState.OK else CheckState.PENDING,
+                        detail = RESTRICTED_SETTINGS_HELP.takeIf {
+                            installedFromFile && !permissionsStatus.notificationListenerEnabled
+                        },
                         action = {
-                            FilledTonalButton(
-                                onClick = {
+                            RestrictedSettingActions(
+                                showAppInfo = installedFromFile && !permissionsStatus.notificationListenerEnabled,
+                                onOpenSettings = {
                                     openSettingsAction(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                                 },
-                            ) {
-                                Text("Open Settings")
-                            }
+                            )
                         },
                     )
 
@@ -1303,6 +1311,22 @@ private fun ReadinessItem(
     }
 }
 
+/** For the two settings that Android restricts in an app installed from a file. */
+@Composable
+private fun RestrictedSettingActions(showAppInfo: Boolean, onOpenSettings: () -> Unit) {
+    val context = LocalContext.current
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showAppInfo) {
+            OutlinedButton(onClick = { openAppInfo(context) }) {
+                Text("App info")
+            }
+        }
+        FilledTonalButton(onClick = onOpenSettings) {
+            Text("Open Settings")
+        }
+    }
+}
+
 @Composable
 private fun KeyValueRow(
     label: String,
@@ -1491,9 +1515,28 @@ private fun openNotificationPromotionSettings(context: Context) {
     }
 }
 
+// Android offers "Allow restricted settings" only after it has refused the switch once.
+private const val RESTRICTED_SETTINGS_HELP =
+    "Installed from a file, so Android restricts this setting. If the switch is refused, go to " +
+        "Settings → Apps → Hey Computer → ⋮ → Allow restricted settings, then try again."
+
+private fun isInstalledFromFile(context: Context): Boolean {
+    val source = context.packageManager.getInstallSourceInfo(context.packageName).packageSource
+    return source == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE ||
+        source == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE
+}
+
 private fun openWriteSettings(context: Context) {
+    openAppSettings(context, Settings.ACTION_MANAGE_WRITE_SETTINGS)
+}
+
+private fun openAppInfo(context: Context) {
+    openAppSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+}
+
+private fun openAppSettings(context: Context, action: String) {
     val intent = Intent(
-        Settings.ACTION_MANAGE_WRITE_SETTINGS,
+        action,
         Uri.parse("package:${context.packageName}"),
     ).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
