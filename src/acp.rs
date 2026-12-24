@@ -30,6 +30,7 @@
 //!   different model ids (API-key mode rejected `gemini-helium` on 1.5.29),
 //!   hence `automation.fallback_model`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -1198,6 +1199,57 @@ pub fn extract_mcp_hosts_call_for_lazy(
     })
 }
 
+/// The arguments of a `hosts` call as one notification carries them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpArguments<'a> {
+    /// This notification has none. A later one may.
+    Absent,
+    /// A JSON object, which may be empty: a call without arguments sends `{}`.
+    /// Borrowed where it can be: a pushed file is in here.
+    Present(Cow<'a, Value>),
+    /// Something is there that is not an object of arguments.
+    Unreadable,
+}
+
+/// The arguments of the `hosts` call in `params`, which
+/// [`extract_mcp_hosts_call_for_lazy`] has recognised with the same
+/// `known_lazy_call`.
+///
+/// Unlike [`extract_mcp_ui_arguments`] it tells an empty object from no
+/// arguments, and it never guesses: what it cannot read is `Unreadable`, so
+/// that a shape agy has not shown before is refused and not taken for a call
+/// without arguments.
+pub fn extract_mcp_hosts_arguments(params: &Value, known_lazy_call: bool) -> McpArguments<'_> {
+    let call = params.get("toolCall").unwrap_or(params);
+    let is_lazy = match call.get("name") {
+        Some(Value::String(s)) if s == "call_mcp_tool" => true,
+        None | Some(Value::Null) => known_lazy_call,
+        _ => false,
+    };
+    for key in ["rawInput", "args"] {
+        let raw = match call.get(key) {
+            None | Some(Value::Null) => continue,
+            // A lazy call wraps them beside the names of server and tool.
+            Some(input) if is_lazy => {
+                match input.get("Arguments").or_else(|| input.get("arguments")) {
+                    None | Some(Value::Null) => continue,
+                    Some(raw) => raw,
+                }
+            }
+            Some(input) => input,
+        };
+        return match raw {
+            Value::Object(_) => McpArguments::Present(Cow::Borrowed(raw)),
+            Value::String(text) => match serde_json::from_str::<Value>(text) {
+                Ok(parsed @ Value::Object(_)) => McpArguments::Present(Cow::Owned(parsed)),
+                _ => McpArguments::Unreadable,
+            },
+            _ => McpArguments::Unreadable,
+        };
+    }
+    McpArguments::Absent
+}
+
 /// The shell command on a `toolCall` object, if it is one.
 ///
 /// Scoped to shell-execution tool calls (`kind == "execute"` or
@@ -2358,6 +2410,108 @@ done
             "rawInput": { "ServerName": "threads", "ToolName": "notify_user" }
         });
         assert_eq!(extract_mcp_hosts_call(&other), None);
+    }
+
+    #[test]
+    fn hosts_arguments_are_absent_present_or_unreadable() {
+        let lazy = |input: Value| {
+            let mut input = input;
+            input["ServerName"] = json!("hosts");
+            input["ToolName"] = json!("host_exec");
+            json!({ "toolCallId": "call_1", "name": "call_mcp_tool", "rawInput": input })
+        };
+        let present =
+            |call: &Value, lazy_known: bool| match extract_mcp_hosts_arguments(call, lazy_known) {
+                McpArguments::Present(arguments) => Some(arguments.into_owned()),
+                McpArguments::Absent | McpArguments::Unreadable => None,
+            };
+        let arguments = json!({ "host": "node-a", "command": "echo hi" });
+
+        // As agy 1.6.2 sends them: an object, which is `{}` for a call
+        // without arguments. That is present, not absent.
+        assert_eq!(
+            present(&lazy(json!({ "Arguments": arguments })), false),
+            Some(arguments.clone())
+        );
+        assert_eq!(
+            present(&lazy(json!({ "Arguments": {} })), false),
+            Some(json!({}))
+        );
+        // The same inside a permission request, and under the other spelling.
+        assert_eq!(
+            present(
+                &json!({ "toolCall": lazy(json!({ "arguments": arguments })) }),
+                false
+            ),
+            Some(arguments.clone())
+        );
+        // A string that holds an object is read. Hand-written: agy was not
+        // seen to send it.
+        assert_eq!(
+            present(&lazy(json!({ "Arguments": arguments.to_string() })), false),
+            Some(arguments.clone())
+        );
+
+        // A call that has not said them yet.
+        for stub in [json!({}), json!({ "Arguments": null })] {
+            assert_eq!(
+                extract_mcp_hosts_arguments(&lazy(stub.clone()), false),
+                McpArguments::Absent,
+                "{stub}"
+            );
+        }
+        assert_eq!(
+            extract_mcp_hosts_arguments(
+                &json!({ "toolCallId": "call_1", "status": "in_progress" }),
+                true
+            ),
+            McpArguments::Absent
+        );
+
+        // What is there and is no object of arguments is never taken for one.
+        for odd in [
+            json!([]),
+            json!(7),
+            json!(true),
+            json!("host=node-a"),
+            json!("[1, 2]"),
+            json!("{\"host\": "),
+        ] {
+            assert_eq!(
+                extract_mcp_hosts_arguments(&lazy(json!({ "Arguments": odd })), false),
+                McpArguments::Unreadable,
+                "{odd}"
+            );
+        }
+
+        // `rawInput` before `args`, and `args` when `rawInput` has none.
+        let mut both = lazy(json!({ "Arguments": arguments }));
+        both["args"] = json!({ "Arguments": { "host": "other" } });
+        assert_eq!(present(&both, false), Some(arguments.clone()));
+        let mut second = lazy(json!({}));
+        second["args"] = json!({ "Arguments": arguments });
+        assert_eq!(present(&second, false), Some(arguments.clone()));
+
+        // An update without a name is a lazy call only when its call was.
+        let mut nameless = lazy(json!({ "Arguments": arguments }));
+        nameless.as_object_mut().unwrap().remove("name");
+        assert_eq!(present(&nameless, true), Some(arguments.clone()));
+
+        // The eager form has the arguments as its input.
+        let eager = |input: Value| json!({ "name": "mcp_hosts_host_exec", "rawInput": input });
+        assert_eq!(
+            present(&eager(arguments.clone()), false),
+            Some(arguments.clone())
+        );
+        assert_eq!(present(&eager(json!({})), false), Some(json!({})));
+        assert_eq!(
+            extract_mcp_hosts_arguments(&json!({ "name": "mcp_hosts_host_exec" }), false),
+            McpArguments::Absent
+        );
+        assert_eq!(
+            extract_mcp_hosts_arguments(&eager(json!("x")), false),
+            McpArguments::Unreadable
+        );
     }
 
     #[test]
