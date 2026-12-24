@@ -6,5 +6,9 @@
         <activity
             android:name=".markdown.MarkdownGalleryActivity"
             android:exported="false" />
+        <activity
+            android:name=".ui.ScreensGalleryActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>
