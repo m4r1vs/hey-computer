@@ -12307,9 +12307,28 @@ impl TurnOutput {
         // A thought ends the message it comes after, as a call that is no
         // step of the work does. A remark that is still held back and what
         // the model writes next are two messages: the token after the
-        // thought is not the end of the remark's line.
-        self.saw_exempt_tool_since_chunk = true;
+        // thought is not the end of the remark's line. The beginning of a
+        // token is no remark, and a thought in the middle of it leaves it
+        // open.
+        if !self.holds_beginning_of_token(ctx) {
+            self.saw_exempt_tool_since_chunk = true;
+        }
         self.after_boundary = true;
+    }
+
+    /// Whether a segment that did not go out ends in what may still become
+    /// a token: the wait token on a line of its own, or the token for a
+    /// silent end as all that the prompt says.
+    fn holds_beginning_of_token(&self, ctx: &TurnContext<'_>) -> bool {
+        if self.segment_flushed {
+            return false;
+        }
+        let segment = &self.current_segment;
+        wait_token_tail(segment, true) < segment.len()
+            || (self.answer.is_empty()
+                && ctx
+                    .silent_token
+                    .is_some_and(|token| could_be_suppressed_prefix(segment, token)))
     }
 
     /// Sends the end of a text that was held back as a possible wait token
@@ -16857,6 +16876,42 @@ done
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, format!("{remark} It is done."), "{exempt_call}");
             sent_chunks(&mut rx);
+        }
+    }
+
+    /// What is held back as the possible beginning of a token is no remark.
+    /// A thought in the middle of it leaves it open, and what the model
+    /// writes then goes on where it stopped: the token is whole, at the
+    /// start of a message and in the line after a remark, the wait token and
+    /// the one for a silent end. So is a word that only began like one.
+    #[test]
+    fn a_thought_in_the_middle_of_a_token_does_not_split_it() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+        let (silent_begin, silent_end) = SILENT_COMPLETION_TOKEN.split_at(4);
+        let remark = "Let me ask the host.";
+
+        // What the model writes before the thought and after it, the answer
+        // of a prompt that waits for nothing, and what of it goes out.
+        for (before, after, answer, sent) in [
+            ("WAIT_", "HOST", "", ""),
+            ("`WAIT_HO", "ST`", "", ""),
+            (&*format!("{remark}\n\nWAIT_"), "HOST", remark, remark),
+            (silent_begin, silent_end, SILENT_COMPLETION_TOKEN, ""),
+            ("W", "e go on.", "We go on.", "We go on."),
+            ("**", "Now** go.", "**Now** go.", "**Now** go."),
+        ] {
+            let mut out = TurnOutput::new();
+            out.push_chunk(before, &ctx);
+            out.on_thought_boundary(&ctx);
+            out.push_chunk(after, &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, answer, "{before:?}");
+            assert_eq!(sent_chunks(&mut rx).concat(), sent, "{before:?}");
         }
     }
 
