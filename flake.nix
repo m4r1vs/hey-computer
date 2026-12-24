@@ -478,6 +478,14 @@
       inherit self obsidian-skills;
     };
   in {
+    # The unsigned release APK for one server's dashboard host, for a consuming flake that signs it.
+    # Not a package, because the host is not known here.
+    lib.mkAndroidRelease = {
+      system,
+      appLinkHost,
+    }:
+      (androidFor system).mkRelease appLinkHost;
+
     overlays.default = final: prev:
       {
         hey-computer = mkPackage final;

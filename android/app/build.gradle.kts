@@ -59,6 +59,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Every supported phone is arm64; the libraries also bring other architectures.
+            ndk { abiFilters += "arm64-v8a" }
+            // The commit would make each build of an unchanged app a different APK.
+            vcsInfo.include = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -73,6 +77,11 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        // Lint would need its own set of artifacts in deps.json.
+        checkReleaseBuilds = false
     }
 
     testOptions {
