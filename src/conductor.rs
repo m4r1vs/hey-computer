@@ -71,12 +71,19 @@
 //! (`[automation] auth = "oauth"`) its counts do not tell an automated turn
 //! from a person's.
 //!
-//! Whether a thread turn is automated is in its entry in `thread_turns`, and
-//! work that came from an automated ask keeps the mark where it goes: a turn
-//! that takes in an automated follow-up is automated from then on
-//! (`absorb_thread_turn`), and an automated follow-up is not used as the
-//! answer to the question of a person's turn. No automated ask can be parked
-//! on a wait, but a person's turn that carries the mark can.
+//! Whether a thread turn is automated is in its entry in `thread_turns`. The
+//! mark follows an automated ask in two cases: a turn that takes in an
+//! automated follow-up is automated from then on (`absorb_thread_turn`), and
+//! an automated follow-up is not used as the answer to the question of a
+//! person's turn. It does not follow a note that a turn with the mark sends
+//! to another thread (`send_thread_message`): the turn that reads the note,
+//! or that the note wakes, is registered as what its thread is. Only a
+//! person's turn that carries the mark can send one, and there is one only
+//! where the OAuth agent runs automated work as well.
+//!
+//! No automated ask can be parked on a wait, but a person's turn that carries
+//! the mark can. Parked on a coding session, it keeps the owner's coding
+//! requests from the local socket refused until it ends or is cancelled.
 //!
 //! In return, every way a thread turn ends has to take its entry out of
 //! `thread_turns`. `finish_request_inner` does that, and so do the three
@@ -3034,8 +3041,10 @@ impl Handle {
     /// human turn that is at work. With several it is refused, since any
     /// choice would be a guess at which turn's cancel stops the session. A
     /// turn that waits for the answer to its question is not at work: while
-    /// only such turns exist the request passes and is tied to none, as it
-    /// was before the turn was looked up here.
+    /// only such turns exist the request passes as a person's direct one,
+    /// tied to none. Before the turn was looked up here its session was
+    /// untied as well, but the request passed in the name of the first of
+    /// those turns.
     pub fn authorize_coding_turn(
         &self,
         parent_turn_id: Option<u64>,
