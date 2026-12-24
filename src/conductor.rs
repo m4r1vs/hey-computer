@@ -76,10 +76,10 @@
 //! automated follow-up is automated from then on (`absorb_thread_turn`), and
 //! an automated follow-up is not used as the answer to the question of a
 //! person's turn. It does not follow a note that a turn with the mark sends
-//! to another thread (`send_thread_message`): the turn that reads the note,
-//! or that the note wakes, is registered as what its thread is. Only a
-//! person's turn that carries the mark can send one, and there is one only
-//! where the OAuth agent runs automated work as well.
+//! to another thread (`send_thread_message`): a turn that reads the note
+//! stays what it was, and a turn that the note wakes is registered as what
+//! its thread is. Only a person's turn that carries the mark can send one,
+//! and there is one only where the OAuth agent runs automated work as well.
 //!
 //! No automated ask can be parked on a wait, but a person's turn that carries
 //! the mark can. Parked on a coding session, it keeps the owner's coding
