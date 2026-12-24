@@ -6337,36 +6337,35 @@ async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
     rig.stop().await;
 }
 
-/// A turn may wait sixteen times. A model that then says something and wants
-/// to wait once more gets no wait: the turn ends with that text. The model
-/// wrote it for a turn that goes on, so the answer says that this one does
-/// not, and what became of the task.
-#[tokio::test]
-async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
-    let last = long_text("what I found so far");
+/// Lets a turn wait as often as a turn may, each time for a task that its
+/// last step started, and then lets the model want one wait more. The model
+/// says `first` before the first wait and `last` before the one that it does
+/// not get. Returns the rig, the turn and what its client saw of it.
+async fn waits_once_too_often(
+    first: Option<&str>,
+    last: Option<&str>,
+) -> (HostAskRig, u64, TurnSeen) {
     let yield_now = serde_json::json!({ "max_wait_secs": 0 });
     let name = |n: usize| format!("c{n:02}");
+    // A step that says `said`, starts the task `n` and ends with the token.
+    let step = |n: usize, said: Option<&str>| {
+        let mut steps = vec![
+            host_ask_step(&format!("task {}", name(n)), yield_now.clone(), false),
+            serde_json::json!({"chunk": "WAIT_HOST"}),
+        ];
+        if let Some(text) = said {
+            steps.insert(0, serde_json::json!({ "chunk": text }));
+        }
+        serde_json::json!(steps)
+    };
     // The last task never ends, so it still runs when the turn does.
     let mut node_turns = gated_task(&name(17)).to_vec();
     let mut server_turns = Vec::new();
     for n in 1..=16 {
         node_turns.extend(gated_task(&name(n)));
-        let mut steps = vec![
-            host_ask_step(&format!("task {}", name(n + 1)), yield_now.clone(), false),
-            serde_json::json!({"chunk": "WAIT_HOST"}),
-        ];
-        if n == 16 {
-            steps.insert(0, serde_json::json!({ "chunk": last }));
-        }
-        server_turns.push(on_result(&name(n), serde_json::json!(steps)));
+        server_turns.push(on_result(&name(n), step(n + 1, last.filter(|_| n == 16))));
     }
-    server_turns.push(serde_json::json!({
-        "match": "wait often",
-        "steps": [
-            host_ask_step(&format!("task {}", name(1)), yield_now, false),
-            {"chunk": "WAIT_HOST"}
-        ]
-    }));
+    server_turns.push(serde_json::json!({ "match": "wait often", "steps": step(1, first) }));
     let rig = HostAskRig::start(server_turns, node_turns).await;
 
     let (turn_id, mut client) = rig.ask("wait often").await;
@@ -6388,18 +6387,71 @@ async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
     }
     let seen = turn_end(&mut client).await;
     assert_eq!(
-        seen.answer(),
-        format!(
-            "{last}\n\nAfter 16 waits this turn may not wait again, so it ends here.\n\n\
-             {TASK_CANCELLED}"
-        )
-    );
-    assert_eq!(seen.shown, last);
-    assert_eq!(
         rig.server_log().matches("<host_agent_completed").count(),
         16
     );
+    (rig, turn_id, seen)
+}
+
+/// What an answer says when its turn wanted one wait more than a turn may
+/// have.
+const NO_MORE_WAITS: &str = "After 16 waits this turn may not wait again, so it ends here.";
+
+/// A turn may wait sixteen times. A model that then says something and wants
+/// to wait once more gets no wait: the turn ends with that text. The model
+/// wrote it for a turn that goes on, so the answer says that this one does
+/// not, and what became of the task.
+#[tokio::test]
+async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
+    let last = long_text("what I found so far");
+    let (rig, turn_id, seen) = waits_once_too_often(None, Some(&last)).await;
+    assert_eq!(
+        seen.answer(),
+        format!("{last}\n\n{NO_MORE_WAITS}\n\n{TASK_CANCELLED}")
+    );
+    assert_eq!(seen.shown, last);
     assert_eq!(finished_row(&rig, turn_id).await.answer, seen.answer());
+
+    rig.stop().await;
+}
+
+/// The same when the model says nothing more then, only the token, in a turn
+/// that has text from before its first wait. That text was read as the
+/// beginning of an answer, so it is the answer, with the same two sentences:
+/// the turn does not fail and save nothing.
+#[tokio::test]
+async fn a_turn_that_may_not_wait_again_answers_with_the_text_it_has() {
+    let plan = long_text("my plan");
+    let (rig, turn_id, seen) = waits_once_too_often(Some(&plan), None).await;
+    assert_eq!(
+        seen.answer(),
+        format!("{plan}\n\n{NO_MORE_WAITS}\n\n{TASK_CANCELLED}")
+    );
+    assert_eq!(seen.shown, plan);
+    let row = finished_row(&rig, turn_id).await;
+    assert_eq!(row.status, store::TurnStatus::Completed);
+    assert_eq!(row.answer, seen.answer());
+
+    rig.stop().await;
+}
+
+/// A turn that never said anything has no answer then, and fails.
+#[tokio::test]
+async fn a_turn_that_may_not_wait_again_fails_when_it_has_no_text() {
+    use hey_computer::protocol::FailReason;
+
+    let (rig, turn_id, seen) = waits_once_too_often(None, None).await;
+    assert_eq!(
+        seen.failure(),
+        (
+            FailReason::LimitReached,
+            &*format!("Exceeded the maximum of 16 wait cycles in one turn. {TASK_CANCELLED}")
+        )
+    );
+    assert_eq!(seen.shown, "");
+    let row = finished_row(&rig, turn_id).await;
+    assert_eq!(row.status, store::TurnStatus::Failed);
+    assert_eq!(row.answer, "");
 
     rig.stop().await;
 }

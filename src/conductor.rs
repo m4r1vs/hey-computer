@@ -103,7 +103,9 @@
 //! so its text does not, and the task would end without a word. The sentence
 //! comes with the answer and is not spoken. An answer whose turn wanted to
 //! wait and had waited `MAX_WAIT_RESUMES` times says that in the same way
-//! (`wait_limit_sentence`).
+//! (`wait_limit_sentence`). The text from before its waits is the answer for
+//! this when the last prompt said nothing but the token, and only a turn
+//! without any text fails then.
 //!
 //! A coding request from the local socket (`authorize_coding_turn`, `SEC-4`)
 //! is refused for as long as an automated thread turn, a restricted task or a
@@ -6590,7 +6592,9 @@ impl Conductor {
             // The model wanted to wait and the turn cannot. Without text
             // there is no answer. With text, what the model wrote before a
             // wait is the answer, unless the turn was stopped: nobody asked
-            // for an answer then, and this one would announce a wait.
+            // for an answer then, and this one would announce a wait. The
+            // text from before an earlier wait (`Ask::answer_prefix`) is such
+            // text too, for a prompt that said nothing but the token.
             let nothing_said = matches!(
                 end.outcome,
                 Outcome::Failed {
@@ -6603,7 +6607,10 @@ impl Conductor {
                     (conv_cancelled || end.steer_cancelled).then_some(FailReason::Cancelled)
                 }) {
                     end.outcome = cancelled(reason);
-                } else if nothing_said && ask.wait_resumes >= MAX_WAIT_RESUMES {
+                } else if nothing_said
+                    && ask.wait_resumes >= MAX_WAIT_RESUMES
+                    && ask.answer_prefix.trim().is_empty()
+                {
                     let tasks = self
                         .cancelled_host_tasks_notice(&ask)
                         .map(|notice| format!(" {notice}"))
