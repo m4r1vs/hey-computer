@@ -3936,6 +3936,495 @@ async fn host_open_url_defaults_to_the_device_the_request_came_from() {
     srv.stop().await;
 }
 
+thread_local! {
+    /// What the thread that owns it has logged at `info` and above, while it
+    /// captures.
+    static CAPTURED_LOG: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURED_LOG.with(|log| {
+            if let Some(log) = log.borrow_mut().as_mut() {
+                log.extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the daemon of a test logs at `info` and above, which is what the
+/// server's journal has. The daemon runs on the test's own thread, and one
+/// subscriber for the whole binary writes to the thread that logs: a
+/// subscriber per test loses the events of call sites that another test's
+/// thread reached first.
+struct InfoLog;
+
+impl InfoLog {
+    fn start() -> Self {
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::SubscriberExt;
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let capturing = tracing_subscriber::filter::dynamic_filter_fn(|meta, _| {
+                *meta.level() <= tracing::Level::INFO
+                    && CAPTURED_LOG.with(|log| log.borrow().is_some())
+            });
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(|| ThreadLog)
+                .with_filter(capturing);
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+                .expect("no other test installs a subscriber");
+        });
+        CAPTURED_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn text(&self) -> String {
+        CAPTURED_LOG.with(|log| {
+            String::from_utf8_lossy(log.borrow().as_deref().unwrap_or_default()).into_owned()
+        })
+    }
+
+    /// The lines that compare the two rules, without what the formatter puts
+    /// in front and with every time as `N ms`.
+    fn rule_lines(&self) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|line| line.contains("the argument rule would"))
+            .map(|line| {
+                let line = &line[line.find("request ").expect("starts with the turn")..];
+                let (head, tail) = line.rsplit_once(" after ").expect("ends with the wait");
+                let ms = tail.strip_suffix(" ms").expect("in ms");
+                assert!(ms.parse::<u64>().is_ok(), "{line}");
+                format!("{head} after N ms")
+            })
+            .collect()
+    }
+}
+
+impl Drop for InfoLog {
+    fn drop(&mut self) {
+        CAPTURED_LOG.with(|log| *log.borrow_mut() = None);
+    }
+}
+
+/// A human turn whose agent has announced `host_exec` with `echo
+/// REAL_CANARY` and waits for the result, as agy does while `mcp-hosts`
+/// works. The test takes the place of `mcp-hosts`, or of another process of
+/// the same user.
+struct ExecInFlight {
+    srv: ServerHarness,
+    turn_id: u64,
+    _turn: ipc::Client,
+    node: Option<RunningNode>,
+}
+
+impl ExecInFlight {
+    async fn start(check: hey_computer::conductor::HostsArgumentCheck) -> Self {
+        let script = serde_json::json!({
+            "turns": [{
+                "match": "run it",
+                "steps": [
+                    {"update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-real",
+                        "name": "call_mcp_tool",
+                        "kind": "other",
+                        "status": "in_progress",
+                        "title": "MCP Tool host_exec",
+                        "rawInput": {
+                            "ServerName": "hosts",
+                            "ToolName": "host_exec",
+                            "Arguments": {"host": "node-a", "command": "echo REAL_CANARY"}
+                        }
+                    }},
+                    // Formatted, so that it goes out at once: when the client
+                    // has it, the conductor has seen the call before it.
+                    {"chunk": "\n# announced\n"},
+                    "hang"
+                ]
+            }],
+            "default": ["echo"]
+        });
+        let srv = ServerHarness::start_with_script_and_config(&script.to_string(), |_| {}).await;
+        srv.handles.set_hosts_argument_check(check);
+        let cert_a = srv.dir.join("node-a-pki");
+        let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+        let mut cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+        cfg_a.client.host_name = "node-a".to_string();
+        let (mut handle, shutdown, task) =
+            start_node(cfg_a, None, Arc::new(MockPlatform::new("desk", None))).await;
+        wait_connected(&mut handle, true).await;
+        wait_host_present(&srv, &dev_a).await;
+
+        let (turn_id, mut turn) = ipc::ask_request(
+            &srv.socket,
+            &Request::Ask {
+                text: "run it".to_string(),
+                wait: true,
+                new: true,
+                profile: None,
+                suppress_token: None,
+                attachments: Vec::new(),
+                source: hey_computer::protocol::InputSource::Cli,
+                reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
+                stream: true,
+                distill: false,
+                schedule_id: None,
+                automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut shown = String::new();
+        while !shown.contains("announced") {
+            match turn.next(Some(Duration::from_secs(20))).await.unwrap() {
+                Reply::Chunk { text, .. } => shown.push_str(&text),
+                end @ (Reply::Answer { .. } | Reply::Failed { .. }) => {
+                    panic!("the turn ended: {end:?}")
+                }
+                _ => {}
+            }
+        }
+        Self {
+            srv,
+            turn_id,
+            _turn: turn,
+            node: Some((handle, shutdown, task)),
+        }
+    }
+
+    /// `host_exec` on the node as a process on the server asks for it.
+    async fn exec(&self, command: &str, caller_turn_id: Option<u64>) -> Result<String, String> {
+        let request = Request::HostExec {
+            host: "node-a".to_string(),
+            command: command.to_string(),
+            cwd: None,
+            timeout_secs: None,
+            caller_turn_id,
+        };
+        match ipc::request(&self.srv.socket, &request).await.unwrap() {
+            Reply::HostExecResult { stdout, .. } => Ok(stdout),
+            Reply::Error { message } => Err(message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What the audit log has about `host_exec`: how many ran, and of each
+    /// refusal the cause and whether it waited out the grace.
+    fn audit(&self) -> (usize, Vec<String>) {
+        let rows: Vec<store::AuditEvent> = store::list_audit_events(&self.srv.state_dir, 200)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.event_type == "node.exec")
+            .collect();
+        assert!(
+            !serde_json::to_string(&rows).unwrap().contains("CANARY"),
+            "{rows:?}"
+        );
+        let ran = rows
+            .iter()
+            .filter(|row| row.outcome == AuditOutcome::Ok)
+            .count();
+        let mut refused: Vec<&store::AuditEvent> = rows
+            .iter()
+            .filter(|row| row.outcome == AuditOutcome::Denied)
+            .collect();
+        refused.sort_by_key(|row| row.id);
+        let causes = refused
+            .into_iter()
+            .map(|row| {
+                // The class is what it was, and the cause is beside it.
+                assert_eq!(row.meta["reason"], "unauthorized_lane", "{row:?}");
+                let cause = row.meta["cause"].as_str().unwrap().to_string();
+                assert_eq!(
+                    row.summary,
+                    format!("node.exec denied (unauthorized_lane: {cause})")
+                );
+                let waited = row.meta["wait_ms"].as_u64().unwrap();
+                assert!((400..5_000).contains(&waited), "{row:?}");
+                cause
+            })
+            .collect();
+        (ran, causes)
+    }
+
+    async fn stop(mut self) {
+        let (_, shutdown, task) = self.node.take().unwrap();
+        let _ = shutdown.send(());
+        task.await.unwrap().unwrap();
+        self.srv.stop().await;
+    }
+}
+
+/// With the arguments compared, a request under a turn's name runs only if
+/// the turn's agent announced that very call, and once.
+#[tokio::test]
+async fn a_hosts_request_runs_only_as_the_call_that_was_announced() {
+    use hey_computer::conductor::HostsArgumentCheck;
+    let rig = ExecInFlight::start(HostsArgumentCheck::Enforce).await;
+
+    // Another command under the turn's call, with and without its id.
+    for named in [None, Some(rig.turn_id)] {
+        let refusal = rig
+            .exec("echo FORGED_CANARY", named)
+            .await
+            .expect_err("no call announced this");
+        assert!(
+            refusal.contains("`hosts/host_exec` call with these arguments"),
+            "{refusal}"
+        );
+    }
+    // The call's own request still runs, since the others did not use it up.
+    assert_eq!(
+        rig.exec("echo REAL_CANARY", None).await.unwrap(),
+        "REAL_CANARY\n"
+    );
+    // It runs once: the same request again is no second call.
+    rig.exec("echo REAL_CANARY", None)
+        .await
+        .expect_err("the call has had its request");
+
+    let (ran, causes) = rig.audit();
+    assert_eq!(ran, 1);
+    assert_eq!(causes, ["args_mismatch", "args_mismatch", "already_used"]);
+    rig.stop().await;
+}
+
+/// The stage that only logs: the same request with other arguments runs, as
+/// it did before the arguments were compared, the call's own request after
+/// it is refused, as it was, and the log names both.
+#[tokio::test]
+async fn log_only_lets_a_hosts_request_with_other_arguments_run_and_says_so() {
+    use hey_computer::conductor::HostsArgumentCheck;
+    let logs = InfoLog::start();
+    let rig = ExecInFlight::start(HostsArgumentCheck::LogOnly).await;
+
+    assert_eq!(
+        rig.exec("echo FORGED_CANARY", None).await.unwrap(),
+        "FORGED_CANARY\n"
+    );
+    assert_eq!(
+        rig.exec("echo REAL_CANARY", None).await.unwrap_err(),
+        "`host_exec` requires an active ACP-approved `hosts/host_exec` call on an interactive \
+         human thread turn (SEC-4)"
+    );
+
+    let turn = rig.turn_id;
+    assert_eq!(
+        logs.rule_lines(),
+        [
+            format!(
+                "request {turn}: hosts/host_exec allowed; the argument rule would refuse it \
+                 (args_mismatch) after N ms"
+            ),
+            format!(
+                "request {turn}: hosts/host_exec refused (already_used); the argument rule \
+                 would allow it after N ms"
+            ),
+        ]
+    );
+    // Neither they nor anything else the server's journal would have holds
+    // an argument.
+    let text = logs.text();
+    assert!(
+        text.contains("tool call (other)"),
+        "the daemon's log: {text}"
+    );
+    assert!(!text.contains("CANARY"), "{text}");
+
+    let (ran, causes) = rig.audit();
+    assert_eq!(ran, 1);
+    assert_eq!(causes, ["already_used"]);
+    rig.stop().await;
+}
+
+/// The false-refusal guard on the whole way: a turn's calls go through the
+/// real `mcp-hosts`, and what it sends is what the agent announced. So the
+/// stage that only logs has nothing to say about them, and the stage that
+/// enforces lets every one of them through.
+#[tokio::test]
+async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
+    use hey_computer::conductor::HostsArgumentCheck;
+    let logs = InfoLog::start();
+
+    for check in [HostsArgumentCheck::LogOnly, HostsArgumentCheck::Enforce] {
+        let files = std::env::temp_dir().join(format!(
+            "hc-node-args-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&files);
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("local.bin"), b"\x00\xfflocal").unwrap();
+        let typed = "größer 日本語\n".repeat(200);
+
+        let tool = |name: &str, arguments: serde_json::Value| {
+            serde_json::json!({
+                "mcp_hosts": { "tool": name, "arguments": arguments, "echo_result": true }
+            })
+        };
+        let script = serde_json::json!({
+            "turns": [{
+                "match": "use the host",
+                "steps": [
+                    tool("list_hosts", serde_json::json!({})),
+                    tool("probe_host_context", serde_json::json!({ "host": "node-a" })),
+                    tool("host_exec", serde_json::json!({
+                        "host": "node-a", "command": "echo one", "caller_turn_id": "$TURN_ID"
+                    })),
+                    tool("host_exec", serde_json::json!({
+                        "host": " node-a ", "command": "echo two", "cwd": "", "timeout_secs": 20
+                    })),
+                    tool("host_push_file", serde_json::json!({
+                        "host": "node-a", "path": files.join("host/typed.txt"),
+                        "content": typed, "create_dirs": true, "mode": "0600"
+                    })),
+                    tool("host_push_file", serde_json::json!({
+                        "host": "node-a", "path": files.join("host/copied.bin"),
+                        "local_path": files.join("local.bin"), "overwrite": true
+                    })),
+                    tool("host_read_file", serde_json::json!({
+                        "host": "node-a", "path": files.join("host/copied.bin")
+                    })),
+                    tool("host_present", serde_json::json!({
+                        "host": "node-a", "title": "Done", "body": "All of it."
+                    })),
+                    tool("host_clipboard_copy", serde_json::json!({
+                        "host": "node-a", "text": " kept as it is "
+                    })),
+                    tool("host_open_url", serde_json::json!({
+                        "host": "node-a", "url": "https://example.org/a"
+                    })),
+                    {"chunk": " | done"}
+                ]
+            }],
+            "default": ["echo"]
+        });
+        let srv = ServerHarness::start_with_script_and_config(&script.to_string(), |cfg| {
+            let log = cfg.state_dir.join("server-agent.log");
+            let at = cfg.agent.command.len() - 2;
+            cfg.agent.command.splice(
+                at..at,
+                ["--log".to_string(), log.to_str().unwrap().to_string()],
+            );
+        })
+        .await;
+        srv.handles.set_hosts_argument_check(check);
+        let cert_a = srv.dir.join("node-a-pki");
+        let dev_a = srv.enroll("node-a", DeviceRole::HostNode, &cert_a).await;
+        let mut cfg_a = node_config(&srv, &cert_a, &srv.dir.join("node-a.sock"));
+        cfg_a.client.host_name = "node-a".to_string();
+        let platform = Arc::new(MockPlatform::new("desk", Some("ambient")));
+        let (mut handle, shutdown, task) =
+            start_node(cfg_a, None, Arc::clone(&platform) as Arc<dyn NodePlatform>).await;
+        wait_connected(&mut handle, true).await;
+        wait_host_present(&srv, &dev_a).await;
+
+        let (turn, mut client) = ipc::ask_request(
+            &srv.socket,
+            &Request::Ask {
+                text: "use the host".to_string(),
+                wait: true,
+                new: true,
+                profile: None,
+                suppress_token: None,
+                attachments: Vec::new(),
+                source: hey_computer::protocol::InputSource::Cli,
+                reply_to: None,
+                interrupt: false,
+                thread_hop: 0,
+                stream: false,
+                distill: false,
+                schedule_id: None,
+                automated: false,
+                project: None,
+                caller: None,
+                caller_cwd: None,
+                depth: 0,
+                orchestrated_session_id: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+        let answer = loop {
+            match client.next(Some(Duration::from_secs(30))).await.unwrap() {
+                Reply::Answer { text, .. } => break text,
+                Reply::Failed { message, .. } => panic!("{check:?}: the turn failed: {message}"),
+                _ => {}
+            }
+        };
+        assert!(answer.contains("done"), "{check:?}: {answer}");
+
+        // Each call ran, and none was answered with an error.
+        let agent_log = std::fs::read_to_string(srv.state_dir.join("server-agent.log")).unwrap();
+        let calls: Vec<&str> = agent_log
+            .lines()
+            .filter(|line| line.starts_with("mcp_hosts "))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "mcp_hosts list_hosts ok",
+                "mcp_hosts probe_host_context ok",
+                "mcp_hosts host_exec ok",
+                "mcp_hosts host_exec ok",
+                "mcp_hosts host_push_file ok",
+                "mcp_hosts host_push_file ok",
+                "mcp_hosts host_read_file ok",
+                "mcp_hosts host_present ok",
+                "mcp_hosts host_clipboard_copy ok",
+                "mcp_hosts host_open_url ok",
+            ],
+            "{check:?}: {answer}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(files.join("host/typed.txt")).unwrap(),
+            typed
+        );
+        assert_eq!(
+            std::fs::read(files.join("host/copied.bin")).unwrap(),
+            b"\x00\xfflocal"
+        );
+        assert_eq!(*platform.copied.lock().unwrap(), [" kept as it is "]);
+        let refused = store::list_audit_events(&srv.state_dir, 200)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.outcome == AuditOutcome::Denied)
+            .count();
+        assert_eq!(refused, 0, "{check:?}");
+        // Where the two rules could differ, they did not.
+        assert_eq!(
+            logs.rule_lines(),
+            Vec::<String>::new(),
+            "{check:?}, turn {turn}"
+        );
+
+        let _ = shutdown.send(());
+        task.await.unwrap().unwrap();
+        srv.stop().await;
+        let _ = std::fs::remove_dir_all(&files);
+    }
+}
+
 /// tungstenite's default limit is 16 MiB per frame, below `MAX_REQUEST_LINE`.
 #[tokio::test]
 async fn frames_above_16_mib_pass_in_both_directions() {
