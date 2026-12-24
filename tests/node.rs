@@ -4350,6 +4350,8 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
     std::fs::create_dir_all(&files).unwrap();
     std::fs::write(files.join("local.bin"), b"\x00\xfflocal").unwrap();
     let typed = "größer 日本語\n".repeat(200);
+    // 1 MiB: more than the daemon hashes on a worker of its runtime.
+    let large = "0123456789abcde\n".repeat(64 * 1024);
 
     let tool = |name: &str, arguments: serde_json::Value| {
         serde_json::json!({
@@ -4371,6 +4373,9 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
                 tool("host_push_file", serde_json::json!({
                     "host": "node-a", "path": files.join("host/typed.txt"),
                     "content": typed, "create_dirs": true, "mode": "0600"
+                })),
+                tool("host_push_file", serde_json::json!({
+                    "host": "node-a", "path": files.join("host/large.txt"), "content": large
                 })),
                 tool("host_push_file", serde_json::json!({
                     "host": "node-a", "path": files.join("host/copied.bin"),
@@ -4463,6 +4468,7 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
             "mcp_hosts host_exec ok",
             "mcp_hosts host_push_file ok",
             "mcp_hosts host_push_file ok",
+            "mcp_hosts host_push_file ok",
             "mcp_hosts host_read_file ok",
             "mcp_hosts host_present ok",
             "mcp_hosts host_clipboard_copy ok",
@@ -4478,6 +4484,7 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
         std::fs::read(files.join("host/copied.bin")).unwrap(),
         b"\x00\xfflocal"
     );
+    assert!(std::fs::read_to_string(files.join("host/large.txt")).unwrap() == large);
     assert_eq!(*platform.copied.lock().unwrap(), [" kept as it is "]);
     let refused = store::list_audit_events(&srv.state_dir, 200)
         .unwrap()
@@ -4493,6 +4500,51 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
     task.await.unwrap().unwrap();
     srv.stop().await;
     let _ = std::fs::remove_dir_all(&files);
+}
+
+/// The same for `host_ask`, whose call stays in flight while the agent on
+/// the host works: with its optional arguments left out and set, the request
+/// is the one that its call announced.
+#[tokio::test]
+async fn a_host_ask_passes_the_comparison_of_arguments() {
+    let logs = InfoLog::start();
+    let ask = |name: &str, extra: serde_json::Value| {
+        serde_json::json!({
+            "match": name,
+            "steps": [host_ask_step(&format!("PROMPT_CANARY größer 日本語 {name}"), extra, true)]
+        })
+    };
+    let rig = HostAskRig::start(
+        vec![
+            ask("plain question", serde_json::json!({})),
+            ask(
+                "full question",
+                serde_json::json!({ "new_session": true, "max_wait_secs": 30, "cwd": "" }),
+            ),
+        ],
+        vec![serde_json::json!({
+            "match": "PROMPT_CANARY", "steps": [{"chunk": "RESULT_CANARY"}]
+        })],
+    )
+    .await;
+
+    let (plain_id, mut plain) = rig.ask("plain question").await;
+    let plain = host_ask_result(&turn_end(&mut plain).await);
+    assert_eq!(plain["status"], "completed", "{plain}");
+    let (_, mut full) = rig
+        .ask_in_thread("full question", Some(plain_id), false)
+        .await;
+    let full = host_ask_result(&turn_end(&mut full).await);
+    assert_eq!(full["status"], "completed", "{full}");
+
+    let refused = store::list_audit_events(&rig.srv.state_dir, 200)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.outcome == AuditOutcome::Denied)
+        .count();
+    assert_eq!(refused, 0);
+    assert_eq!(logs.rule_lines().await, Vec::<String>::new());
+    rig.stop().await;
 }
 
 /// tungstenite's default limit is 16 MiB per frame, below `MAX_REQUEST_LINE`.
