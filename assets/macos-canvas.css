@@ -44,6 +44,10 @@
    Transparent Window Canvas & Floating Chrome Insets
    ========================================================================== */
 
+[data-glass] body::-webkit-scrollbar {
+  background: transparent;
+}
+
 html,
 body {
   background: transparent !important;

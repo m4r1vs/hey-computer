@@ -1067,6 +1067,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let force_theme = state.cli.force_theme;
     let fallback_palette = state.initial_palette.clone();
     let initial_system_dark = state.initial_system_dark;
+    // A picture for `--snapshot` has nothing behind it.
+    let glass = state.cli.snapshot.is_none();
     let first_index_load = Cell::new(true);
     let asset_cache: RefCell<HashMap<String, glib::Bytes>> = RefCell::new(HashMap::new());
 
@@ -1079,6 +1081,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             force_theme,
             fallback_palette.as_ref(),
             initial_system_dark,
+            glass,
             &first_index_load,
             &asset_cache,
         );
@@ -1113,7 +1116,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .build();
 
     let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
-    apply_webview_bg(&webview, state.cli.force_theme, initial_dark);
+    apply_webview_bg(&webview, state.cli.force_theme, initial_dark, glass);
 
     let window_title = if let Some(ref slug) = *state.active_project_slug.borrow() {
         format_window_title(slug)
@@ -1137,6 +1140,9 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .default_height(state.cli.height)
         .child(&webview)
         .build();
+    if glass {
+        clear_window_bg(&window);
+    }
 
     // Stop any active TTS stream, detach any active stream reader without
     // cancelling the daemon turn, and persist last reading position on close.
@@ -6603,6 +6609,7 @@ fn serve_hc_scheme_request(
     force_theme: Option<ForceTheme>,
     fallback_palette: Option<&WallpaperPalette>,
     initial_system_dark: bool,
+    glass: bool,
     first_index_load: &Cell<bool>,
     asset_cache: &RefCell<HashMap<String, glib::Bytes>>,
 ) {
@@ -6637,7 +6644,7 @@ fn serve_hc_scheme_request(
             load_wallpaper_palette()
         };
         let palette = live_palette.as_ref().or(fallback_palette);
-        let html = build_shell_html(boot_json, theme_attr, resolved, system_dark, palette);
+        let html = build_shell_html(boot_json, theme_attr, resolved, system_dark, palette, glass);
         finish_bytes(request, html.into_bytes(), "text/html; charset=utf-8");
         return;
     }
@@ -6730,6 +6737,7 @@ fn dispatch_palette_changed(webview: &WebView, pal: &WallpaperPalette) {
 
 fn setup_live_theme_watcher(webview: &WebView, state: &Rc<AppState>) {
     let force_theme = state.cli.force_theme;
+    let glass = state.cli.snapshot.is_none();
     let last_dark = Rc::new(Cell::new(detect_system_dark()));
     let last_palette = Rc::new(RefCell::new(state.initial_palette.clone()));
     let debounce_pending = Rc::new(Cell::new(false));
@@ -6742,7 +6750,12 @@ fn setup_live_theme_watcher(webview: &WebView, state: &Rc<AppState>) {
             let now_dark = detect_system_dark();
             if now_dark != last_dark.get() {
                 last_dark.set(now_dark);
-                apply_webview_bg(&wv, force_theme, resolve_is_dark(force_theme, now_dark));
+                apply_webview_bg(
+                    &wv,
+                    force_theme,
+                    resolve_is_dark(force_theme, now_dark),
+                    glass,
+                );
                 dispatch_to_js(
                     &wv,
                     &json!({ "type": "theme_changed", "systemDark": now_dark }),
@@ -6836,16 +6849,36 @@ fn resolve_is_dark(force_theme: Option<ForceTheme>, system_dark: bool) -> bool {
     }
 }
 
-fn apply_webview_bg(webview: &WebView, force_theme: Option<ForceTheme>, is_dark: bool) {
-    let use_dark = resolve_is_dark(force_theme, is_dark);
-    let bg = if use_dark {
+/// With `glass` the document paints the page (`[data-glass]` in `viewer.css`). This has to be fully
+/// clear for that: WebKit replaces any other color with its own opaque grey once a page is dark.
+fn apply_webview_bg(
+    webview: &WebView,
+    force_theme: Option<ForceTheme>,
+    is_dark: bool,
+    glass: bool,
+) {
+    let rgba = if glass {
+        gdk::RGBA::TRANSPARENT
+    } else if resolve_is_dark(force_theme, is_dark) {
         // Flexoki Black (`#100F0F`)
         gdk::RGBA::new(16.0 / 255.0, 15.0 / 255.0, 15.0 / 255.0, 1.0)
     } else {
         // Flexoki Paper (`#F2F0E5`)
         gdk::RGBA::new(242.0 / 255.0, 240.0 / 255.0, 229.0 / 255.0, 1.0)
     };
-    webview.set_background_color(&bg);
+    webview.set_background_color(&rgba);
+}
+
+/// Takes the color of the GTK theme off the window, so that only the page covers what is behind.
+fn clear_window_bg(window: &gtk4::ApplicationWindow) {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data("window.hc-glass { background: none; }");
+    gtk4::style_context_add_provider_for_display(
+        &gtk4::prelude::WidgetExt::display(window),
+        &provider,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    window.add_css_class("hc-glass");
 }
 
 fn capture_snapshot_and_quit(webview: &WebView, out_path: &Path, app: &gtk4::Application) {
@@ -7163,7 +7196,7 @@ mod tests {
         assert_eq!(pal.secondary_rgb, "216, 157, 63");
         assert_eq!(pal.on_primary_hex, "#FFFCF0");
 
-        let html = build_shell_html("{}", "auto", "dark", true, Some(&pal));
+        let html = build_shell_html("{}", "auto", "dark", true, Some(&pal), false);
         assert!(html.contains(
             "style=\"--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0;\""
         ));
@@ -9183,6 +9216,7 @@ mod tests {
             "dark",
             true,
             None,
+            false,
             "deadbeef01234567",
         );
         assert!(html.contains(r#"<meta http-equiv="Content-Security-Policy""#));
@@ -9215,8 +9249,8 @@ mod tests {
             "must not emit executable inline boot script"
         );
 
-        let a = build_shell_html("{}", "auto", "light", false, None);
-        let b = build_shell_html("{}", "auto", "light", false, None);
+        let a = build_shell_html("{}", "auto", "light", false, None, false);
+        let b = build_shell_html("{}", "auto", "light", false, None, false);
         assert_ne!(a, b, "each shell load should generate a fresh random nonce");
     }
 

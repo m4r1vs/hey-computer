@@ -209,10 +209,9 @@ public struct MainSplitView: View {
 
     private var detailContainer: some View {
         ZStack(alignment: .bottom) {
-            // Subtle Flexoki paper wash extends behind both the detail canvas and
-            // macOS 27's floating Liquid Glass sidebar & toolbar chrome.
-            FlexokiPalette.paperBackground(isDark: isDark)
-                .opacity(0.76)
+            // Extends behind both the detail canvas and macOS 27's floating Liquid Glass
+            // sidebar & toolbar chrome.
+            WindowGlass(isDark: isDark)
                 .ignoresSafeArea()
 
             // Primary editorial WKWebView canvas — kept mounted across tab switches

@@ -208,6 +208,63 @@
   }
 }
 
+/* ==========================================================================
+   Glass: the window is see-through and the page has the color and the opacity
+   of a Ghostty window on Linux. In the macOS app the page is WindowGlass.swift.
+   What floats over text blurs it. The Obsidian theme does the same.
+   ========================================================================== */
+
+:root[data-glass] {
+  --bg-color: 255, 252, 240;
+  --secondary-bg-color: 242, 240, 229;   /* the page is paper here, so cards swap with it */
+  --page-opacity: 0.92;
+}
+
+:root[data-glass][data-theme="dark"],
+:root[data-glass][data-theme="auto"][data-system-dark="true"] {
+  --bg-color: 15, 10, 9;
+  --secondary-bg-color: 28, 27, 26;
+  --page-opacity: 0.96;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-glass]:not([data-theme="light"]):not([data-system-dark="false"]) {
+    --bg-color: 15, 10, 9;
+    --secondary-bg-color: 28, 27, 26;
+    --page-opacity: 0.96;
+  }
+}
+
+/* The page ends at the scrollbar. */
+[data-glass],
+[data-glass] body::-webkit-scrollbar {
+  background-color: rgba(var(--bg-color), var(--page-opacity));
+}
+
+[data-glass] body {
+  background-color: transparent;
+}
+
+[data-glass] :is(.topbar, .find-bar, .history-drawer, .modal-sheet, .export-popover, .toast-item),
+[data-glass] .composer-dock::before {
+  background-color: rgba(var(--bg-color), 0.72);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+
+[data-glass] .composer-dock {
+  background: none;
+}
+
+[data-glass] .composer-dock::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  -webkit-mask-image: linear-gradient(to top, #000 58%, rgba(0, 0, 0, 0.84) 82%, transparent);
+  mask-image: linear-gradient(to top, #000 58%, rgba(0, 0, 0, 0.84) 82%, transparent);
+}
+
 /* Flexoki Syntax Token Classes (.tk-*) */
 .tk-fg      { color: var(--tk-fg); }
 .tk-comment { color: var(--tk-comment); font-style: italic; }

@@ -31,14 +31,15 @@ enum FlexokiPalette {
         color(hex: themeManager.effectivePalette.secondaryHex, fallback: .teal)
     }
 
+    /// The background of Ghostty, which reads its colors as Display P3 on macOS.
     static func paperBackground(isDark: Bool) -> Color {
-        isDark ? Color(red: 16 / 255, green: 15 / 255, blue: 15 / 255)
-               : Color(red: 242 / 255, green: 240 / 255, blue: 229 / 255)
+        isDark ? Color(.displayP3, red: 15 / 255, green: 10 / 255, blue: 9 / 255)
+               : Color(.displayP3, red: 255 / 255, green: 252 / 255, blue: 240 / 255)
     }
 
     static func cardSurface(isDark: Bool) -> Color {
         isDark ? Color(red: 28 / 255, green: 27 / 255, blue: 26 / 255)
-               : Color(red: 255 / 255, green: 252 / 255, blue: 240 / 255)
+               : Color(red: 242 / 255, green: 240 / 255, blue: 229 / 255)
     }
 
     static func subtleBorder(isDark: Bool) -> Color {
@@ -466,7 +467,7 @@ enum CanvasAssetResolver {
 
         return """
         <!doctype html>
-        <html lang="en" data-theme="\(escapeHTMLAttribute(pref))" data-system-dark="\(sysDark ? "true" : "false")" data-resolved-theme="\(escapeHTMLAttribute(resolved))" class="\(htmlClass)" style="\(inlineStyle)">
+        <html lang="en" data-theme="\(escapeHTMLAttribute(pref))" data-system-dark="\(sysDark ? "true" : "false")" data-resolved-theme="\(escapeHTMLAttribute(resolved))" data-glass class="\(htmlClass)" style="\(inlineStyle)">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">

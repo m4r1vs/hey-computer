@@ -128,7 +128,6 @@ public struct MemoryEditorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlexokiPalette.paperBackground(isDark: isDark).opacity(0.65))
         .task {
             if appState.memorySnapshot == nil {
                 await appState.loadMemory()

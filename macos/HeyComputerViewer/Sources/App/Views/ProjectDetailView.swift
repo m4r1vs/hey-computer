@@ -39,7 +39,6 @@ public struct ProjectDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlexokiPalette.paperBackground(isDark: isDark).opacity(0.65))
         .onChange(of: appState.selectedProject?.summary.slug) { _, newSlug in
             syncMemoryDraft(for: appState.selectedProject)
             if newSlug != nil {

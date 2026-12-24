@@ -101,7 +101,6 @@ public struct CodingSessionsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlexokiPalette.paperBackground(isDark: isDark).opacity(0.65))
         .task {
             await appState.loadCodingSessions()
         }

@@ -1401,6 +1401,7 @@ pub fn build_shell_html(
     resolved_theme: &str,
     system_dark: bool,
     palette: Option<&palette::WallpaperPalette>,
+    glass: bool,
 ) -> String {
     let widget_nonce = generate_random_hex_token(16);
     build_shell_html_with_nonce(
@@ -1409,6 +1410,7 @@ pub fn build_shell_html(
         resolved_theme,
         system_dark,
         palette,
+        glass,
         &widget_nonce,
     )
 }
@@ -1419,6 +1421,7 @@ pub fn build_shell_html_with_nonce(
     resolved_theme: &str,
     system_dark: bool,
     palette: Option<&palette::WallpaperPalette>,
+    glass: bool,
     widget_nonce: &str,
 ) -> String {
     let dark_class = if resolved_theme == "dark" {
@@ -1426,6 +1429,7 @@ pub fn build_shell_html_with_nonce(
     } else {
         " class=\"theme-light light\""
     };
+    let glass_attr = if glass { " data-glass" } else { "" };
     let sys_dark_attr = if system_dark { "true" } else { "false" };
     let style_attr = match palette {
         Some(p) => format!(
@@ -1441,7 +1445,7 @@ pub fn build_shell_html_with_nonce(
         "default-src 'none'; script-src 'self' hc://app 'nonce-{widget_nonce}'; style-src 'self' hc://app 'unsafe-inline'; img-src 'self' hc://app hc://local data: https: http:; font-src 'self' hc://app data:; frame-src about: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
     );
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{glass_attr}{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
     )
 }
 
@@ -1914,9 +1918,9 @@ mod tests {
         assert!(escaped.contains("\\u003c/script\\u003e"));
 
         let html =
-            build_shell_html_with_nonce("{}", "auto", "dark", true, None, "0123456789abcdef");
+            build_shell_html_with_nonce("{}", "auto", "dark", true, None, true, "0123456789abcdef");
         assert!(html.contains("script-src 'self' hc://app 'nonce-0123456789abcdef'"));
-        assert!(html.contains("data-resolved-theme=\"dark\""));
+        assert!(html.contains("data-resolved-theme=\"dark\" data-glass"));
 
         let mut feed = loader::ViewerHistoryFeed {
             active_threads: vec![

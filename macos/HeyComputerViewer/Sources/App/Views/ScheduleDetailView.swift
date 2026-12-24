@@ -34,7 +34,6 @@ public struct ScheduleDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(FlexokiPalette.paperBackground(isDark: isDark).opacity(0.65))
     }
 
     // MARK: - Empty / Overview
