@@ -1,11 +1,11 @@
 ---
 name: hosts
-description: Works on the user's connected computers through the `hosts` MCP tools - reads and writes files there, runs commands, hands whole tasks to the agent on that computer (`host_ask`), shows notifications, copies to the clipboard. Use whenever a request names a file, folder, program, window or command on one of the user's machines, or needs work done there.
+description: Works on the user's connected computers and phone through the `hosts` MCP tools - reads and writes files there, runs commands, hands whole tasks to the agent on that computer (`host_ask`), opens URLs, copies to the clipboard, shows notifications, and controls the phone. Use whenever a request names a file, folder, program, window or command on one of the user's machines, or needs work done there or on the phone.
 ---
 
 # Working on connected hosts (`hosts` MCP tools)
 
-You run on a central server. The user's files, windows and programs are on their own computers, the hosts. A path such as `/home/<user>/...` in a request is normally on the host the request came from (see `[Origin context]`), not on this server.
+You run on a central server. The user's files, windows and programs are on their own computers, the hosts. A path such as `/home/<user>/...` in a request is normally on the host the request came from (see `<origin_context>`), not on this server.
 
 ## Which tool
 
@@ -16,6 +16,8 @@ You run on a central server. The user's files, windows and programs are on their
 | See or use one file here | `host_read_file` |
 | Put one file or text there | `host_push_file` |
 | What is on the screen, in the browser, in the terminal | `probe_host_context` |
+| Open a URL, copy to the clipboard | `host_open_url`, `host_clipboard_copy`: without `host` they act on the device the request came from |
+| The phone: alarms, media, apps, notifications, its screen | the `phone_*` tools |
 | Which hosts exist and what they can do | `list_hosts` |
 
 **Prefer `host_ask` for anything with several steps.** The same task (read a photo, redraw it as SVG, export a PDF, check it) took 67 seconds with one `host_ask`, and more than six minutes as about thirty single `host_exec` and file calls. For one command or one file, `host_ask` is the slower way: it starts a second agent.
@@ -41,4 +43,4 @@ Never move file contents as base64 or in pieces through `host_exec`.
 
 - **Timeout, although `list_hosts` says `online: true`:** the computer has probably lost its network. `list_hosts` can go on saying online for many minutes; an old `last_seen_at_ms` gives it away. Try once more at most, then tell the user that the host does not answer and that nothing was changed, or what is in doubt.
 - **A tool is refused or a capability is missing:** look at the host's `capabilities` in `list_hosts`. Not every host allows files or has an agent. With `exec` alone, use `host_exec`.
-- **Scheduled and other automated turns** cannot use `host_exec`, `host_ask` or the file tools. Do not try; say what would need the user.
+- **Scheduled and other automated turns** do not have these tools. Say what would need the user.
