@@ -3617,10 +3617,12 @@ impl Drop for TurnAsk {
         let Some(ask) = self.ask.take() else {
             return;
         };
-        tracing::error!(
-            "request {}: the task of the turn ended without a result",
-            ask.id
-        );
+        if std::thread::panicking() {
+            tracing::error!("request {}: the task of the turn panicked", ask.id);
+        } else {
+            // Dropped with its runtime, as at the end of a shutdown.
+            tracing::debug!("request {}: the task of the turn was dropped", ask.id);
+        }
         let _ = self.done_tx.send(TurnFinished {
             ask,
             session: std::mem::take(&mut self.session),
@@ -18077,11 +18079,18 @@ done
         conductor.enqueue(follow_up).await;
         assert_eq!(coding_refused_by(&handle), Some(turn));
 
+        // As in `launch_ask`: the task reads its ask through what holds it,
+        // and the fault is in something it awaits, after it has waited.
+        async fn faulty(turn: u64) {
+            tokio::task::yield_now().await;
+            panic!("a fault in the task of turn #{turn}");
+        }
         let held = held_by_its_task(&conductor, ask);
         let task = tokio::spawn(async move {
-            // The task reads its ask through what holds it.
             assert_eq!(held.id, turn);
-            panic!("a fault in the task of turn #{}", held.id);
+            tokio::task::yield_now().await;
+            faulty(held.id).await;
+            let _ = held.release();
         });
         assert!(task.await.unwrap_err().is_panic());
         let finished = conductor
@@ -18090,6 +18099,7 @@ done
             .await
             .expect("the turn is reported");
         assert_eq!(finished.ask.id, turn);
+        assert!(finished.end.wedged && finished.end.broken);
         conductor.handle_finished(finished).await;
 
         // The client has its answer, the thread is not busy for ever, the
@@ -18146,6 +18156,31 @@ done
         assert!(conductor.restricted_active.is_empty());
         assert!(handle.shared.lock().unwrap().restricted_tasks.is_empty());
         assert_eq!(coding_refused_by(&handle), None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_whose_task_is_dropped_is_reported_as_well() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let turn = handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        let ask = take_ask(&mut conductor);
+        let held = held_by_its_task(&conductor, ask);
+        let task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            let _ = held.release();
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let finished = conductor
+            .done_rx
+            .recv()
+            .await
+            .expect("the turn is reported");
+        assert_eq!(finished.ask.id, turn);
+        end(&mut conductor, finished.ask);
+        assert!(registered_turns(&handle).is_empty());
     }
 
     #[tokio::test]
