@@ -67,6 +67,17 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- `https` alone is enough for verification, and an `http` link should reach the
+                 server's redirect instead of the app. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="${hcAppLinkHost}"
+                    android:path="/pair"
+                    android:scheme="https" />
+            </intent-filter>
         </activity>
 
         <service

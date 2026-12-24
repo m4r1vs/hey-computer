@@ -9,6 +9,7 @@ datastore = "1.3.0"
 serializationJson = "1.13.0"
 coroutines = "1.11.0"
 okhttpBom = "5.5.1"
+playServicesCodeScanner = "16.1.0"
 junit = "4.13.2"
 
 [libraries]
@@ -31,6 +32,7 @@ kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 okhttp-bom = { group = "com.squareup.okhttp3", name = "okhttp-bom", version.ref = "okhttpBom" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp" }
+play-services-code-scanner = { group = "com.google.android.gms", name = "play-services-code-scanner", version.ref = "playServicesCodeScanner" }
 mockwebserver3 = { group = "com.squareup.okhttp3", name = "mockwebserver3" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 

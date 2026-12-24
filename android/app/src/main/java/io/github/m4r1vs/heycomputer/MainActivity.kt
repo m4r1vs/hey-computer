@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -34,10 +35,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
+import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
+import io.github.m4r1vs.heycomputer.ui.main.PairingState
+import io.github.m4r1vs.heycomputer.ui.main.PairingViewModel
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.main.ThreadDetailScreen
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
@@ -56,6 +62,15 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_ACTIVE_TURN = TurnNotificationManager.EXTRA_OPEN_ACTIVE_TURN
     }
 
+    private val pairing by viewModels<PairingViewModel> {
+        viewModelFactory {
+            initializer {
+                val container = (application as HeyComputerApp).container
+                PairingViewModel(container.repository, container.applicationScope)
+            }
+        }
+    }
+
     private var pendingConversationId by mutableLongStateOf(-1L)
     private var pendingRequestMic by mutableStateOf(false)
     private var pendingOpenActiveTurn by mutableStateOf(false)
@@ -64,12 +79,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         consumeIntentExtras(intent)
+        // A recreated activity and one opened from the recent apps get their first intent again.
+        val isFirstDelivery = savedInstanceState == null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        consumePairingLink(intent, open = isFirstDelivery)
 
         val container = (application as HeyComputerApp).container
         setContent {
             HeyComputerTheme {
                 HeyComputerRoot(
                     container = container,
+                    pairing = pairing,
                     pendingConversationId = pendingConversationId,
                     onConsumeConversationId = { pendingConversationId = -1L },
                     pendingRequestMic = pendingRequestMic,
@@ -85,6 +105,15 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeIntentExtras(intent)
+        consumePairingLink(intent, open = true)
+    }
+
+    /** The link carries a token: it leaves the intent in any case, and is never logged. */
+    private fun consumePairingLink(intent: Intent, open: Boolean) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val link = intent.dataString
+        intent.data = null
+        if (open && link != null) pairing.open(link)
     }
 
     private fun consumeIntentExtras(intent: Intent?) {
@@ -111,6 +140,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun HeyComputerRoot(
     container: AppContainer,
+    pairing: PairingViewModel,
     pendingConversationId: Long,
     onConsumeConversationId: () -> Unit,
     pendingRequestMic: Boolean,
@@ -124,6 +154,7 @@ private fun HeyComputerRoot(
     val isLoaded by container.enrollmentStore.isLoaded.collectAsStateWithLifecycle()
     val enrollmentState by container.repository.enrollmentState.collectAsStateWithLifecycle()
     val connectionState by container.repository.connectionState.collectAsStateWithLifecycle()
+    val pairingState by pairing.state.collectAsStateWithLifecycle()
 
     var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
     var isDefaultAssistant by remember { mutableStateOf(isHeyComputerDefaultAssistant(context)) }
@@ -228,6 +259,15 @@ private fun HeyComputerRoot(
         }
     }
 
+    LaunchedEffect(pairingState) {
+        if (pairingState == PairingState.Enrolled) {
+            // Setup shows the new server and what is left to do. An open conversation may belong to
+            // the previous server.
+            route = MainRoute.Setup
+            pairing.dismiss()
+        }
+    }
+
     LaunchedEffect(isResumed, route) {
         container.turnNotificationManager.setMainActivityState(
             resumed = isResumed,
@@ -289,6 +329,7 @@ private fun HeyComputerRoot(
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 },
                 onRefreshReadiness = refreshReadiness,
+                onPairingCode = pairing::open,
                 haptics = container.hapticController,
             )
 
@@ -322,6 +363,16 @@ private fun HeyComputerRoot(
                 haptics = container.hapticController,
             )
         }
+    }
+
+    // Not before the enrollment is loaded: the question depends on it.
+    if (isLoaded) {
+        PairingDialog(
+            state = pairingState,
+            enrollmentState = enrollmentState,
+            onConfirm = pairing::enroll,
+            onDismiss = pairing::dismiss,
+        )
     }
 }
 

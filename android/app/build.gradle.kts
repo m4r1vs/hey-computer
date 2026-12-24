@@ -22,6 +22,12 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+
+        // The one host whose /pair links open the app. `.invalid` never resolves, so a build without
+        // a host is never verified for anything.
+        manifestPlaceholders["hcAppLinkHost"] =
+            providers.gradleProperty("hcAppLinkHost").orNull?.takeIf { it.isNotBlank() }
+                ?: "hey-computer.invalid"
     }
 
     signingConfigs {
@@ -92,6 +98,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(platform(libs.okhttp.bom))
     implementation(libs.okhttp)
+    implementation(libs.play.services.code.scanner)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
