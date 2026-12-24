@@ -6165,6 +6165,43 @@ async fn the_text_of_every_step_that_waited_is_in_the_answer_once() {
     rig.stop().await;
 }
 
+/// A model that has nothing to add after the wait ends its step with
+/// nothing, or with the token for a silent end. The plan was read already,
+/// so it is the answer: it is not lost with a turn that "finished without an
+/// answer", and not hidden behind "Done.".
+#[tokio::test]
+async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
+    let plan = long_text("my plan");
+    let mut node_turns = gated_task("one").to_vec();
+    node_turns.extend(gated_task("two"));
+    let rig = HostAskRig::start(
+        vec![
+            on_result("one", serde_json::json!([])),
+            on_result("two", serde_json::json!([{"chunk": "SILENT_OK"}])),
+            says_and_waits("then nothing", &plan, "task one"),
+            says_and_waits("then silence", &plan, "task two"),
+        ],
+        node_turns,
+    )
+    .await;
+
+    for (request, task) in [("then nothing", "one"), ("then silence", "two")] {
+        let (turn_id, mut client) = rig.ask(request).await;
+        rig.wait_parked(turn_id, "Waiting for node-a…").await;
+        rig.open(task).await;
+        let seen = turn_end(&mut client).await;
+        assert_eq!(seen.answer(), plan, "{request}");
+        assert_eq!(seen.shown, plan, "{request}");
+        let row = store::get_turn(&rig.srv.state_dir, turn_id)
+            .unwrap()
+            .expect("the turn's row");
+        assert_eq!(row.status, store::TurnStatus::Completed, "{request}");
+        assert_eq!(row.answer, plan, "{request}");
+    }
+
+    rig.stop().await;
+}
+
 /// The text of a turn that waits is no answer yet. A cancel ends the turn
 /// without one, and a request that takes its place starts with nothing of it.
 #[tokio::test]
