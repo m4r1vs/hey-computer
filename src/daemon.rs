@@ -3990,23 +3990,44 @@ where
     }
 }
 
-/// A refusal of [`conductor::Handle::authorize_host_rpc`].
-async fn audit_host_unauthorized(
-    svc: &DaemonServices,
-    trust: &CallerTrust,
-    turn_id: Option<u64>,
-    event_type: &str,
-    _denied: &conductor::HostAuthDenied,
-) {
-    audit_host_denied(svc, trust, turn_id, event_type, "unauthorized_lane").await;
-}
-
 async fn audit_host_denied(
     svc: &DaemonServices,
     trust: &CallerTrust,
     turn_id: Option<u64>,
     event_type: &str,
     reason: &str,
+) {
+    let meta = serde_json::json!({ "reason": reason });
+    audit_host_refusal(svc, trust, turn_id, event_type, reason, meta).await;
+}
+
+/// A refusal of [`conductor::Handle::authorize_host_rpc`]: `unauthorized_lane`
+/// as before, with the typed cause and how long the request waited for its
+/// call. Metadata only, like every audit entry: no argument of the request.
+async fn audit_host_unauthorized(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    turn_id: Option<u64>,
+    event_type: &str,
+    denied: &conductor::HostAuthDenied,
+) {
+    let cause = denied.reason.as_str();
+    let meta = serde_json::json!({
+        "reason": "unauthorized_lane",
+        "cause": cause,
+        "wait_ms": u64::try_from(denied.waited.as_millis()).unwrap_or(u64::MAX),
+    });
+    let reason = format!("unauthorized_lane: {cause}");
+    audit_host_refusal(svc, trust, turn_id, event_type, &reason, meta).await;
+}
+
+async fn audit_host_refusal(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    turn_id: Option<u64>,
+    event_type: &str,
+    reason: &str,
+    meta: serde_json::Value,
 ) {
     let device_id = match trust {
         CallerTrust::MtlsDevice(dev) => Some(dev.id.clone()),
@@ -4022,7 +4043,7 @@ async fn audit_host_denied(
             event_type: event_type.to_string(),
             summary: format!("{event_type} denied ({reason})"),
             outcome: store::AuditOutcome::Denied,
-            meta: serde_json::json!({ "reason": reason }),
+            meta,
         })
         .await;
 }
