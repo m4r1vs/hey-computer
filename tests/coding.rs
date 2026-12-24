@@ -892,8 +892,16 @@ done
     assert_eq!(rec.title, "Claude ACP AI Title");
     assert_eq!(rec.last_summary, "Implemented feature and tests pass.");
 
-    // Project memory.md should have received the concise progress note.
-    let mem = fs::read_to_string(project_dir.join("memory.md")).unwrap();
+    // Project memory.md should have received the concise progress note. It is
+    // written after the status, so it can come a moment later.
+    let mut mem = String::new();
+    for _ in 0..100 {
+        mem = fs::read_to_string(project_dir.join("memory.md")).unwrap_or_default();
+        if !mem.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(mem.contains("## Coding Sessions"));
     assert!(mem.contains("Implemented feature and tests pass."));
 
